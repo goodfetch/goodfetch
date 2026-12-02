@@ -31,7 +31,7 @@ use crate::compare::CompetitiveReport;
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::identity::HostIdentity;
 use crate::stats::{MIN_PAIRED_BLOCKS, PrimaryMetric, StandingComparison, StandingVerdict};
-use crate::trial_schema::{Layer3TrialRecord, parse_ndjson};
+use crate::trial_schema::{Layer3TrialRecord, parse_ndjson, serialize_ndjson};
 use crate::views::CellThreePlusOneViews;
 
 /// Schema version for `bench/results/<id>/summary.json`.
@@ -60,6 +60,7 @@ pub const CORRECTION_ISSUES_URL: &str = "https://github.com/goodfetch/goodfetch/
 
 /// Errors returned when a benchmark/comparison run fails publication checks.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PublishError {
     /// Neither `--version` nor `--commit` was provided.
     #[error("publication requires either `--version <x.y.0>` or `--commit <sha>`")]
@@ -527,6 +528,18 @@ pub trait GitInspector {
         commit: &str,
         rel_path: &str,
     ) -> Result<Option<String>, PublishError>;
+
+    /// Lists workspace-relative file paths under `rel_dir` at `commit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PublishError::GitError`] on git execution errors.
+    fn list_dir_at_commit(
+        &self,
+        repo_root: &Path,
+        commit: &str,
+        rel_dir: &str,
+    ) -> Result<Vec<String>, PublishError>;
 }
 
 /// Production [`GitInspector`] backed by local `git` commands (zero network calls).
@@ -589,14 +602,30 @@ impl GitInspector for SystemGitInspector {
     }
 
     fn is_on_main(&self, repo_root: &Path, commit: &str) -> Result<bool, PublishError> {
-        for branch in ["main", "origin/main", "HEAD"] {
+        let mut saw_ref = false;
+        for branch in ["origin/main", "main"] {
+            let verify = Self::run_git(repo_root, &["rev-parse", "--verify", "--quiet", branch])?;
+            if !verify.status.success() {
+                continue;
+            }
+            saw_ref = true;
             let out = Self::run_git(repo_root, &["merge-base", "--is-ancestor", commit, branch])?;
             if out.status.success() {
                 return Ok(true);
             }
-            if out.status.code() == Some(1) {
-                return Ok(false);
+            if out.status.code() != Some(1) {
+                return Err(PublishError::GitError {
+                    detail: format!(
+                        "git merge-base --is-ancestor `{commit}` `{branch}` failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                });
             }
+        }
+        if !saw_ref {
+            return Err(PublishError::GitError {
+                detail: "neither `origin/main` nor `main` ref exists in repository".to_owned(),
+            });
         }
         Ok(false)
     }
@@ -612,15 +641,45 @@ impl GitInspector for SystemGitInspector {
         if out.status.success() {
             return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
         }
-        let disk_path = repo_root.join(rel_path);
-        if disk_path.is_file() {
-            let text = std::fs::read_to_string(&disk_path).map_err(|source| PublishError::Io {
-                path: disk_path,
-                source,
-            })?;
-            return Ok(Some(text));
+        let commit_ref = format!("{commit}^{{commit}}");
+        let check_commit = Self::run_git(repo_root, &["cat-file", "-e", &commit_ref])?;
+        if check_commit.status.success() {
+            return Ok(None);
         }
-        Ok(None)
+        Err(PublishError::GitError {
+            detail: format!(
+                "git show `{spec}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        })
+    }
+
+    fn list_dir_at_commit(
+        &self,
+        repo_root: &Path,
+        commit: &str,
+        rel_dir: &str,
+    ) -> Result<Vec<String>, PublishError> {
+        let out = Self::run_git(
+            repo_root,
+            &["ls-tree", "-r", "--name-only", commit, "--", rel_dir],
+        )?;
+        if !out.status.success() {
+            return Err(PublishError::GitError {
+                detail: format!(
+                    "git ls-tree `{commit}` `{rel_dir}` failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        Ok(files)
     }
 }
 
@@ -793,8 +852,10 @@ pub fn sha256_prefixed(bytes: &[u8]) -> String {
 /// Computes the canonical configuration digest (`sha256:<hex>`) for a competitor
 /// from its `competitor.toml` text and sorted crawl program files.
 ///
-/// Strips `version` and `lockfile` from `competitor.toml` so a version bump
-/// alone never changes the digest (`#2452`, `#179`).
+/// Strips `version`, `lockfile`, and `profiles.*.notes` from `competitor.toml`
+/// and strips pinned version numbers from `Cargo.toml`, `package.json`, and
+/// `pyproject.toml` (preserving dependency names, features/extras, and crawl
+/// program sources) so a version bump alone never changes the digest (`#2452`, `#179`).
 ///
 /// # Errors
 ///
@@ -810,29 +871,142 @@ pub fn compute_config_digest_from_parts(
     if let Some(table) = value.as_table_mut() {
         table.remove("version");
         table.remove("lockfile");
+        if let Some(profiles) = table
+            .get_mut("profiles")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for (_, profile) in profiles.iter_mut() {
+                if let Some(profile_tbl) = profile.as_table_mut() {
+                    profile_tbl.remove("notes");
+                }
+            }
+        }
     }
     let canonical_manifest =
         toml::to_string(&value).map_err(|err| PublishError::InvalidRunData {
             reason: format!("serializing canonical competitor manifest: {err}"),
         })?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"competitor.toml\0");
-    hasher.update(canonical_manifest.as_bytes());
-    hasher.update(b"\0");
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"competitor.toml\0");
+    payload.extend_from_slice(canonical_manifest.as_bytes());
+    payload.push(0);
     for (rel_path, contents) in program_files {
-        hasher.update(rel_path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(contents);
-        hasher.update(b"\0");
+        if is_ignored_digest_path(rel_path) {
+            continue;
+        }
+        let normalized = canonicalize_program_file(rel_path, contents);
+        payload.extend_from_slice(rel_path.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&normalized);
+        payload.push(0);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity("sha256:".len() + 64);
-    hex.push_str("sha256:");
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
+    Ok(sha256_prefixed(&payload))
+}
+
+fn is_ignored_digest_path(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "competitor.toml"
+            | "Cargo.lock"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "uv.lock"
+            | "go.sum"
+    )
+}
+
+fn canonicalize_program_file(rel_path: &str, contents: &[u8]) -> Vec<u8> {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    let Ok(text) = std::str::from_utf8(contents) else {
+        return contents.to_vec();
+    };
+    match file_name {
+        "Cargo.toml" => {
+            canonicalize_cargo_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        "package.json" => {
+            canonicalize_package_json(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        "pyproject.toml" => {
+            canonicalize_pyproject_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        _ => contents.to_vec(),
     }
-    Ok(hex)
+}
+
+fn canonicalize_cargo_toml(text: &str) -> Option<String> {
+    let mut val: toml::Value = toml::from_str(text).ok()?;
+    let root = val.as_table_mut()?;
+    if let Some(pkg) = root.get_mut("package").and_then(toml::Value::as_table_mut) {
+        pkg.remove("version");
+    }
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = root.get_mut(section).and_then(toml::Value::as_table_mut) {
+            for (_, dep) in deps.iter_mut() {
+                match dep {
+                    toml::Value::String(ver) => "*".clone_into(ver),
+                    toml::Value::Table(tbl) => {
+                        tbl.remove("version");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    toml::to_string(&val).ok()
+}
+
+fn canonicalize_package_json(text: &str) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root = val.as_object_mut()?;
+    root.remove("version");
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        if let Some(deps) = root
+            .get_mut(section)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for ver in deps.values_mut() {
+                if ver.is_string() {
+                    *ver = serde_json::Value::String("*".to_owned());
+                }
+            }
+        }
+    }
+    serde_json::to_string(&val).ok()
+}
+
+fn canonicalize_pyproject_toml(text: &str) -> Option<String> {
+    let mut val: toml::Value = toml::from_str(text).ok()?;
+    let root = val.as_table_mut()?;
+    if let Some(project) = root.get_mut("project").and_then(toml::Value::as_table_mut) {
+        project.remove("version");
+        if let Some(deps) = project
+            .get_mut("dependencies")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for dep in deps.iter_mut() {
+                if let toml::Value::String(spec) = dep {
+                    *spec = strip_python_dep_version(spec);
+                }
+            }
+        }
+    }
+    toml::to_string(&val).ok()
+}
+
+fn strip_python_dep_version(spec: &str) -> String {
+    let cut = spec
+        .find(['=', '<', '>', '~', '!', ';'])
+        .unwrap_or(spec.len());
+    spec[..cut].trim().to_owned()
 }
 
 /// Computes the canonical configuration digest for a competitor directory on disk.
@@ -928,15 +1102,8 @@ pub fn redact_trace_content(input: &str) -> String {
 }
 
 fn redact_line(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    for header in ["authorization:", "cookie:", "set-cookie:", "x-api-key:"] {
-        if let Some(pos) = lower.find(header) {
-            let prefix = &line[..pos + header.len()];
-            return format!("{prefix} [REDACTED]");
-        }
-    }
-
-    let mut work = redact_prefixed_token(line, "Bearer ");
+    let mut work = redact_header_values(line);
+    work = redact_prefixed_token(&work, "Bearer ");
     work = redact_prefixed_token(&work, "bearer ");
     work = redact_prefixed_token(&work, "ghp_");
     work = redact_prefixed_token(&work, "gho_");
@@ -947,6 +1114,64 @@ fn redact_line(line: &str) -> String {
     work = redact_home_paths(&work, "/home/");
     work = redact_windows_home_paths(&work);
     redact_emails(&work)
+}
+
+fn redact_header_values(input: &str) -> String {
+    let mut work = input.to_owned();
+    for header in ["authorization:", "cookie:", "set-cookie:", "x-api-key:"] {
+        work = redact_single_header(&work, header);
+    }
+    work
+}
+
+fn redact_single_header(input: &str, header_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(pos) = lower.find(header_lower) else {
+            out.push_str(rest);
+            break;
+        };
+        let header_end = pos + header_lower.len();
+        out.push_str(&rest[..header_end]);
+        let after = &rest[header_end..];
+        let trimmed_ws = after.trim_start_matches([' ', '\t']);
+        if let Some(inside) = trimmed_ws.strip_prefix('"') {
+            // Structured JSON field: `"authorization": "secret"` -> preserve JSON quoting.
+            let ws_len = after.len() - trimmed_ws.len();
+            out.push_str(&after[..ws_len]);
+            out.push_str("\"[REDACTED]\"");
+            let end_quote = find_unescaped_quote(inside).unwrap_or(inside.len());
+            rest = if end_quote < inside.len() {
+                &inside[end_quote + 1..]
+            } else {
+                ""
+            };
+        } else {
+            // Plain HTTP header or header embedded inside a JSON string (`"Cookie: sid=1"`).
+            out.push_str(" [REDACTED]");
+            let end_val = after.find(['"', '\r', '\n']).unwrap_or(after.len());
+            rest = &after[end_val..];
+        }
+    }
+    out
+}
+
+fn find_unescaped_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn redact_prefixed_token(input: &str, prefix: &str) -> String {
@@ -1077,10 +1302,78 @@ pub struct HarnessCorrection {
     pub changed_files: Vec<String>,
 }
 
+/// Declared favorable direction of a performance claim (`story:2-22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimDirection {
+    /// Higher numerical value is better (for example verified pages/sec).
+    HigherIsBetter,
+    /// Lower numerical value is better (for example wall ms/verified or $/1k).
+    LowerIsBetter,
+}
+
+/// Kind of digest-linked release asset (ADR 0032).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseAssetKind {
+    /// Redacted raw NDJSON trial ledger (with held competitors withheld).
+    RawTrials,
+    /// Redacted trace log file.
+    RedactedTrace,
+    /// Redacted Callgrind profile output.
+    Callgrind,
+}
+
+impl ReleaseAssetKind {
+    /// Stable `snake_case` label for Markdown tables.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RawTrials => "raw_trials",
+            Self::RedactedTrace => "redacted_trace",
+            Self::Callgrind => "callgrind",
+        }
+    }
+}
+
+/// Typed Product/competitor classification for an arm (ADR 0094).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmProductKind {
+    /// First-party Goodfetch Collie Product.
+    Collie,
+    /// First-party Goodfetch Foxhound Product.
+    Foxhound,
+    /// External compared competitor.
+    Competitor,
+}
+
+impl ArmProductKind {
+    /// Classifies an arm identifier into its canonical [`ArmProductKind`].
+    #[must_use]
+    pub fn from_arm(arm: &str) -> Self {
+        match arm.trim().to_ascii_lowercase().as_str() {
+            "collie" | "goodfetch-collie" => Self::Collie,
+            "foxhound" | "goodfetch-foxhound" => Self::Foxhound,
+            _ => Self::Competitor,
+        }
+    }
+
+    /// Human-readable Product display name or `"competitor"`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Collie => "Goodfetch Collie",
+            Self::Foxhound => "Goodfetch Foxhound",
+            Self::Competitor => "competitor",
+        }
+    }
+}
+
 /// A declared performance claim attached to published results (`story:2-22`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublishedClaim {
-    /// Stable claim identifier (for example `foxhound-vs-spider-raw-peak-matched`).
+    /// Stable claim identifier (for example `foxhound-vs-spider-raw-peak-matched-c16`).
     pub id: String,
     /// Goodfetch Product named by this claim (ADR 0094).
     pub product: String,
@@ -1091,7 +1384,7 @@ pub struct PublishedClaim {
     /// Rival comparator arm.
     pub comparator: String,
     /// Declared favorable direction (`higher_is_better` or `lower_is_better`).
-    pub direction: String,
+    pub direction: ClaimDirection,
     /// Minimum effect size `Δ` on the log-ratio scale.
     pub minimum_effect_delta: f64,
     /// Verdict (or `None` while competitor is held under 14-day review).
@@ -1106,8 +1399,8 @@ pub struct PublishedClaim {
 pub struct ReleaseAssetEntry {
     /// Asset filename attached to the GitHub Release.
     pub name: String,
-    /// Asset kind (`raw_trials`, `redacted_trace`, or `callgrind`).
-    pub kind: String,
+    /// Typed asset kind (`raw_trials`, `redacted_trace`, or `callgrind`).
+    pub kind: ReleaseAssetKind,
     /// SHA-256 digest (`sha256:<64-lowercase-hex>`).
     pub sha256: String,
     /// Byte length of the staged asset file.
@@ -1136,8 +1429,8 @@ pub struct ReleaseAssetManifest {
 pub struct PublishedArmConfiguration {
     /// Arm identifier (`foxhound`, `collie`, `spider`, etc.).
     pub arm: String,
-    /// Goodfetch Product name if first-party, otherwise `"competitor"`.
-    pub product: String,
+    /// Typed Product classification (`collie`, `foxhound`, or `competitor`).
+    pub product: ArmProductKind,
     /// Pinned release version recorded in the run and verified against lockfile.
     pub version: String,
     /// Canonical SHA-256 digest of crawl program + settings (excluding version bumps).
@@ -1397,12 +1690,20 @@ pub fn publish_run_with_git(
     req: &PublishRequest,
     git: &dyn GitInspector,
 ) -> Result<PublishOutcome, PublishError> {
-    // 1. Validate target (--version vs --commit). Refuses patch, nightly, missing, or both.
+    // 1. Validate target (--version vs --commit) and completeness floor (B >= MIN_PAIRED_BLOCKS).
+    if req.min_blocks < MIN_PAIRED_BLOCKS {
+        return Err(PublishError::InvalidRunData {
+            reason: format!(
+                "`min_blocks` ({}) cannot be lower than ADR 0025's minimum paired-block floor ({MIN_PAIRED_BLOCKS})",
+                req.min_blocks
+            ),
+        });
+    }
     let target = PublishTarget::from_options(req.version.as_deref(), req.commit.as_deref())?;
     let publish_date = req.publish_date.unwrap_or_else(IsoDate::today_utc);
 
     // 2. Load report.json and trials file from run_dir (missing report => failed same-work / incomplete).
-    let (report, trials, raw_trials_bytes) = load_run_artifacts(&req.run_dir)?;
+    let (report, trials) = load_run_artifacts(&req.run_dir)?;
 
     // 3. Validate publishable flag, named machine, same-work, and minimum blocks/trials.
     validate_report_and_trials(&report, &trials, req.min_blocks)?;
@@ -1493,7 +1794,7 @@ pub fn publish_run_with_git(
         arm_holds.insert(arm.clone(), hold_status);
         published_arm_configs.push(PublishedArmConfiguration {
             arm: arm.clone(),
-            product: product_display_name(arm).unwrap_or("competitor").to_owned(),
+            product: ArmProductKind::from_arm(arm),
             version: info.version.clone(),
             config_digest: info.config_digest.clone(),
             hold_status,
@@ -1509,7 +1810,8 @@ pub fn publish_run_with_git(
     let standings = build_published_standings(&report, &arm_holds);
     let claims = build_published_claims(&req.run_dir, &report, &arm_holds)?;
 
-    // 9. Stage redacted release assets (raw trials, traces, Callgrind outputs) and compute SHA-256 digests.
+    // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
+    //    and compute SHA-256 digests.
     let assets_staging_dir = req.assets_out_dir.clone().unwrap_or_else(|| {
         req.repo_root
             .join("target")
@@ -1519,7 +1821,8 @@ pub fn publish_run_with_git(
     let release_assets = stage_release_assets(
         &req.run_dir,
         &assets_staging_dir,
-        &raw_trials_bytes,
+        &trials,
+        &arm_holds,
         &release_tag,
         publish_date,
     )?;
@@ -1612,7 +1915,7 @@ pub fn publish_run_with_git(
 
 fn load_run_artifacts(
     run_dir: &Path,
-) -> Result<(CompetitiveReport, Vec<Layer3TrialRecord>, Vec<u8>), PublishError> {
+) -> Result<(CompetitiveReport, Vec<Layer3TrialRecord>), PublishError> {
     let report_path = run_dir.join("report.json");
     if !report_path.is_file() {
         return Err(PublishError::MissingRunArtifact {
@@ -1650,13 +1953,12 @@ fn load_run_artifacts(
         });
     };
 
-    let raw_text =
-        String::from_utf8(raw_bytes.clone()).map_err(|err| PublishError::InvalidRunData {
-            reason: format!(
-                "trials file `{}` is not valid UTF-8: {err}",
-                trials_path.display()
-            ),
-        })?;
+    let raw_text = String::from_utf8(raw_bytes).map_err(|err| PublishError::InvalidRunData {
+        reason: format!(
+            "trials file `{}` is not valid UTF-8: {err}",
+            trials_path.display()
+        ),
+    })?;
     let trials: Vec<Layer3TrialRecord> = if trials_path.extension().is_some_and(|ext| ext == "json")
     {
         serde_json::from_str(&raw_text).map_err(|err| PublishError::InvalidRunData {
@@ -1668,7 +1970,7 @@ fn load_run_artifacts(
         })?
     };
 
-    Ok((report, trials, raw_bytes))
+    Ok((report, trials))
 }
 
 fn validate_report_and_trials(
@@ -1853,27 +2155,34 @@ fn verify_competitor_locks_and_digests(
         arms.insert(standing.rival_arm.clone());
     }
 
-    let mut trial_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut trial_versions_by_arm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for trial in trials.iter().filter(|t| t.is_active()) {
-        trial_versions
+        trial_versions_by_arm
             .entry(trial.key.arm.clone())
-            .or_insert_with(|| trial.key.product_version.clone());
+            .or_default()
+            .insert(trial.key.product_version.clone());
     }
 
     let mut result = BTreeMap::new();
     for arm in arms {
-        let run_version = report
-            .host
-            .pinned_versions
-            .get(&arm)
-            .cloned()
-            .or_else(|| trial_versions.get(&arm).cloned())
-            .unwrap_or_default();
+        let host_version = report.host.pinned_versions.get(&arm).map(String::as_str);
+        let trial_versions = trial_versions_by_arm.get(&arm);
 
         let info = if is_first_party_arm(&arm) {
-            verify_first_party_arm(repo_root, &arm, run_version)?
+            let version = host_version
+                .map(str::to_owned)
+                .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
+                .unwrap_or_else(|| "0.0.0".to_owned());
+            verify_first_party_arm(repo_root, &report.commit, &arm, version, git)?
         } else {
-            verify_external_competitor_arm(repo_root, &report.commit, &arm, run_version, git)?
+            verify_external_competitor_arm(
+                repo_root,
+                &report.commit,
+                &arm,
+                host_version,
+                trial_versions,
+                git,
+            )?
         };
         result.insert(arm, info);
     }
@@ -1883,18 +2192,18 @@ fn verify_competitor_locks_and_digests(
 
 fn verify_first_party_arm(
     repo_root: &Path,
+    commit: &str,
     arm: &str,
     run_version: String,
+    git: &dyn GitInspector,
 ) -> Result<VerifiedArmInfo, PublishError> {
-    let competitor_dir = repo_root
-        .join("goodfetch-bench")
-        .join("competitors")
-        .join(arm);
-    let config_digest = if competitor_dir.join("competitor.toml").is_file() {
-        compute_competitor_config_digest(&competitor_dir)?
-    } else {
-        sha256_prefixed(arm.as_bytes())
-    };
+    let manifest_rel = format!("goodfetch-bench/competitors/{arm}/competitor.toml");
+    let config_digest =
+        if let Some(manifest_text) = git.file_at_commit(repo_root, commit, &manifest_rel)? {
+            compute_commit_config_digest(repo_root, commit, arm, &manifest_text, git)?
+        } else {
+            sha256_prefixed(arm.as_bytes())
+        };
     Ok(VerifiedArmInfo {
         version: if run_version.is_empty() {
             "0.0.0".to_owned()
@@ -1909,15 +2218,20 @@ fn verify_external_competitor_arm(
     repo_root: &Path,
     commit: &str,
     arm: &str,
-    run_version: String,
+    host_version: Option<&str>,
+    trial_versions: Option<&BTreeSet<String>>,
     git: &dyn GitInspector,
 ) -> Result<VerifiedArmInfo, PublishError> {
     let manifest_rel = format!("goodfetch-bench/competitors/{arm}/competitor.toml");
+    let display_run_ver = host_version
+        .map(str::to_owned)
+        .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
+        .unwrap_or_default();
     let manifest_text = git
         .file_at_commit(repo_root, commit, &manifest_rel)?
         .ok_or_else(|| PublishError::LockfileVersionMismatch {
             competitor: arm.to_owned(),
-            run_version: run_version.clone(),
+            run_version: display_run_ver.clone(),
             locked_version: "<missing manifest>".to_owned(),
             lockfile: manifest_rel.clone(),
         })?;
@@ -1926,10 +2240,36 @@ fn verify_external_competitor_arm(
             reason: format!("parsing `{manifest_rel}`: {err}"),
         })?;
 
-    if run_version != manifest.version {
+    // Validate host pinned_versions (if recorded) AND every active trial's product_version.
+    let mut saw_any_version = false;
+    if let Some(ver) = host_version {
+        saw_any_version = true;
+        if ver != manifest.version {
+            return Err(PublishError::LockfileVersionMismatch {
+                competitor: arm.to_owned(),
+                run_version: ver.to_owned(),
+                locked_version: manifest.version,
+                lockfile: manifest_rel,
+            });
+        }
+    }
+    if let Some(versions) = trial_versions {
+        for ver in versions {
+            saw_any_version = true;
+            if ver != &manifest.version {
+                return Err(PublishError::LockfileVersionMismatch {
+                    competitor: arm.to_owned(),
+                    run_version: ver.clone(),
+                    locked_version: manifest.version,
+                    lockfile: manifest_rel,
+                });
+            }
+        }
+    }
+    if !saw_any_version {
         return Err(PublishError::LockfileVersionMismatch {
             competitor: arm.to_owned(),
-            run_version,
+            run_version: "<missing>".to_owned(),
             locked_version: manifest.version,
             lockfile: manifest_rel,
         });
@@ -1944,29 +2284,24 @@ fn verify_external_competitor_arm(
             .file_at_commit(repo_root, commit, &lock_rel)?
             .ok_or_else(|| PublishError::LockfileVersionMismatch {
                 competitor: arm.to_owned(),
-                run_version: run_version.clone(),
+                run_version: manifest.version.clone(),
                 locked_version: "<missing lockfile>".to_owned(),
                 lockfile: lock_rel.clone(),
             })?;
-        if !lockfile_pins_version(&lock_text, &manifest.version) {
+        if !lockfile_pins_version(arm, lockfile_name, &lock_text, &manifest.version) {
             return Err(PublishError::LockfileVersionMismatch {
                 competitor: arm.to_owned(),
-                run_version,
-                locked_version: format!("<version `{}` absent in lockfile>", manifest.version),
+                run_version: manifest.version.clone(),
+                locked_version: format!(
+                    "<package `{arm}` at version `{}` absent in lockfile>",
+                    manifest.version
+                ),
                 lockfile: lock_rel,
             });
         }
     }
 
-    let competitor_dir = repo_root
-        .join("goodfetch-bench")
-        .join("competitors")
-        .join(arm);
-    let config_digest = if competitor_dir.join("competitor.toml").is_file() {
-        compute_competitor_config_digest(&competitor_dir)?
-    } else {
-        compute_config_digest_from_parts(&manifest_text, &BTreeMap::new())?
-    };
+    let config_digest = compute_commit_config_digest(repo_root, commit, arm, &manifest_text, git)?;
 
     Ok(VerifiedArmInfo {
         version: manifest.version,
@@ -1974,15 +2309,117 @@ fn verify_external_competitor_arm(
     })
 }
 
-fn lockfile_pins_version(lockfile_contents: &str, version: &str) -> bool {
-    let quoted = format!("version = \"{version}\"");
-    let at_ver = format!("@{version}");
-    let colon_ver = format!(": {version}");
-    let yaml_ver = format!("version: {version}");
-    lockfile_contents.contains(&quoted)
-        || lockfile_contents.contains(&at_ver)
-        || lockfile_contents.contains(&colon_ver)
-        || lockfile_contents.contains(&yaml_ver)
+fn compute_commit_config_digest(
+    repo_root: &Path,
+    commit: &str,
+    arm: &str,
+    manifest_text: &str,
+    git: &dyn GitInspector,
+) -> Result<String, PublishError> {
+    let prefix = format!("goodfetch-bench/competitors/{arm}");
+    let prefix_slash = format!("{prefix}/");
+    let paths = git.list_dir_at_commit(repo_root, commit, &prefix)?;
+    let mut files = BTreeMap::new();
+    for full_rel in paths {
+        let Some(rel) = full_rel.strip_prefix(&prefix_slash) else {
+            continue;
+        };
+        if is_ignored_digest_path(rel) {
+            continue;
+        }
+        if let Some(contents) = git.file_at_commit(repo_root, commit, &full_rel)? {
+            files.insert(rel.to_owned(), contents.into_bytes());
+        }
+    }
+    compute_config_digest_from_parts(manifest_text, &files)
+}
+
+fn competitor_lock_packages(arm: &str) -> Vec<&str> {
+    match arm {
+        "spider" => vec!["spider"],
+        "crawlee-js" => vec![
+            "@crawlee/cheerio",
+            "@crawlee/playwright",
+            "@crawlee/core",
+            "crawlee",
+        ],
+        "crawlee-py" => vec!["crawlee"],
+        "scrapy" => vec!["scrapy"],
+        "playwright" => vec!["playwright", "playwright-core"],
+        "puppeteer-stagehand" => vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"],
+        other => vec![other],
+    }
+}
+
+fn lockfile_pins_version(
+    arm: &str,
+    lockfile_name: &str,
+    lockfile_contents: &str,
+    version: &str,
+) -> bool {
+    let packages = competitor_lock_packages(arm);
+    match lockfile_name {
+        "Cargo.lock" | "uv.lock" => toml_lock_pins_package(&packages, lockfile_contents, version),
+        "pnpm-lock.yaml" => pnpm_lock_pins_package(&packages, lockfile_contents, version),
+        _ => {
+            toml_lock_pins_package(&packages, lockfile_contents, version)
+                || pnpm_lock_pins_package(&packages, lockfile_contents, version)
+        }
+    }
+}
+
+fn toml_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let Ok(val) = toml::from_str::<toml::Value>(lockfile_contents) else {
+        return false;
+    };
+    let Some(entries) = val.get("package").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        let name = entry.get("name").and_then(toml::Value::as_str);
+        let ver = entry.get("version").and_then(toml::Value::as_str);
+        matches!((name, ver), (Some(n), Some(v)) if packages.contains(&n) && v == version)
+    })
+}
+
+fn pnpm_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let lines: Vec<&str> = lockfile_contents.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        for pkg in packages {
+            // Pattern 1: `'@crawlee/cheerio@3.18.2':` or `@crawlee/cheerio@3.18.2:` or `pkg@3.18.2(...)`
+            let key_with_at = format!("{pkg}@{version}");
+            if let Some(pos) = trimmed.find(&key_with_at) {
+                let before_ok =
+                    pos == 0 || matches!(trimmed.as_bytes()[pos - 1], b'\'' | b'"' | b'/' | b' ');
+                let after_idx = pos + key_with_at.len();
+                let after_ok = after_idx == trimmed.len()
+                    || matches!(
+                        trimmed.as_bytes()[after_idx],
+                        b'\'' | b'"' | b':' | b'(' | b' ' | b'\t'
+                    );
+                if before_ok && after_ok {
+                    return true;
+                }
+            }
+            // Pattern 2: dependency key `pkg:` followed by `version: 3.18.2` (exact boundary).
+            let key_colon = format!("{pkg}:");
+            let quoted_colon = format!("'{pkg}':");
+            if trimmed == key_colon || trimmed == quoted_colon {
+                for next in lines.iter().skip(idx + 1).take(4) {
+                    let next_trimmed = next.trim();
+                    if let Some(rest) = next_trimmed.strip_prefix("version:") {
+                        let candidate = rest.trim().trim_matches(|c| c == '\'' || c == '"');
+                        let base = candidate.split('(').next().unwrap_or(candidate);
+                        if base == version {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn collect_products_reached(report: &CompetitiveReport) -> Vec<String> {
@@ -2105,23 +2542,24 @@ fn build_published_claims(
                 .to_owned();
             PublishedClaim {
                 id: format!(
-                    "{}-vs-{}-{}-{}-{}",
+                    "{}-vs-{}-{}-{}-{}-c{}",
                     st.candidate_arm,
                     st.rival_arm,
                     st.family,
                     st.compile_axis.label(),
-                    st.guarantee_axis.label()
+                    st.guarantee_axis.label(),
+                    st.concurrency
                 ),
                 product,
                 family: st.family.clone(),
                 metric: st.primary_metric,
                 comparator: st.rival_arm.clone(),
                 direction: if st.primary_metric.higher_is_better() {
-                    "higher_is_better".to_owned()
+                    ClaimDirection::HigherIsBetter
                 } else {
-                    "lower_is_better".to_owned()
+                    ClaimDirection::LowerIsBetter
                 },
-                minimum_effect_delta: 0.05,
+                minimum_effect_delta: st.rope_delta,
                 verdict: (!hold_status.is_held()).then_some(st.verdict),
                 hold_status,
             }
@@ -2159,7 +2597,8 @@ fn build_published_trial_summary(
 fn stage_release_assets(
     run_dir: &Path,
     staging_dir: &Path,
-    raw_trials_bytes: &[u8],
+    trials: &[Layer3TrialRecord],
+    arm_holds: &BTreeMap<String, HoldStatus>,
     release_tag: &str,
     publish_date: IsoDate,
 ) -> Result<ReleaseAssetManifest, PublishError> {
@@ -2168,30 +2607,47 @@ fn stage_release_assets(
         source,
     })?;
 
+    let held_arms: Vec<&str> = arm_holds
+        .iter()
+        .filter(|(_, hold)| hold.is_held())
+        .map(|(arm, _)| arm.as_str())
+        .collect();
+
     let mut assets = Vec::new();
 
-    // 1. Raw trials archive (redacted for any accidental secrets/paths).
-    let trials_text = String::from_utf8_lossy(raw_trials_bytes);
-    let redacted_trials = redact_trace_content(&trials_text);
+    // 1. Raw trials archive: withhold held competitors' trials and scrub any secrets/paths.
+    let published_trials: Vec<Layer3TrialRecord> = trials
+        .iter()
+        .filter(|t| !arm_holds.get(&t.key.arm).is_some_and(|h| h.is_held()))
+        .cloned()
+        .collect();
+    let trials_ndjson =
+        serialize_ndjson(&published_trials).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("serializing staged raw trials NDJSON: {err}"),
+        })?;
+    let redacted_trials = redact_trace_content(&trials_ndjson);
     let trials_asset_name = "trials-raw.ndjson".to_owned();
     let trials_out_path = staging_dir.join(&trials_asset_name);
     write_text_file(&trials_out_path, &redacted_trials)?;
     assets.push(ReleaseAssetEntry {
         name: trials_asset_name.clone(),
-        kind: "raw_trials".to_owned(),
+        kind: ReleaseAssetKind::RawTrials,
         sha256: sha256_prefixed(redacted_trials.as_bytes()),
         bytes: u64::try_from(redacted_trials.len()).unwrap_or(0),
         url: format!("{DEFAULT_RELEASE_DOWNLOAD_BASE}/{release_tag}/{trials_asset_name}"),
         redacted: true,
     });
 
-    // 2. Redacted traces under run_dir/traces/.
+    // 2. Redacted traces under run_dir/traces/ (withholding any trace named for a held arm).
     let traces_dir = run_dir.join("traces");
     if traces_dir.is_dir() {
         for trace_path in sorted_files_in_dir(&traces_dir)? {
             let Some(file_name) = trace_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if file_mentions_held_arm(file_name, &held_arms) {
+                continue;
+            }
             let raw = std::fs::read_to_string(&trace_path).map_err(|source| PublishError::Io {
                 path: trace_path.clone(),
                 source,
@@ -2202,7 +2658,7 @@ fn stage_release_assets(
             write_text_file(&out_path, &redacted)?;
             assets.push(ReleaseAssetEntry {
                 name: asset_name.clone(),
-                kind: "redacted_trace".to_owned(),
+                kind: ReleaseAssetKind::RedactedTrace,
                 sha256: sha256_prefixed(redacted.as_bytes()),
                 bytes: u64::try_from(redacted.len()).unwrap_or(0),
                 url: format!("{DEFAULT_RELEASE_DOWNLOAD_BASE}/{release_tag}/{asset_name}"),
@@ -2211,13 +2667,16 @@ fn stage_release_assets(
         }
     }
 
-    // 3. Callgrind outputs under run_dir/callgrind/.
+    // 3. Callgrind outputs under run_dir/callgrind/ (withholding any file named for a held arm).
     let callgrind_dir = run_dir.join("callgrind");
     if callgrind_dir.is_dir() {
         for cg_path in sorted_files_in_dir(&callgrind_dir)? {
             let Some(file_name) = cg_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if file_mentions_held_arm(file_name, &held_arms) {
+                continue;
+            }
             let raw = std::fs::read_to_string(&cg_path).map_err(|source| PublishError::Io {
                 path: cg_path.clone(),
                 source,
@@ -2228,7 +2687,7 @@ fn stage_release_assets(
             write_text_file(&out_path, &redacted)?;
             assets.push(ReleaseAssetEntry {
                 name: asset_name.clone(),
-                kind: "callgrind".to_owned(),
+                kind: ReleaseAssetKind::Callgrind,
                 sha256: sha256_prefixed(redacted.as_bytes()),
                 bytes: u64::try_from(redacted.len()).unwrap_or(0),
                 url: format!("{DEFAULT_RELEASE_DOWNLOAD_BASE}/{release_tag}/{asset_name}"),
@@ -2242,6 +2701,16 @@ fn stage_release_assets(
         release_tag: release_tag.to_owned(),
         published_date: publish_date,
         assets,
+    })
+}
+
+fn file_mentions_held_arm(file_name: &str, held_arms: &[&str]) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    held_arms.iter().any(|arm| {
+        let arm_lower = arm.to_ascii_lowercase();
+        lower.starts_with(&arm_lower)
+            || lower.contains(&format!("-{arm_lower}"))
+            || lower.contains(&format!("_{arm_lower}"))
     })
 }
 
@@ -2421,7 +2890,12 @@ fn render_report_assets_table(md: &mut String, release_assets: &[ReleaseAssetEnt
         let _ = writeln!(
             md,
             "| [{}]({}) | `{}` | {} | `{}` | {} |",
-            asset.name, asset.url, asset.kind, asset.bytes, asset.sha256, asset.redacted
+            asset.name,
+            asset.url,
+            asset.kind.label(),
+            asset.bytes,
+            asset.sha256,
+            asset.redacted
         );
     }
 }

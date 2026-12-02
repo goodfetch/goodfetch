@@ -523,7 +523,7 @@ struct PublishArgs {
     /// Optional commit/PR link recorded on a harness-only correction run.
     #[arg(long)]
     correction_link: Option<String>,
-    /// Minimum required paired blocks per matrix cell (default: `5`).
+    /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
     #[arg(long, default_value_t = goodfetch_bench::stats::MIN_PAIRED_BLOCKS)]
     min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction.
@@ -1084,6 +1084,14 @@ fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
 }
 
 fn run_publish_cli(args: PublishArgs) -> ExitCode {
+    if args.min_blocks < goodfetch_bench::stats::MIN_PAIRED_BLOCKS {
+        eprintln!(
+            "error: `--min-blocks` ({}) must be at least {} (ADR 0025)",
+            args.min_blocks,
+            goodfetch_bench::stats::MIN_PAIRED_BLOCKS
+        );
+        return ExitCode::from(2);
+    }
     let publish_date = match args.date.as_deref() {
         Some(raw) => match IsoDate::parse(raw) {
             Ok(d) => Some(d),

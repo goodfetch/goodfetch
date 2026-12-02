@@ -14,10 +14,10 @@ use goodfetch_bench::compare::{
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
 use goodfetch_bench::publish::{
-    BENCHMARKS_DOC_REL_PATH, GitInspector, HoldStatus, IsoDate, PublishError, PublishRequest,
-    PublishVersion, PublishedCompareReport, PublishedSummary, PublishedVerdicts,
+    BENCHMARKS_DOC_REL_PATH, ClaimDirection, GitInspector, HoldStatus, IsoDate, PublishError,
+    PublishRequest, PublishVersion, PublishedCompareReport, PublishedSummary, PublishedVerdicts,
     REVIEW_WINDOWS_REL_PATH, ReleaseAssetManifest, compute_config_digest_from_parts,
-    publish_run_with_git, sha256_prefixed,
+    publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
     MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
@@ -68,29 +68,32 @@ impl FakeGitInspector {
         git
     }
 
+    fn with_file(mut self, commit: &str, rel_path: &str, contents: &str) -> Self {
+        self.files.insert(
+            (commit.to_owned(), rel_path.to_owned()),
+            contents.to_owned(),
+        );
+        self
+    }
+
     fn with_competitor(
-        mut self,
+        self,
         commit: &str,
         arm: &str,
         manifest_toml: &str,
         lockfile_name: &str,
         lockfile_contents: &str,
     ) -> Self {
-        self.files.insert(
-            (
-                commit.to_owned(),
-                format!("goodfetch-bench/competitors/{arm}/competitor.toml"),
-            ),
-            manifest_toml.to_owned(),
-        );
-        self.files.insert(
-            (
-                commit.to_owned(),
-                format!("goodfetch-bench/competitors/{arm}/{lockfile_name}"),
-            ),
-            lockfile_contents.to_owned(),
-        );
-        self
+        self.with_file(
+            commit,
+            &format!("goodfetch-bench/competitors/{arm}/competitor.toml"),
+            manifest_toml,
+        )
+        .with_file(
+            commit,
+            &format!("goodfetch-bench/competitors/{arm}/{lockfile_name}"),
+            lockfile_contents,
+        )
     }
 }
 
@@ -127,20 +130,31 @@ impl GitInspector for FakeGitInspector {
 
     fn file_at_commit(
         &self,
-        repo_root: &Path,
+        _repo_root: &Path,
         commit: &str,
         rel_path: &str,
     ) -> Result<Option<String>, PublishError> {
-        if let Some(found) = self.files.get(&(commit.to_owned(), rel_path.to_owned())) {
-            return Ok(Some(found.clone()));
-        }
-        let disk = repo_root.join(rel_path);
-        if disk.is_file() {
-            let text = std::fs::read_to_string(&disk)
-                .map_err(|source| PublishError::Io { path: disk, source })?;
-            return Ok(Some(text));
-        }
-        Ok(None)
+        Ok(self
+            .files
+            .get(&(commit.to_owned(), rel_path.to_owned()))
+            .cloned())
+    }
+
+    fn list_dir_at_commit(
+        &self,
+        _repo_root: &Path,
+        commit: &str,
+        rel_dir: &str,
+    ) -> Result<Vec<String>, PublishError> {
+        let prefix = format!("{rel_dir}/");
+        let mut out: Vec<String> = self
+            .files
+            .keys()
+            .filter(|(c, p)| c == commit && p.starts_with(&prefix))
+            .map(|(_, p)| p.clone())
+            .collect();
+        out.sort();
+        Ok(out)
     }
 }
 
@@ -427,12 +441,22 @@ fn setup_repo_competitors(
         .expect("write crawlee src");
 
     git.with_competitor(commit, "spider", &spider_toml, "Cargo.lock", spider_lock)
+        .with_file(
+            commit,
+            "goodfetch-bench/competitors/spider/adapter.rs",
+            "fn main() {}\n",
+        )
         .with_competitor(
             commit,
             "crawlee-js",
             &crawlee_toml,
             "pnpm-lock.yaml",
             crawlee_lock,
+        )
+        .with_file(
+            commit,
+            "goodfetch-bench/competitors/crawlee-js/adapter.mjs",
+            "console.log('ok');\n",
         )
 }
 
@@ -1144,4 +1168,223 @@ fn system_git_inspector_verifies_real_tags_harness_diff_and_main_ancestry() {
             .is_file()
     );
     assert!(repo_root.join(BENCHMARKS_DOC_REL_PATH).is_file());
+}
+
+#[test]
+fn review_regressions_redaction_json_min_blocks_and_claims_metadata() {
+    // S3: Redaction preserves valid JSON and scrubs PII before AND after header matches.
+    let json_line = r#"{"path":"/Users/alice/run.sh","hdr":"Authorization: Bearer secret_xyz","email":"bob@example.com","url":"http://corpus.localhost/p1"}"#;
+    let redacted = redact_trace_content(json_line);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&redacted).expect("redacted structured JSON stays valid JSON");
+    assert!(!redacted.contains("/Users/alice"));
+    assert!(!redacted.contains("secret_xyz"));
+    assert!(!redacted.contains("bob@example.com"));
+    assert_eq!(parsed["url"], "http://corpus.localhost/p1");
+
+    // S5: min_blocks < MIN_PAIRED_BLOCKS (5) is refused fail-closed.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run_dir = tmp.path().join("run");
+    let repo_root = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+    let git = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
+    build_synthetic_run(
+        &run_dir,
+        VERSION_COMMIT,
+        5,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut low_req = PublishRequest::new(run_dir.clone(), repo_root.clone());
+    low_req.version = Some("0.2.0".to_owned());
+    low_req.min_blocks = 1;
+    assert!(matches!(
+        publish_run_with_git(&low_req, &git).expect_err("min_blocks < 5 must fail"),
+        PublishError::InvalidRunData { .. }
+    ));
+
+    // P5 + S4: Generated claims include concurrency (`-c16`), `st.rope_delta`, and typed ClaimDirection.
+    let mut ok_req = PublishRequest::new(run_dir, repo_root);
+    ok_req.version = Some("0.2.0".to_owned());
+    ok_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    let outcome = publish_run_with_git(&ok_req, &git).expect("publish");
+    assert_eq!(
+        outcome.summary.claims.len(),
+        outcome.summary.standings.len()
+    );
+    for claim in &outcome.summary.claims {
+        assert!(
+            claim.id.ends_with("-c16"),
+            "claim id must include concurrency: {}",
+            claim.id
+        );
+        assert_eq!(claim.direction, ClaimDirection::HigherIsBetter);
+        assert!((claim.minimum_effect_delta - 0.05).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn review_regressions_version_bump_manifests_held_raw_trials_and_strict_locks() {
+    // P1a: Version bumps across Cargo.toml, package.json, pyproject.toml, and profiles.*.notes
+    // produce the exact same config_digest; changing a feature or adapter source changes it.
+    let m1 = r#"name = "spider"
+version = "2.53.9"
+lockfile = "Cargo.lock"
+[profiles.base_matched]
+allocator = "system"
+notes = "Spider 2.53.9 release build"
+"#;
+    let m2 = r#"name = "spider"
+version = "2.54.0"
+lockfile = "Cargo.lock"
+[profiles.base_matched]
+allocator = "system"
+notes = "Spider 2.54.0 release build"
+"#;
+    let files_v1 = BTreeMap::from([
+        (
+            "Cargo.toml".to_owned(),
+            b"[package]\nname = \"cmp\"\nversion = \"0.1.0\"\n[dependencies]\nspider = { version = \"=2.53.9\", features = [\"sync\"] }\n".to_vec(),
+        ),
+        (
+            "package.json".to_owned(),
+            b"{\"version\":\"1.0.0\",\"dependencies\":{\"@crawlee/cheerio\":\"3.18.2\"}}".to_vec(),
+        ),
+        (
+            "pyproject.toml".to_owned(),
+            b"[project]\nname = \"cmp\"\nversion = \"0.1.0\"\ndependencies = [\"scrapy==2.19.0\"]\n"
+                .to_vec(),
+        ),
+        ("src/main.rs".to_owned(), b"fn main() {}\n".to_vec()),
+    ]);
+    let files_v2 = BTreeMap::from([
+        (
+            "Cargo.toml".to_owned(),
+            b"[package]\nname = \"cmp\"\nversion = \"0.2.0\"\n[dependencies]\nspider = { version = \"=2.54.0\", features = [\"sync\"] }\n".to_vec(),
+        ),
+        (
+            "package.json".to_owned(),
+            b"{\"version\":\"2.0.0\",\"dependencies\":{\"@crawlee/cheerio\":\"3.19.0\"}}".to_vec(),
+        ),
+        (
+            "pyproject.toml".to_owned(),
+            b"[project]\nname = \"cmp\"\nversion = \"0.2.0\"\ndependencies = [\"scrapy==2.20.0\"]\n"
+                .to_vec(),
+        ),
+        ("src/main.rs".to_owned(), b"fn main() {}\n".to_vec()),
+    ]);
+    let d1 = compute_config_digest_from_parts(m1, &files_v1).expect("d1");
+    let d2 = compute_config_digest_from_parts(m2, &files_v2).expect("d2");
+    assert_eq!(
+        d1, d2,
+        "manifest version bumps must not change config_digest"
+    );
+
+    // P2: Held competitors are withheld from staged trials-raw.ndjson before day 14.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run_dir = tmp.path().join("run");
+    let repo_root = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+    let git = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
+    build_synthetic_run(
+        &run_dir,
+        VERSION_COMMIT,
+        5,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run_dir.clone(), repo_root.clone());
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-10").expect("date"));
+    let early = publish_run_with_git(&req, &git).expect("publish with unannounced competitors");
+    let staged_trials = std::fs::read_to_string(early.assets_staging_dir.join("trials-raw.ndjson"))
+        .expect("read staged trials-raw.ndjson");
+    assert!(staged_trials.contains("\"arm\":\"foxhound\""));
+    assert!(
+        !staged_trials.contains("\"arm\":\"spider\""),
+        "held spider trials must be withheld from staged trials-raw.ndjson"
+    );
+    assert!(
+        !staged_trials.contains("\"arm\":\"crawlee-js\""),
+        "held crawlee-js trials must be withheld from staged trials-raw.ndjson"
+    );
+
+    // P3b: Unrelated transitive crate version in Cargo.lock or prefix version (3.18.20) in pnpm-lock.yaml is refused.
+    let bad_lock_git = FakeGitInspector::standard()
+        .with_competitor(
+            VERSION_COMMIT,
+            "spider",
+            &spider_manifest("2.53.9"),
+            "Cargo.lock",
+            "[[package]]\nname = \"unrelated-crate\"\nversion = \"2.53.9\"\n[[package]]\nname = \"spider\"\nversion = \"2.50.0\"\n",
+        )
+        .with_competitor(
+            VERSION_COMMIT,
+            "crawlee-js",
+            &crawlee_manifest("3.18.2"),
+            "pnpm-lock.yaml",
+            "packages:\n  '@crawlee/cheerio@3.18.20':\n    version: 3.18.20\n",
+        );
+    assert!(matches!(
+        publish_run_with_git(&req, &bad_lock_git).expect_err("transitive/prefix lock must fail"),
+        PublishError::LockfileVersionMismatch { .. }
+    ));
+}
+
+#[test]
+fn review_regression_is_on_main_rejects_feature_branch_and_accepts_origin_main() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_root)
+            .args(args)
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    let _ = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "base main"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // Advance origin/main ahead of local main, and create a separate feature branch commit.
+    run_git(&["checkout", "-b", "tmp-origin"]);
+    std::fs::write(repo_root.join("note.txt"), "origin ahead\n").expect("write");
+    run_git(&["add", "note.txt"]);
+    run_git(&["commit", "-m", "origin main ahead"]);
+    let origin_main_sha = run_git(&["rev-parse", "HEAD"]);
+    run_git(&["update-ref", "refs/remotes/origin/main", &origin_main_sha]);
+
+    run_git(&["checkout", "-b", "feature-branch", &base_sha]);
+    std::fs::write(repo_root.join("feat.txt"), "feature\n").expect("write");
+    run_git(&["add", "feat.txt"]);
+    run_git(&["commit", "-m", "feature commit"]);
+    let feature_sha = run_git(&["rev-parse", "HEAD"]);
+
+    let inspector = goodfetch_bench::publish::SystemGitInspector;
+    assert!(
+        !inspector
+            .is_on_main(&repo_root, &feature_sha)
+            .expect("check feature"),
+        "feature branch commit must not be accepted as on main"
+    );
+    assert!(
+        inspector
+            .is_on_main(&repo_root, &origin_main_sha)
+            .expect("check origin/main"),
+        "commit on origin/main ahead of lagging local main must be accepted"
+    );
 }

@@ -4,12 +4,16 @@
 // the header's switcher, the version switcher, the copy buttons and the
 // section-scoped search work.
 import { expect, expectAccessible, test } from "@goodfetch/test-support/playwright";
+import {
+  resolveDocsAxeConcurrency,
+  resolveDocsPageConcurrency,
+} from "@goodfetch/test-support/runner-grants";
 import type { BrowserContext, Locator, Page } from "@playwright/test";
 import { keptVersions, nextPages, serveSite, sitemapPages, type Site } from "./site.ts";
 
-const PAGE_CONCURRENCY = 4;
+const PAGE_CONCURRENCY = resolveDocsPageConcurrency(process.env);
 const AXE_SHARDS = 16;
-const AXE_PAGE_CONCURRENCY = 2;
+const AXE_PAGE_CONCURRENCY = resolveDocsAxeConcurrency(process.env);
 
 /** Visits every path in `paths` across a bounded pool of pages in `context`. */
 async function visitAll(

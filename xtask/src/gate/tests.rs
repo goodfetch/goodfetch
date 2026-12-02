@@ -8,13 +8,17 @@ use std::path::Path;
 
 use rstest::rstest;
 
+use super::budget::detect_host_capacity_with_paths;
 use super::circuit_breaker::{
     self, BreakerDecision, BreakerInput, InfraFault, MAX_FAILING_PACKAGES, MAX_NEW_FAILING_TESTS,
     TripReason,
 };
 use super::host::{
-    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
-    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+    BudgetOverrides, BudgetProfile, CONCURRENCY_VARIABLES, CoTenantDemand, DEFAULT_CEILING_PCT,
+    DEFAULT_FLOOR_PCT, DEFAULT_MIN_FREE_GB, DEFAULT_RESERVE_PCT, ElasticPolicy, HostCapacity,
+    HostOs, IsolationMode, LAUNCHER_INTERNAL_PREFIX, RESERVED_RUNTIME_PREFIX, RUNNER_GRANT_PREFIX,
+    check_quiet_share_lock, compute_budget, compute_budget_for_profile, detect_host_capacity,
+    host_fingerprint, mirror_slot_job_budget, restore_slot_job_budget, step_variables, worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
@@ -313,58 +317,63 @@ fn concurrency_variables_are_left_out_of_fingerprint_and_exported_by_gate_host()
 
 #[test]
 fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_windows() {
-    assert_eq!(DEFAULT_GATE_CORES, 12);
+    assert_eq!(DEFAULT_RESERVE_PCT, 12);
+    assert_eq!(DEFAULT_FLOOR_PCT, 38);
+    assert_eq!(DEFAULT_CEILING_PCT, 88);
     assert_eq!(DEFAULT_MIN_FREE_GB, 65);
 
-    let linux_ccx53 = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 32,
-            total_memory_gib: 122,
-            systemd_user_cgroup_v2: true,
+    // Under co-tenant load, 32-core CCX53 resolves to 12 cores (38% floor).
+    let linux_ccx53_shared = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 32, 122, true),
+        BudgetOverrides {
+            co_tenant: CoTenantDemand {
+                active_slots: 5,
+                explicit_cores: None,
+            },
+            ..Default::default()
         },
-        BudgetOverrides::default(),
     );
-    assert_eq!(linux_ccx53.allocated_cpus, 12);
-    assert_eq!(linux_ccx53.allowed_cpus_spec, "0-11");
-    assert_eq!(linux_ccx53.memory_high_gib, 45);
-    assert_eq!(linux_ccx53.nextest_test_threads, 12);
-    assert_eq!(linux_ccx53.cargo_build_jobs, 12);
+    assert_eq!(linux_ccx53_shared.allocated_cpus, 12);
+    assert_eq!(linux_ccx53_shared.allowed_cpus_spec, "0-11");
+    assert_eq!(linux_ccx53_shared.memory_high_gib, 46);
+    assert_eq!(linux_ccx53_shared.nextest_test_threads, 12);
+    assert_eq!(linux_ccx53_shared.cargo_build_jobs, 12);
+    assert_eq!(linux_ccx53_shared.slot_job_budget, 16);
     assert_eq!(
-        linux_ccx53.isolation,
+        linux_ccx53_shared.isolation,
         IsolationMode::LinuxCgroupV2 {
             allowed_cpus: "0-11".to_owned(),
-            memory_high_gib: 45,
+            memory_high_gib: 46,
         }
     );
 
-    let ram_bounded = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 16,
-            total_memory_gib: 16,
-            systemd_user_cgroup_v2: true,
-        },
+    // Idle 32-core CCX53 expands automatically to 28 cores (88% ceiling).
+    let linux_ccx53_idle = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 32, 122, true),
         BudgetOverrides::default(),
     );
-    assert_eq!(ram_bounded.allocated_cpus, 12);
-    assert_eq!(ram_bounded.memory_high_gib, 12);
-    assert_eq!(ram_bounded.nextest_test_threads, 6);
-    assert_eq!(ram_bounded.cargo_build_jobs, 6);
+    assert_eq!(linux_ccx53_idle.allocated_cpus, 28);
+    assert_eq!(linux_ccx53_idle.allowed_cpus_spec, "0-27");
+    assert_eq!(linux_ccx53_idle.memory_high_gib, 107);
+    assert_eq!(linux_ccx53_idle.slot_job_budget, 1);
+
+    let ram_bounded = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 16, 16, true),
+        BudgetOverrides::default(),
+    );
+    assert_eq!(ram_bounded.allocated_cpus, 14);
+    assert_eq!(ram_bounded.memory_high_gib, 14);
+    assert_eq!(ram_bounded.nextest_test_threads, 7);
+    assert_eq!(ram_bounded.cargo_build_jobs, 7);
 
     for os in [HostOs::MacOs, HostOs::Windows] {
         let fallback = compute_budget(
-            HostCapacity {
-                os,
-                total_cpus: 16,
-                total_memory_gib: 32,
-                systemd_user_cgroup_v2: false,
-            },
+            &HostCapacity::simple(os, 16, 32, false),
             BudgetOverrides::default(),
         );
-        assert_eq!(fallback.allocated_cpus, 12);
-        assert_eq!(fallback.nextest_test_threads, 12);
-        assert_eq!(fallback.cargo_build_jobs, 12);
+        assert_eq!(fallback.allocated_cpus, 14);
+        assert_eq!(fallback.nextest_test_threads, 14);
+        assert_eq!(fallback.cargo_build_jobs, 14);
         assert!(
             matches!(
                 fallback.isolation,
@@ -1508,9 +1517,10 @@ fn the_whole_changes_checks_end_the_full_gate_before_any_step_beside(#[case] for
     assert!(last_check < first_beside, "{last_check:?} {first_beside:?}");
 }
 
-/// Under stage-level fail-fast (spec #4186, #4202), `beside` steps belong to
-/// `t2-integration` and start only after `pre-filter`, `cross-compile`, and
-/// `quick-and-lint` have passed, and before `pre-merge`.
+/// Under stage-level fail-fast (spec #4186, #4202; P8, #4332), `beside` steps
+/// belong to `t2-integration` and start only after `pre-filter` and the merged
+/// keep-going `quick-and-lint` stage (`cross-compile`, `lint`, and siblings)
+/// have passed, and before `pre-merge`.
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
@@ -1554,9 +1564,42 @@ fn steps_are_strictly_ordered_by_stage() {
     }
     let rendered = steps::render(Form::All);
     assert!(rendered.contains("dco.stage=pre-filter"));
-    assert!(rendered.contains("cross-compile.stage=cross-compile"));
+    assert!(rendered.contains("cross-compile.stage=quick-and-lint"));
     assert!(rendered.contains("lint.stage=quick-and-lint"));
     assert!(rendered.contains("pre-merge.stage=t2-integration"));
+}
+
+#[rstest]
+#[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
+#[case::batch(Form::Batch)]
+#[case::all(Form::All)]
+#[case::changed(Form::Changed)]
+fn cross_compile_and_lint_siblings_share_keep_going_quick_and_lint_stage(#[case] form: Form) {
+    let list = entries(form);
+    let cross = list
+        .iter()
+        .find(|e| e.name == "cross-compile")
+        .unwrap_or_else(|| panic!("form {form:?} missing cross-compile"));
+    let lint = list
+        .iter()
+        .find(|e| e.name == "lint")
+        .unwrap_or_else(|| panic!("form {form:?} missing lint"));
+
+    assert_eq!(cross.stage, super::steps::Stage::QuickAndLint);
+    assert_eq!(lint.stage, super::steps::Stage::QuickAndLint);
+    assert!(super::steps::Stage::PreFilter < cross.stage);
+    assert!(cross.stage < super::steps::Stage::T2Integration);
+
+    for sibling in ["counts-fast", "journeys-tasks", "codegen-tests", "quick"] {
+        if let Some(entry) = list.iter().find(|e| e.name == sibling) {
+            assert_eq!(
+                entry.stage,
+                super::steps::Stage::QuickAndLint,
+                "{sibling} must share QuickAndLint stage in {form:?}"
+            );
+        }
+    }
 }
 
 fn make_breaker_junit(cases: &[(&str, &str, bool)]) -> String {
@@ -2739,6 +2782,20 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         "expected quiet-share refusal with holder metadata: {held_stderr}"
     );
     drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_uses_portable_budget_for_both_modes() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
 
     // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
     let run_dry = |mode: &str| {
@@ -2769,21 +2826,36 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         stdout
     };
 
+    let capacity = detect_host_capacity();
     let quiet_stdout = run_dry("quiet-window");
-    assert!(quiet_stdout.contains("fail-fast=false"), "{quiet_stdout}");
+    let expected_quiet = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3QuietWindow,
+        BudgetOverrides::default(),
+    );
+    let expected_quiet_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
+    );
+    assert!(
+        quiet_stdout.contains(&expected_quiet_budget),
+        "expected `{expected_quiet_budget}` in:\n{quiet_stdout}"
+    );
     assert!(quiet_stdout.contains("counts-deep"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("perf"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("daemon-soak"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("fuzz-32"), "{quiet_stdout}");
 
     let disjoint_stdout = run_dry("disjoint-cores");
-    // `disjoint-cores` requests 16 cores and 64 GiB, clamped by the visible CPU
-    // affinity (e.g. 12 cores inside a parent gate's `goodfetch-gate.slice` cgroup).
-    let expected_disjoint_cores = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(16);
-    let expected_budget =
-        format!("fail-fast=false, cores={expected_disjoint_cores}, memory_high=64G");
+    let expected_disjoint = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3DisjointCores,
+        BudgetOverrides::default(),
+    );
+    let expected_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
+    );
     assert!(
         disjoint_stdout.contains(&expected_budget),
         "expected `{expected_budget}` in:\n{disjoint_stdout}"
@@ -2794,4 +2866,739 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     );
     assert!(disjoint_stdout.contains("nextest-t3"), "{disjoint_stdout}");
     assert!(disjoint_stdout.contains("fuzz-32"), "{disjoint_stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_honors_explicit_overrides() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let capacity = detect_host_capacity();
+    let mut cmd = Command::new(repo_root.join("ci/t3-run.sh"));
+    cmd.args(["--mode", "disjoint-cores", "--dry-run", "--records"])
+        .arg(dir.path().join("records"))
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", dir.path().join("host.lock"))
+        .env("GOODFETCH_T3_CORES", "4")
+        .env("GOODFETCH_T3_MEMORY_HIGH_GB", "16")
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GOODFETCH_GATE_IN_CGROUP");
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "overridden dry-run failed:\n{stdout}\n{stderr}"
+    );
+    let expected_cores = capacity.total_cpus.min(4);
+    assert!(
+        stdout.contains(&format!(
+            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+        )),
+        "expected T3 overrides in:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+struct ShellParityCase {
+    name: &'static str,
+    profile: BudgetProfile,
+    cores: Option<usize>,
+    cpus: Option<&'static str>,
+    memory_high_gib: Option<u64>,
+    co_tenant_slots: usize,
+    elastic: Option<ElasticPolicy>,
+    synthetic_cgroup: bool,
+}
+
+#[cfg(unix)]
+fn assert_budget_shell_parity(
+    repo_root: &Path,
+    probe_script: &str,
+    cg_root: &Path,
+    proc_cg: &Path,
+    slot_run_dir: &Path,
+    case: &ShellParityCase,
+) {
+    use std::process::Command;
+
+    let capacity = if case.synthetic_cgroup {
+        super::budget::detect_host_capacity_with_paths(Some(cg_root), Some(proc_cg))
+    } else {
+        detect_host_capacity()
+    };
+    let elastic = case.elastic.unwrap_or_default();
+    let rust_budget = compute_budget_for_profile(
+        &capacity,
+        case.profile,
+        BudgetOverrides {
+            cores: case.cores,
+            cpus_spec: case.cpus.map(str::to_owned),
+            memory_high_gib: case.memory_high_gib,
+            elastic,
+            co_tenant: CoTenantDemand {
+                active_slots: case.co_tenant_slots,
+                explicit_cores: None,
+            },
+        },
+    );
+    let g = &rust_budget.grants;
+    let expected = format!(
+        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nslot_job_budget={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\n",
+        rust_budget.allocated_cpus,
+        rust_budget.allowed_cpus_spec,
+        rust_budget.memory_high_gib,
+        rust_budget.slot_job_budget,
+        rust_budget.nextest_test_threads,
+        rust_budget.cargo_build_jobs,
+        g.playwright_workers,
+        g.docs_page_concurrency,
+        g.docs_axe_concurrency,
+        g.vitest_workers,
+        g.pytest_workers,
+        g.tlc_workers,
+        g.tlc_heap_mb,
+        g.miri_jobs,
+        g.miri_threads,
+        g.loom_jobs,
+        g.loom_threads,
+    );
+
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", probe_script, "_", case.profile.as_str()])
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
+        .env("GOODFETCH_GATE_SLOT_RUN_DIR", slot_run_dir)
+        .env(
+            "GOODFETCH_GATE_CO_TENANT_SLOTS",
+            case.co_tenant_slots.to_string(),
+        )
+        .env_remove("GOODFETCH_GATE_IN_CGROUP")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GOODFETCH_GATE_RESERVE_PCT")
+        .env_remove("GOODFETCH_GATE_FLOOR_PCT")
+        .env_remove("GOODFETCH_GATE_CEILING_PCT")
+        .env_remove("GOODFETCH_GATE_CO_TENANT_SLOT_PCT")
+        .env_remove("GOODFETCH_GATE_CO_TENANT_CORES")
+        .env_remove("GATE_CGROUP_ROOT")
+        .env_remove("GATE_PROC_CGROUP");
+    if let Some(c) = case.cores {
+        cmd.env("GOODFETCH_GATE_CORES", c.to_string());
+    }
+    if let Some(spec) = case.cpus {
+        cmd.env("GOODFETCH_GATE_CPUS", spec);
+    }
+    if let Some(mem) = case.memory_high_gib {
+        cmd.env("GOODFETCH_GATE_MEMORY_HIGH_GB", mem.to_string());
+    }
+    if let Some(policy) = case.elastic {
+        cmd.env("GOODFETCH_GATE_RESERVE_PCT", policy.reserve.to_string())
+            .env("GOODFETCH_GATE_FLOOR_PCT", policy.floor.to_string())
+            .env("GOODFETCH_GATE_CEILING_PCT", policy.ceiling.to_string())
+            .env(
+                "GOODFETCH_GATE_CO_TENANT_SLOT_PCT",
+                policy.co_tenant_slot.to_string(),
+            );
+    }
+    if case.synthetic_cgroup {
+        cmd.env("GATE_CGROUP_ROOT", cg_root);
+        cmd.env("GATE_PROC_CGROUP", proc_cg);
+    }
+    let out = cmd.output().expect("run shell fallback");
+    assert!(
+        out.status.success(),
+        "case `{}` failed: {}",
+        case.name,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "case `{}` diverged between Rust budget and shell fallback",
+        case.name
+    );
+}
+
+#[cfg(unix)]
+const SHELL_PARITY_CASES: [ShellParityCase; 11] = [
+    ShellParityCase {
+        name: "live-standard-idle",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-standard-shared",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 5,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-standard-partial-custom-policy",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 2,
+        elastic: Some(ElasticPolicy {
+            reserve: 15,
+            floor: 30,
+            ceiling: 80,
+            co_tenant_slot: 10,
+        }),
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-overrides",
+        profile: BudgetProfile::Standard,
+        cores: Some(6),
+        cpus: None,
+        memory_high_gib: Some(10),
+        co_tenant_slots: 4,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-explicit-cpus",
+        profile: BudgetProfile::Standard,
+        cores: Some(4),
+        cpus: Some("0,2,4-5"),
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-explicit-cpus-only",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: Some("0,2,4-5"),
+        memory_high_gib: None,
+        co_tenant_slots: 6,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "cg-standard",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 1,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+];
+
+#[cfg(unix)]
+#[test]
+fn rust_host_check_and_shell_bootstrap_fallback_match_across_profiles_overrides_and_cgroups() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cg_root = dir.path().join("cgroup");
+    let slice = cg_root.join("user.slice/goodfetch.slice");
+    let leaf = slice.join("gate.scope");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(slice.join("memory.high"), format!("{}\n", 18u64 << 30)).unwrap();
+    std::fs::write(slice.join("cpu.max"), "750000 100000\n").unwrap();
+    std::fs::write(leaf.join("cpuset.cpus.effective"), "1-3,6,9-12,18\n").unwrap();
+    std::fs::write(leaf.join("memory.max"), format!("{}\n", 32u64 << 30)).unwrap();
+    let proc_cg = dir.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/user.slice/goodfetch.slice/gate.scope\n").unwrap();
+    let slot_run_dir = dir.path().join("slot-run");
+    std::fs::create_dir_all(&slot_run_dir).unwrap();
+
+    let probe_script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget \"$1\"\nprintf 'allocated_cpus=%s\\nallowed_cpus=%s\\nmemory_high_gib=%s\\nslot_job_budget=%s\\nnextest_test_threads=%s\\ncargo_build_jobs=%s\\nplaywright_workers=%s\\ndocs_page_concurrency=%s\\ndocs_axe_concurrency=%s\\nvitest_workers=%s\\npytest_workers=%s\\ntlc_workers=%s\\ntlc_heap_mb=%s\\nmiri_jobs=%s\\nmiri_threads=%s\\nloom_jobs=%s\\nloom_threads=%s\\n' \"$gate_cores\" \"$gate_cpus\" \"$gate_memory_high_gb\" \"$gate_slot_job_budget\" \"$gate_nextest_threads\" \"$gate_cargo_jobs\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    for case in &SHELL_PARITY_CASES {
+        assert_budget_shell_parity(
+            repo_root,
+            &probe_script,
+            &cg_root,
+            &proc_cg,
+            &slot_run_dir,
+            case,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_v2_colon_path_and_trailing_slash_root_match_between_rust_and_shell() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Place a decoy `memory.max` in the parent of `cg_root` so a trailing-slash
+    // bug that walks above `cg_root` would erroneously pick up 1 GiB.
+    std::fs::write(tmp.path().join("memory.max"), format!("{}\n", 1u64 << 30))
+        .expect("write parent decoy memory.max");
+    let cg_root = tmp.path().join("cg2");
+    let colon_leaf = cg_root.join("system.slice/app:worker.scope");
+    std::fs::create_dir_all(&colon_leaf).expect("create colon cgroup leaf");
+    std::fs::write(colon_leaf.join("cpuset.cpus.effective"), "2-5\n").expect("write cpuset");
+    std::fs::write(colon_leaf.join("cpu.max"), "200000 100000\n").expect("write cpu.max");
+    std::fs::write(colon_leaf.join("memory.high"), format!("{}\n", 8u64 << 30))
+        .expect("write memory.high");
+
+    let proc_cg = tmp.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/system.slice/app:worker.scope\n").expect("write proc cgroup");
+
+    let capacity = detect_host_capacity_with_paths(Some(&cg_root), Some(&proc_cg));
+    assert_eq!(capacity.total_cpus, 2);
+    assert_eq!(capacity.total_memory_gib, 8);
+
+    let cg_root_with_slash = format!("{}/", cg_root.display());
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_detect_host_capacity\nprintf '%s %s\\n' \"$gate_total_cpus\" \"$gate_total_mem_gb\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .env("GATE_CGROUP_ROOT", &cg_root_with_slash)
+        .env("GATE_PROC_CGROUP", &proc_cg)
+        .output()
+        .expect("run gate_detect_host_capacity");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{} {}", capacity.total_cpus, capacity.total_memory_gib),
+        "shell cgroup v2 parsing must match Rust on colon paths and trailing-slash roots"
+    );
+}
+
+#[test]
+fn reserved_runtime_prefix_variables_are_fingerprint_invariant_while_outside_vars_affect_it() {
+    let base = "CARGO_INCREMENTAL=0\nGOODFETCH_LAZYFS=/lazyfs";
+    let budget_12c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=6\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=8\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=shared\nGOODFETCH_XTASK_BIN=/tmp/xtask\nGOODFETCH_GATE_HOST_SHELL_ONLY=1"
+    );
+    let budget_28c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=14\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=12\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=idle"
+    );
+    let outside_var = format!("{base}\nGOODFETCH_GATE_MIN_FREE_GB_PER_STEP=2");
+
+    let wt = Path::new("/worktree");
+    assert_eq!(step_variables(base, wt), step_variables(&budget_12c, wt));
+    assert_eq!(
+        step_variables(&budget_12c, wt),
+        step_variables(&budget_28c, wt)
+    );
+    assert_ne!(step_variables(base, wt), step_variables(&outside_var, wt));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cargo = std::ffi::OsStr::new("cargo");
+    let fp_12c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_12c, wt));
+    let fp_28c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_28c, wt));
+    let fp_outside = host_fingerprint(dir.path(), cargo, &step_variables(&outside_var, wt));
+    assert_eq!(fp_12c, fp_28c);
+    assert_ne!(fp_12c, fp_outside);
+    assert!(RUNNER_GRANT_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+    assert!(LAUNCHER_INTERNAL_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_variables_excludes_reserved_prefix_and_launcher_stripping_preserves_old_head_parity() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    let run_gate_vars = |extra: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("bash");
+        cmd.arg(repo_root.join("ci/gate-variables.sh"))
+            .current_dir(repo_root);
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run ci/gate-variables.sh");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let baseline = run_gate_vars(&[]);
+    let with_reserved = run_gate_vars(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "14"),
+        ("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "12"),
+        ("GOODFETCH_GATE_RUNTIME_LAUNCHER_MODE", "elastic-idle"),
+    ]);
+    let with_outside = run_gate_vars(&[("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR", "on")]);
+    assert_eq!(baseline, with_reserved);
+    assert!(with_outside.contains("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR=on"));
+
+    // Simulate an older commit's `ci/gate-variables.sh` (capturing all
+    // `^GOODFETCH_[A-Z0-9_]+=` without the reserved prefix exclusion) invoked
+    // via `gate_exec_without_runtime_vars` as `ci/pre-merge.sh` does for
+    // `just _gate-plan`: neither `LAUNCHER_*` nor `GRANT_*` may leak.
+    let old_vars_cmd = "env | grep -E '^GOODFETCH_[A-Z0-9_]+=' | LC_ALL=C sort || true";
+    let shell_probe = format!(
+        "set -euo pipefail\nsource '{}'\ngate_exec_without_runtime_vars bash -c '{}'\n",
+        repo_root.join("ci/gate-host.sh").display(),
+        old_vars_cmd
+    );
+    let stripped = Command::new("bash")
+        .args(["-c", &shell_probe])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_SESSION", "abc123")
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_ELASTIC_MODE", "idle")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "10")
+        .env("GOODFETCH_KEEP_ME", "yes")
+        .output()
+        .expect("run runtime strip probe");
+    assert!(stripped.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&stripped.stdout),
+        "GOODFETCH_KEEP_ME=yes\n",
+        "both LAUNCHER_* and GRANT_* must be stripped before _gate-plan for old-head parity"
+    );
+
+    // Rust helper `strip_launcher_internal_vars_from` actually strips
+    // `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` while preserving `GRANT_*` at runtime.
+    let mut rust_cmd = Command::new("bash");
+    rust_cmd
+        .args([
+            "-c",
+            "printf '%s|%s' \"${GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE:-}\" \"${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}\"",
+        ])
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE", "leaked")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "8");
+    super::host::strip_launcher_internal_vars_from(
+        &mut rust_cmd,
+        [
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE"),
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"),
+        ],
+    );
+    let rust_out = rust_cmd.output().expect("execute rust_cmd");
+    assert!(rust_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rust_out.stdout),
+        "|8",
+        "strip_launcher_internal_vars_from must strip LAUNCHER_* and preserve GRANT_*"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_find_narrowing_variables\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    // 1. All reserved-prefix runner grants are accepted (empty output).
+    let mut allowed_cmd = Command::new("bash");
+    allowed_cmd.args(["-c", &script]).env_clear();
+    let sample_grants = super::budget::derive_runner_grants(28, 106);
+    for (k, v) in sample_grants.env_vars() {
+        allowed_cmd.env(k, v);
+    }
+    allowed_cmd
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NEXTEST_TEST_THREADS", "12");
+    let allowed = allowed_cmd.output().expect("run narrowing guard");
+    assert!(allowed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout).trim(),
+        "",
+        "reserved grant variables must be permitted by narrowing guard"
+    );
+
+    // 2. Disallowed narrowing variables remain refused.
+    for disallowed in [
+        "GOODFETCH_TEST_SELECTION",
+        "GOODFETCH_TEST_ENGINE",
+        "GOODFETCH_ORDER_SEED",
+        "PYTEST_ADDOPTS",
+        "VITEST_MAX_WORKERS",
+        "PWTEST_WORKERS",
+        "PW_TEST_HTML_REPORT_OPEN",
+        "INSTA_UPDATE",
+        "NEXTEST_PROFILE",
+    ] {
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(disallowed, "1")
+            .output()
+            .expect("run narrowing guard");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            disallowed,
+            "narrowing variable `{disallowed}` must still be refused"
+        );
+    }
+
+    // 3. End-to-end `ci/pre-merge.sh` refuses disallowed narrowing variable with exit 2.
+    let refused = Command::new("bash")
+        .args([
+            repo_root.join("ci/pre-merge.sh").as_os_str(),
+            "quick".as_ref(),
+        ])
+        .current_dir(repo_root)
+        .env("GOODFETCH_TEST_SELECTION", "only-one")
+        .output()
+        .expect("run pre-merge narrowing check");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("GOODFETCH_TEST_SELECTION is set"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+fn elastic_env_lines(budget: &super::budget::ResourceBudget) -> String {
+    let mut lines = vec![
+        "CARGO_INCREMENTAL=0".to_owned(),
+        "GOODFETCH_LAZYFS=/lazyfs".to_owned(),
+        format!("NEXTEST_TEST_THREADS={}", budget.nextest_test_threads),
+        format!("CARGO_BUILD_JOBS={}", budget.cargo_build_jobs),
+        format!("GOODFETCH_GATE_CO_TENANT_SLOTS={}", budget.co_tenant_slots),
+        format!("GOODFETCH_GATE_RESERVE_PCT={DEFAULT_RESERVE_PCT}"),
+        format!("GOODFETCH_GATE_FLOOR_PCT={DEFAULT_FLOOR_PCT}"),
+        format!("GOODFETCH_GATE_CEILING_PCT={DEFAULT_CEILING_PCT}"),
+        format!(
+            "{LAUNCHER_INTERNAL_PREFIX}ALLOCATED_CORES={}",
+            budget.allocated_cpus
+        ),
+        format!(
+            "{LAUNCHER_INTERNAL_PREFIX}SLOT_JOB_BUDGET={}",
+            budget.slot_job_budget
+        ),
+    ];
+    for (k, v) in budget.grants.env_vars() {
+        lines.push(format!("{k}={v}"));
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+#[test]
+fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_signed_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wt = Path::new("/merge-gate");
+    let cargo = std::ffi::OsStr::new("cargo");
+    let host32 = HostCapacity::simple(HostOs::Linux, 32, 122, true);
+
+    let shared = compute_budget(
+        &host32,
+        BudgetOverrides {
+            co_tenant: CoTenantDemand {
+                active_slots: 5,
+                explicit_cores: None,
+            },
+            ..Default::default()
+        },
+    );
+    let idle = compute_budget(&host32, BudgetOverrides::default());
+    assert_eq!((shared.allocated_cpus, idle.allocated_cpus), (12, 28));
+    assert_eq!(
+        (
+            shared.grants.playwright_workers,
+            idle.grants.playwright_workers
+        ),
+        (6, 14)
+    );
+    assert_eq!(
+        (shared.grants.vitest_workers, idle.grants.vitest_workers),
+        (8, 12)
+    );
+
+    let shared_vars = step_variables(&elastic_env_lines(&shared), wt);
+    let idle_vars = step_variables(&elastic_env_lines(&idle), wt);
+    assert_eq!(shared_vars, idle_vars);
+
+    let fp_shared = host_fingerprint(dir.path(), cargo, &shared_vars);
+    let fp_idle = host_fingerprint(dir.path(), cargo, &idle_vars);
+    assert_eq!(
+        fp_shared, fp_idle,
+        "12c shared and 28c idle elastic runs must produce the exact same host fingerprint"
+    );
+
+    // Write a signed green record under the 12c shared fingerprint and prove
+    // planning under the 28c idle fingerprint reuses every signed unit seamlessly.
+    let key = runs::Key::new(
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+    );
+    let mut units = BTreeMap::new();
+    units.insert(
+        unit(Step::Lint, None),
+        Outcome {
+            green: true,
+            origin: EARLIER.to_owned(),
+            tree: HEAD_TREE.to_owned(),
+            at: NOW - 60,
+            by: Layer::Merge,
+            earned_on: None,
+        },
+    );
+    let shared_record = GateRun {
+        head: EARLIER.to_owned(),
+        base: BASE.to_owned(),
+        host: fp_shared,
+        units,
+        earned: BTreeMap::new(),
+    };
+    let signed = runs::render(&shared_record, &key);
+    let verified_record = runs::parse(EARLIER, &signed, &key).expect("parse signed record");
+
+    let lint_holds = || Ok(());
+    let empty_members = BTreeSet::new();
+    let release_differs = BTreeMap::new();
+    let head_idle = Head {
+        base: BASE,
+        members: &empty_members,
+        shuffled: &empty_members,
+        tree: HEAD_TREE,
+        host: &fp_idle,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::Quick,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &release_differs,
+    };
+    let planned = plan(
+        &head_idle,
+        &earlier(Some(&verified_record), &[]),
+        &touched_since_earlier(Touched::default()),
+    );
+    assert!(
+        matches!(action(&planned, Step::Lint), Action::Reuse { .. }),
+        "expected signed green record from 12c shared run to be reused under 28c idle run, got {:?}",
+        action(&planned, Step::Lint)
+    );
+
+    let slot_dir = dir.path().join("slot-run");
+    std::fs::create_dir_all(&slot_dir).unwrap();
+    let mirror = mirror_slot_job_budget(&slot_dir, shared.slot_job_budget).expect("mirror");
+    assert_eq!(
+        std::fs::read_to_string(slot_dir.join("job-budget-gate")).unwrap(),
+        "16\n"
+    );
+    restore_slot_job_budget(&mirror).expect("restore");
+    assert!(!slot_dir.join("job-budget-gate").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_host_shell_fails_closed_on_invalid_elastic_and_override_env_vars() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let probe = format!(
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget standard\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    for (k, v, extra) in [
+        ("GOODFETCH_GATE_CORES", "0", None),
+        ("GOODFETCH_GATE_CPUS", "9-4", None),
+        ("GOODFETCH_GATE_MEMORY_HIGH_GB", "0", None),
+        ("GOODFETCH_GATE_RESERVE_PCT", "105", None),
+        ("GOODFETCH_GATE_FLOOR_PCT", "0", None),
+        (
+            "GOODFETCH_GATE_FLOOR_PCT",
+            "90",
+            Some(("GOODFETCH_GATE_CEILING_PCT", "50")),
+        ),
+        ("GOODFETCH_GATE_CO_TENANT_SLOTS", "-1", None),
+    ] {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", &probe])
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
+            .env_remove("GOODFETCH_GATE_IN_CGROUP")
+            .env(k, v);
+        if let Some((ek, ev)) = extra {
+            cmd.env(ek, ev);
+        }
+        let out = cmd.output().expect("run gate-host validation");
+        assert!(
+            !out.status.success(),
+            "expected fail-closed exit for {k}={v} (extra={extra:?}), stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

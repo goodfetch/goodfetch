@@ -11,200 +11,18 @@ use std::process::Command as Process;
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
 
-/// Default core reservation for `T1`/`T2` gates on Linux CCX53 (leaving 20
-/// cores for the concurrent agent fleet; spec #4186, #4201).
-pub(super) const DEFAULT_GATE_CORES: usize = 12;
-
-/// Default minimum free disk space (GB) required before a gate starts (#4201).
-pub(super) const DEFAULT_MIN_FREE_GB: u64 = 65;
+#[cfg(test)]
+pub(super) use super::budget::{
+    BudgetOverrides, BudgetProfile, CoTenantDemand, DEFAULT_CEILING_PCT, DEFAULT_FLOOR_PCT,
+    DEFAULT_RESERVE_PCT, ElasticPolicy, compute_budget, compute_budget_for_profile,
+    detect_host_capacity, mirror_slot_job_budget, restore_slot_job_budget,
+};
+pub(super) use super::budget::{
+    DEFAULT_MIN_FREE_GB, HostCapacity, HostOs, IsolationMode, ResourceBudget,
+};
 
 /// Shared exclusive host lock filename coordinated with `goodfetch-bench` (#4152).
 pub(super) const DEFAULT_QUIET_SHARE_LOCK_FILE: &str = "goodfetch-bench-host.lock";
-
-/// Operating system family for gate resource isolation planning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HostOs {
-    Linux,
-    MacOs,
-    Windows,
-}
-
-/// Physical capacity and rootless cgroup capability detected on a gate host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HostCapacity {
-    pub(super) os: HostOs,
-    pub(super) total_cpus: usize,
-    pub(super) total_memory_gib: u64,
-    pub(super) systemd_user_cgroup_v2: bool,
-}
-
-/// Optional explicit overrides supplied via `GOODFETCH_GATE_*` variables.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct BudgetOverrides {
-    pub(super) cores: Option<usize>,
-    pub(super) cpus_spec: Option<String>,
-    pub(super) memory_high_gib: Option<u64>,
-}
-
-/// How the gate isolates its CPU and memory footprint on the host OS.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum IsolationMode {
-    LinuxCgroupV2 {
-        allowed_cpus: String,
-        memory_high_gib: u64,
-    },
-    ExplicitCapsFallback {
-        reason: &'static str,
-    },
-}
-
-/// Computed CPU, memory, and thread/job budget for a gate run (#4201).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ResourceBudget {
-    pub(super) allocated_cpus: usize,
-    pub(super) allowed_cpus_spec: String,
-    pub(super) memory_high_gib: u64,
-    pub(super) nextest_test_threads: usize,
-    pub(super) cargo_build_jobs: usize,
-    pub(super) isolation: IsolationMode,
-}
-
-/// Computes the gate's dynamic CPU/RAM budget and `NEXTEST_TEST_THREADS` /
-/// `CARGO_BUILD_JOBS` caps without ever blindly unsetting them (#4201).
-pub(super) fn compute_budget(host: HostCapacity, overrides: BudgetOverrides) -> ResourceBudget {
-    let total_cpus = host.total_cpus.max(1);
-    let total_memory_gib = host.total_memory_gib.max(1);
-
-    let requested_cores = overrides.cores.unwrap_or(DEFAULT_GATE_CORES).max(1);
-    let allocated_cpus = requested_cores.min(total_cpus);
-    let allowed_cpus_spec = overrides.cpus_spec.unwrap_or_else(|| {
-        if allocated_cpus == 1 {
-            "0".to_owned()
-        } else {
-            format!("0-{}", allocated_cpus - 1)
-        }
-    });
-
-    let memory_high_gib = overrides.memory_high_gib.map_or_else(
-        || {
-            let proportional = total_memory_gib * (allocated_cpus as u64) / (total_cpus as u64);
-            let floored = if total_memory_gib >= 4 {
-                proportional.max(4)
-            } else {
-                proportional.max(1)
-            };
-            floored.min(total_memory_gib)
-        },
-        |explicit| explicit.max(1),
-    );
-
-    let ram_cap = usize::try_from((memory_high_gib / 2).max(1)).unwrap_or(usize::MAX);
-    let cargo_build_jobs = allocated_cpus.min(ram_cap).max(1);
-    let nextest_test_threads = allocated_cpus.min(ram_cap).max(1);
-
-    let isolation = match host.os {
-        HostOs::Linux if host.systemd_user_cgroup_v2 => IsolationMode::LinuxCgroupV2 {
-            allowed_cpus: allowed_cpus_spec.clone(),
-            memory_high_gib,
-        },
-        HostOs::Linux => IsolationMode::ExplicitCapsFallback {
-            reason: "systemd-run --user --scope unavailable",
-        },
-        HostOs::MacOs => IsolationMode::ExplicitCapsFallback {
-            reason: "macOS has no cgroup v2; using explicit thread/job caps",
-        },
-        HostOs::Windows => IsolationMode::ExplicitCapsFallback {
-            reason: "Windows uses explicit thread/job caps",
-        },
-    };
-
-    ResourceBudget {
-        allocated_cpus,
-        allowed_cpus_spec,
-        memory_high_gib,
-        nextest_test_threads,
-        cargo_build_jobs,
-        isolation,
-    }
-}
-
-/// Detects the current host's OS, logical CPU count, and physical memory for
-/// `xtask gate host-check`.
-pub(super) fn detect_host_capacity() -> HostCapacity {
-    let os = if cfg!(target_os = "linux") {
-        HostOs::Linux
-    } else if cfg!(target_os = "macos") {
-        HostOs::MacOs
-    } else {
-        HostOs::Windows
-    };
-    let total_cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    let total_memory_gib = detect_memory_gib(os).unwrap_or(8);
-    let systemd_user_cgroup_v2 = os == HostOs::Linux
-        && Process::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--quiet",
-                "-p",
-                "MemoryAccounting=yes",
-                "--",
-                "true",
-            ])
-            .status()
-            .is_ok_and(|status| status.success());
-    HostCapacity {
-        os,
-        total_cpus,
-        total_memory_gib,
-        systemd_user_cgroup_v2,
-    }
-}
-
-fn detect_memory_gib(os: HostOs) -> Option<u64> {
-    match os {
-        HostOs::Linux => {
-            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-            let kib: u64 = meminfo
-                .lines()
-                .find_map(|line| line.strip_prefix("MemTotal:"))?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()?;
-            Some((kib / 1_048_576).max(1))
-        }
-        HostOs::MacOs => {
-            let output = Process::new("sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .ok()?;
-            let bytes: u64 = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse()
-                .ok()?;
-            Some((bytes / 1_073_741_824).max(1))
-        }
-        HostOs::Windows => None,
-    }
-}
-
-/// Renders a [`ResourceBudget`] as `key=value` lines.
-pub(super) fn render_budget(budget: &ResourceBudget) -> String {
-    let isolation = match &budget.isolation {
-        IsolationMode::LinuxCgroupV2 { .. } => "linux-cgroup-v2",
-        IsolationMode::ExplicitCapsFallback { .. } => "explicit-caps-fallback",
-    };
-    format!(
-        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\nmin_free_gb={}\nisolation={isolation}",
-        budget.allocated_cpus,
-        budget.allowed_cpus_spec,
-        budget.memory_high_gib,
-        budget.nextest_test_threads,
-        budget.cargo_build_jobs,
-        DEFAULT_MIN_FREE_GB,
-    )
-}
 
 /// Checks non-blockingly that the shared `quiet share` host lock (`#4152`) is
 /// not currently held by a benchmark or competing gate, failing closed with
@@ -332,7 +150,7 @@ fn provenance_line(name: &str, actual: Option<&str>, tracked_default: Option<&st
 
 fn write_tracked_build_env_section(
     out: &mut String,
-    host: HostCapacity,
+    host: &HostCapacity,
     build_env: &crate::environment::TrackedBuildEnv,
     mold_version: Option<&str>,
 ) {
@@ -394,7 +212,7 @@ fn write_tracked_build_env_section(
 /// Renders a secret-free, human-readable diagnostic breakdown for
 /// `xtask gate host-check --explain` (`H1`, spec #4334, #4338).
 pub(super) fn render_host_explain(
-    host: HostCapacity,
+    host: &HostCapacity,
     budget: &ResourceBudget,
     build_env: &crate::environment::TrackedBuildEnv,
     mold_version: Option<&str>,
@@ -493,18 +311,26 @@ pub(super) fn render_host_explain(
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 27] = [
+const LAUNCHER_VARIABLES: [&str; 36] = [
     "GOODFETCH_GATE_CGROUP",
+    "GOODFETCH_GATE_CEILING_PCT",
+    "GOODFETCH_GATE_CO_TENANT_CORES",
+    "GOODFETCH_GATE_CO_TENANT_SLOTS",
+    "GOODFETCH_GATE_CO_TENANT_SLOT_PCT",
     "GOODFETCH_GATE_CORES",
     "GOODFETCH_GATE_CPUS",
     "GOODFETCH_GATE_FAIL_FAST",
+    "GOODFETCH_GATE_FLOOR_PCT",
     "GOODFETCH_GATE_FULL",
+    "GOODFETCH_GATE_HOST_SHELL_ONLY",
     "GOODFETCH_GATE_IN_CGROUP",
     "GOODFETCH_GATE_KEY",
     "GOODFETCH_GATE_MEMORY_HIGH_GB",
     "GOODFETCH_GATE_MIN_FREE_GB",
     "GOODFETCH_GATE_RECORDS",
+    "GOODFETCH_GATE_RESERVE_PCT",
     "GOODFETCH_GATE_LAYER",
+    "GOODFETCH_GATE_SLOT_RUN_DIR",
     "GOODFETCH_GATE_T2_CHUNK_SIZE",
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_PYTEST_WORKERS",
@@ -521,6 +347,7 @@ const LAUNCHER_VARIABLES: [&str; 27] = [
     "GOODFETCH_GATE_ONLY",
     "GOODFETCH_GATE_RUNNER_IMAGE",
     "GOODFETCH_PERF_PULL_REQUEST",
+    "GOODFETCH_XTASK_BIN",
 ];
 
 /// The variables of the keep-going steps (`ci/keep-going.sh`), which
@@ -534,6 +361,48 @@ const STEP_RUNNER_VARIABLES: [&str; 3] = [
     "GOODFETCH_STEPS_LIST",
 ];
 
+/// Reserved fingerprint-invariant environment-variable prefix dedicated to gate
+/// launcher orchestration and runner resource grants (`S2`, spec `#4312` / `#4329`).
+///
+/// Every variable under this prefix is excluded from `ci/gate-variables.sh` and
+/// [`step_variables`] so changing worker grants or elastic budgets across runs
+/// never invalidates incremental gate-record reuse. Exact-match semantics stay
+/// unchanged for every variable outside this prefix.
+pub(super) const RESERVED_RUNTIME_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_";
+
+/// Sub-prefix for launcher-internal orchestration variables stripped from child
+/// environments before step execution so older gated commits hash to the exact
+/// same host fingerprint as a matching head.
+pub(super) const LAUNCHER_INTERNAL_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_LAUNCHER_";
+
+/// Sub-prefix for explicit budget-derived runner resource grants permitted by
+/// the pre-merge narrowing-variable refusal guard.
+#[cfg(test)]
+pub(super) const RUNNER_GRANT_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_GRANT_";
+
+/// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
+/// present in `keys` from `command` before step execution.
+pub(super) fn strip_launcher_internal_vars_from(
+    command: &mut Process,
+    keys: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    for key in keys {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with(LAUNCHER_INTERNAL_PREFIX))
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
+/// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
+/// currently present in this process's environment from `command` before step
+/// execution.
+pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
+    strip_launcher_internal_vars_from(command, std::env::vars_os().map(|(key, _)| key));
+}
+
 /// The parallelism variables dynamically sized by `ci/gate-host.sh` from the
 /// gate's allocated core and RAM budget (`ci/pre-merge.sh`, spec #4186,
 /// #4201): excluded from `host_fingerprint` so dynamic thread/job sizing does
@@ -541,18 +410,20 @@ const STEP_RUNNER_VARIABLES: [&str; 3] = [
 pub(super) const CONCURRENCY_VARIABLES: [&str; 2] = ["NEXTEST_TEST_THREADS", "CARGO_BUILD_JOBS"];
 
 /// The `NAME=value` lines of `variables` a step can read: the run's without
-/// the launcher's own, the keep-going steps' and the dynamically sized
-/// concurrency variables, so a gate started under another disk floor or core
-/// budget still reuses the results of one started without it, and a run inside
-/// a step fingerprints the host as one outside it does (#2090's F5, #4201). A
-/// value that is a path inside `worktree`, the absolute path [`worktree`]
-/// gives, is read relative to it ([`relative_to_worktree`]).
+/// the launcher's own, the keep-going steps', the dynamically sized
+/// concurrency variables, and the reserved runtime prefix, so a gate started
+/// under another disk floor or core budget still reuses the results of one
+/// started without it, and a run inside a step fingerprints the host as one
+/// outside it does (#2090's F5, #4201, #4329). A value that is a path inside
+/// `worktree`, the absolute path [`worktree`] gives, is read relative to it
+/// ([`relative_to_worktree`]).
 pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
     variables
         .lines()
         .filter(|line| {
             let name = line.split_once('=').map_or(*line, |(name, _)| name);
-            !LAUNCHER_VARIABLES.contains(&name)
+            !name.starts_with(RESERVED_RUNTIME_PREFIX)
+                && !LAUNCHER_VARIABLES.contains(&name)
                 && !STEP_RUNNER_VARIABLES.contains(&name)
                 && !CONCURRENCY_VARIABLES.contains(&name)
         })

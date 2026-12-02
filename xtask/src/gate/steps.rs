@@ -88,14 +88,15 @@ pub(crate) enum Step {
     CodegenTests,
 }
 
-/// Explicit ordered execution stages of `just pre-merge` (spec #4186, #4202):
-/// any failure in an earlier stage halts execution before starting heavier
-/// stages (while keeping full keep-going within `pre-filter` and
-/// `quick-and-lint`, and `fail-fast = false` in `T3`).
+/// Explicit ordered execution stages of `just pre-merge` (spec #4186, #4202;
+/// P8, spec #4312 / #4332): any failure in an earlier stage halts execution
+/// before starting heavier stages (while keeping full keep-going within
+/// `pre-filter` and the merged `quick-and-lint` stage containing
+/// `cross-compile`, `lint`, and its quick-stage siblings, and
+/// `fail-fast = false` in `T3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
     PreFilter,
-    CrossCompile,
     QuickAndLint,
     T2Integration,
 }
@@ -104,7 +105,6 @@ impl Stage {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::PreFilter => "pre-filter",
-            Self::CrossCompile => "cross-compile",
             Self::QuickAndLint => "quick-and-lint",
             Self::T2Integration => "t2-integration",
         }
@@ -134,8 +134,9 @@ pub(crate) enum Reach {
 
 impl Step {
     /// Every step, in strict ordered stage sequence (`pre-filter` ->
-    /// `cross-compile` -> `quick-and-lint` -> `t2-integration`; spec #4186,
-    /// #4202). Local Wine execution (`Windows`) stays in full gates until
+    /// `quick-and-lint` [merged keep-going `cross-compile` + `lint` and
+    /// quick-stage siblings] -> `t2-integration`; spec #4186, #4202; P8,
+    /// #4332). Local Wine execution (`Windows`) stays in full gates until
     /// native `windows-x64` Release suite certification passes green (`D6`,
     /// `#4210`).
     pub(crate) const ALL: [Self; 33] = [
@@ -146,9 +147,8 @@ impl Step {
         Self::CommitLeaks,
         Self::Audit,
         Self::Notices,
-        // Stage 2: cross-compile
+        // Stage 2: quick-and-lint (merged keep-going cross-compile + lint & siblings; P8, #4332)
         Self::CrossCompile,
-        // Stage 3: quick-and-lint
         Self::Lint,
         Self::FeatureCombinations,
         Self::SemverChecks,
@@ -161,7 +161,7 @@ impl Step {
         Self::JourneysTasks,
         Self::FeaturesTests,
         Self::CodegenTests,
-        // Stage 4: t2-integration
+        // Stage 3: t2-integration
         Self::Perf,
         Self::Counts,
         Self::Linux,
@@ -178,7 +178,7 @@ impl Step {
         Self::Windows,
     ];
 
-    /// The ordered gate stage this step belongs to (#4202).
+    /// The ordered gate stage this step belongs to (#4202; P8, #4332).
     pub(crate) const fn stage(self) -> Stage {
         match self {
             Self::Dco
@@ -187,8 +187,8 @@ impl Step {
             | Self::CommitLeaks
             | Self::Audit
             | Self::Notices => Stage::PreFilter,
-            Self::CrossCompile => Stage::CrossCompile,
-            Self::Lint
+            Self::CrossCompile
+            | Self::Lint
             | Self::FeatureCombinations
             | Self::SemverChecks
             | Self::DeslopPlease
@@ -691,7 +691,7 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
 /// The list as `ci/pre-merge.sh` reads it, through `ci/output-value.sh`:
 /// a `steps=` line of the entries' names in order, then each entry's
 /// `<name>.kind=` (`step`, `beside`, `after` or `command`), `<name>.stage=`
-/// (`pre-filter`, `cross-compile`, `quick-and-lint` or `t2-integration`),
+/// (`pre-filter`, `quick-and-lint` or `t2-integration`),
 /// `<name>.owner=` (`local`, `hosted` or `gate-host`) and `<name>.just=` lines.
 #[cfg(test)]
 pub(crate) fn render(form: Form) -> String {

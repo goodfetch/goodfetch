@@ -65,8 +65,11 @@
 )]
 
 mod attribution;
+mod budget;
 mod circuit_breaker;
 mod compare;
+mod dag;
+mod dag_exec;
 mod duplicates;
 mod earlier;
 mod evidence;
@@ -120,6 +123,9 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         form: steps::Form,
     },
+    /// Executes a gate form through the resource-token step DAG scheduler
+    /// (`S3`, spec `#4312` / `#4331`).
+    Run(dag_exec::RunArguments),
 
     /// Prints which steps this run reruns, over which members, and which it
     /// reuses from an earlier run on an ancestor head, and writes the plan
@@ -196,31 +202,7 @@ pub(crate) enum Command {
     },
     /// Computes the host's dynamic gate resource budget and verifies the
     /// shared `quiet share` host lock (`#4152`, `#4201`) is not held.
-    HostCheck {
-        /// Optional path to the shared `quiet share` lock file; defaults to
-        /// `<git-common-dir>/goodfetch-bench-host.lock`.
-        #[arg(long)]
-        quiet_share_lock: Option<std::path::PathBuf>,
-        /// Skip probing the shared `quiet share` lock when the parent launcher
-        /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
-        #[arg(long)]
-        lock_held: bool,
-        /// Optional core budget override (`GOODFETCH_GATE_CORES`).
-        #[arg(long)]
-        cores: Option<usize>,
-        /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
-        #[arg(long)]
-        cpus: Option<String>,
-        /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
-        #[arg(long)]
-        memory_high_gib: Option<u64>,
-        /// Print a human-readable, secret-free diagnostic breakdown of host
-        /// capacity, isolation, budget, tracked build environment variables,
-        /// resolved linker / `mold` version, fingerprint inputs/exclusions,
-        /// and shared `quiet share` lock status (`H1`, spec #4334, #4338).
-        #[arg(long)]
-        explain: bool,
-    },
+    HostCheck(HostCheckArguments),
     /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
     /// >= 3 independent failing packages, or an infrastructure fault.
@@ -259,54 +241,75 @@ pub(crate) enum Command {
 /// Returns the gate's allocated CPU budget for parallel sub-runners such as
 /// `xtask lint` (`#4335`).
 pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
-    host::compute_budget(
-        host::detect_host_capacity(),
-        host::BudgetOverrides {
+    let capacity = budget::detect_host_capacity_with_paths(None, None);
+    budget::compute_budget_for_profile(
+        &capacity,
+        budget::BudgetProfile::Standard,
+        budget::BudgetOverrides {
             cores: cores_override,
-            cpus_spec: None,
-            memory_high_gib: None,
+            ..budget::BudgetOverrides::default()
         },
     )
     .allocated_cpus
 }
 
-fn run_host_check(
-    environment: &Environment,
-    quiet_share_lock: Option<&Path>,
+/// What `xtask gate host-check` takes.
+#[derive(clap::Args)]
+pub(crate) struct HostCheckArguments {
+    /// Optional path to the shared `quiet share` lock file; defaults to
+    /// `<git-common-dir>/goodfetch-bench-host.lock`.
+    #[arg(long)]
+    quiet_share_lock: Option<std::path::PathBuf>,
+    /// Skip probing the shared `quiet share` lock when the parent launcher
+    /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
+    #[arg(long)]
     lock_held: bool,
-    overrides: host::BudgetOverrides,
+    /// Gate budget profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`).
+    #[arg(long, value_enum, default_value = "standard")]
+    profile: budget::BudgetProfile,
+    /// Optional core budget override (`GOODFETCH_GATE_CORES`).
+    #[arg(long)]
+    cores: Option<usize>,
+    /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
+    #[arg(long)]
+    cpus: Option<String>,
+    /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
+    #[arg(long, alias = "memory-high-gb")]
+    memory_high_gib: Option<u64>,
+    /// Portable host reserve fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    reserve_pct: Option<u64>,
+    /// Portable elastic floor fraction in percent (`1..=100`, default `38`).
+    #[arg(long)]
+    floor_pct: Option<u64>,
+    /// Portable elastic ceiling fraction in percent (`1..=100`, default `88`).
+    #[arg(long)]
+    ceiling_pct: Option<u64>,
+    /// Portable per-co-tenant-slot demand fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    co_tenant_slot_pct: Option<u64>,
+    /// Optional observed active co-tenant implementer slot count override.
+    #[arg(long)]
+    co_tenant_slots: Option<usize>,
+    /// Optional explicit measured co-tenant CPU demand in cores.
+    #[arg(long)]
+    co_tenant_cores: Option<usize>,
+    /// Optional slot coordination directory to inspect for active co-tenant
+    /// slots (`<dir>/slots/slot-*/owner`).
+    #[arg(long)]
+    slot_run_dir: Option<std::path::PathBuf>,
+    /// Print a human-readable, secret-free diagnostic breakdown of host
+    /// capacity, isolation, budget, tracked build environment variables,
+    /// resolved linker / `mold` version, fingerprint inputs/exclusions,
+    /// and shared `quiet share` lock status (`H1`, spec #4334, #4338).
+    #[arg(long)]
     explain: bool,
-) -> Result<()> {
-    let root = environment.root.as_path();
-    let lock_path = if let Some(path) = quiet_share_lock {
-        environment.path(path)
-    } else {
-        let common = git::line(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-    };
-    let host_capacity = host::detect_host_capacity();
-    let budget = host::compute_budget(host_capacity, overrides);
-    if explain {
-        let lock_status = host::probe_quiet_share_lock(&lock_path, lock_held);
-        let mold_version = host::probe_mold_version(root);
-        output::line(&host::render_host_explain(
-            host_capacity,
-            &budget,
-            &environment.tracked_build_env,
-            mold_version.as_deref(),
-            &lock_status,
-        ));
-    } else {
-        if !lock_held {
-            host::check_quiet_share_lock(&lock_path)?;
-        }
-        output::line(&host::render_budget(&budget));
-    }
-    Ok(())
+    /// Internal test seam: override Linux cgroup v2 mount root.
+    #[arg(long, hide = true)]
+    cgroup_root: Option<std::path::PathBuf>,
+    /// Internal test seam: override `/proc/self/cgroup` path.
+    #[arg(long, hide = true)]
+    proc_cgroup: Option<std::path::PathBuf>,
 }
 
 /// What `xtask gate plan` takes.
@@ -402,6 +405,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
             output::line(steps::render_for_version(form, &version).trim_end());
         }
+        Command::Run(arguments) => return dag_exec::run(&arguments, root),
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
         Command::Verify {
@@ -436,26 +440,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Shards(arguments) => return shards::run(&arguments, environment),
         Command::Quick { command } => return quick_runs::run(command, environment),
-        Command::HostCheck {
-            quiet_share_lock,
-            lock_held,
-            cores,
-            cpus,
-            memory_high_gib,
-            explain,
-        } => {
-            run_host_check(
-                environment,
-                quiet_share_lock.as_deref(),
-                lock_held,
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
-                explain,
-            )?;
-        }
+        Command::HostCheck(arguments) => run_host_check(root, environment, arguments)?,
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
@@ -514,6 +499,75 @@ pub(super) fn collect_xml_files(inputs: &[std::path::PathBuf]) -> Result<Vec<std
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn run_host_check(
+    root: &Path,
+    environment: &Environment,
+    arguments: HostCheckArguments,
+) -> Result<()> {
+    let defaults = budget::ElasticPolicy::default();
+    let elastic = budget::ElasticPolicy {
+        reserve: arguments.reserve_pct.unwrap_or(defaults.reserve),
+        floor: arguments.floor_pct.unwrap_or(defaults.floor),
+        ceiling: arguments.ceiling_pct.unwrap_or(defaults.ceiling),
+        co_tenant_slot: arguments
+            .co_tenant_slot_pct
+            .unwrap_or(defaults.co_tenant_slot),
+    };
+    let resolved_slot_dir = arguments
+        .slot_run_dir
+        .as_deref()
+        .map(|path| environment.path(path))
+        .or_else(|| budget::resolve_slot_run_dir(root, None));
+    let active_slots = arguments.co_tenant_slots.unwrap_or_else(|| {
+        resolved_slot_dir
+            .as_deref()
+            .map_or(0, budget::detect_co_tenant_slots)
+    });
+    let overrides = budget::BudgetOverrides {
+        cores: arguments.cores,
+        cpus_spec: arguments.cpus,
+        memory_high_gib: arguments.memory_high_gib,
+        elastic,
+        co_tenant: budget::CoTenantDemand {
+            active_slots,
+            explicit_cores: arguments.co_tenant_cores,
+        },
+    };
+    overrides.validate()?;
+    let lock_path = if let Some(path) = arguments.quiet_share_lock {
+        environment.path(&path)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+    };
+    let capacity = budget::detect_host_capacity_with_paths(
+        arguments.cgroup_root.as_deref(),
+        arguments.proc_cgroup.as_deref(),
+    );
+    let budget = budget::compute_budget_for_profile(&capacity, arguments.profile, overrides);
+    if arguments.explain {
+        let lock_status = host::probe_quiet_share_lock(&lock_path, arguments.lock_held);
+        let mold_version = host::probe_mold_version(root);
+        output::line(&host::render_host_explain(
+            &capacity,
+            &budget,
+            &environment.tracked_build_env,
+            mold_version.as_deref(),
+            &lock_status,
+        ));
+    } else {
+        if !arguments.lock_held {
+            host::check_quiet_share_lock(&lock_path)?;
+        }
+        output::line(&budget::render_budget(&budget));
+    }
+    Ok(())
 }
 
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {

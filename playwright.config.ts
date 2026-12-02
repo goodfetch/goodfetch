@@ -14,6 +14,7 @@
 import { sep } from "node:path";
 import { readFeatureIds } from "@goodfetch/test-support/features";
 import type { ServedOptions } from "@goodfetch/test-support/playwright";
+import { resolvePlaywrightWorkers } from "@goodfetch/test-support/runner-grants";
 import { defineConfig, type PlaywrightTestConfig } from "@playwright/test";
 import { PLAYWRIGHT_VISUAL_TESTS, visualConfig } from "@goodfetch/test-support/visual-config";
 
@@ -116,9 +117,10 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   retries: 0,
   failOnFlakyTests: true,
   fullyParallel: true,
-  // Bound concurrent Chromium process trees on shared multi-slot hosts
-  // (defaults to 50% of logical CPUs = 16 browser trees on a 32-thread host).
-  workers: process.env["CI"] ? 8 : 4,
+  // Honor explicit budget-derived worker grants inside a gate
+  // (`GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS`, #4329) while keeping
+  // bounded local defaults outside a gate.
+  workers: resolvePlaywrightWorkers(process.env),
   timeout: 300_000,
   reportSlowTests: { max: 0, threshold: 30_000 },
   reporter: [["list"], ["junit", { outputFile: "target/junit/playwright.xml" }]],

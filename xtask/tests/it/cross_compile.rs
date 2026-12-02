@@ -62,6 +62,7 @@ fn run_cross_compile(workspace: &Path) -> std::process::Output {
 
 #[rstest]
 #[case::quick("quick")]
+#[case::t2("t2")]
 #[case::batch("batch")]
 #[case::all("all")]
 #[case::changed("changed")]
@@ -85,6 +86,16 @@ fn gate_steps_include_cross_compile_before_lint(#[case] form: &str) {
         "cross-compile must run before lint in form {form}: {steps:?}"
     );
     assert_eq!(value(&outcome, "cross-compile.just"), "cross-compile");
+    assert_eq!(
+        value(&outcome, "cross-compile.stage"),
+        "quick-and-lint",
+        "cross-compile must share the keep-going quick-and-lint stage in form {form}"
+    );
+    assert_eq!(
+        value(&outcome, "lint.stage"),
+        "quick-and-lint",
+        "lint must share the keep-going quick-and-lint stage in form {form}"
+    );
 }
 
 #[test]
@@ -118,12 +129,34 @@ pub fn musl_only() -> u32 { 2 }
     );
 
     let output = run_cross_compile(workspace.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "expected clean workspace to pass\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        "expected clean workspace to pass\nstdout:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // P8 (#4332): sub-checks stay strictly sequential in fixed order.
+    let markers = [
+        "== cross-compile[host-check]:",
+        "== cross-compile[host-tests]:",
+        "== cross-compile[benches]:",
+        "== cross-compile[linux-musl]:",
+        "== cross-compile[windows]:",
+    ];
+    let positions: Vec<usize> = markers
+        .iter()
+        .map(|marker| {
+            stdout
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing `{marker}` in stdout:\n{stdout}"))
+        })
+        .collect();
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "cross-compile sub-checks must run sequentially in order: {positions:?}\n{stdout}"
+        );
+    }
 }
 
 #[rstest]

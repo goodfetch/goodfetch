@@ -1,0 +1,2499 @@
+//! Declarative resource-token step DAG model and deterministic scheduler (`S3`,
+//! spec `#4312` / `#4331`).
+//!
+//! Pure scheduling layer decoupled from OS process execution through
+//! [`StepExecutor`]: models step dependencies, exclusive barriers (`windows`,
+//! `SharedCargoTarget`), CPU/memory token pools, stage-level fail-fast, T2
+//! circuit-breaker halting, `GOODFETCH_GATE_ONLY`, and typed [`StepOutcome`]s.
+//!
+//! Size: one cohesive concern — the declarative step graph, resource-token
+//! pool, plan resolver, and deterministic DAG scheduling loop.
+#![expect(
+    clippy::disallowed_types,
+    reason = "xtask is a host CLI tool outside the engine loom/sync policy (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use super::budget::derive_runner_grants;
+use super::steps::{Kind, Stage, Step};
+
+/// Minimum allocated core budget required before Vitest and/or pytest are
+/// permitted to overlap with Playwright (`S4`, owner decision `P15`, spec
+/// `#4312` / `#4333`). Below this threshold the three non-Rust runners execute
+/// strictly serially at their full per-runner grants.
+pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 20;
+
+/// Exclusive lock tokens guarding shared mutable workspaces or whole-host
+/// execution barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ExclusiveToken {
+    /// Steps that build or run against the shared Cargo target directory
+    /// (`cross-compile`, `quick`, `pre-merge`, `t2-suite`, `stress`, `kennel`,
+    /// etc.) so sibling steps never race on shared executables or artifacts.
+    SharedCargoTarget,
+    /// Serializes Vitest, Playwright, and pytest whenever `budget_cores` is
+    /// below [`NON_RUST_OVERLAP_MIN_CORES`] so Playwright never contends with
+    /// sibling runners for CPU or memory on constrained hosts.
+    NonRustSerial,
+    /// Whole-host exclusive execution barrier (`windows` under Wine, `Kind::After`),
+    /// which starts only after every other step has completed and been recorded.
+    ExclusiveHost,
+}
+
+/// Resource-token demand of one DAG node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResourceDemand {
+    pub(crate) cpu_tokens: usize,
+    pub(crate) memory_gib_tokens: u64,
+    pub(crate) exclusive: Option<ExclusiveToken>,
+}
+
+/// Active resource-token pool sized from the gate's portable budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TokenPool {
+    pub(crate) total_cpu: usize,
+    pub(crate) total_memory_gib: u64,
+    used_cpu: usize,
+    used_memory_gib: u64,
+    active_exclusives: BTreeSet<ExclusiveToken>,
+    active_count: usize,
+}
+
+impl TokenPool {
+    pub(crate) fn new(total_cpu: usize, total_memory_gib: u64) -> Self {
+        Self {
+            total_cpu: total_cpu.max(1),
+            total_memory_gib: total_memory_gib.max(1),
+            used_cpu: 0,
+            used_memory_gib: 0,
+            active_exclusives: BTreeSet::new(),
+            active_count: 0,
+        }
+    }
+
+    fn effective(&self, demand: ResourceDemand) -> (usize, u64) {
+        (
+            demand.cpu_tokens.clamp(1, self.total_cpu),
+            demand.memory_gib_tokens.clamp(1, self.total_memory_gib),
+        )
+    }
+
+    pub(crate) fn can_acquire(&self, demand: ResourceDemand) -> bool {
+        if self
+            .active_exclusives
+            .contains(&ExclusiveToken::ExclusiveHost)
+        {
+            return false;
+        }
+        if demand.exclusive == Some(ExclusiveToken::ExclusiveHost) {
+            return self.active_count == 0;
+        }
+        if let Some(token) = demand.exclusive
+            && self.active_exclusives.contains(&token)
+        {
+            return false;
+        }
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu.saturating_add(cpu) <= self.total_cpu
+            && self.used_memory_gib.saturating_add(mem) <= self.total_memory_gib
+    }
+
+    pub(crate) fn acquire(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_add(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_add(mem);
+        if let Some(token) = demand.exclusive {
+            self.active_exclusives.insert(token);
+        }
+        self.active_count = self.active_count.saturating_add(1);
+    }
+
+    pub(crate) fn try_acquire(&mut self, demand: ResourceDemand) -> bool {
+        if !self.can_acquire(demand) {
+            return false;
+        }
+        self.acquire(demand);
+        true
+    }
+
+    pub(crate) fn release(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_sub(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_sub(mem);
+        if let Some(token) = demand.exclusive {
+            self.active_exclusives.remove(&token);
+        }
+        self.active_count = self.active_count.saturating_sub(1);
+    }
+
+    /// Temporarily releases only the CPU and memory tokens of `demand` while
+    /// keeping any [`ExclusiveToken`] and `active_count` held (used when a
+    /// parent suite delegates its non-Rust phase to a nested DAG sharing this
+    /// pool).
+    pub(crate) fn release_compute(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_sub(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_sub(mem);
+    }
+
+    /// Reacquires the CPU and memory tokens previously released by
+    /// [`Self::release_compute`] before the outer scheduler releases `demand`.
+    pub(crate) fn reacquire_compute(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_add(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_add(mem);
+    }
+
+    pub(crate) fn has_used_compute(&self) -> bool {
+        self.used_cpu > 0 || self.used_memory_gib > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> (usize, u64, usize) {
+        (self.used_cpu, self.used_memory_gib, self.active_count)
+    }
+}
+
+/// Planned action resolved for a DAG node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepAction {
+    Run,
+    Part,
+    Reuse,
+    Covered,
+    Left,
+    RedElsewhere,
+    OnlyFiltered,
+    Skipped,
+}
+
+/// Normalized outcome of a DAG node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepVerdict {
+    Passed,
+    Failed,
+    Reused,
+    Covered,
+    Left,
+    RedElsewhere,
+    Skipped,
+    Halted,
+}
+
+/// Failure classification attached to a [`StepOutcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureClass {
+    None,
+    StepFailed,
+    RatchetWaived,
+    CircuitBreakerHalted,
+    RedElsewhere,
+}
+
+/// Structured, typed outcome produced for every node in the gate DAG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepOutcome {
+    pub(crate) step: String,
+    pub(crate) stage: Stage,
+    pub(crate) action: StepAction,
+    pub(crate) raw_exit_status: Option<i32>,
+    pub(crate) verdict: StepVerdict,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) failure_class: FailureClass,
+    pub(crate) log_path: Option<PathBuf>,
+    pub(crate) junit_path: Option<PathBuf>,
+    pub(crate) halted: bool,
+    pub(crate) reason: Option<String>,
+}
+
+/// Parsed step entry from `xtask gate steps` (supporting custom test listings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedStep {
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+    pub(crate) stage: Stage,
+    pub(crate) just: Vec<String>,
+}
+
+/// One node in the declarative gate step DAG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DagNode {
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+    pub(crate) stage: Stage,
+    pub(crate) just: Vec<String>,
+    pub(crate) depends_on: Vec<String>,
+    pub(crate) skip_if_failed: Vec<String>,
+    pub(crate) pre_skipped_reason: Option<String>,
+    pub(crate) env_overrides: Vec<(String, String)>,
+    pub(crate) junit_path: Option<PathBuf>,
+    pub(crate) demand: ResourceDemand,
+}
+
+/// Computes the resource-token demand for a listed step against the gate's
+/// portable CPU and memory budget.
+pub(crate) fn step_demand(
+    name: &str,
+    kind: Kind,
+    total_cpu: usize,
+    total_memory_gib: u64,
+) -> ResourceDemand {
+    let total_cpu = total_cpu.max(1);
+    let total_memory_gib = total_memory_gib.max(1);
+    match kind {
+        Kind::After => ResourceDemand {
+            cpu_tokens: total_cpu,
+            memory_gib_tokens: total_memory_gib,
+            exclusive: Some(ExclusiveToken::ExclusiveHost),
+        },
+        Kind::Beside => {
+            let grants = derive_runner_grants(total_cpu, total_memory_gib);
+            let (cpu_tokens, memory_gib_tokens) = match Step::from_name(name) {
+                Some(Step::Tlc) => (
+                    grants.tlc_workers.clamp(1, total_cpu),
+                    grants.tlc_heap_mb.div_ceil(1024).clamp(1, total_memory_gib),
+                ),
+                Some(Step::Miri) => (
+                    grants.miri_jobs.clamp(1, total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+                Some(Step::Loom) => (
+                    grants.loom_jobs.clamp(1, total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+                _ => (
+                    (total_cpu / 4).clamp(1, 4).min(total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+            };
+            ResourceDemand {
+                cpu_tokens,
+                memory_gib_tokens,
+                exclusive: None,
+            }
+        }
+        Kind::Step | Kind::Command => {
+            let heavy = matches!(
+                Step::from_name(name),
+                Some(
+                    Step::CrossCompile
+                        | Step::Quick
+                        | Step::PreMerge
+                        | Step::T2Suite
+                        | Step::Stress
+                        | Step::SmokeJourneys
+                        | Step::Kennel
+                        | Step::Msrv
+                        | Step::FeatureCombinations
+                )
+            );
+            let cpu = if heavy {
+                (total_cpu / 2).max(1)
+            } else {
+                (total_cpu / 4).clamp(1, 4)
+            };
+            let mem = if heavy {
+                (total_memory_gib / 2).max(1)
+            } else {
+                (total_memory_gib / 4).clamp(1, 8)
+            };
+            ResourceDemand {
+                cpu_tokens: cpu,
+                memory_gib_tokens: mem,
+                exclusive: Some(ExclusiveToken::SharedCargoTarget),
+            }
+        }
+    }
+}
+
+/// Builds the declarative gate step DAG from parsed `xtask gate steps` entries:
+/// - Host steps (`Kind::Step` / `Kind::Command`) serialize within each stage
+///   and hold [`ExclusiveToken::SharedCargoTarget`], preventing `kennel` or
+///   `stress` from racing with shared-target suites.
+/// - `Kind::Beside` steps overlap concurrently within [`TokenPool`] CPU/RAM caps.
+/// - `Kind::After` steps (`windows`) depend on every non-`After` step and hold
+///   [`ExclusiveToken::ExclusiveHost`] so they run strictly alone at the end.
+pub(crate) fn build_dag(
+    entries: &[ListedStep],
+    total_cpu: usize,
+    total_memory_gib: u64,
+) -> Vec<DagNode> {
+    let non_after_names: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.kind != Kind::After)
+        .map(|entry| entry.name.clone())
+        .collect();
+
+    let mut nodes = Vec::with_capacity(entries.len());
+    let mut last_host_by_stage: BTreeMap<Stage, String> = BTreeMap::new();
+    let mut last_after: Option<String> = None;
+
+    for entry in entries {
+        let mut depends_on = Vec::new();
+        match entry.kind {
+            Kind::Step | Kind::Command => {
+                if let Some(prev) = last_host_by_stage.get(&entry.stage) {
+                    depends_on.push(prev.clone());
+                }
+                last_host_by_stage.insert(entry.stage, entry.name.clone());
+            }
+            Kind::Beside => {}
+            Kind::After => {
+                depends_on.extend(non_after_names.iter().cloned());
+                if let Some(prev_after) = &last_after {
+                    depends_on.push(prev_after.clone());
+                }
+                last_after = Some(entry.name.clone());
+            }
+        }
+        nodes.push(DagNode {
+            name: entry.name.clone(),
+            kind: entry.kind,
+            stage: entry.stage,
+            just: entry.just.clone(),
+            depends_on,
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
+            demand: step_demand(&entry.name, entry.kind, total_cpu, total_memory_gib),
+        });
+    }
+    nodes
+}
+
+/// Per-runner worker and memory-token allocation for the three split non-Rust
+/// suite units (`vitest`, `playwright`, `pytest`; `S4`, spec `#4312` / `#4333`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonRustGrants {
+    pub(crate) overlap: bool,
+    pub(crate) playwright_workers: usize,
+    pub(crate) docs_page_concurrency: usize,
+    pub(crate) docs_axe_concurrency: usize,
+    pub(crate) vitest_workers: usize,
+    pub(crate) pytest_workers: usize,
+    pub(crate) playwright_memory_gib: u64,
+    pub(crate) vitest_memory_gib: u64,
+    pub(crate) pytest_memory_gib: u64,
+}
+
+/// Computes bounded worker grants and memory-token demands for the split
+/// non-Rust DAG units:
+/// - Below [`NON_RUST_OVERLAP_MIN_CORES`], runners serialize and each receives
+///   its full [`derive_runner_grants`] worker count.
+/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], Playwright keeps its full
+///   grant while Vitest and pytest cap at `min(full, budget_cores - pw)` so
+///   concurrent Playwright + sibling grants never exceed `budget_cores`.
+pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64) -> NonRustGrants {
+    let cores = budget_cores.max(1);
+    let mem = budget_memory_gib.max(1);
+    let full = derive_runner_grants(cores, mem);
+    let overlap = cores >= NON_RUST_OVERLAP_MIN_CORES;
+    let playwright_workers = full.playwright_workers;
+    let (vitest_workers, pytest_workers) = if overlap {
+        let sibling_headroom = cores.saturating_sub(playwright_workers).max(2);
+        (
+            full.vitest_workers.min(sibling_headroom),
+            full.pytest_workers.min(sibling_headroom),
+        )
+    } else {
+        (full.vitest_workers, full.pytest_workers)
+    };
+    let playwright_memory_gib = u64::try_from(playwright_workers)
+        .unwrap_or(16)
+        .max(4)
+        .min(mem);
+    let vitest_memory_gib = u64::try_from(vitest_workers.div_ceil(2))
+        .unwrap_or(6)
+        .max(2)
+        .min(mem);
+    let pytest_memory_gib = u64::try_from(pytest_workers.div_ceil(2))
+        .unwrap_or(6)
+        .max(2)
+        .min(mem);
+
+    NonRustGrants {
+        overlap,
+        playwright_workers,
+        docs_page_concurrency: full.docs_page_concurrency,
+        docs_axe_concurrency: full.docs_axe_concurrency,
+        vitest_workers,
+        pytest_workers,
+        playwright_memory_gib,
+        vitest_memory_gib,
+        pytest_memory_gib,
+    }
+}
+
+struct RunnerNodeSpec<'a> {
+    name: &'a str,
+    suite_name: &'a str,
+    flag: &'a str,
+    depends_on: Vec<String>,
+    extra_env: Vec<(&'static str, String)>,
+    cpu_tokens: usize,
+    memory_gib_tokens: u64,
+    exclusive: Option<ExclusiveToken>,
+}
+
+fn non_rust_runner_node(spec: RunnerNodeSpec<'_>) -> DagNode {
+    let mut env_overrides = vec![
+        (
+            "GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        ),
+    ];
+    env_overrides.extend(
+        spec.extra_env
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+    );
+    DagNode {
+        name: spec.name.to_owned(),
+        kind: Kind::Step,
+        stage: Stage::T2Integration,
+        just: vec![
+            "test".to_owned(),
+            spec.suite_name.to_owned(),
+            "--shuffled-all".to_owned(),
+            spec.flag.to_owned(),
+        ],
+        depends_on: spec.depends_on,
+        skip_if_failed: Vec::new(),
+        pre_skipped_reason: None,
+        env_overrides,
+        junit_path: Some(PathBuf::from(format!("target/junit/{}.xml", spec.name))),
+        demand: ResourceDemand {
+            cpu_tokens: spec.cpu_tokens,
+            memory_gib_tokens: spec.memory_gib_tokens,
+            exclusive: spec.exclusive,
+        },
+    }
+}
+
+/// Builds the split non-Rust suite DAG (`vitest`, `playwright`, `pytest`, and
+/// post-runner `docs-samples-check`; `S4`, spec `#4312` / `#4333`).
+///
+/// When `budget_cores >= NON_RUST_OVERLAP_MIN_CORES`, Playwright, Vitest, and
+/// pytest have no mutual serial edges and overlap under [`TokenPool`] CPU and
+/// memory token caps (Playwright is ordered first so it always starts at `t=0`
+/// alongside Vitest/pytest). Below `20` cores, the three runners carry
+/// [`ExclusiveToken::NonRustSerial`] and serial dependency edges
+/// (`vitest -> playwright -> pytest`) at their full per-runner grants.
+pub(crate) fn build_non_rust_dag(
+    suite_name: &str,
+    budget_cores: usize,
+    budget_memory_gib: u64,
+    rust_doctests_dep: Option<&str>,
+    doctests_failed: bool,
+) -> Vec<DagNode> {
+    let grants = derive_non_rust_grants(budget_cores, budget_memory_gib);
+    let exclusive = (!grants.overlap).then_some(ExclusiveToken::NonRustSerial);
+    let base_dep: Vec<String> = rust_doctests_dep.into_iter().map(str::to_owned).collect();
+
+    let vitest = non_rust_runner_node(RunnerNodeSpec {
+        name: "vitest",
+        suite_name,
+        flag: "--vitest-only",
+        depends_on: base_dep.clone(),
+        extra_env: vec![(
+            "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS",
+            grants.vitest_workers.to_string(),
+        )],
+        cpu_tokens: grants.vitest_workers,
+        memory_gib_tokens: grants.vitest_memory_gib,
+        exclusive,
+    });
+
+    let mut playwright_deps = base_dep.clone();
+    if !grants.overlap {
+        playwright_deps.push("vitest".to_owned());
+    }
+    let playwright = non_rust_runner_node(RunnerNodeSpec {
+        name: "playwright",
+        suite_name,
+        flag: "--playwright-only",
+        depends_on: playwright_deps,
+        extra_env: vec![
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS",
+                grants.playwright_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY",
+                grants.docs_page_concurrency.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY",
+                grants.docs_axe_concurrency.to_string(),
+            ),
+        ],
+        cpu_tokens: grants.playwright_workers,
+        memory_gib_tokens: grants.playwright_memory_gib,
+        exclusive,
+    });
+
+    let mut pytest_deps = base_dep.clone();
+    if !grants.overlap {
+        pytest_deps.push("playwright".to_owned());
+    }
+    let pytest = non_rust_runner_node(RunnerNodeSpec {
+        name: "pytest",
+        suite_name,
+        flag: "--pytest-only",
+        depends_on: pytest_deps,
+        extra_env: vec![(
+            "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS",
+            grants.pytest_workers.to_string(),
+        )],
+        cpu_tokens: grants.pytest_workers,
+        memory_gib_tokens: grants.pytest_memory_gib,
+        exclusive,
+    });
+
+    let mut docs_deps = base_dep;
+    docs_deps.extend([
+        "vitest".to_owned(),
+        "playwright".to_owned(),
+        "pytest".to_owned(),
+    ]);
+    let mut docs_skip_if_failed = vec!["vitest".to_owned()];
+    if let Some(dep) = rust_doctests_dep {
+        docs_skip_if_failed.push(dep.to_owned());
+    }
+    let docs_samples_check = DagNode {
+        name: "docs-samples-check".to_owned(),
+        kind: Kind::Step,
+        stage: Stage::T2Integration,
+        just: vec!["_docs-samples-check".to_owned()],
+        depends_on: docs_deps,
+        skip_if_failed: docs_skip_if_failed,
+        pre_skipped_reason: doctests_failed
+            .then(|| "skipped because doctests did not pass".to_owned()),
+        env_overrides: Vec::new(),
+        junit_path: None,
+        demand: ResourceDemand {
+            cpu_tokens: 1,
+            memory_gib_tokens: 1,
+            exclusive: None,
+        },
+    };
+
+    if grants.overlap {
+        vec![playwright, vitest, pytest, docs_samples_check]
+    } else {
+        vec![vitest, playwright, pytest, docs_samples_check]
+    }
+}
+
+/// Key-value text reader matching `ci/output-value.sh`: requires every queried
+/// key to appear exactly once, failing closed with `` `<key>=` `` otherwise.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeyValues {
+    values: BTreeMap<String, Vec<String>>,
+}
+
+impl KeyValues {
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in text.lines() {
+            if let Some((key, val)) = line.split_once('=') {
+                values
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(val.to_owned());
+            }
+        }
+        Self { values }
+    }
+
+    pub(crate) fn require(&self, key: &str) -> Result<&str> {
+        match self.values.get(key) {
+            Some(list) if list.len() == 1 => Ok(list[0].as_str()),
+            Some(list) => bail!("output has {} `{key}=` lines, expected 1", list.len()),
+            None => bail!("output has no `{key}=` line"),
+        }
+    }
+
+    pub(crate) fn optional(&self, key: &str) -> Option<&str> {
+        self.values
+            .get(key)
+            .and_then(|list| (list.len() == 1).then(|| list[0].as_str()))
+    }
+}
+
+/// Parses `xtask gate steps` key-value output into validated [`ListedStep`] entries.
+pub(crate) fn parse_listing(text: &str) -> Result<Vec<ListedStep>> {
+    let kv = KeyValues::parse(text);
+    let order = kv.require("steps")?;
+    let mut entries = Vec::new();
+    for name in order.split_whitespace() {
+        let stage = parse_stage(kv.require(&format!("{name}.stage"))?)?;
+        let kind = parse_kind(name, kv.require(&format!("{name}.kind"))?)?;
+        let just: Vec<String> = kv
+            .require(&format!("{name}.just"))?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        entries.push(ListedStep {
+            name: name.to_owned(),
+            kind,
+            stage,
+            just,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_stage(raw: &str) -> Result<Stage> {
+    match raw {
+        "pre-filter" => Ok(Stage::PreFilter),
+        "quick-and-lint" => Ok(Stage::QuickAndLint),
+        "t2-integration" => Ok(Stage::T2Integration),
+        other => bail!("unknown gate stage `{other}`"),
+    }
+}
+
+fn parse_kind(step: &str, raw: &str) -> Result<Kind> {
+    match raw {
+        "step" => Ok(Kind::Step),
+        "beside" => Ok(Kind::Beside),
+        "after" => Ok(Kind::After),
+        "command" => Ok(Kind::Command),
+        other => bail!("the kind of {step} is {other}, not step, beside, after or command"),
+    }
+}
+
+/// Parsed plan header validated before any step starts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlanHeader {
+    pub(crate) previous: String,
+    pub(crate) planned_head: String,
+    pub(crate) perf_base: Option<String>,
+}
+
+/// Resolved execution request handed to a [`StepExecutor`].
+#[derive(Clone, Debug)]
+pub(crate) struct StepExecutionRequest {
+    pub(crate) node: DagNode,
+    pub(crate) action: StepAction,
+    pub(crate) members: Vec<String>,
+    pub(crate) all_plan_members: Vec<String>,
+    pub(crate) previous: String,
+    pub(crate) planned_head: String,
+    pub(crate) perf_base: Option<String>,
+}
+
+/// Result returned by a [`StepExecutor`] for one executed step.
+#[derive(Clone, Debug)]
+pub(crate) struct RawExecutionResult {
+    pub(crate) raw_exit_status: i32,
+    pub(crate) effective_status: i32,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) failure_class: FailureClass,
+    pub(crate) log_path: Option<PathBuf>,
+    pub(crate) junit_path: Option<PathBuf>,
+    pub(crate) halted: bool,
+    pub(crate) breaker_reason: Option<String>,
+    pub(crate) record_evidence: Vec<String>,
+    pub(crate) ran_test_step: bool,
+    pub(crate) interrupted: bool,
+}
+
+/// Fatal gate error that immediately aborts the DAG with a specific exit status.
+#[derive(Debug)]
+pub(crate) struct FatalGateError {
+    pub(crate) exit_code: i32,
+    pub(crate) message: String,
+}
+
+/// Execution seam allowing deterministic unit tests with a fake executor and
+/// production process-group execution through `dag_exec::ProcessStepExecutor`.
+pub(crate) trait StepExecutor: Send + Sync {
+    fn execute(&self, request: &StepExecutionRequest)
+    -> Result<RawExecutionResult, FatalGateError>;
+
+    fn record(&self, _node: &DagNode, _result: &RawExecutionResult) -> Result<(), FatalGateError> {
+        Ok(())
+    }
+
+    fn keep_results(&self, _node: &DagNode) {}
+    fn terminate_active(&self) {}
+    fn stop_signal(&self) -> Option<i32> {
+        None
+    }
+    fn on_non_executed(&self, _outcome: &StepOutcome) {}
+    fn on_stage_halted(&self, _from_stage: Stage, _next_stage: Stage, _red_count: usize) {}
+}
+
+/// Scheduler runtime configuration.
+#[derive(Clone, Debug)]
+pub(crate) struct SchedulerConfig {
+    pub(crate) total_cpu: usize,
+    pub(crate) total_memory_gib: u64,
+    pub(crate) fail_fast: bool,
+    pub(crate) only: Option<String>,
+    pub(crate) plan: Option<KeyValues>,
+    pub(crate) plan_header: PlanHeader,
+}
+
+impl SchedulerConfig {
+    pub(crate) fn new_pool(&self) -> Arc<Mutex<TokenPool>> {
+        Arc::new(Mutex::new(TokenPool::new(
+            self.total_cpu,
+            self.total_memory_gib,
+        )))
+    }
+}
+
+/// Aggregate result of running the step DAG.
+#[derive(Clone, Debug)]
+pub(crate) struct DagSummary {
+    pub(crate) outcomes: Vec<StepOutcome>,
+    pub(crate) red: Vec<(String, i32)>,
+    pub(crate) first_red_status: Option<i32>,
+    pub(crate) halted_reason: Option<String>,
+    pub(crate) ran_test_step: bool,
+    pub(crate) interrupted_signal: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeState {
+    Pending,
+    Running,
+    Done,
+}
+
+impl From<anyhow::Error> for FatalGateError {
+    fn from(err: anyhow::Error) -> Self {
+        Self {
+            exit_code: 1,
+            message: err.to_string(),
+        }
+    }
+}
+
+fn resolve_plan_for_node(
+    node: &DagNode,
+    plan: Option<&KeyValues>,
+) -> Result<(StepAction, Vec<String>, Option<String>), FatalGateError> {
+    let Some(plan) = plan else {
+        return Ok((StepAction::Run, Vec::new(), None));
+    };
+    if node.kind == Kind::Command {
+        return Ok((StepAction::Run, Vec::new(), None));
+    }
+    let action_raw = plan
+        .require(&format!("{}.action", node.name))
+        .map_err(FatalGateError::from)?;
+    let why_key = format!("{}.why", node.name);
+    match action_raw {
+        "reuse" => Ok((
+            StepAction::Reuse,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
+        "covered" => Ok((
+            StepAction::Covered,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
+        "left" => Ok((
+            StepAction::Left,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
+        "red" => Ok((
+            StepAction::RedElsewhere,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
+        "run" => Ok((StepAction::Run, Vec::new(), None)),
+        "part" => resolve_part_members(node, plan),
+        other => Err(FatalGateError {
+            exit_code: 1,
+            message: format!(
+                "the plan's action for {} is {other}, not run, part, reuse, covered, left or red",
+                node.name
+            ),
+        }),
+    }
+}
+
+fn resolve_part_members(
+    node: &DagNode,
+    plan: &KeyValues,
+) -> Result<(StepAction, Vec<String>, Option<String>), FatalGateError> {
+    if !matches!(
+        node.name.as_str(),
+        "pre-merge" | "t2-suite" | "stress" | "quick"
+    ) {
+        return Err(FatalGateError {
+            exit_code: 1,
+            message: format!(
+                "the plan runs a part of {}, which runs no member's tests",
+                node.name
+            ),
+        });
+    }
+    let listed = plan
+        .require(&format!("{}.members", node.name))
+        .map_err(FatalGateError::from)?;
+    let mut members = Vec::new();
+    if node.name == "stress" {
+        members.extend(listed.split_whitespace().map(str::to_owned));
+    } else {
+        let unowned = plan.require("unowned").map_err(FatalGateError::from)?;
+        for member in listed.split_whitespace() {
+            if member == ":unowned" {
+                if unowned != "-" {
+                    members.extend(unowned.split_whitespace().map(str::to_owned));
+                }
+            } else {
+                members.push(member.to_owned());
+            }
+        }
+    }
+    Ok((StepAction::Part, members, None))
+}
+
+struct SchedulerState<'a> {
+    nodes: &'a [DagNode],
+    config: &'a SchedulerConfig,
+    executor: &'a Arc<dyn StepExecutor>,
+    all_plan_members: Vec<String>,
+    name_to_idx: BTreeMap<&'a str, usize>,
+    pool: Arc<Mutex<TokenPool>>,
+    states: Vec<NodeState>,
+    scheduled_actions: Vec<StepAction>,
+    outcomes: Vec<Option<StepOutcome>>,
+    red: Vec<(String, i32)>,
+    first_red_status: Option<i32>,
+    halted_reason: Option<String>,
+    breaker_tripped: Option<String>,
+    ran_test_step: bool,
+    running_count: usize,
+    deferred_beside: BTreeMap<usize, RawExecutionResult>,
+    tx: mpsc::Sender<(usize, Result<RawExecutionResult, FatalGateError>)>,
+    rx: mpsc::Receiver<(usize, Result<RawExecutionResult, FatalGateError>)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl<'a> SchedulerState<'a> {
+    fn new(
+        nodes: &'a [DagNode],
+        config: &'a SchedulerConfig,
+        executor: &'a Arc<dyn StepExecutor>,
+        pool: Arc<Mutex<TokenPool>>,
+    ) -> Self {
+        let all_plan_members = config
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.optional("members"))
+            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let name_to_idx = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.name.as_str(), i))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        Self {
+            nodes,
+            config,
+            executor,
+            all_plan_members,
+            name_to_idx,
+            pool,
+            states: vec![NodeState::Pending; nodes.len()],
+            scheduled_actions: vec![StepAction::Run; nodes.len()],
+            outcomes: vec![None; nodes.len()],
+            red: Vec::new(),
+            first_red_status: None,
+            halted_reason: None,
+            breaker_tripped: None,
+            ran_test_step: false,
+            running_count: 0,
+            deferred_beside: BTreeMap::new(),
+            tx,
+            rx,
+            handles: Vec::new(),
+        }
+    }
+
+    fn abort_running(&mut self) {
+        self.executor.terminate_active();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    fn finish_on_signal(&mut self, sig: i32) -> DagSummary {
+        self.abort_running();
+        while let Ok((idx, res)) = self.rx.try_recv() {
+            if let Ok(exec_res) = res
+                && !exec_res.interrupted
+            {
+                self.deferred_beside.insert(idx, exec_res);
+            }
+        }
+        for (idx, exec_res) in std::mem::take(&mut self.deferred_beside) {
+            let _ = self.executor.record(&self.nodes[idx], &exec_res);
+            self.outcomes[idx] = Some(outcome_from_execution(
+                &self.nodes[idx],
+                self.scheduled_actions[idx],
+                exec_res,
+            ));
+        }
+        self.take_summary(Some(sig))
+    }
+
+    fn flush_deferred_beside(&mut self) -> Result<(), FatalGateError> {
+        let ready: Vec<(usize, RawExecutionResult)> = std::mem::take(&mut self.deferred_beside)
+            .into_iter()
+            .collect();
+        for (idx, exec_res) in ready {
+            self.finalize_completed(idx, exec_res)?;
+        }
+        Ok(())
+    }
+
+    fn wait_one_completion(&mut self) -> Result<(), FatalGateError> {
+        if let Ok((idx, res)) = self.rx.recv_timeout(Duration::from_millis(25)) {
+            self.running_count -= 1;
+            self.pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .release(self.nodes[idx].demand);
+            self.states[idx] = NodeState::Done;
+            let exec_res = res?;
+            if exec_res.ran_test_step {
+                self.ran_test_step = true;
+            }
+            if exec_res.interrupted {
+                return Ok(());
+            }
+            if self.nodes[idx].kind == Kind::Beside {
+                self.deferred_beside.insert(idx, exec_res);
+            } else {
+                self.finalize_completed(idx, exec_res)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_completed(
+        &mut self,
+        idx: usize,
+        exec_res: RawExecutionResult,
+    ) -> Result<(), FatalGateError> {
+        let node = &self.nodes[idx];
+        if exec_res.ran_test_step {
+            self.ran_test_step = true;
+        }
+        if let Some(reason) = &exec_res.breaker_reason
+            && self.breaker_tripped.is_none()
+        {
+            self.breaker_tripped = Some(reason.clone());
+            self.halted_reason = Some(format!(
+                "circuit breaker tripped in stage t2-integration after {}",
+                node.name
+            ));
+        }
+        self.executor.record(node, &exec_res)?;
+        if exec_res.effective_status != 0 {
+            if matches!(node.kind, Kind::Step) {
+                self.executor.keep_results(node);
+            }
+            self.red
+                .push((node.name.clone(), exec_res.effective_status));
+            self.first_red_status
+                .get_or_insert(exec_res.effective_status);
+        }
+        self.outcomes[idx] = Some(outcome_from_execution(
+            node,
+            self.scheduled_actions[idx],
+            exec_res,
+        ));
+        Ok(())
+    }
+
+    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<bool, FatalGateError> {
+        let mut admitted_any = false;
+        for i in 0..self.nodes.len() {
+            if self.states[i] != NodeState::Pending || self.nodes[i].stage != stage {
+                continue;
+            }
+            let deps_done = self.nodes[i].depends_on.iter().all(|dep| {
+                self.name_to_idx
+                    .get(dep.as_str())
+                    .is_none_or(|&dep_idx| self.states[dep_idx] == NodeState::Done)
+            });
+            if !deps_done {
+                continue;
+            }
+            if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
+                self.record_non_executed(
+                    i,
+                    StepAction::Skipped,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    Some(reason),
+                );
+                admitted_any = true;
+                continue;
+            }
+            if let Some(failed_dep) = self.nodes[i].skip_if_failed.iter().find(|dep| {
+                self.name_to_idx.get(dep.as_str()).is_some_and(|&dep_idx| {
+                    self.outcomes[dep_idx].as_ref().is_some_and(|outcome| {
+                        matches!(
+                            outcome.verdict,
+                            StepVerdict::Failed
+                                | StepVerdict::Halted
+                                | StepVerdict::RedElsewhere
+                                | StepVerdict::Skipped
+                        )
+                    })
+                })
+            }) {
+                let reason = format!("skipped because {failed_dep} did not pass");
+                self.record_non_executed(
+                    i,
+                    StepAction::Skipped,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    Some(reason),
+                );
+                admitted_any = true;
+                continue;
+            }
+            if let Some(only) = &self.config.only
+                && self.nodes[i].name != *only
+            {
+                self.record_non_executed(
+                    i,
+                    StepAction::OnlyFiltered,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    Some(format!("this job runs {only} alone")),
+                );
+                admitted_any = true;
+                continue;
+            }
+            if let Some(reason) = self.breaker_tripped.clone()
+                && self.nodes[i].stage == Stage::T2Integration
+            {
+                self.record_non_executed(
+                    i,
+                    StepAction::Skipped,
+                    StepVerdict::Skipped,
+                    FailureClass::CircuitBreakerHalted,
+                    true,
+                    Some(reason),
+                );
+                admitted_any = true;
+                continue;
+            }
+            let (action, members, why) =
+                resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
+            if self.handle_non_running_plan_action(i, action, why) {
+                admitted_any = true;
+                continue;
+            }
+            if !self
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .try_acquire(self.nodes[i].demand)
+            {
+                continue;
+            }
+            self.spawn_step(i, action, members);
+            admitted_any = true;
+        }
+        Ok(admitted_any)
+    }
+
+    fn handle_non_running_plan_action(
+        &mut self,
+        idx: usize,
+        action: StepAction,
+        why: Option<String>,
+    ) -> bool {
+        match action {
+            StepAction::Reuse => {
+                self.record_non_executed(
+                    idx,
+                    action,
+                    StepVerdict::Reused,
+                    FailureClass::None,
+                    false,
+                    why,
+                );
+                true
+            }
+            StepAction::Covered => {
+                self.record_non_executed(
+                    idx,
+                    action,
+                    StepVerdict::Covered,
+                    FailureClass::None,
+                    false,
+                    why,
+                );
+                true
+            }
+            StepAction::Left => {
+                self.record_non_executed(
+                    idx,
+                    action,
+                    StepVerdict::Left,
+                    FailureClass::None,
+                    false,
+                    why,
+                );
+                true
+            }
+            StepAction::RedElsewhere => {
+                let label = match &why {
+                    Some(w) => format!("{} ({w})", self.nodes[idx].name),
+                    None => self.nodes[idx].name.clone(),
+                };
+                self.red.push((label, 1));
+                self.first_red_status.get_or_insert(1);
+                self.states[idx] = NodeState::Done;
+                let outcome = StepOutcome {
+                    step: self.nodes[idx].name.clone(),
+                    stage: self.nodes[idx].stage,
+                    action,
+                    raw_exit_status: Some(1),
+                    verdict: StepVerdict::RedElsewhere,
+                    elapsed_secs: 0,
+                    failure_class: FailureClass::RedElsewhere,
+                    log_path: None,
+                    junit_path: self.nodes[idx].junit_path.clone(),
+                    halted: false,
+                    reason: why,
+                };
+                self.executor.on_non_executed(&outcome);
+                self.outcomes[idx] = Some(outcome);
+                true
+            }
+            StepAction::Run | StepAction::Part => false,
+            StepAction::OnlyFiltered | StepAction::Skipped => unreachable!(),
+        }
+    }
+
+    fn record_non_executed(
+        &mut self,
+        idx: usize,
+        action: StepAction,
+        verdict: StepVerdict,
+        failure_class: FailureClass,
+        halted: bool,
+        reason: Option<String>,
+    ) {
+        self.states[idx] = NodeState::Done;
+        let outcome = StepOutcome {
+            step: self.nodes[idx].name.clone(),
+            stage: self.nodes[idx].stage,
+            action,
+            raw_exit_status: None,
+            verdict,
+            elapsed_secs: 0,
+            failure_class,
+            log_path: None,
+            junit_path: self.nodes[idx].junit_path.clone(),
+            halted,
+            reason,
+        };
+        self.executor.on_non_executed(&outcome);
+        self.outcomes[idx] = Some(outcome);
+    }
+
+    fn spawn_step(&mut self, idx: usize, action: StepAction, members: Vec<String>) {
+        self.scheduled_actions[idx] = action;
+        self.states[idx] = NodeState::Running;
+        self.running_count += 1;
+        let request = StepExecutionRequest {
+            node: self.nodes[idx].clone(),
+            action,
+            members,
+            all_plan_members: self.all_plan_members.clone(),
+            previous: self.config.plan_header.previous.clone(),
+            planned_head: self.config.plan_header.planned_head.clone(),
+            perf_base: self.config.plan_header.perf_base.clone(),
+        };
+        let exec = Arc::clone(self.executor);
+        let tx = self.tx.clone();
+        self.handles.push(std::thread::spawn(move || {
+            let result = exec.execute(&request);
+            let _ = tx.send((idx, result));
+        }));
+    }
+
+    fn halt_remaining_stages(&mut self, prev_stage: Stage, next_stage: Stage) {
+        self.halted_reason = Some(format!(
+            "halted after stage {} before {}",
+            prev_stage.name(),
+            next_stage.name()
+        ));
+        self.executor
+            .on_stage_halted(prev_stage, next_stage, self.red.len());
+        for (i, node) in self.nodes.iter().enumerate() {
+            if self.states[i] == NodeState::Pending {
+                self.states[i] = NodeState::Done;
+                self.outcomes[i] = Some(StepOutcome {
+                    step: node.name.clone(),
+                    stage: node.stage,
+                    action: StepAction::Skipped,
+                    raw_exit_status: None,
+                    verdict: StepVerdict::Halted,
+                    elapsed_secs: 0,
+                    failure_class: FailureClass::None,
+                    log_path: None,
+                    junit_path: node.junit_path.clone(),
+                    halted: true,
+                    reason: self.halted_reason.clone(),
+                });
+            }
+        }
+    }
+
+    fn take_summary(&mut self, interrupted_signal: Option<i32>) -> DagSummary {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        DagSummary {
+            outcomes: std::mem::take(&mut self.outcomes)
+                .into_iter()
+                .flatten()
+                .collect(),
+            red: std::mem::take(&mut self.red),
+            first_red_status: self.first_red_status,
+            halted_reason: self.halted_reason.take(),
+            ran_test_step: self.ran_test_step,
+            interrupted_signal,
+        }
+    }
+}
+
+fn outcome_from_execution(
+    node: &DagNode,
+    action: StepAction,
+    exec_res: RawExecutionResult,
+) -> StepOutcome {
+    let verdict = if exec_res.effective_status == 0 {
+        StepVerdict::Passed
+    } else if exec_res.halted {
+        StepVerdict::Halted
+    } else {
+        StepVerdict::Failed
+    };
+    StepOutcome {
+        step: node.name.clone(),
+        stage: node.stage,
+        action,
+        raw_exit_status: Some(exec_res.raw_exit_status),
+        verdict,
+        elapsed_secs: exec_res.elapsed_secs,
+        failure_class: exec_res.failure_class,
+        log_path: exec_res.log_path,
+        junit_path: exec_res.junit_path.or_else(|| node.junit_path.clone()),
+        halted: exec_res.halted,
+        reason: exec_res.breaker_reason,
+    }
+}
+
+/// Schedules and executes `nodes` under a fresh resource-token pool sized from
+/// `config`.
+#[cfg(test)]
+pub(crate) fn schedule_dag(
+    nodes: &[DagNode],
+    config: &SchedulerConfig,
+    executor: &Arc<dyn StepExecutor>,
+) -> Result<DagSummary, FatalGateError> {
+    schedule_dag_with_pool(nodes, config, executor, config.new_pool())
+}
+
+/// Schedules and executes `nodes` under a caller-supplied shared
+/// [`TokenPool`], preserving ordered stages, predecessor edges, exclusive
+/// barriers, fail-fast, circuit breaker halting, `GOODFETCH_GATE_ONLY`, and
+/// clean `SIGTERM`/`SIGINT` teardown.
+pub(crate) fn schedule_dag_with_pool(
+    nodes: &[DagNode],
+    config: &SchedulerConfig,
+    executor: &Arc<dyn StepExecutor>,
+    pool: Arc<Mutex<TokenPool>>,
+) -> Result<DagSummary, FatalGateError> {
+    let mut scheduler = SchedulerState::new(nodes, config, executor, pool);
+    let mut active_stage: Option<Stage> = None;
+
+    loop {
+        if let Some(sig) = executor.stop_signal() {
+            return Ok(scheduler.finish_on_signal(sig));
+        }
+
+        let next_stage = nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scheduler.states[*i] != NodeState::Done)
+            .map(|(_, n)| n.stage)
+            .min();
+
+        let Some(stage) = next_stage else {
+            if let Err(fatal) = scheduler.flush_deferred_beside() {
+                scheduler.abort_running();
+                return Err(fatal);
+            }
+            break;
+        };
+
+        if let Some(prev_stage) = active_stage
+            && stage != prev_stage
+        {
+            if scheduler.running_count > 0 {
+                if let Err(fatal) = scheduler.wait_one_completion() {
+                    scheduler.abort_running();
+                    return Err(fatal);
+                }
+                continue;
+            }
+            if let Err(fatal) = scheduler.flush_deferred_beside() {
+                scheduler.abort_running();
+                return Err(fatal);
+            }
+            if config.fail_fast && !scheduler.red.is_empty() {
+                scheduler.halt_remaining_stages(prev_stage, stage);
+                break;
+            }
+        }
+        active_stage = Some(stage);
+
+        let only_after_left = nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| n.stage == stage && scheduler.states[*i] != NodeState::Done)
+            .all(|(_, n)| n.kind == Kind::After);
+        if only_after_left
+            && scheduler.running_count == 0
+            && !scheduler.deferred_beside.is_empty()
+            && let Err(fatal) = scheduler.flush_deferred_beside()
+        {
+            scheduler.abort_running();
+            return Err(fatal);
+        }
+
+        let admitted_any = match scheduler.admit_ready_in_stage(stage) {
+            Ok(admitted) => admitted,
+            Err(fatal) => {
+                scheduler.abort_running();
+                return Err(fatal);
+            }
+        };
+
+        if scheduler.running_count > 0 {
+            if let Err(fatal) = scheduler.wait_one_completion() {
+                scheduler.abort_running();
+                return Err(fatal);
+            }
+        } else if !admitted_any {
+            if scheduler
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .has_used_compute()
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            scheduler.abort_running();
+            return Err(FatalGateError {
+                exit_code: 1,
+                message: "gate step DAG deadlocked: no pending step could be admitted".to_owned(),
+            });
+        }
+    }
+
+    Ok(scheduler.take_summary(None))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::{
+        DagNode, ExclusiveToken, FailureClass, FatalGateError, KeyValues, ListedStep, PlanHeader,
+        RawExecutionResult, ResourceDemand, SchedulerConfig, StepAction, StepExecutionRequest,
+        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, build_non_rust_dag,
+        derive_runner_grants, parse_listing, schedule_dag, schedule_dag_with_pool, step_demand,
+    };
+    use crate::gate::steps::{Kind, Stage};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct FakeExecutor {
+        delay_ms: u64,
+        fail_steps: BTreeMap<String, i32>,
+        trip_breaker_on: BTreeSet<String>,
+        active_cpu: AtomicUsize,
+        peak_cpu: AtomicUsize,
+        active_mem: AtomicUsize,
+        peak_mem: AtomicUsize,
+        active_shared_target: AtomicUsize,
+        peak_shared_target: AtomicUsize,
+        active_total: AtomicUsize,
+        peak_total: AtomicUsize,
+        playwright_active: AtomicUsize,
+        vitest_active: AtomicUsize,
+        windows_overlap_detected: AtomicBool,
+        playwright_overlap_detected: AtomicBool,
+        docs_check_vitest_overlap_detected: AtomicBool,
+        started_order: Mutex<Vec<String>>,
+        completed: Mutex<Vec<String>>,
+        recorded: Mutex<Vec<String>>,
+        envs: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    }
+
+    impl FakeExecutor {
+        fn new(delay_ms: u64) -> Self {
+            Self {
+                delay_ms,
+                fail_steps: BTreeMap::new(),
+                trip_breaker_on: BTreeSet::new(),
+                active_cpu: AtomicUsize::new(0),
+                peak_cpu: AtomicUsize::new(0),
+                active_mem: AtomicUsize::new(0),
+                peak_mem: AtomicUsize::new(0),
+                active_shared_target: AtomicUsize::new(0),
+                peak_shared_target: AtomicUsize::new(0),
+                active_total: AtomicUsize::new(0),
+                peak_total: AtomicUsize::new(0),
+                playwright_active: AtomicUsize::new(0),
+                vitest_active: AtomicUsize::new(0),
+                windows_overlap_detected: AtomicBool::new(false),
+                playwright_overlap_detected: AtomicBool::new(false),
+                docs_check_vitest_overlap_detected: AtomicBool::new(false),
+                started_order: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
+                recorded: Mutex::new(Vec::new()),
+                envs: Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl StepExecutor for FakeExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, super::FatalGateError> {
+            let demand = request.node.demand;
+            let cpu = self
+                .active_cpu
+                .fetch_add(demand.cpu_tokens, Ordering::SeqCst)
+                + demand.cpu_tokens;
+            self.peak_cpu.fetch_max(cpu, Ordering::SeqCst);
+
+            let mem_add = usize::try_from(demand.memory_gib_tokens).unwrap_or(0);
+            let mem = self.active_mem.fetch_add(mem_add, Ordering::SeqCst) + mem_add;
+            self.peak_mem.fetch_max(mem, Ordering::SeqCst);
+
+            if demand.exclusive == Some(ExclusiveToken::SharedCargoTarget) {
+                let st = self.active_shared_target.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_shared_target.fetch_max(st, Ordering::SeqCst);
+            }
+            let tot = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_total.fetch_max(tot, Ordering::SeqCst);
+            if demand.exclusive == Some(ExclusiveToken::ExclusiveHost) && tot > 1 {
+                self.windows_overlap_detected.store(true, Ordering::SeqCst);
+            }
+            if request.node.name == "playwright" {
+                self.playwright_active.fetch_add(1, Ordering::SeqCst);
+                if tot > 1 {
+                    self.playwright_overlap_detected
+                        .store(true, Ordering::SeqCst);
+                }
+            } else if self.playwright_active.load(Ordering::SeqCst) > 0 {
+                self.playwright_overlap_detected
+                    .store(true, Ordering::SeqCst);
+            }
+            if request.node.name == "vitest" {
+                self.vitest_active.fetch_add(1, Ordering::SeqCst);
+            }
+            if request.node.name == "docs-samples-check"
+                && self.vitest_active.load(Ordering::SeqCst) > 0
+            {
+                self.docs_check_vitest_overlap_detected
+                    .store(true, Ordering::SeqCst);
+            }
+            self.envs.lock().unwrap().insert(
+                request.node.name.clone(),
+                request.node.env_overrides.iter().cloned().collect(),
+            );
+            self.started_order
+                .lock()
+                .unwrap()
+                .push(request.node.name.clone());
+
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+
+            if request.node.name == "vitest" {
+                self.vitest_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            if request.node.name == "playwright" {
+                self.playwright_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.active_total.fetch_sub(1, Ordering::SeqCst);
+            if demand.exclusive == Some(ExclusiveToken::SharedCargoTarget) {
+                self.active_shared_target.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.active_mem.fetch_sub(mem_add, Ordering::SeqCst);
+            self.active_cpu
+                .fetch_sub(demand.cpu_tokens, Ordering::SeqCst);
+            self.completed
+                .lock()
+                .unwrap()
+                .push(request.node.name.clone());
+
+            let status = self
+                .fail_steps
+                .get(&request.node.name)
+                .copied()
+                .unwrap_or(0);
+            let breaker = self
+                .trip_breaker_on
+                .contains(&request.node.name)
+                .then(|| format!("circuit breaker tripped after {}", request.node.name));
+            Ok(RawExecutionResult {
+                raw_exit_status: status,
+                effective_status: status,
+                elapsed_secs: 0,
+                failure_class: if status == 0 {
+                    FailureClass::None
+                } else if breaker.is_some() {
+                    FailureClass::CircuitBreakerHalted
+                } else {
+                    FailureClass::StepFailed
+                },
+                log_path: Some(PathBuf::from(format!(
+                    "target/t2-logs/{}.log",
+                    request.node.name
+                ))),
+                junit_path: request.node.junit_path.clone(),
+                halted: breaker.is_some(),
+                breaker_reason: breaker,
+                record_evidence: Vec::new(),
+                ran_test_step: false,
+                interrupted: false,
+            })
+        }
+
+        fn record(
+            &self,
+            node: &DagNode,
+            _result: &RawExecutionResult,
+        ) -> Result<(), super::FatalGateError> {
+            self.recorded.lock().unwrap().push(node.name.clone());
+            Ok(())
+        }
+    }
+
+    fn sample_entries() -> Vec<ListedStep> {
+        vec![
+            ListedStep {
+                name: "dco".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::PreFilter,
+                just: vec!["dco".to_owned()],
+            },
+            ListedStep {
+                name: "cross-compile".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["cross-compile".to_owned()],
+            },
+            ListedStep {
+                name: "lint".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["lint".to_owned()],
+            },
+            ListedStep {
+                name: "perf".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["perf".to_owned()],
+            },
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "pre-merge".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec![
+                    "_suite".to_owned(),
+                    "pre-merge".to_owned(),
+                    "all".to_owned(),
+                ],
+            },
+            ListedStep {
+                name: "kennel".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_kennel".to_owned(), "all".to_owned()],
+            },
+            ListedStep {
+                name: "windows".to_owned(),
+                kind: Kind::After,
+                stage: Stage::T2Integration,
+                just: vec!["windows".to_owned()],
+            },
+        ]
+    }
+
+    #[test]
+    fn scheduler_respects_cpu_memory_shared_target_and_exclusive_windows_barrier() {
+        let nodes = build_dag(&sample_entries(), 12, 45);
+        let fake = Arc::new(FakeExecutor::new(15));
+        let config = SchedulerConfig {
+            total_cpu: 12,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+        let summary = schedule_dag(&nodes, &config, &exec).expect("dag succeeds");
+        assert_eq!(summary.red, []);
+        assert!(
+            fake.peak_cpu.load(Ordering::SeqCst) <= 12,
+            "peak cpu {} exceeded 12",
+            fake.peak_cpu.load(Ordering::SeqCst)
+        );
+        assert!(
+            fake.peak_mem.load(Ordering::SeqCst) <= 45,
+            "peak mem {} exceeded 45",
+            fake.peak_mem.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            fake.peak_shared_target.load(Ordering::SeqCst),
+            1,
+            "shared target steps (pre-merge, kennel) must never overlap"
+        );
+        assert!(
+            !fake.windows_overlap_detected.load(Ordering::SeqCst),
+            "windows must run alone after every other step"
+        );
+        let started = fake.started_order.lock().unwrap();
+        assert_eq!(started.last().map(String::as_str), Some("windows"));
+        let pm_pos = started.iter().position(|s| s == "pre-merge").unwrap();
+        let kennel_pos = started.iter().position(|s| s == "kennel").unwrap();
+        assert!(pm_pos < kennel_pos, "kennel must follow pre-merge");
+    }
+
+    #[test]
+    fn typed_step_outcomes_capture_every_plan_and_execution_state() {
+        let entries = vec![
+            ListedStep {
+                name: "dco".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::PreFilter,
+                just: vec!["dco".to_owned()],
+            },
+            ListedStep {
+                name: "lint".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["lint".to_owned()],
+            },
+            ListedStep {
+                name: "counts-fast".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["counts".to_owned(), "--fast".to_owned()],
+            },
+            ListedStep {
+                name: "journeys-tasks".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["journeys-tasks".to_owned(), "--check".to_owned()],
+            },
+            ListedStep {
+                name: "codegen-tests".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["codegen-tests".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned(), "all".to_owned()],
+            },
+            ListedStep {
+                name: "smoke-journeys".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["journeys".to_owned(), "--smoke".to_owned()],
+            },
+        ];
+        let plan_text = "\
+previous=abc\n\
+head=def\n\
+perf.base=-\n\
+unowned=-\n\
+dco.action=run\n\
+lint.action=reuse\nlint.why=earlier run\n\
+counts-fast.action=covered\ncounts-fast.why=covered by counts\n\
+journeys-tasks.action=left\njourneys-tasks.why=hosted job\n\
+codegen-tests.action=red\ncodegen-tests.why=red on hosted\n\
+t2-suite.action=run\n\
+smoke-journeys.action=run\n";
+        let nodes = build_dag(&entries, 12, 45);
+        let mut fake = FakeExecutor::new(1);
+        fake.fail_steps.insert("t2-suite".to_owned(), 7);
+        fake.trip_breaker_on.insert("t2-suite".to_owned());
+        let fake = Arc::new(fake);
+
+        let config = SchedulerConfig {
+            total_cpu: 12,
+            total_memory_gib: 45,
+            fail_fast: false,
+            only: None,
+            plan: Some(KeyValues::parse(plan_text)),
+            plan_header: PlanHeader {
+                previous: "abc".to_owned(),
+                planned_head: "def".to_owned(),
+                perf_base: None,
+            },
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+        let summary = schedule_dag(&nodes, &config, &exec).expect("dag finishes");
+        let by_name: BTreeMap<&str, &StepOutcome> = summary
+            .outcomes
+            .iter()
+            .map(|o| (o.step.as_str(), o))
+            .collect();
+
+        assert_eq!(by_name["dco"].verdict, StepVerdict::Passed);
+        assert_eq!(by_name["dco"].action, StepAction::Run);
+        assert_eq!(by_name["dco"].raw_exit_status, Some(0));
+        assert_eq!(by_name["lint"].verdict, StepVerdict::Reused);
+        assert_eq!(by_name["counts-fast"].verdict, StepVerdict::Covered);
+        assert_eq!(by_name["journeys-tasks"].verdict, StepVerdict::Left);
+        assert_eq!(by_name["codegen-tests"].verdict, StepVerdict::RedElsewhere);
+        assert_eq!(by_name["t2-suite"].verdict, StepVerdict::Halted);
+        assert_eq!(by_name["t2-suite"].raw_exit_status, Some(7));
+        assert!(by_name["t2-suite"].halted);
+        assert_eq!(by_name["smoke-journeys"].verdict, StepVerdict::Skipped);
+        assert!(by_name["smoke-journeys"].halted);
+    }
+
+    #[test]
+    fn gate_only_and_stage_fail_fast_behave_as_specified() {
+        let nodes = build_dag(&sample_entries(), 12, 45);
+
+        let fake_only = Arc::new(FakeExecutor::new(1));
+        let only_cfg = SchedulerConfig {
+            total_cpu: 12,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: Some("lint".to_owned()),
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let exec_only: Arc<dyn StepExecutor> = Arc::clone(&fake_only) as Arc<dyn StepExecutor>;
+        let only_summary = schedule_dag(&nodes, &only_cfg, &exec_only).expect("only succeeds");
+        assert_eq!(*fake_only.recorded.lock().unwrap(), vec!["lint".to_owned()]);
+        assert_eq!(only_summary.red, []);
+
+        // Failure in pre-filter halts before merged quick-and-lint (cross-compile + lint)
+        // and t2-integration when stage fail-fast is enabled.
+        let mut prefilter_fake = FakeExecutor::new(1);
+        prefilter_fake.fail_steps.insert("dco".to_owned(), 2);
+        let prefilter_fake = Arc::new(prefilter_fake);
+        let ff_cfg = SchedulerConfig {
+            total_cpu: 12,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let prefilter_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&prefilter_fake) as Arc<dyn StepExecutor>;
+        let pf_summary = schedule_dag(&nodes, &ff_cfg, &prefilter_exec).expect("pf finishes");
+        assert_eq!(pf_summary.first_red_status, Some(2));
+        assert!(
+            !prefilter_fake
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cross-compile" || s == "lint" || s == "pre-merge"),
+            "pre-filter fail-fast must halt before cross-compile, lint, and t2-integration"
+        );
+
+        // Failure in cross-compile keeps going through lint (and siblings) in the merged
+        // quick-and-lint stage so all compile + lint faults report in one pass, while
+        // halting before t2-integration when stage fail-fast is enabled (P8, #4332).
+        let rendered_t2 = crate::gate::steps::render(crate::gate::steps::Form::T2);
+        let t2_entries = parse_listing(&rendered_t2).expect("parse T2 listing");
+        let t2_nodes = build_dag(&t2_entries, 12, 45);
+        let mut merged_fake = FakeExecutor::new(1);
+        merged_fake.fail_steps.insert("cross-compile".to_owned(), 2);
+        merged_fake.fail_steps.insert("lint".to_owned(), 4);
+        let merged_fake = Arc::new(merged_fake);
+        let merged_exec: Arc<dyn StepExecutor> = Arc::clone(&merged_fake) as Arc<dyn StepExecutor>;
+        let ff_summary = schedule_dag(&t2_nodes, &ff_cfg, &merged_exec).expect("ff finishes");
+        assert_eq!(ff_summary.first_red_status, Some(2));
+        assert_eq!(
+            ff_summary.red,
+            vec![("cross-compile".to_owned(), 2), ("lint".to_owned(), 4)],
+            "merged quick-and-lint stage must surface both cross-compile and lint failures in one pass"
+        );
+        let started_ff = merged_fake.started_order.lock().unwrap();
+        assert!(
+            started_ff.iter().any(|s| s == "lint")
+                && started_ff.iter().any(|s| s == "counts-fast")
+                && started_ff.iter().any(|s| s == "journeys-tasks"),
+            "quick-and-lint siblings must keep going after cross-compile fails: {started_ff:?}"
+        );
+        assert!(
+            !started_ff
+                .iter()
+                .any(|s| s == "t2-suite" || s == "tlc" || s == "smoke-journeys"),
+            "stage fail-fast must halt before t2-integration after red merged stage: {started_ff:?}"
+        );
+
+        let mut fake_kg = FakeExecutor::new(1);
+        fake_kg.fail_steps.insert("cross-compile".to_owned(), 2);
+        let fake_kg = Arc::new(fake_kg);
+        let kg_cfg = SchedulerConfig {
+            fail_fast: false,
+            ..ff_cfg
+        };
+        let exec_kg: Arc<dyn StepExecutor> = Arc::clone(&fake_kg) as Arc<dyn StepExecutor>;
+        let kg_summary = schedule_dag(&nodes, &kg_cfg, &exec_kg).expect("kg finishes");
+        assert_eq!(kg_summary.first_red_status, Some(2));
+        assert!(
+            fake_kg
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "windows"),
+            "GOODFETCH_GATE_FAIL_FAST=0 must keep going through all stages"
+        );
+    }
+
+    #[test]
+    fn token_pool_clamps_oversized_step_demand_and_releases_cleanly() {
+        let mut pool = TokenPool::new(2, 4);
+        let big = ResourceDemand {
+            cpu_tokens: 16,
+            memory_gib_tokens: 32,
+            exclusive: None,
+        };
+        assert!(pool.can_acquire(big));
+        pool.acquire(big);
+        assert_eq!(pool.used(), (2, 4, 1));
+        assert!(!pool.can_acquire(ResourceDemand {
+            cpu_tokens: 1,
+            memory_gib_tokens: 1,
+            exclusive: None,
+        }));
+        pool.release(big);
+        assert_eq!(pool.used(), (0, 0, 0));
+    }
+
+    #[test]
+    fn non_rust_dag_overlaps_with_playwright_at_twenty_or_more_cores_within_budget() {
+        for (cores, mem, expected_pw, expected_vitest, expected_pytest) in [
+            (20usize, 45u64, 10usize, 10usize, 10usize),
+            (24, 64, 12, 12, 12),
+            (28, 107, 14, 12, 12),
+        ] {
+            let nodes = super::build_non_rust_dag("t2", cores, mem, None, false);
+            let fake = Arc::new(FakeExecutor::new(25));
+            let config = SchedulerConfig {
+                total_cpu: cores,
+                total_memory_gib: mem,
+                fail_fast: true,
+                only: None,
+                plan: None,
+                plan_header: PlanHeader::default(),
+            };
+            let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+            let summary = schedule_dag(&nodes, &config, &exec).expect("non-rust dag succeeds");
+            assert_eq!(summary.red, [], "cores={cores} mem={mem}");
+            assert!(
+                fake.playwright_overlap_detected.load(Ordering::SeqCst),
+                "expected Vitest and/or pytest to overlap with Playwright at {cores} cores"
+            );
+            assert!(
+                fake.peak_cpu.load(Ordering::SeqCst) <= cores,
+                "peak cpu {} exceeded {cores}",
+                fake.peak_cpu.load(Ordering::SeqCst)
+            );
+            assert!(
+                fake.peak_mem.load(Ordering::SeqCst) <= usize::try_from(mem).unwrap(),
+                "peak mem {} exceeded {mem}",
+                fake.peak_mem.load(Ordering::SeqCst)
+            );
+            let env_by_node = fake.envs.lock().unwrap();
+            assert_eq!(
+                env_by_node["playwright"]["GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS"],
+                expected_pw.to_string()
+            );
+            assert_eq!(
+                env_by_node["vitest"]["GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"],
+                expected_vitest.to_string()
+            );
+            assert_eq!(
+                env_by_node["pytest"]["GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"],
+                expected_pytest.to_string()
+            );
+        }
+
+        // Tight RAM container at >= 20 cores must still respect memory token budget.
+        let low_ram_nodes = super::build_non_rust_dag("t2", 24, 12, None, false);
+        let low_ram_fake = Arc::new(FakeExecutor::new(15));
+        let low_ram_cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 12,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let low_ram_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&low_ram_fake) as Arc<dyn StepExecutor>;
+        let low_ram_summary =
+            schedule_dag(&low_ram_nodes, &low_ram_cfg, &low_ram_exec).expect("low-ram dag runs");
+        assert_eq!(low_ram_summary.red, []);
+        assert!(
+            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
+            "low-RAM peak mem {} exceeded 12 GiB",
+            low_ram_fake.peak_mem.load(Ordering::SeqCst)
+        );
+        assert!(
+            !low_ram_fake
+                .playwright_overlap_detected
+                .load(Ordering::SeqCst),
+            "Playwright must not overlap when combined memory tokens exceed 12 GiB"
+        );
+    }
+
+    #[test]
+    fn non_rust_dag_serializes_at_full_grants_below_twenty_cores() {
+        for (cores, expected_pw, expected_vitest, expected_pytest) in
+            [(12usize, 6usize, 8usize, 8usize), (19, 9, 12, 12)]
+        {
+            let nodes = super::build_non_rust_dag("t2", cores, 45, None, false);
+            let fake = Arc::new(FakeExecutor::new(15));
+            let config = SchedulerConfig {
+                total_cpu: cores,
+                total_memory_gib: 45,
+                fail_fast: true,
+                only: None,
+                plan: None,
+                plan_header: PlanHeader::default(),
+            };
+            let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+            let summary = schedule_dag(&nodes, &config, &exec).expect("serial dag succeeds");
+            assert_eq!(summary.red, [], "cores={cores}");
+            assert_eq!(
+                fake.peak_total.load(Ordering::SeqCst),
+                1,
+                "non-Rust units must run strictly serially at {cores} cores"
+            );
+            assert!(
+                !fake.playwright_overlap_detected.load(Ordering::SeqCst),
+                "Playwright must never overlap below 20 cores ({cores})"
+            );
+            assert_eq!(
+                *fake.started_order.lock().unwrap(),
+                vec!["vitest", "playwright", "pytest", "docs-samples-check"],
+                "unexpected serial execution order at {cores} cores"
+            );
+            let env_by_node = fake.envs.lock().unwrap();
+            assert_eq!(
+                env_by_node["playwright"]["GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS"],
+                expected_pw.to_string()
+            );
+            assert_eq!(
+                env_by_node["vitest"]["GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"],
+                expected_vitest.to_string()
+            );
+            assert_eq!(
+                env_by_node["pytest"]["GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"],
+                expected_pytest.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn non_rust_single_unit_failure_is_isolated_with_junit_and_never_masked() {
+        for cores in [12usize, 24] {
+            for (failing, exit_code, expected_junit) in [
+                ("vitest", 1, "target/junit/vitest.xml"),
+                ("playwright", 2, "target/junit/playwright.xml"),
+                ("pytest", 3, "target/junit/pytest.xml"),
+            ] {
+                let nodes = super::build_non_rust_dag("t2", cores, 64, None, false);
+                let mut fake = FakeExecutor::new(10);
+                fake.fail_steps.insert(failing.to_owned(), exit_code);
+                let fake = Arc::new(fake);
+                let config = SchedulerConfig {
+                    total_cpu: cores,
+                    total_memory_gib: 64,
+                    fail_fast: true,
+                    only: None,
+                    plan: None,
+                    plan_header: PlanHeader::default(),
+                };
+                let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+                let summary = schedule_dag(&nodes, &config, &exec).expect("dag finishes");
+                assert_eq!(
+                    summary.red,
+                    vec![(failing.to_owned(), exit_code)],
+                    "cores={cores} failing={failing}"
+                );
+                assert_eq!(summary.first_red_status, Some(exit_code));
+                let by_name: BTreeMap<&str, &StepOutcome> = summary
+                    .outcomes
+                    .iter()
+                    .map(|o| (o.step.as_str(), o))
+                    .collect();
+                let failed = by_name[failing];
+                assert_eq!(failed.verdict, StepVerdict::Failed);
+                assert_eq!(failed.failure_class, FailureClass::StepFailed);
+                assert_eq!(failed.raw_exit_status, Some(exit_code));
+                assert_eq!(
+                    failed.junit_path.as_deref(),
+                    Some(std::path::Path::new(expected_junit))
+                );
+                for sibling in ["vitest", "playwright", "pytest"] {
+                    if sibling != failing {
+                        assert_eq!(
+                            by_name[sibling].verdict,
+                            StepVerdict::Passed,
+                            "sibling {sibling} must still report Passed independently"
+                        );
+                        assert_ne!(
+                            by_name[sibling].junit_path, failed.junit_path,
+                            "sibling JUnit path must remain isolated"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn docs_samples_check_runs_strictly_after_doctests_and_vitest_and_skips_on_failure() {
+        let make_nodes = |doctests_failed: bool| {
+            let mut nodes = vec![DagNode {
+                name: "rust-doctests".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["test".to_owned(), "t2".to_owned(), "crate-a".to_owned()],
+                depends_on: Vec::new(),
+                skip_if_failed: Vec::new(),
+                pre_skipped_reason: None,
+                env_overrides: Vec::new(),
+                junit_path: None,
+                demand: ResourceDemand {
+                    cpu_tokens: 8,
+                    memory_gib_tokens: 4,
+                    exclusive: Some(ExclusiveToken::SharedCargoTarget),
+                },
+            }];
+            nodes.extend(super::build_non_rust_dag(
+                "t2",
+                24,
+                64,
+                Some("rust-doctests"),
+                doctests_failed,
+            ));
+            nodes
+        };
+
+        // Green path: docs-samples-check runs after rust-doctests, vitest, playwright, pytest,
+        // and never overlaps with vitest.
+        let fake = Arc::new(FakeExecutor::new(15));
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+        let summary = schedule_dag(&make_nodes(false), &cfg, &exec).expect("dag succeeds");
+        assert_eq!(summary.red, []);
+        assert!(
+            !fake
+                .docs_check_vitest_overlap_detected
+                .load(Ordering::SeqCst),
+            "docs-samples-check must never run concurrently with Vitest"
+        );
+        let completed = fake.completed.lock().unwrap();
+        let pos = |name: &str| completed.iter().position(|s| s == name).unwrap();
+        assert!(pos("rust-doctests") < pos("docs-samples-check"));
+        assert!(pos("vitest") < pos("docs-samples-check"));
+        assert!(pos("playwright") < pos("docs-samples-check"));
+        assert!(pos("pytest") < pos("docs-samples-check"));
+
+        // Vitest failure skips docs-samples-check.
+        let mut vitest_red = FakeExecutor::new(5);
+        vitest_red.fail_steps.insert("vitest".to_owned(), 1);
+        let vitest_red = Arc::new(vitest_red);
+        let vitest_exec: Arc<dyn StepExecutor> = Arc::clone(&vitest_red) as Arc<dyn StepExecutor>;
+        let vr_summary =
+            schedule_dag(&make_nodes(false), &cfg, &vitest_exec).expect("dag finishes");
+        let vr_check = vr_summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "docs-samples-check")
+            .unwrap();
+        assert_eq!(vr_check.verdict, StepVerdict::Skipped);
+        assert!(
+            !vitest_red
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "docs-samples-check")
+        );
+
+        // Doctest failure skips docs-samples-check.
+        let doctest_red = Arc::new(FakeExecutor::new(5));
+        let doctest_exec: Arc<dyn StepExecutor> = Arc::clone(&doctest_red) as Arc<dyn StepExecutor>;
+        let dr_summary =
+            schedule_dag(&make_nodes(true), &cfg, &doctest_exec).expect("dag finishes");
+        let dr_check = dr_summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "docs-samples-check")
+            .unwrap();
+        assert_eq!(dr_check.verdict, StepVerdict::Skipped);
+        assert!(
+            !doctest_red
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "docs-samples-check")
+        );
+    }
+
+    struct SharedPoolExecutor {
+        pool: Arc<Mutex<TokenPool>>,
+        peak_cpu: Arc<std::sync::atomic::AtomicUsize>,
+        peak_mem: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SharedPoolExecutor {
+        fn sample(&self) {
+            let guard = self.pool.lock().unwrap();
+            self.peak_cpu
+                .fetch_max(guard.used_cpu, std::sync::atomic::Ordering::SeqCst);
+            self.peak_mem
+                .fetch_max(guard.used_memory_gib, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StepExecutor for SharedPoolExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            self.sample();
+            if request.node.name == "t2-suite" {
+                self.pool
+                    .lock()
+                    .unwrap()
+                    .release_compute(request.node.demand);
+                let sub_nodes = build_non_rust_dag("t2", 24, 64, None, false);
+                let sub_cfg = SchedulerConfig {
+                    total_cpu: 24,
+                    total_memory_gib: 64,
+                    fail_fast: true,
+                    only: None,
+                    plan: None,
+                    plan_header: PlanHeader::default(),
+                };
+                let sub_exec: Arc<dyn StepExecutor> = Arc::new(SharedPoolExecutor {
+                    pool: Arc::clone(&self.pool),
+                    peak_cpu: Arc::clone(&self.peak_cpu),
+                    peak_mem: Arc::clone(&self.peak_mem),
+                });
+                let sub_summary = schedule_dag_with_pool(
+                    &sub_nodes,
+                    &sub_cfg,
+                    &sub_exec,
+                    Arc::clone(&self.pool),
+                )?;
+                self.pool
+                    .lock()
+                    .unwrap()
+                    .reacquire_compute(request.node.demand);
+                assert_eq!(sub_summary.red, []);
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+                self.sample();
+            }
+            Ok(RawExecutionResult {
+                raw_exit_status: 0,
+                effective_status: 0,
+                elapsed_secs: 0,
+                failure_class: FailureClass::None,
+                log_path: None,
+                junit_path: None,
+                halted: false,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: true,
+                interrupted: false,
+            })
+        }
+    }
+
+    struct WaitForReuseExecutor {
+        reused_tx: Mutex<mpsc::Sender<String>>,
+        reused_rx: Mutex<mpsc::Receiver<String>>,
+    }
+
+    impl StepExecutor for WaitForReuseExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            if request.node.name == "tlc" {
+                // Block `tlc` until `t2-suite` resolves as `Reuse` while
+                // `tlc` still holds 100% of the pool's CPU tokens.
+                let resolved = self
+                    .reused_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("t2-suite must resolve as Reuse without waiting for tlc");
+                assert_eq!(resolved, "t2-suite");
+            }
+            Ok(RawExecutionResult {
+                raw_exit_status: 0,
+                effective_status: 0,
+                elapsed_secs: 0,
+                failure_class: FailureClass::None,
+                log_path: None,
+                junit_path: None,
+                halted: false,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: false,
+                interrupted: false,
+            })
+        }
+
+        fn on_non_executed(&self, outcome: &StepOutcome) {
+            if outcome.action == StepAction::Reuse {
+                let _ = self.reused_tx.lock().unwrap().send(outcome.step.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn beside_formal_steps_derive_demands_from_runner_grants_and_share_pool_with_nested_dag() {
+        let grants = derive_runner_grants(24, 64);
+        let tlc = step_demand("tlc", Kind::Beside, 24, 64);
+        assert_eq!(tlc.cpu_tokens, grants.tlc_workers.clamp(1, 24));
+        assert_eq!(
+            tlc.memory_gib_tokens,
+            grants.tlc_heap_mb.div_ceil(1024).clamp(1, 64)
+        );
+        let miri = step_demand("miri", Kind::Beside, 24, 64);
+        assert_eq!(miri.cpu_tokens, grants.miri_jobs.clamp(1, 24));
+        let loom = step_demand("loom", Kind::Beside, 24, 64);
+        assert_eq!(loom.cpu_tokens, grants.loom_jobs.clamp(1, 24));
+
+        // Shared pool prevents outer Beside + nested non-Rust DAG from exceeding 24c/64GiB.
+        let pool = Arc::new(Mutex::new(TokenPool::new(24, 64)));
+        let peak_cpu = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_mem = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 64);
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(SharedPoolExecutor {
+            pool: Arc::clone(&pool),
+            peak_cpu: Arc::clone(&peak_cpu),
+            peak_mem: Arc::clone(&peak_mem),
+        });
+        let summary = schedule_dag_with_pool(&nodes, &cfg, &exec, Arc::clone(&pool))
+            .expect("shared-pool DAG completes without deadlock");
+        assert_eq!(summary.red, []);
+        assert!(
+            peak_cpu.load(std::sync::atomic::Ordering::SeqCst) <= 24,
+            "peak CPU exceeded 24"
+        );
+        assert!(
+            peak_mem.load(std::sync::atomic::Ordering::SeqCst) <= 64,
+            "peak RAM exceeded 64 GiB"
+        );
+    }
+
+    #[test]
+    fn part_scheduled_step_preserves_part_action_in_outcome() {
+        let entries = vec![ListedStep {
+            name: "t2-suite".to_owned(),
+            kind: Kind::Step,
+            stage: Stage::T2Integration,
+            just: vec!["_suite".to_owned(), "t2".to_owned()],
+        }];
+        let nodes = build_dag(&entries, 8, 16);
+        let plan = KeyValues::parse(
+            "previous=none\nhead=abc\nperf.base=-\nunowned=-\nt2-suite.action=part\nt2-suite.members=crate-a\n",
+        );
+        let cfg = SchedulerConfig {
+            total_cpu: 8,
+            total_memory_gib: 16,
+            fail_fast: true,
+            only: None,
+            plan: Some(plan),
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(FakeExecutor::new(1));
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag runs");
+        let outcome = summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "t2-suite")
+            .expect("t2-suite outcome");
+        assert_eq!(outcome.action, StepAction::Part);
+        assert_eq!(outcome.verdict, StepVerdict::Passed);
+    }
+
+    #[test]
+    fn reused_host_step_resolves_while_beside_step_occupies_full_pool() {
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        // On a 4c/8GiB pool, `tlc` takes all 4 CPU tokens.
+        let nodes = build_dag(&entries, 4, 8);
+        let plan = KeyValues::parse(
+            "previous=prev\nhead=abc\nperf.base=-\nunowned=-\ntlc.action=run\nt2-suite.action=reuse\nt2-suite.why=green on prev\n",
+        );
+        let (reused_tx, reused_rx) = mpsc::channel::<String>();
+
+        let cfg = SchedulerConfig {
+            total_cpu: 4,
+            total_memory_gib: 8,
+            fail_fast: true,
+            only: None,
+            plan: Some(plan),
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(WaitForReuseExecutor {
+            reused_tx: Mutex::new(reused_tx),
+            reused_rx: Mutex::new(reused_rx),
+        });
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        let t2 = summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "t2-suite")
+            .unwrap();
+        assert_eq!(t2.action, StepAction::Reuse);
+        assert_eq!(t2.verdict, StepVerdict::Reused);
+    }
+}

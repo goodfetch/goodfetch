@@ -156,7 +156,7 @@ fn parse(outcome: &Outcome) -> Plan {
             Some((step, "why")) => {
                 plan.why.insert(step.to_owned(), value.to_owned());
             }
-            Some((_, "earned")) => {}
+            Some((_, "earned") | ("earned", "file")) => {}
             Some(_) => panic!("an unexpected plan line: {line:?}"),
         }
     }
@@ -669,11 +669,41 @@ fn a_gate_input_the_map_does_not_name_reruns_every_step(#[case] path: &str) {
     );
 }
 
+/// Resolves the active keyed `<head>--<tag>.<ext>` (or legacy `<head>.<ext>`)
+/// ledger file for `head` in `records`.
+fn ledger_file(records: &Path, head: &str, ext: &str) -> PathBuf {
+    let active = records.join(format!("{head}.active"));
+    if let Ok(tag) = std::fs::read_to_string(&active) {
+        let tag = tag.trim();
+        if !tag.is_empty() {
+            return records.join(format!("{head}--{tag}.{ext}"));
+        }
+    }
+    let legacy = records.join(format!("{head}.{ext}"));
+    if legacy.exists() {
+        return legacy;
+    }
+    if let Ok(entries) = std::fs::read_dir(records) {
+        let prefix = format!("{head}--");
+        let suffix = format!(".{ext}");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&prefix)
+                && name.ends_with(&suffix)
+            {
+                return path;
+            }
+        }
+    }
+    legacy
+}
+
 #[test]
 fn a_tree_with_uncommitted_changes_reuses_and_records_nothing() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = first_run(&workspace, &records);
-    let record_file = records.join(format!("{first}.tsv"));
+    let record_file = ledger_file(&records, &first, "tsv");
     let recorded = std::fs::read_to_string(&record_file).unwrap();
     workspace.write("crates/goodfetch-engine/src/lib.rs", b"//! Changed.\n");
 
@@ -705,7 +735,7 @@ fn a_result_for_another_head_or_a_changed_tree_is_refused() {
     let moved = record_outcome(&workspace, &records, &first, "perf");
 
     assert_ne!(moved.code, 0, "{}", moved.stdout);
-    assert!(!records.join(format!("{first}.plan")).exists());
+    assert!(!ledger_file(&records, &first, "plan").exists());
     let second = plan(&workspace, &records).head;
     workspace.write(
         "crates/goodfetch-engine/src/lib.rs",
@@ -715,9 +745,9 @@ fn a_result_for_another_head_or_a_changed_tree_is_refused() {
     let edited = record_outcome(&workspace, &records, &second, "perf");
 
     assert_ne!(edited.code, 0, "{}", edited.stdout);
-    assert!(!records.join(format!("{second}.plan")).exists());
+    assert!(!ledger_file(&records, &second, "plan").exists());
     for head in [&first, &second] {
-        let recorded = std::fs::read_to_string(records.join(format!("{head}.tsv"))).unwrap();
+        let recorded = std::fs::read_to_string(ledger_file(&records, head, "tsv")).unwrap();
         assert!(!recorded.contains("\nperf\t"), "{recorded}");
     }
 }
@@ -1297,8 +1327,9 @@ fn hosted_run(
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
         let artifact = downloaded.join(run).join(format!("gate-record-{step}"));
         std::fs::create_dir_all(&artifact).unwrap();
+        let src = ledger_file(&records, &plan.head, "tsv");
         let file = format!("{}.tsv", plan.head);
-        std::fs::copy(records.join(&file), artifact.join(&file)).unwrap();
+        std::fs::copy(&src, artifact.join(&file)).unwrap();
     }
     planning
 }
@@ -2320,7 +2351,7 @@ fn a_result_recorded_in_one_worktree_is_reused_in_another_on_the_same_tree() {
     assert_eq!(second.previous, first.head);
     assert_eq!(action(&second, "counts").0, "reuse", "{log}");
     assert_eq!(action(&second, "perf").0, "run", "{log}");
-    let record = records.join(format!("{}.tsv", first.head));
+    let record = ledger_file(&records, &first.head, "tsv");
     assert!(
         log.contains(&format!("recorded in {}", record.display())),
         "{log}"
@@ -2357,7 +2388,7 @@ fn a_nearer_record_of_another_host_is_passed_over_for_this_hosts() {
     assert!(
         outcome.stderr.contains(&format!(
             "the record {} (by merge) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            records.join(format!("{}.tsv", elsewhere.head)).display()
+            ledger_file(&records, &elsewhere.head, "tsv").display()
         )),
         "{}",
         outcome.stderr
@@ -2848,7 +2879,7 @@ fn red_on_xtask_then_its_fix(workspace: &Workspace, records: &Path) -> String {
 /// The earned file of the run on `head`, as `<member> <origin> <passes> <test>`
 /// lines, or none.
 fn earned(records: &Path, head: &str) -> Vec<String> {
-    std::fs::read_to_string(records.join(format!("{head}.earned")))
+    std::fs::read_to_string(ledger_file(records, head, "earned"))
         .unwrap_or_default()
         .lines()
         .map(|line| {
@@ -3022,7 +3053,7 @@ fn a_red_run_of_another_runner_leaves_the_crates_what_their_files_show() {
         Some("vitest\t1\n"),
     );
 
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", first.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &first.head, "tsv")).unwrap();
     let status = |member: &str| {
         let unit = format!("stress:{member}\t");
         recorded
@@ -3040,7 +3071,7 @@ fn a_red_run_of_another_runner_leaves_the_crates_what_their_files_show() {
 fn an_unreadable_earned_file_earns_nothing() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = red_on_xtask_then_its_fix(&workspace, &records);
-    std::fs::write(records.join(format!("{first}.earned")), "not a line\n").unwrap();
+    std::fs::write(ledger_file(&records, &first, "earned"), "not a line\n").unwrap();
 
     let second = plan(&workspace, &records);
 
@@ -3064,7 +3095,7 @@ fn a_green_run_keeps_where_its_earned_passes_came_from() {
 
     record(&workspace, &records, &second.head, "stress", "pass");
 
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", second.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &second.head, "tsv")).unwrap();
     let line = recorded
         .lines()
         .rfind(|line| line.starts_with("stress:goodfetch-engine\t"))
@@ -3144,7 +3175,7 @@ fn a_stress_result_is_not_recorded_when_its_earned_file_no_longer_says(
     let (workspace, _folder, records) = gated_repository(&[]);
     red_on_xtask_then_its_fix(&workspace, &records);
     let second = plan(&workspace, &records);
-    let file = records.join(format!("{}.earned", second.head));
+    let file = ledger_file(&records, &second.head, "earned");
     match now_holds {
         Some(text) => std::fs::write(&file, text).unwrap(),
         None => std::fs::remove_file(&file).unwrap(),
@@ -3168,7 +3199,7 @@ fn a_stress_result_is_not_recorded_when_its_earned_file_no_longer_says(
     ]);
 
     assert_ne!(outcome.code, 0, "{}", outcome.stdout);
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", second.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &second.head, "tsv")).unwrap();
     assert!(
         !recorded
             .lines()
@@ -3923,7 +3954,7 @@ fn planner_persists_host_digests_without_raw_values_and_explains_differing_keys(
     // Removing persisted digest tables (and third's own carried record) simulates
     // older records lacking M3 metadata when passing over `second`.
     let third = parse(&third_outcome);
-    std::fs::remove_file(records.join(format!("{}.tsv", third.head))).unwrap();
+    std::fs::remove_file(ledger_file(&records, &third.head, "tsv")).unwrap();
     std::fs::remove_dir_all(&hosts_dir).unwrap();
     let legacy_outcome = planned(&workspace, &records, &env_alpha, &[]);
     assert_eq!(legacy_outcome.code, 0, "{}", legacy_outcome.stderr);
@@ -3932,4 +3963,66 @@ fn planner_persists_host_digests_without_raw_values_and_explains_differing_keys(
         "{}",
         legacy_outcome.stderr
     );
+}
+
+/// Per-`(head, host fingerprint)` gate ledger (`E3`, #4322): planning the same
+/// commit under a second host fingerprint writes an independent ledger slot
+/// without overwriting an earlier red record under the first host fingerprint,
+/// re-planning under the first host reuses the same slot without orphaned
+/// duplicates, and legacy `<head>.tsv` files coexist cleanly.
+#[test]
+fn planning_under_second_host_fingerprint_preserves_prior_red_record_on_same_head() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let env_a = "HOST_SLOT=alpha";
+    let env_b = "HOST_SLOT=beta";
+
+    // Plan and record red `lint` + green `perf` on (head, fp_a).
+    let plan_a1 = plan_in(&workspace, &records, env_a);
+    let head = plan_a1.head.clone();
+    record(&workspace, &records, &head, "lint", "fail");
+    record(&workspace, &records, &head, "perf", "pass");
+    let file_a = ledger_file(&records, &head, "tsv");
+    let contents_a_before = std::fs::read_to_string(&file_a).unwrap();
+    assert!(
+        contents_a_before.contains("\nlint\tfail\t"),
+        "{contents_a_before}"
+    );
+
+    // Plan the SAME head under a second host fingerprint fp_b.
+    let plan_b = plan_in(&workspace, &records, env_b);
+    assert_eq!(plan_b.head, head);
+    let file_b = ledger_file(&records, &head, "tsv");
+    assert_ne!(
+        file_a, file_b,
+        "second host fingerprint must use a distinct ledger slot"
+    );
+    // Earlier red record for (head, fp_a) must remain intact and readable!
+    assert_eq!(
+        std::fs::read_to_string(&file_a).unwrap(),
+        contents_a_before,
+        "planning under fp_b must not overwrite fp_a's red record"
+    );
+
+    // Re-planning the same head under fp_a reuses fp_a's slot (no orphan dupes),
+    // keeps green `perf`, and reruns red `lint`.
+    let plan_a2 = plan_in(&workspace, &records, env_a);
+    assert_eq!(ledger_file(&records, &head, "tsv"), file_a);
+    assert_eq!(action(&plan_a2, "perf").0, "reuse");
+    assert_eq!(action(&plan_a2, "lint").0, "run");
+
+    // Only two keyed `.tsv` slots exist for `head` (no orphaned duplicates).
+    let tsv_count = std::fs::read_dir(&records)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "tsv"))
+        .count();
+    assert_eq!(tsv_count, 2, "expected exactly 2 keyed ledger slots");
+
+    // Pre-existing legacy `<head>.tsv` on an ancestor coexists cleanly without crashing.
+    let legacy_head = head.clone();
+    workspace.write("docs/after-legacy.md", b"# After\n");
+    commit_all(&workspace, "Child commit with legacy ancestor record");
+    std::fs::write(records.join(format!("{legacy_head}.tsv")), "not valid\n").unwrap();
+    let plan_with_legacy = planned(&workspace, &records, env_a, &[]);
+    assert_eq!(plan_with_legacy.code, 0, "{}", plan_with_legacy.stderr);
 }

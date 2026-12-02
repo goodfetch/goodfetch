@@ -108,7 +108,8 @@ pub(super) fn compare(
     since: Option<&str>,
 ) -> Result<ExitCode> {
     let full = crate::git::commit(root, full)?;
-    let record = runs::read(records, &full, key)?;
+    let full_key = runs::active_key(records, &full);
+    let record = runs::read_keyed(records, &full_key, key)?;
     if let Some((unit, outcome)) = record
         .units
         .iter()
@@ -140,12 +141,13 @@ pub(super) fn compare(
         }
     } else if let Some(since) = since {
         for head in full_gates_since(root, &full, since)? {
-            if !runs::file(others, &head).exists() {
+            if !runs::has_record_for_head(others, &head)? {
                 found.push(Found::of_record("missing", &head));
             }
         }
     }
-    for head in runs::heads(others)? {
+    for id in runs::keys(others)? {
+        let head = id.head.clone();
         if head == full {
             continue;
         }
@@ -158,11 +160,12 @@ pub(super) fn compare(
         if !same_tree && !merged {
             continue;
         }
-        let run = match runs::read(others, &head, key) {
+        let run = match runs::read_keyed(others, &id, key) {
             Ok(run) => run,
             Err(error) => {
                 output::error(&format!(
-                    "Gate: the run on {head} is not compared: {error:#}"
+                    "Gate: the run on {} is not compared: {error:#}",
+                    id.stem()
                 ));
                 if merged {
                     found.push(Found::of_record("unreadable", &head));
@@ -170,47 +173,66 @@ pub(super) fn compare(
                 continue;
             }
         };
-        for (unit, outcome) in &run.units {
-            // A result carried from a run the last green run holds was stressed
-            // again on that day, and what carried it does not reach its member.
-            // One carried from a head nothing merged, a pull request pushed again
-            // over it, was not, and a head git no longer knows may not have been.
-            let held_by_last_green = since.is_some_and(|since| {
-                git::text(
-                    root,
-                    &["merge-base", "--is-ancestor", &outcome.origin, since],
-                )
-                .is_ok()
-            });
-            let earned = merged && outcome.earned_on.is_some() && !held_by_last_green;
-            if !outcome.green || (!earned && (!same_tree || outcome.origin == head)) {
-                continue;
-            }
-            let (step, member) = unit
-                .split_once(':')
-                .map_or((unit.as_str(), None), |(step, member)| (step, Some(member)));
-            let kind = match record.units.get(unit) {
-                _ if earned => "earned",
-                None => "unchecked",
-                Some(full) if full.green => continue,
-                Some(_) if Step::from_name(step).is_some_and(Step::per_member) => "suspect",
-                Some(_) => "miss",
-            };
-            found.push(Found {
-                kind,
-                unit: unit.clone(),
-                step: step.to_owned(),
-                member: member.map(str::to_owned),
-                run: head.clone(),
-                origin: outcome
-                    .earned_on
-                    .as_ref()
-                    .unwrap_or(&outcome.origin)
-                    .clone(),
-                base: run.base.clone(),
-            });
-        }
+        compare_run_units(
+            root, &record, &run, &head, same_tree, merged, since, &mut found,
+        );
     }
     output::line(&serde_json::to_string(&found).context("writing the comparison as JSON")?);
     Ok(ExitCode::SUCCESS)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out per-unit comparison for readability"
+)]
+fn compare_run_units(
+    root: &Path,
+    record: &super::plan::GateRun,
+    run: &super::plan::GateRun,
+    head: &str,
+    same_tree: bool,
+    merged: bool,
+    since: Option<&str>,
+    found: &mut Vec<Found>,
+) {
+    for (unit, outcome) in &run.units {
+        // A result carried from a run the last green run holds was stressed
+        // again on that day, and what carried it does not reach its member.
+        // One carried from a head nothing merged, a pull request pushed again
+        // over it, was not, and a head git no longer knows may not have been.
+        let held_by_last_green = since.is_some_and(|since| {
+            git::text(
+                root,
+                &["merge-base", "--is-ancestor", &outcome.origin, since],
+            )
+            .is_ok()
+        });
+        let earned = merged && outcome.earned_on.is_some() && !held_by_last_green;
+        if !outcome.green || (!earned && (!same_tree || outcome.origin == head)) {
+            continue;
+        }
+        let (step, member) = unit
+            .split_once(':')
+            .map_or((unit.as_str(), None), |(step, member)| (step, Some(member)));
+        let kind = match record.units.get(unit) {
+            _ if earned => "earned",
+            None => "unchecked",
+            Some(full) if full.green => continue,
+            Some(_) if Step::from_name(step).is_some_and(Step::per_member) => "suspect",
+            Some(_) => "miss",
+        };
+        found.push(Found {
+            kind,
+            unit: unit.clone(),
+            step: step.to_owned(),
+            member: member.map(str::to_owned),
+            run: head.to_owned(),
+            origin: outcome
+                .earned_on
+                .as_ref()
+                .unwrap_or(&outcome.origin)
+                .clone(),
+            base: run.base.clone(),
+        });
+    }
 }

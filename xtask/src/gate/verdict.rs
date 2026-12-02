@@ -45,7 +45,8 @@ pub(super) fn verify(
             "HEAD is {checked_out}: the verdict of {head} is checked in its own checkout"
         ));
     }
-    let record = match runs::read(records, &head, key) {
+    let id = runs::active_key(records, &head);
+    let record = match runs::read_keyed(records, &id, key) {
         Ok(record) => Some(record),
         Err(error) => {
             problems.push(format!("{error:#}"));
@@ -63,7 +64,7 @@ pub(super) fn verify(
         )?;
         let product_version = crate::product_version::read(root)
             .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
-        let mut earlier = Earlier::new(root, records, key);
+        let mut earlier = Earlier::new(root, records, &record.host, key);
         for step in Step::ALL.into_iter().filter(|step| {
             steps::runs_in_version(*step, form, &product_version)
                 && step.covered_by().is_none_or(|covering| {
@@ -208,15 +209,17 @@ fn check_outcome(
 struct Earlier<'a> {
     root: &'a Path,
     records: &'a Path,
+    host: &'a str,
     key: &'a Key,
     read: BTreeMap<String, Result<GateRun, String>>,
 }
 
 impl<'a> Earlier<'a> {
-    const fn new(root: &'a Path, records: &'a Path, key: &'a Key) -> Self {
+    const fn new(root: &'a Path, records: &'a Path, host: &'a str, key: &'a Key) -> Self {
         Self {
             root,
             records,
+            host,
             key,
             read: BTreeMap::new(),
         }
@@ -249,9 +252,10 @@ impl<'a> Earlier<'a> {
         if tree != outcome.tree {
             return Err(format!("its tree is {tree}, not {}", outcome.tree));
         }
-        let (records, key) = (self.records, self.key);
+        let (records, host, key) = (self.records, self.host, self.key);
         let record = self.read.entry(origin.clone()).or_insert_with(|| {
-            runs::read(records, origin, key).map_err(|error| format!("{error:#}"))
+            runs::read_for_host_or_legacy(records, origin, host, key)
+                .map_err(|error| format!("{error:#}"))
         });
         let record = record.as_ref().map_err(Clone::clone)?;
         if record.units.get(unit) != Some(outcome) {

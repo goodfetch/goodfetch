@@ -205,7 +205,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         status,
         evidence,
     } = recorded;
-    let plan_file = runs::plan_file(records, head);
+    let id = runs::active_key(records, head);
+    let plan_file = runs::plan_file_for(records, &id);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
         output::error(&format!(
             "Gate: no plan for {head}, so {} is not recorded",
@@ -243,7 +244,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
     };
     let earned = if step.counts_passes() {
         let kept = plan_list(value(&format!("{}.earned", step.name()))?);
-        runs::earned_the_plan_kept(records, head, &kept)
+        runs::earned_the_plan_kept_for(records, &id, &kept)
             .with_context(|| format!("{} is not recorded", step.name()))?
     } else {
         BTreeMap::new()
@@ -268,8 +269,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             .iter()
             .map(|member| {
                 let green = *status == Status::Pass || judged.passed.contains(member);
-                runs::line(
-                    head,
+                runs::line_keyed(
+                    &id,
                     &unit(*step, Some(member)),
                     &outcome(Some(member.as_str()), green),
                     key,
@@ -277,18 +278,18 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             })
             .collect()
     } else {
-        runs::line(
-            head,
+        runs::line_keyed(
+            &id,
             &unit(*step, None),
             &outcome(None, *status == Status::Pass),
             key,
         )
     };
-    output::append(&runs::file(records, head), &text)?;
+    output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
-        runs::write_earned(records, head, &kept)?;
+        runs::write_earned_for(records, &id, &kept)?;
     }
     Ok(())
 }

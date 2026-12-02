@@ -1214,6 +1214,56 @@ fn a_result_that_names_no_known_layer_is_an_error(#[case] lines: &[&str]) {
     assert!(runs::parse("feed", &text, &key).is_err());
 }
 
+#[test]
+fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
+    let key = test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let key_a = runs::RecordKey::for_host(
+        head,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let key_b = runs::RecordKey::for_host(
+        head,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let run_a = GateRun {
+        head: head.to_owned(),
+        base: "base".to_owned(),
+        host: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        units: BTreeMap::from([(
+            "lint".to_owned(),
+            Outcome {
+                green: false,
+                origin: head.to_owned(),
+                tree: "tree".to_owned(),
+                at: 100,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let rendered_a = runs::render_keyed(&key_a, &run_a, &key);
+    assert_eq!(
+        runs::parse_keyed(&key_a, &rendered_a, &key).unwrap().units,
+        run_a.units
+    );
+    // Copying a signed line from (head, fpA) into (head, fpB) must fail HMAC verification.
+    assert!(runs::parse_keyed(&key_b, &rendered_a, &key).is_err());
+
+    // Legacy `<head>.tsv` and keyed `<head>--<tag>.tsv` enumerate cleanly together.
+    std::fs::write(runs::file_for(dir.path(), &key_a), &rendered_a).unwrap();
+    let legacy = runs::RecordKey::legacy(head);
+    std::fs::write(
+        runs::file_for(dir.path(), &legacy),
+        runs::render_keyed(&legacy, &run_a, &key),
+    )
+    .unwrap();
+    let listed = runs::keys(dir.path()).unwrap();
+    assert_eq!(listed, vec![legacy, key_a]);
+}
+
 /// The checks a run on the tree of their green result reuses (the codegen
 /// tests too, which the full form's Pre-merge suite covers).
 const TREE_ONLY: [Step; 8] = [

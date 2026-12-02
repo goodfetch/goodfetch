@@ -1003,7 +1003,9 @@ run_part() {
     stress)
       part=$(output_value stress.members "$plan")
       read -ra members <<<"$part"
-      gated stress just stress "" "$previous" "$records/$planned.earned" "" "${members[@]}"
+      local earned_rel=""
+      earned_rel=$(output_value earned.file "$plan" 2>/dev/null || printf '%s.earned\n' "$planned")
+      gated stress just stress "" "$previous" "$records/$earned_rel" "" "${members[@]}"
       ;;
     quick)
       part=$(members_of "$1")

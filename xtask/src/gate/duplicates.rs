@@ -36,10 +36,10 @@ pub(crate) fn check(records: &Path, hosted: Option<&Path>, key: &runs::Key) -> R
             .with_context(|| format!("reading the hosted records in {}", folder.display()))?,
         None => Vec::new(),
     };
-    for head in runs::heads(records)? {
+    for id in runs::keys(records)? {
         read.push(
-            runs::read(records, &head, key)
-                .with_context(|| format!("reading the gate's record of {}", short(&head)))?,
+            runs::read_keyed(records, &id, key)
+                .with_context(|| format!("reading the gate's record of {}", short(&id.head)))?,
         );
     }
     read.extend(quick_runs::as_gate_runs(quick_runs::read(records)?));

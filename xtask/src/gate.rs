@@ -517,7 +517,8 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let records = environment.path(&options.records);
     let records = records.as_path();
     let head = git::commit(root, "HEAD")?;
-    let plan_file = runs::plan_file(records, &head);
+    let active_key = runs::active_key(records, &head);
+    let plan_file = runs::plan_file_for(records, &active_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
         return plan_dirty(&plan_file, options.form);
@@ -584,35 +585,75 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         },
         &touched,
     );
-    let previous_head = previous.map(|record| record.head.as_str());
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    let machine = render(
-        previous_head,
-        perf_base.last_green_perf(),
-        &head,
-        &members,
-        &unowned,
-        &planned,
-    );
-    output::error(&plan_log(
+    emit_and_write_plan(
         records,
+        head,
+        base,
         &host_details,
         &earlier,
         &hosted,
+        &members,
+        &unowned,
         &planned,
         &perf_base,
         &beyond,
+        options.dry_run,
+        &key,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out plan output rendering and persistence"
+)]
+fn emit_and_write_plan(
+    records: &Path,
+    head: String,
+    base: String,
+    host_details: &host::HostFingerprint,
+    earlier: &Previous,
+    hosted: &[GateRun],
+    members: &BTreeSet<String>,
+    unowned: &[String],
+    planned: &[Planned],
+    perf_base: &PerfBase,
+    beyond: &[String],
+    dry_run: bool,
+    key: &runs::Key,
+) -> Result<()> {
+    let previous_head = earlier.record.as_ref().map(|record| record.head.as_str());
+    let record_key = runs::RecordKey::for_host(&head, &host_details.fingerprint);
+    let mut machine = render(
+        previous_head,
+        perf_base.last_green_perf(),
+        &head,
+        members,
+        unowned,
+        planned,
+    );
+    let _ = writeln!(machine, "earned.file={}.earned", record_key.stem());
+    output::error(&plan_log(
+        records,
+        host_details,
+        earlier,
+        hosted,
+        planned,
+        perf_base,
+        beyond,
     ));
     output::line(machine.trim_end());
-    if options.dry_run {
+    if dry_run {
         return Ok(());
     }
+    let carried_run = carried(head, base, host_details.fingerprint.clone(), planned);
     write(
         records,
-        &carried(head, base, host, &planned),
+        &record_key,
+        &carried_run,
         &host_details.inputs,
         &machine,
-        &key,
+        key,
     )
 }
 
@@ -754,7 +795,7 @@ fn plan_log(
         let _ = writeln!(
             log,
             "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.{diff}",
-            runs::file(records, &other.head).display(),
+            runs::file_for(records, &other.key).display(),
             layer_names(&other.layers)
         );
     }
@@ -762,16 +803,28 @@ fn plan_log(
         && prev.host != current_host.fingerprint
     {
         let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
+        let prev_path = previous.record_key.as_ref().map_or_else(
+            || runs::file_for(records, &runs::RecordKey::for_host(&prev.head, &prev.host)),
+            |rk| runs::file_for(records, rk),
+        );
         let _ = writeln!(
             log,
             "Gate (ADR 0135): the nearest record {} has another host fingerprint.{diff}",
-            runs::file(records, &prev.head).display(),
+            prev_path.display(),
         );
     }
-    let record = previous
-        .record
-        .as_ref()
-        .map(|record| (record.head.as_str(), runs::file(records, &record.head)));
+    let record = previous.record.as_ref().map(|record| {
+        let path = previous.record_key.as_ref().map_or_else(
+            || {
+                runs::file_for(
+                    records,
+                    &runs::RecordKey::for_host(&record.head, &record.host),
+                )
+            },
+            |rk| runs::file_for(records, rk),
+        );
+        (record.head.as_str(), path)
+    });
     log.push_str(&describe(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
@@ -826,23 +879,26 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     Ok(())
 }
 
-/// Writes the run's signed record, its carried results and earned passes, its
-/// host fingerprint digest table (`M3`), and its plan.
+/// Writes the run's signed record keyed by `(head, host_tag)` (`E3`, #4322),
+/// its carried results and earned passes, its host fingerprint digest table
+/// (`M3`), its plan, and the active slot pointer for `head`.
 fn write(
     records: &Path,
+    record_key: &runs::RecordKey,
     carried: &GateRun,
     host_inputs: &[host::FingerprintInput],
     plan: &str,
     key: &runs::Key,
 ) -> Result<()> {
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
-    let record_file = runs::file(records, &carried.head);
-    std::fs::write(&record_file, runs::render(carried, key))
+    let record_file = runs::file_for(records, record_key);
+    std::fs::write(&record_file, runs::render_keyed(record_key, carried, key))
         .with_context(|| format!("writing {}", record_file.display()))?;
     runs::write_host_inputs(records, &carried.host, host_inputs)?;
-    runs::write_earned(records, &carried.head, &carried.earned)?;
-    let plan_file = runs::plan_file(records, &carried.head);
-    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))
+    runs::write_earned_for(records, record_key, &carried.earned)?;
+    let plan_file = runs::plan_file_for(records, record_key);
+    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))?;
+    runs::write_active(records, record_key)
 }
 
 /// Every member of the head's workspaces, with [`UNOWNED`] when some test

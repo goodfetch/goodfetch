@@ -2,7 +2,7 @@
 //! - **select**: each runner's tests at the head that are new (absent from
 //!   the base's listing, so a renamed test too) or changed (their file
 //!   changed, plus what Vitest's `--changed` and Playwright's
-//!   `--only-changed` reach) run 10 times; a test the change takes off the
+//!   `--only-changed` reach) run 20 times; a test the change takes off the
 //!   quarantine list, on it at the base or at any of the change's commits and
 //!   not at the head, runs 50 times (lightweight) or 20 times (heavy `T3`),
 //!   whatever its file's state. A test still
@@ -16,9 +16,9 @@
 //!   owes, so it has its whole count across those runs.
 //!   Stress runs are always scoped to the pull request's merge base (cumulative
 //!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
-//!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 10x) and
+//!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
 //!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/Valgrind/
-//!   harness tests 10x), with stratified quarantine exit (`50` lightweight /
+//!   harness tests 20x), with stratified quarantine exit (`50` lightweight /
 //!   `20` heavy; ADR 0064 amended 2026-12-02 in `#4368`).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
@@ -53,8 +53,8 @@ use crate::quarantine;
 use crate::runners::listing::{self, Listed, Location};
 use crate::runners::{Runner, TestId};
 
-/// How many times a new or changed test runs (ADR 0064, amended 2026-12-02, `#4368`).
-const CHANGED_RUNS: u32 = 10;
+/// How many times a new or changed test runs (ADR 0064).
+const CHANGED_RUNS: u32 = 20;
 
 /// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
 /// spec #4186, #4205).
@@ -675,7 +675,7 @@ fn canonical(path: &Path) -> Result<PathBuf> {
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     /// Prints the tests a change stresses, as `<count>\t<runner>\t<test ID>`
-    /// lines: each new or changed test 10 times, each test the change takes
+    /// lines: each new or changed test 20 times, each test the change takes
     /// off the quarantine list 50 times (lightweight) or 20 times (heavy `T3`),
     /// less the clean passes `--earned` gives it.
     Select {
@@ -876,7 +876,7 @@ reason = "Pre-existing baseline failure"
     }
 
     #[test]
-    fn owed_count_uses_10x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
+    fn owed_count_uses_20x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
         let light = Listed {
             test: TestId::parse(Runner::Nextest, "goodfetch-engine::it router::matches").unwrap(),
             location: Location::File(None),
@@ -914,20 +914,20 @@ reason = "Pre-existing baseline failure"
 
         let empty_q = BTreeSet::new();
         let mut deferred = 0;
-        // New lightweight test: 10x in T2, skipped in T3.
+        // New lightweight test: 20x in T2, skipped in T3.
         assert_eq!(
             eval(&light, &empty_q, StressTier::T2, &mut deferred),
-            Some(10)
+            Some(20)
         );
         assert_eq!(deferred, 0);
         assert_eq!(eval(&light, &empty_q, StressTier::T3, &mut deferred), None);
 
-        // New HeavyT3 test (`exports::`): deferred in T2, selected at 10x in T3.
+        // New HeavyT3 test (`exports::`): deferred in T2, selected at 20x in T3.
         assert_eq!(eval(&heavy, &empty_q, StressTier::T2, &mut deferred), None);
         assert_eq!(deferred, 1);
         assert_eq!(
             eval(&heavy, &empty_q, StressTier::T3, &mut deferred),
-            Some(10)
+            Some(20)
         );
 
         // Unquarantined tests: 50x lightweight in T2, 20x heavy in T3.

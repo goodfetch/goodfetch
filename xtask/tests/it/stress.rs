@@ -15,7 +15,7 @@ use crate::workspace::{Workspace, finding};
 /// How many times a new or changed test runs, and a test taken off the
 /// quarantine list (ADR 0064, amended 2026-12-02 in `#4368`: 10x changed,
 /// 50x lightweight / 20x heavy quarantine exit).
-const CHANGED: &str = "10";
+const CHANGED: &str = "20";
 const UNQUARANTINED: &str = "50";
 const UNQUARANTINED_HEAVY: &str = "20";
 
@@ -466,7 +466,7 @@ fn a_trailer_naming_a_deleted_test_accepts_it() {
         outcome
             .stdout
             .lines()
-            .any(|line| line == "10\tnextest\tstressed changed::tests::unchanged"),
+            .any(|line| line == "20\tnextest\tstressed changed::tests::unchanged"),
         "{}",
         outcome.stdout
     );
@@ -682,7 +682,7 @@ fn earned_passes_older_than_a_day_when_the_selection_reads_them_count_for_nothin
     );
 
     assert!(
-        selection.contains(&selected("10", "nextest", kept)),
+        selection.contains(&selected("20", "nextest", kept)),
         "{selection:?}"
     );
 }
@@ -691,9 +691,9 @@ fn earned_passes_older_than_a_day_when_the_selection_reads_them_count_for_nothin
 /// passes runs what its count still owes, and one that has its count runs no
 /// more; a test with none runs its whole count.
 #[rstest]
-#[case::owes_the_rest(7, Some("3"))]
-#[case::owes_one(9, Some("1"))]
-#[case::has_its_count(10, None)]
+#[case::owes_the_rest(7, Some("13"))]
+#[case::owes_one(19, Some("1"))]
+#[case::has_its_count(20, None)]
 fn a_test_with_earned_passes_runs_only_what_its_count_still_owes(
     #[case] passes: u32,
     #[case] owed: Option<&str>,
@@ -749,7 +749,7 @@ fn a_merged_range_notes_what_is_gone_and_stresses_the_rest() {
         noted
             .stdout
             .lines()
-            .any(|line| line == "10\tnextest\tstressed changed::tests::unchanged"),
+            .any(|line| line == "20\tnextest\tstressed changed::tests::unchanged"),
         "{}",
         noted.stdout
     );
@@ -1229,9 +1229,9 @@ impl Recipes {
 #[test]
 fn a_red_stress_run_stops_at_the_end_of_its_first_red_iteration() {
     let recipes = recipes(
-        "10\tnextest\tsample counted::red_on_its_second_run\n\
-         10\tnextest\tsample tests::steady\n\
-         10\tpytest\ttests/test_sample.py::test_flaky\n\
+        "20\tnextest\tsample counted::red_on_its_second_run\n\
+         20\tnextest\tsample tests::steady\n\
+         20\tpytest\ttests/test_sample.py::test_flaky\n\
          50\tnextest\tsample tests::steady_twin\n",
     );
 
@@ -1250,11 +1250,11 @@ fn a_red_stress_run_stops_at_the_end_of_its_first_red_iteration() {
         "expected a single native --stress-count nextest invocation: {nextest_calls:?}"
     );
     assert!(
-        nextest_calls[0].contains("--stress-count=10") && nextest_calls[0].contains("--fail-fast"),
-        "expected --fail-fast --stress-count=10: {:?}",
+        nextest_calls[0].contains("--stress-count=20") && nextest_calls[0].contains("--fail-fast"),
+        "expected --fail-fast --stress-count=20: {:?}",
         nextest_calls[0]
     );
-    let junit = recipes.junit("target/junit/repeat-10");
+    let junit = recipes.junit("target/junit/repeat-20");
     assert!(
         junit.contains(&("counted::red_on_its_second_run".to_owned(), 1, 1)),
         "expected 1 pass and 1 failure for red_on_its_second_run in {junit:?}\n{}",
@@ -1298,7 +1298,7 @@ fn test_tools_builds(ran: &Ran) -> usize {
 #[cfg(unix)]
 #[test]
 fn a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build() {
-    let recipes = recipes("10\tnextest\tsample tests::steady\n50\tnextest\tsample tests::steady\n");
+    let recipes = recipes("20\tnextest\tsample tests::steady\n50\tnextest\tsample tests::steady\n");
 
     let ran = recipes.just(&["stress", "HEAD"]);
 
@@ -1314,13 +1314,13 @@ fn a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build
         "expected 1 nextest invocation per count: {nextest_calls:?}"
     );
     assert!(
-        nextest_calls[0].contains("--stress-count=10")
+        nextest_calls[0].contains("--stress-count=20")
             && nextest_calls[1].contains("--stress-count=50"),
-        "expected native --stress-count=10 and --stress-count=50: {nextest_calls:?}"
+        "expected native --stress-count=20 and --stress-count=50: {nextest_calls:?}"
     );
     assert_eq!(
-        recipes.junit("target/junit/repeat-10"),
-        [("tests::steady".to_owned(), 10, 0)],
+        recipes.junit("target/junit/repeat-20"),
+        [("tests::steady".to_owned(), 20, 0)],
         "{}",
         ran.output
     );
@@ -1340,7 +1340,7 @@ fn a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build
 #[test]
 fn a_stress_run_runs_each_tests_owed_count_and_hands_on_the_earned_file() {
     let recipes =
-        recipes("3\tnextest\tsample tests::steady\n10\tnextest\tsample tests::steady_twin\n");
+        recipes("3\tnextest\tsample tests::steady\n20\tnextest\tsample tests::steady_twin\n");
 
     let ran = recipes.just(&["stress", "HEAD", "", "the.earned", "", "sample"]);
 
@@ -1353,8 +1353,8 @@ fn a_stress_run_runs_each_tests_owed_count_and_hands_on_the_earned_file() {
         ran.output
     );
     assert_eq!(
-        recipes.junit("target/junit/repeat-10"),
-        [("tests::steady_twin".to_owned(), 10, 0)],
+        recipes.junit("target/junit/repeat-20"),
+        [("tests::steady_twin".to_owned(), 20, 0)],
         "{}",
         ran.output
     );

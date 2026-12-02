@@ -349,6 +349,8 @@ pub(crate) struct GateTimingRecord {
     pub(crate) gate: String,
     #[serde(default)]
     pub(crate) mode: Option<GateExecutionMode>,
+    #[serde(default)]
+    pub(crate) skip_stress: bool,
     pub(crate) outcome: GateOutcome,
     pub(crate) exit_status: i32,
     pub(crate) pre_filter_seconds: u64,
@@ -673,6 +675,7 @@ mod tests {
             head: format!("deadbeef{pr:04}"),
             gate: gate.to_owned(),
             mode: None,
+            skip_stress: false,
             outcome,
             exit_status: i32::from(outcome == GateOutcome::Fail),
             pre_filter_seconds,

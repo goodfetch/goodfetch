@@ -872,6 +872,10 @@ pub(crate) trait StepExecutor: Send + Sync {
         Ok(())
     }
 
+    fn record_not_run(&self, _node: &DagNode) -> Result<(), FatalGateError> {
+        Ok(())
+    }
+
     fn keep_results(&self, _node: &DagNode) {}
     fn terminate_active(&self) {}
     fn stop_signal(&self) -> Option<i32> {
@@ -887,6 +891,7 @@ pub(crate) struct SchedulerConfig {
     pub(crate) total_cpu: usize,
     pub(crate) total_memory_gib: u64,
     pub(crate) fail_fast: bool,
+    pub(crate) skip_stress: bool,
     pub(crate) only: Option<String>,
     pub(crate) plan: Option<KeyValues>,
     pub(crate) plan_header: PlanHeader,
@@ -976,6 +981,15 @@ fn resolve_plan_for_node(
                     .to_owned(),
             ),
         )),
+        "skipped" => Ok((
+            StepAction::Skipped,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
         "red" => Ok((
             StepAction::RedElsewhere,
             Vec::new(),
@@ -990,7 +1004,7 @@ fn resolve_plan_for_node(
         other => Err(FatalGateError {
             exit_code: 1,
             message: format!(
-                "the plan's action for {} is {other}, not run, part, reuse, covered, left, not-reached or red",
+                "the plan's action for {} is {other}, not run, part, reuse, covered, left, not-reached, skipped or red",
                 node.name
             ),
         }),
@@ -1206,6 +1220,83 @@ impl<'a> SchedulerState<'a> {
         Ok(())
     }
 
+    fn try_skip_node_before_plan(&mut self, i: usize) -> Result<bool, FatalGateError> {
+        if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        if let Some(failed_dep) = self.nodes[i].skip_if_failed.iter().find(|dep| {
+            self.name_to_idx.get(dep.as_str()).is_some_and(|&dep_idx| {
+                self.outcomes[dep_idx].as_ref().is_some_and(|outcome| {
+                    matches!(
+                        outcome.verdict,
+                        StepVerdict::Failed
+                            | StepVerdict::Halted
+                            | StepVerdict::RedElsewhere
+                            | StepVerdict::Skipped
+                    )
+                })
+            })
+        }) {
+            let reason = format!("skipped because {failed_dep} did not pass");
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        if let Some(only) = &self.config.only
+            && self.nodes[i].name != *only
+        {
+            self.record_non_executed(
+                i,
+                StepAction::OnlyFiltered,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(format!("this job runs {only} alone")),
+            );
+            return Ok(true);
+        }
+        if self.config.skip_stress && self.nodes[i].name == "stress" {
+            self.executor.record_not_run(&self.nodes[i])?;
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some("the owner passed --skip-stress (ADR 0064 / ADR 0135)".to_owned()),
+            );
+            return Ok(true);
+        }
+        if let Some(reason) = self.breaker_tripped.clone()
+            && self.nodes[i].stage == Stage::T2Integration
+        {
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::CircuitBreakerHalted,
+                true,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<bool, FatalGateError> {
         let mut admitted_any = false;
         for i in 0..self.nodes.len() {
@@ -1220,74 +1311,13 @@ impl<'a> SchedulerState<'a> {
             if !deps_done {
                 continue;
             }
-            if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(reason),
-                );
-                admitted_any = true;
-                continue;
-            }
-            if let Some(failed_dep) = self.nodes[i].skip_if_failed.iter().find(|dep| {
-                self.name_to_idx.get(dep.as_str()).is_some_and(|&dep_idx| {
-                    self.outcomes[dep_idx].as_ref().is_some_and(|outcome| {
-                        matches!(
-                            outcome.verdict,
-                            StepVerdict::Failed
-                                | StepVerdict::Halted
-                                | StepVerdict::RedElsewhere
-                                | StepVerdict::Skipped
-                        )
-                    })
-                })
-            }) {
-                let reason = format!("skipped because {failed_dep} did not pass");
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(reason),
-                );
-                admitted_any = true;
-                continue;
-            }
-            if let Some(only) = &self.config.only
-                && self.nodes[i].name != *only
-            {
-                self.record_non_executed(
-                    i,
-                    StepAction::OnlyFiltered,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(format!("this job runs {only} alone")),
-                );
-                admitted_any = true;
-                continue;
-            }
-            if let Some(reason) = self.breaker_tripped.clone()
-                && self.nodes[i].stage == Stage::T2Integration
-            {
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::CircuitBreakerHalted,
-                    true,
-                    Some(reason),
-                );
+            if self.try_skip_node_before_plan(i)? {
                 admitted_any = true;
                 continue;
             }
             let (action, members, why) =
                 resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
-            if self.handle_non_running_plan_action(i, action, why) {
+            if self.handle_non_running_plan_action(i, action, why)? {
                 admitted_any = true;
                 continue;
             }
@@ -1310,7 +1340,7 @@ impl<'a> SchedulerState<'a> {
         idx: usize,
         action: StepAction,
         why: Option<String>,
-    ) -> bool {
+    ) -> Result<bool, FatalGateError> {
         match action {
             StepAction::Reuse => {
                 self.record_non_executed(
@@ -1321,7 +1351,7 @@ impl<'a> SchedulerState<'a> {
                     false,
                     why,
                 );
-                true
+                Ok(true)
             }
             StepAction::Covered => {
                 self.record_non_executed(
@@ -1332,7 +1362,7 @@ impl<'a> SchedulerState<'a> {
                     false,
                     why,
                 );
-                true
+                Ok(true)
             }
             StepAction::Left => {
                 self.record_non_executed(
@@ -1343,7 +1373,7 @@ impl<'a> SchedulerState<'a> {
                     false,
                     why,
                 );
-                true
+                Ok(true)
             }
             StepAction::NotReached => {
                 self.record_non_executed(
@@ -1354,7 +1384,19 @@ impl<'a> SchedulerState<'a> {
                     false,
                     why,
                 );
-                true
+                Ok(true)
+            }
+            StepAction::Skipped => {
+                self.executor.record_not_run(&self.nodes[idx])?;
+                self.record_non_executed(
+                    idx,
+                    action,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    why,
+                );
+                Ok(true)
             }
             StepAction::RedElsewhere => {
                 let label = match &why {
@@ -1379,10 +1421,10 @@ impl<'a> SchedulerState<'a> {
                 };
                 self.executor.on_non_executed(&outcome);
                 self.outcomes[idx] = Some(outcome);
-                true
+                Ok(true)
             }
-            StepAction::Run | StepAction::Part => false,
-            StepAction::OnlyFiltered | StepAction::Skipped => unreachable!(),
+            StepAction::Run | StepAction::Part => Ok(false),
+            StepAction::OnlyFiltered => unreachable!(),
         }
     }
 
@@ -1923,6 +1965,7 @@ mod tests {
             total_cpu: 12,
             total_memory_gib: 45,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2025,6 +2068,7 @@ smoke-journeys.action=run\n";
             total_cpu: 12,
             total_memory_gib: 45,
             fail_fast: false,
+            skip_stress: false,
             only: None,
             plan: Some(KeyValues::parse(plan_text)),
             plan_header: PlanHeader {
@@ -2066,6 +2110,7 @@ smoke-journeys.action=run\n";
             total_cpu: 12,
             total_memory_gib: 45,
             fail_fast: true,
+            skip_stress: false,
             only: Some("lint".to_owned()),
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2084,6 +2129,7 @@ smoke-journeys.action=run\n";
             total_cpu: 12,
             total_memory_gib: 45,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2195,6 +2241,7 @@ smoke-journeys.action=run\n";
                 total_cpu: cores,
                 total_memory_gib: mem,
                 fail_fast: true,
+                skip_stress: false,
                 only: None,
                 plan: None,
                 plan_header: PlanHeader::default(),
@@ -2239,6 +2286,7 @@ smoke-journeys.action=run\n";
             total_cpu: 24,
             total_memory_gib: 12,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2279,6 +2327,7 @@ smoke-journeys.action=run\n";
                 total_cpu: cores,
                 total_memory_gib: 45,
                 fail_fast: true,
+                skip_stress: false,
                 only: None,
                 plan: None,
                 plan_header: PlanHeader::default(),
@@ -2339,6 +2388,7 @@ smoke-journeys.action=run\n";
                     total_cpu: cores,
                     total_memory_gib: 64,
                     fail_fast: true,
+                    skip_stress: false,
                     only: None,
                     plan: None,
                     plan_header: PlanHeader::default(),
@@ -2418,6 +2468,7 @@ smoke-journeys.action=run\n";
             total_cpu: 24,
             total_memory_gib: 64,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2520,6 +2571,7 @@ smoke-journeys.action=run\n";
                     total_cpu: 24,
                     total_memory_gib: 64,
                     fail_fast: true,
+                    skip_stress: false,
                     only: None,
                     plan: None,
                     plan_header: PlanHeader::default(),
@@ -2649,6 +2701,7 @@ smoke-journeys.action=run\n";
             total_cpu: 24,
             total_memory_gib: 64,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2687,6 +2740,7 @@ smoke-journeys.action=run\n";
             total_cpu: 8,
             total_memory_gib: 16,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: Some(plan),
             plan_header: PlanHeader::default(),
@@ -2729,6 +2783,7 @@ smoke-journeys.action=run\n";
             total_cpu: 4,
             total_memory_gib: 8,
             fail_fast: true,
+            skip_stress: false,
             only: None,
             plan: Some(plan),
             plan_header: PlanHeader::default(),

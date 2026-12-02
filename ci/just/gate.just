@@ -108,7 +108,9 @@ preflight:
 # a test reads the change (`gate=full`). Only the owner asks for the full
 # gate, `just pre-merge all`, which starts with `just quick all`'s lint and
 # runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
-# (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
+# (ADR 0135's note of 2026-11-26). Only the owner skips the stress step:
+# `just merge <number> --skip-stress` (ADR 0064 / ADR 0135, records `stress:*`
+# as `not-run`). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
@@ -158,8 +160,8 @@ _gate-run *args:
 # hosted-owned steps when they name the repository GOODFETCH_GATE_REPOSITORY
 # names; a hosted job's fingerprint names its runner image
 # (GOODFETCH_GATE_RUNNER_IMAGE).
-_gate-plan form="all" layer="merge":
-    ci/gate-plan.sh {{ form }} {{ layer }} {{ quote(xtask_bin) }}
+_gate-plan form="all" layer="merge" *args:
+    ci/gate-plan.sh {{ form }} {{ layer }} {{ quote(xtask_bin) }} {{ args }}
 
 # Records a gate step's result (`pass`, `fail`, or `waived`) for the head the plan was
 # made for, which must still be checked out on a clean tree (ADR 0135), by
@@ -212,7 +214,8 @@ _gate-ingest-results form status:
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that
 # ancestor's tree. Prints each reused ancestor as `origin\t<commit>`. Pass
-# `--allow-observe-t2-waived` only from `--observe-t2` merges (`E7`).
+# `--allow-observe-t2-waived` only from `--observe-t2` merges (`E7`), and
+# `--skip-stress` only from owner `--skip-stress` merges (ADR 0064 / ADR 0135).
 _gate-verify form head *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -220,7 +223,18 @@ _gate-verify form head *args:
     if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
       verify_args+=(--observe-t2)
     fi
-    {{ _xtask }} gate verify "${verify_args[@]}" {{ args }}
+    extra_args=({{ args }})
+    has_skip_stress=0
+    for arg in ${extra_args[@]+"${extra_args[@]}"}; do
+      if [[ $arg == --skip-stress ]]; then
+        has_skip_stress=1
+        break
+      fi
+    done
+    if [[ ${GOODFETCH_GATE_SKIP_STRESS:-0} == 1 && $has_skip_stress -eq 0 ]]; then
+      verify_args+=(--skip-stress)
+    fi
+    {{ _xtask }} gate verify "${verify_args[@]}" ${extra_args[@]+"${extra_args[@]}"}
 
 # Content-keyed docs-site Playwright accessibility sweep helper (`N3`, #4340).
 [positional-arguments]

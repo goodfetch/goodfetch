@@ -276,6 +276,10 @@ fn is_heavy_script_e2e(test: &TestId, test_file: Option<&str>, tags: &[String]) 
             || normalized.contains("n8n-integration")
             || normalized == "test-support/typescript/tests/integrations.test.ts"
             || normalized.ends_with("/test-support/typescript/tests/integrations.test.ts")
+            || normalized == "conformance/mcp/tests/client-matrix.test.ts"
+            || normalized.ends_with("/conformance/mcp/tests/client-matrix.test.ts")
+            || normalized == "conformance/mcp/tests/inspector.test.ts"
+            || normalized.ends_with("/conformance/mcp/tests/inspector.test.ts")
     };
     test_file.is_some_and(matches_marker) || matches_marker(test.as_str())
 }
@@ -612,6 +616,14 @@ mod tests {
             ),
             (
                 "test-support/typescript/tests/integrations.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/inspector.test.ts",
                 vec!["hermetic".to_owned()],
             ),
         ] {

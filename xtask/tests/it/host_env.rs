@@ -392,3 +392,95 @@ fn host_check_preserves_key_value_default_and_renders_secret_free_explain() {
         "explain output leaked secret:\n{explain_out}"
     );
 }
+
+#[test]
+fn host_fingerprint_is_invariant_under_goodfetch_gate_skip_stress() {
+    let vars_script = repo_root().join("ci/gate-variables.sh");
+    let without = Command::new("bash")
+        .arg(&vars_script)
+        .env_remove("GOODFETCH_GATE_SKIP_STRESS")
+        .output()
+        .unwrap();
+    assert!(without.status.success());
+    let with_flag = Command::new("bash")
+        .arg(&vars_script)
+        .env("GOODFETCH_GATE_SKIP_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(with_flag.status.success());
+    assert_eq!(
+        without.stdout, with_flag.stdout,
+        "ci/gate-variables.sh must exclude GOODFETCH_GATE_SKIP_STRESS"
+    );
+    assert!(
+        !String::from_utf8_lossy(&with_flag.stdout).contains("GOODFETCH_GATE_SKIP_STRESS"),
+        "GOODFETCH_GATE_SKIP_STRESS must never appear in ci/gate-variables.sh output"
+    );
+
+    let workspace = crate::affected::repository();
+    let records_dir = tempfile::tempdir().unwrap();
+    let records = records_dir.path().join("gate-runs").display().to_string();
+    let target = records_dir.path().join("target").display().to_string();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let empty_bin = tempfile::tempdir().unwrap();
+    let plan_env = |env_arg: &str| {
+        let out = run_xtask_with_path(
+            workspace.path(),
+            empty_bin.path(),
+            &base_path,
+            &[
+                "gate",
+                "plan",
+                "--records",
+                &records,
+                "--now",
+                "1800000000",
+                "--target-dir",
+                &target,
+                "--environment",
+                env_arg,
+                "--form",
+                "quick",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let first_stdout = plan_env("CI=");
+    let head = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("head="))
+        .unwrap();
+    let host_tag_without = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host.tag="))
+        .unwrap();
+
+    record_and_close_quick_pass(
+        workspace.path(),
+        empty_bin.path(),
+        &base_path,
+        &records,
+        head,
+        host_tag_without,
+    );
+
+    let second_stdout = plan_env("CI=\nGOODFETCH_GATE_SKIP_STRESS=1");
+    let host_tag_with = second_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host.tag="))
+        .unwrap();
+    assert_eq!(
+        host_tag_without, host_tag_with,
+        "GOODFETCH_GATE_SKIP_STRESS=1 must produce byte-identical host_fingerprint / host.tag"
+    );
+    assert!(
+        second_stdout.contains("quick.action=reuse\n"),
+        "GOODFETCH_GATE_SKIP_STRESS=1 must preserve incremental reuse:\n{second_stdout}"
+    );
+}

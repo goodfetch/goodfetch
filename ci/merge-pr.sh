@@ -41,7 +41,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2] [--skip-stress]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -52,17 +52,20 @@ fi
 number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
-# (owner-only), `--full` (owner-only), and `--observe-t2` (T2 observation
-# window ramp, 3-5 merges before switching T2 to blocking default; D2).
+# (owner-only), `--full` (owner-only), `--skip-stress` (owner-only; ADR 0064 /
+# ADR 0135), and `--observe-t2` (T2 observation window ramp, 3-5 merges before
+# switching T2 to blocking default; D2).
 options=("$@")
 cap=()
 full=""
 observe_t2=""
+skip_stress=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
     --observe-t2) observe_t2=1 ;;
+    --skip-stress) skip_stress=1 ;;
     *)
       echo "error: $usage" >&2
       exit 2
@@ -230,7 +233,7 @@ record_gate_timing() {
   perl -MFcntl=:flock -e '
     use strict;
     use warnings;
-    my ($out, $events, $recorded_at, $pr, $head, $gate, $mode, $exit_status,
+    my ($out, $events, $recorded_at, $pr, $head, $gate, $mode, $skip_stress_arg, $exit_status,
         $pre_filter, $lock_wait, $request_to_verdict, $req_start) = @ARGV;
     sub jstr {
       my ($s) = @_;
@@ -308,6 +311,7 @@ record_gate_timing() {
       close $efh;
     }
     my $outcome = ($exit_status == 0) ? "pass" : "fail";
+    my $skip_stress_json = (defined $skip_stress_arg && $skip_stress_arg eq "1") ? "true" : "false";
     my $steps_json = "[" . join(",", @steps) . "]";
     my $substeps_json = "[" . join(",", @substeps) . "]";
     my $phases_json = "[" . join(",", @phases) . "]";
@@ -315,8 +319,8 @@ record_gate_timing() {
     my $tail_json = "[" . join(",", @tail) . "]";
     my $cargo_builds_json = "[" . join(",", @cargo_builds) . "]";
     my $json = sprintf(
-      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s}\n},
-      jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($mode), jstr($outcome),
+      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"skip_stress":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s}\n},
+      jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($mode), $skip_stress_json, jstr($outcome),
       $exit_status + 0, $pre_filter + 0, $lock_wait + 0, $compile + 0,
       $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json,
       $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json
@@ -359,7 +363,7 @@ record_gate_timing() {
       close $fh;
     }
   ' "$timings_file" "$timing_events" "$recorded_at" "$number" "$head_label" \
-    "$gate_label" "$gate_mode" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
+    "$gate_label" "$gate_mode" "${skip_stress:-0}" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
     "$request_to_verdict" "$request_started_epoch" 2>/dev/null || true
   rm -f "$timing_events"
 }
@@ -1046,7 +1050,7 @@ if [[ -n $full ]]; then
   # `lazyfs::` test without a LazyFS build (xtask's `repeat`). Which tests it
   # selects takes a build to find, so every full gate on Linux, the one system
   # LazyFS runs on, asks for one before any step.
-  if [[ "$(uname -s)" == Linux && ! (-f ${GOODFETCH_LAZYFS:-} && -x ${GOODFETCH_LAZYFS:-}) ]]; then
+  if [[ -z $skip_stress && "$(uname -s)" == Linux && ! (-f ${GOODFETCH_LAZYFS:-} && -x ${GOODFETCH_LAZYFS:-}) ]]; then
     echo "error: a full gate's \`just stress\` needs GOODFETCH_LAZYFS to name an executable LazyFS build, and it is ${GOODFETCH_LAZYFS:-not set}; build one with \`just lazyfs-build\` and name the executable that \`cargo run --bin xtask -- lazyfs build\` prints, or a copy of it, since a gate clears its worktree's target/lazyfs/" >&2
     exit 1
   fi
@@ -1100,11 +1104,13 @@ set -m
 
   pre_merge_just_args=()
   [[ -z $gate_xtask_bin ]] || pre_merge_just_args+=(xtask_bin="$gate_xtask_bin")
+  pre_merge_step_args=("$gate")
+  [[ -z $skip_stress ]] || pre_merge_step_args+=(--skip-stress)
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
-      GOODFETCH_OBSERVE_T2=1 just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"
+      GOODFETCH_OBSERVE_T2=1 just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "${pre_merge_step_args[@]}"
     else
-      just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"
+      just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "${pre_merge_step_args[@]}"
     fi
   else
     # What the pull request's "Performance change" section and its owner's
@@ -1123,7 +1129,7 @@ set -m
     fi
     sub_now=$(date -u +%s)
     record_timing_event lead_in perf-pull-request "$((sub_now - sub_cursor))" "$perf_rc" "$sub_cursor" "$sub_now"
-    just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge all
+    just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "${pre_merge_step_args[@]}"
   fi
 ) &
 steps=$!
@@ -1144,9 +1150,16 @@ fi
 # commit names every earlier run it reused, not only the nearest.
 verify_just_args=()
 [[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
+verify_extra_args=()
+if [[ $gate == t2 && -n $observe_t2 ]]; then
+  verify_extra_args+=(--allow-observe-t2-waived)
+fi
+if [[ -n $skip_stress ]]; then
+  verify_extra_args+=(--skip-stress)
+fi
 if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   span_begin tail verify
-  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; fi); then
+  if ! verdict=$(cd "$worktree" && just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" ${verify_extra_args[@]+"${verify_extra_args[@]}"}); then
     span_end 1
     verdict_epoch=$phase_cursor
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
@@ -1166,9 +1179,11 @@ verdict_epoch=$phase_cursor
 span_begin tail merge-push
 past=""
 [[ ${#cap[@]} -eq 0 ]] || past=" Merged past the merge cap: the owner passed --past-cap."
+skipped_stress=""
+[[ -z $skip_stress ]] || skipped_stress=" Stress skipped: the owner passed --skip-stress (ADR 0064 / ADR 0135)."
 gh pr merge "$number" --merge --match-head-commit "$head" \
   --subject "$title (#$number)" \
-  --body "$merged_on$ran passed at $head.$past
+  --body "$merged_on$ran passed at $head.$past$skipped_stress
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
 echo "Merged #$number at $head"

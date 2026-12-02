@@ -58,6 +58,10 @@ pub(crate) struct RunArguments {
     pub(crate) fail_fast: bool,
     #[arg(long)]
     pub(crate) observe_t2: bool,
+    /// Owner-only override: skips `Step::Stress` and records `stress:*` as
+    /// `not-run` rather than executing it or faking `pass` (ADR 0064 / ADR 0135).
+    #[arg(long)]
+    pub(crate) skip_stress: bool,
     #[arg(long)]
     pub(crate) only: Option<String>,
     #[arg(long, default_value_t = 8)]
@@ -1971,6 +1975,7 @@ impl ProcessStepExecutor {
             total_cpu: self.budget_cores,
             total_memory_gib: self.budget_memory_gib,
             fail_fast: self.fail_fast,
+            skip_stress: false,
             only: None,
             plan: None,
             plan_header: PlanHeader::default(),
@@ -2586,6 +2591,7 @@ impl ProcessStepExecutor {
         let mut pairs: Vec<String> = std::env::vars()
             .filter(|(k, _)| {
                 !k.starts_with("GOODFETCH_GATE_RUNTIME_")
+                    && k != "GOODFETCH_GATE_SKIP_STRESS"
                     && (k == "CI"
                         || k.starts_with("GOODFETCH_")
                         || k.starts_with("NEXTEST_")
@@ -3021,6 +3027,47 @@ impl StepExecutor for ProcessStepExecutor {
                 exit_code: status.code().unwrap_or(1),
                 message: format!(
                     "failed recording gate step `{}` (exit status {})",
+                    node.name,
+                    status.code().unwrap_or(1)
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_not_run(&self, node: &DagNode) -> Result<(), FatalGateError> {
+        if !self.run_mode.is_planned() || self.planned_head == "none" {
+            return Ok(());
+        }
+        let mut args = vec![
+            "_gate-record".to_owned(),
+            self.layer.clone(),
+            self.planned_head.clone(),
+            node.name.clone(),
+            "not-run".to_owned(),
+        ];
+        if let Some(tag) = &self.host_tag {
+            args.push("--host-tag".to_owned());
+            args.push(tag.clone());
+        }
+        let status = self
+            .build_just_command(&args, &[])
+            .status()
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "failed running `_gate-record` not-run for {}: {err}",
+                    node.name
+                ),
+            })?;
+        if !status.success() {
+            if self.is_dirty_halted().is_some() {
+                return Ok(());
+            }
+            return Err(FatalGateError {
+                exit_code: status.code().unwrap_or(1),
+                message: format!(
+                    "failed recording not-run for gate step `{}` (exit status {})",
                     node.name,
                     status.code().unwrap_or(1)
                 ),
@@ -3563,6 +3610,7 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         total_cpu: arguments.budget_cores,
         total_memory_gib: arguments.budget_memory_gib,
         fail_fast: arguments.fail_fast,
+        skip_stress: arguments.skip_stress,
         only: arguments.only.clone().filter(|s| !s.is_empty()),
         plan,
         plan_header,

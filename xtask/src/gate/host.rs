@@ -311,7 +311,7 @@ pub(super) fn render_host_explain(
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 41] = [
+const LAUNCHER_VARIABLES: [&str; 42] = [
     "GOODFETCH_EVIDENCE_CHUNK",
     "GOODFETCH_EVIDENCE_DIR",
     "GOODFETCH_EVIDENCE_STEP",
@@ -334,6 +334,7 @@ const LAUNCHER_VARIABLES: [&str; 41] = [
     "GOODFETCH_GATE_RECORDS",
     "GOODFETCH_GATE_RESERVE_PCT",
     "GOODFETCH_GATE_LAYER",
+    "GOODFETCH_GATE_SKIP_STRESS",
     "GOODFETCH_GATE_SLOT_RUN_DIR",
     "GOODFETCH_GATE_T2_CHUNK_SIZE",
     "GOODFETCH_GATE_TIMINGS",

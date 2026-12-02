@@ -174,6 +174,11 @@ pub(crate) enum Command {
         /// `--observe-t2` merge (`E7`, ADR 0135 `P1`/`P2`).
         #[arg(long)]
         allow_observe_t2_waived: bool,
+        /// Owner-only override: accept `not-run` solely for `Step::Stress`
+        /// recorded on `head` and its tree when the owner passed
+        /// `--skip-stress` (ADR 0064 / ADR 0135).
+        #[arg(long)]
+        skip_stress: bool,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -472,6 +477,10 @@ pub(crate) struct HostCheckArguments {
 
 /// What `xtask gate plan` takes.
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent clap CLI boolean flags for xtask gate plan"
+)]
 pub(crate) struct PlanArguments {
     /// The folder of the gate's records.
     #[arg(long)]
@@ -483,6 +492,11 @@ pub(crate) struct PlanArguments {
     /// Reuses nothing: every step runs in full, and is recorded.
     #[arg(long)]
     full: bool,
+    /// Owner-only override: marks `Step::Stress` as `skipped` and records
+    /// `stress:*` as `not-run` rather than executing it or faking `pass`
+    /// (ADR 0064 / ADR 0135).
+    #[arg(long)]
+    skip_stress: bool,
     /// Writes nothing: prints the plan only.
     #[arg(long)]
     dry_run: bool,
@@ -577,6 +591,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             host_tag,
             observe_t2,
             allow_observe_t2_waived,
+            skip_stress,
         } => {
             return run_verify(
                 environment,
@@ -587,7 +602,10 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 now,
                 docs_build_dir.as_deref(),
                 host_tag.as_deref(),
-                allow_observe_t2_waived || observe_t2,
+                verdict::VerifyPolicy {
+                    allow_observe_t2_waived: allow_observe_t2_waived || observe_t2,
+                    skip_stress,
+                },
             );
         }
         Command::Compare {
@@ -662,7 +680,7 @@ fn run_verify(
     now: Option<u64>,
     docs_build_dir: Option<&Path>,
     host_tag: Option<&str>,
-    allow_observe_t2_waived: bool,
+    policy: verdict::VerifyPolicy,
 ) -> Result<ExitCode> {
     let key = resolve_key(environment, key, false)?;
     let now = now.unwrap_or_else(|| {
@@ -683,7 +701,7 @@ fn run_verify(
         now,
         &build_dir,
         host_tag,
-        allow_observe_t2_waived,
+        policy,
     )
 }
 
@@ -1041,7 +1059,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let plan_file = runs::plan_file_for(records, &record_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
-        return plan_dirty(&plan_file, options.form);
+        return plan_dirty(&plan_file, options.form, options.skip_stress);
     }
 
     let base = plan_base(root, options.layer, &head)?;
@@ -1068,6 +1086,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         },
         release_differs: &release_differs,
         change_selects_docs: docs_selected,
+        skip_stress: options.skip_stress,
     };
     let key = resolve_key(environment, options.key.as_deref(), true)?;
     let hosted = hosted_records_for_plan(environment, options, &head)?;
@@ -1413,7 +1432,10 @@ fn carried(
         let runs_in_form = steps::runs_in_version(*step, meta.form, &meta.product_version);
         let omitted_by_action = matches!(
             action,
-            Action::Covered { .. } | Action::Left { .. } | Action::NotReached { .. }
+            Action::Covered { .. }
+                | Action::Left { .. }
+                | Action::NotReached { .. }
+                | Action::Skipped { .. }
         );
         if step.per_member() {
             for member in members {
@@ -1577,7 +1599,7 @@ fn layer_names(layers: &[Layer]) -> String {
 /// The plan of a run on a working tree with uncommitted changes: nothing
 /// it gives holds for HEAD, so every step runs in full, nothing is
 /// recorded, and an earlier plan for HEAD is dropped.
-fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
+fn plan_dirty(plan_file: &Path, form: steps::Form, skip_stress: bool) -> Result<()> {
     if plan_file.exists() {
         std::fs::remove_file(plan_file)
             .with_context(|| format!("removing {}", plan_file.display()))?;
@@ -1589,14 +1611,25 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     let planned: Vec<Planned> = Step::ALL
         .into_iter()
         .map(|step| {
-            plan::covered(step, form).unwrap_or_else(|| Planned {
-                step,
-                action: Action::Run {
-                    why: why.to_owned(),
-                },
-                carried: BTreeMap::new(),
-                earned: BTreeMap::new(),
-            })
+            if step == Step::Stress && skip_stress {
+                Planned {
+                    step,
+                    action: Action::Skipped {
+                        why: "the owner passed --skip-stress (ADR 0064 / ADR 0135)".to_owned(),
+                    },
+                    carried: BTreeMap::new(),
+                    earned: BTreeMap::new(),
+                }
+            } else {
+                plan::covered(step, form).unwrap_or_else(|| Planned {
+                    step,
+                    action: Action::Run {
+                        why: why.to_owned(),
+                    },
+                    carried: BTreeMap::new(),
+                    earned: BTreeMap::new(),
+                })
+            }
         })
         .collect();
     let machine = render(None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
@@ -1932,6 +1965,7 @@ fn render(
             Action::Left { owner, by } => ("left", "-".to_owned(), plan::left_why(*owner, *by)),
             Action::Red { why } => ("red", "-".to_owned(), why.clone()),
             Action::NotReached { why } => ("not-reached", "-".to_owned(), why.clone()),
+            Action::Skipped { why } => ("skipped", "-".to_owned(), why.clone()),
         };
         if step.counts_passes() {
             let kept = earned.keys().cloned().collect();
@@ -2000,6 +2034,7 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
                 format!("red, not run again here: {why}, so the gate is red (ADR 0064)")
             }
             Action::NotReached { why } => format!("not run: {why}"),
+            Action::Skipped { why } => format!("skipped: {why}"),
         };
         let _ = writeln!(text, "  {}: {line}", step.name());
         for (member, passes) in earned {

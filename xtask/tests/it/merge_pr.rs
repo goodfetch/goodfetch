@@ -3284,3 +3284,91 @@ fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
         observed.calls
     );
 }
+
+#[test]
+fn merge_pr_skip_stress_forwards_flag_appends_body_and_logs_telemetry() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("branch"), "change").unwrap();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+    let timings_path = workspace.path().join("timings-skip-stress.jsonl");
+    let timings_arg = timings_path.display().to_string();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--skip-stress"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c == "just pre-merge t2 --skip-stress"),
+        "--skip-stress must forward to just pre-merge: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.starts_with("just _gate-verify t2 ") && c.contains("--skip-stress")),
+        "--skip-stress must forward to just _gate-verify: {:?}",
+        run.calls
+    );
+    let merge_call = run
+        .calls
+        .iter()
+        .find(|c| c.starts_with("gh pr merge "))
+        .expect("gh pr merge called");
+    assert!(
+        merge_call
+            .contains("Stress skipped: the owner passed --skip-stress (ADR 0064 / ADR 0135)."),
+        "merge commit body must record owner --skip-stress note:\n{merge_call}"
+    );
+    let timings = std::fs::read_to_string(&timings_path).unwrap();
+    assert!(
+        timings.contains(r#""skip_stress":true"#),
+        "timing telemetry must record skip_stress=true:\n{timings}"
+    );
+
+    // Without --skip-stress: neither flag nor body note is added, and telemetry logs false.
+    let (workspace2, head2) = pull_request();
+    let stand_in2 = stand_ins(&workspace2, &head2);
+    std::fs::write(stand_in2.join("branch"), "change").unwrap();
+    std::fs::write(stand_in2.join("gate"), "full").unwrap();
+    let timings_path2 = workspace2.path().join("timings-default.jsonl");
+    let timings_arg2 = timings_path2.display().to_string();
+
+    let default_run = merge_with(
+        &workspace2,
+        &stand_in2,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg2),
+        ],
+    );
+    assert_eq!(
+        default_run.code,
+        Some(0),
+        "{}{}",
+        default_run.stdout,
+        default_run.stderr
+    );
+    assert!(
+        default_run
+            .calls
+            .iter()
+            .all(|c| !c.contains("--skip-stress")),
+        "default merge must not pass --skip-stress: {:?}",
+        default_run.calls
+    );
+    let timings2 = std::fs::read_to_string(&timings_path2).unwrap();
+    assert!(
+        timings2.contains(r#""skip_stress":false"#),
+        "default timing telemetry must record skip_stress=false:\n{timings2}"
+    );
+}

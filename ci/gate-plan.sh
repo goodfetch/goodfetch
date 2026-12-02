@@ -10,9 +10,25 @@
 # member it would have narrowed, so it never runs less than the gate would.
 set -euo pipefail
 
-form=${1:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin]}
-layer=${2:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin]}
-xtask_bin=${3:-}
+form=${1:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin] [--skip-stress]}
+layer=${2:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin] [--skip-stress]}
+shift 2
+xtask_bin=""
+skip_stress=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-stress)
+      skip_stress=1
+      shift
+      ;;
+    *)
+      if [[ -z $xtask_bin ]]; then
+        xtask_bin=$1
+      fi
+      shift
+      ;;
+  esac
+done
 cd "$(dirname "$0")/.."
 
 records=$(ci/gate-records.sh)
@@ -30,6 +46,7 @@ if [[ -n ${GOODFETCH_GATE_HOSTED_RECORDS:-} ]]; then
 fi
 optional=()
 [[ -n ${GOODFETCH_GATE_FULL:-} ]] && optional+=(--full)
+[[ -n $skip_stress || ${GOODFETCH_GATE_SKIP_STRESS:-0} == 1 ]] && optional+=(--skip-stress)
 [[ -n $zizmor_token ]] && optional+=(--zizmor-online)
 
 xtask_cmd=(cargo run --quiet --bin xtask --)

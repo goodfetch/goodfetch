@@ -125,6 +125,7 @@ fn planned_shuffling(
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     let prev = local_chain(record);
     plan(&head, &earlier(&prev, &[]), touched)
@@ -174,6 +175,7 @@ fn planned_on_earliers_tree(record: &GateRun, lint_holds: Result<(), &str>) -> V
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     let prev = local_chain(Some(record));
     plan(
@@ -207,7 +209,8 @@ fn reruns(plan: &[Planned]) -> (BTreeSet<&'static str>, BTreeMap<&'static str, V
             | Action::Covered { .. }
             | Action::Left { .. }
             | Action::Red { .. }
-            | Action::NotReached { .. } => {}
+            | Action::NotReached { .. }
+            | Action::Skipped { .. } => {}
         }
     }
     (full, part)
@@ -1672,6 +1675,7 @@ fn r6_egress_endpoints_narrows_to_lint_linux_and_xtask() {
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     let prev = local_chain(Some(&record));
     let egress_t2 = plan(
@@ -1779,6 +1783,7 @@ fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     let t2_prev = local_chain(Some(&t2_record));
     let deslop_t2 = plan(
@@ -3266,6 +3271,7 @@ fn planned_from_hosted(
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     plan(&head, &earlier(&[], hosted), touched)
 }
@@ -3615,6 +3621,7 @@ fn planned_for_a_batch((form, layer): (Form, Layer), hosted: &[GateRun]) -> Vec<
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
+        skip_stress: false,
     };
     plan(
         &head,
@@ -4182,6 +4189,7 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         pin: PIN,
         release_differs: &BTreeMap::new(),
         change_selects_docs: false,
+        skip_stress: false,
     };
     let fast_plan = plan(&head_non_site, &earlier(&[], &[]), &BTreeMap::new());
     for step in [
@@ -4905,6 +4913,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
         pin: PIN,
         release_differs: &release_differs,
         change_selects_docs: false,
+        skip_stress: false,
     };
     let prev = local_chain(Some(&verified_record));
     let planned = plan(
@@ -5124,6 +5133,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         pin: PIN,
         release_differs: &empty_release,
         change_selects_docs: false,
+        skip_stress: false,
     };
     let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
     assert_eq!(prev.nearest_key.as_ref(), Some(&keyed_h1));
@@ -5165,7 +5175,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         NOW,
         &docs_build,
         tag_ref,
-        false,
+        super::verdict::VerifyPolicy::default(),
     )
     .unwrap();
     assert_eq!(
@@ -5422,7 +5432,10 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
             NOW,
             &docs_build,
             Some(&host_tag),
-            allow,
+            super::verdict::VerifyPolicy {
+                allow_observe_t2_waived: allow,
+                skip_stress: false,
+            },
         )
         .unwrap()
     };
@@ -5630,6 +5643,7 @@ fn t2_scopes_non_rust_tree_ordering_to_affected_members_while_t3_batch_release_k
             pin: PIN,
             release_differs: &BTreeMap::new(),
             change_selects_docs: false,
+            skip_stress: false,
         };
         let prev = local_chain(Some(&record));
         plan(&head, &earlier(&prev, &[]), &touched_since_earlier(touched))
@@ -5738,6 +5752,7 @@ fn per_unit_ancestor_lookup_walks_past_closed_not_run_and_stops_on_all_five_barr
         pin: PIN,
         release_differs: &empty_release,
         change_selects_docs: false,
+        skip_stress: false,
     };
 
     let mut older_run = full_green_run();
@@ -6022,4 +6037,182 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
     assert_eq!(pb.last_green_perf(), Some(h1.as_str()));
     assert!(crate::gate_key::perf_passed_signed(&records, &h1, &key));
     assert!(!crate::gate_key::perf_passed_signed(&records, &h2, &key));
+}
+
+/// `#4369` (AS2, ADR 0064 / ADR 0135): `--skip-stress` plans `Step::Stress` as
+/// `Action::Skipped` (never carrying/faking `Pass`), writes `stress:* = NotRun`,
+/// and never lets `R3`/`P19` ancestor walk treat `not-run` as green on a
+/// subsequent commit.
+#[test]
+fn skip_stress_plan_and_r3_ancestor_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let members = BTreeSet::from(["demo".to_owned()]);
+    let lint_holds = || Ok(());
+
+    let h1_all_green = GateRun {
+        head: h1.clone(),
+        base: h1.clone(),
+        host: HOST.to_owned(),
+        units: build_demo_t2_units(&h1, &h1_tree, &[]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let head_h1 = Head {
+        base: &h1,
+        members: &members,
+        shuffled: &BTreeSet::new(),
+        tree: &h1_tree,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::T2,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: false,
+        skip_stress: true,
+    };
+    let h1_chain = vec![LocalAncestor::Record(h1_all_green.clone())];
+    let h1_touched = BTreeMap::from([(h1.clone(), Touched::default())]);
+    let planned_h1 = plan(&head_h1, &earlier(&h1_chain, &[]), &h1_touched);
+    let stress_plan = planned_h1.iter().find(|p| p.step == Step::Stress).unwrap();
+    assert!(matches!(stress_plan.action, Action::Skipped { .. }));
+    assert!(stress_plan.carried.is_empty() && stress_plan.earned.is_empty());
+
+    let meta_h1 = super::PlanRecordMeta {
+        head: h1.clone(),
+        base: h1.clone(),
+        tree: h1_tree.clone(),
+        now: NOW,
+        layer: Layer::Merge,
+        form: Form::T2,
+        product_version: steps::PRE_RELEASE_ZERO.to_owned(),
+    };
+    let carried_h1 = super::carried(
+        &meta_h1,
+        &members,
+        HOST.to_owned(),
+        &planned_h1,
+        &super::SameHeadPrior::None,
+    );
+    let stress_unit = unit(Step::Stress, Some("demo"));
+    assert_eq!(
+        carried_h1.units.get(&stress_unit).map(|o| o.status),
+        Some(Status::NotRun)
+    );
+
+    // R3/P19 walk: h2 recorded stress:demo = NotRun (closed); h1 had Pass.
+    // A subsequent commit h3 touching `demo` since h1 must rerun stress on `demo`.
+    let h2_not_run = Outcome {
+        status: Status::NotRun,
+        origin: h2.clone(),
+        tree: h2_tree.clone(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+        content_key: None,
+    };
+    let h2_run = GateRun {
+        head: h2.clone(),
+        base: h1.clone(),
+        host: HOST.to_owned(),
+        units: build_demo_t2_units(&h2, &h2_tree, &[(stress_unit, h2_not_run)]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let head_h3 = Head {
+        tree: "h3-tree",
+        skip_stress: false,
+        ..head_h1
+    };
+    let chain = vec![
+        LocalAncestor::Record(h2_run),
+        LocalAncestor::Record(h1_all_green),
+    ];
+    let touched = BTreeMap::from([
+        (h2, Touched::default()),
+        (
+            h1.clone(),
+            Touched {
+                members: members.clone(),
+                ..Touched::default()
+            },
+        ),
+    ]);
+    let planned_h3 = plan(&head_h3, &earlier(&chain, &[]), &touched);
+    assert!(matches!(
+        action(&planned_h3, Step::Stress),
+        Action::Run { .. }
+    ));
+}
+
+/// `#4369` (AS2, ADR 0064 / ADR 0135): `gate verify --skip-stress` accepts
+/// `Status::NotRun` ONLY for `Step::Stress` on `head`, while default `verify`
+/// rejects `stress:* = NotRun` fail-closed and non-stress `NotRun` always fails.
+#[test]
+fn skip_stress_verify_accepts_only_stress_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, _), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host_tag = runs::host_tag(HOST);
+    let rk_h2 = runs::RecordKey::for_host(&h2, HOST);
+    let mk_not_run = || Outcome {
+        status: Status::NotRun,
+        origin: h2.clone(),
+        tree: h2_tree.clone(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+        content_key: None,
+    };
+    let write_h2 = |overrides: &[(String, Outcome)]| {
+        let run = GateRun {
+            head: h2.clone(),
+            base: h1.clone(),
+            host: HOST.to_owned(),
+            units: build_demo_t2_units(&h2, &h2_tree, overrides),
+            earned: BTreeMap::new(),
+            closed: true,
+        };
+        std::fs::write(
+            runs::file_for(&records, &rk_h2),
+            runs::render_keyed(&rk_h2, &run, &key),
+        )
+        .unwrap();
+    };
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+    let docs_build = env.root.join("target/docs-site/build");
+    let verify_with = |skip_stress: bool| {
+        super::verdict::verify(
+            &env,
+            &records,
+            &key,
+            &h2,
+            Form::T2,
+            NOW,
+            &docs_build,
+            Some(&host_tag),
+            super::verdict::VerifyPolicy {
+                allow_observe_t2_waived: false,
+                skip_stress,
+            },
+        )
+        .unwrap()
+    };
+
+    write_h2(&[(unit(Step::Stress, Some("demo")), mk_not_run())]);
+    assert_eq!(verify_with(false), std::process::ExitCode::FAILURE);
+    assert_eq!(verify_with(true), std::process::ExitCode::SUCCESS);
+
+    write_h2(&[
+        (unit(Step::Stress, Some("demo")), mk_not_run()),
+        (unit(Step::Lint, None), mk_not_run()),
+    ]);
+    assert_eq!(verify_with(true), std::process::ExitCode::FAILURE);
 }

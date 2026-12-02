@@ -443,6 +443,27 @@ fn verify_clean_planned_head(root: &Path, plan_file: &Path, head: &str, step: St
     Ok(())
 }
 
+fn planned_members_for_step(
+    step: Step,
+    action: &str,
+    status: Status,
+    plan: &str,
+    plan_file: &Path,
+) -> Result<Vec<String>> {
+    if !step.per_member() {
+        return Ok(Vec::new());
+    }
+    let read = |key: &str| {
+        plan_value(plan, key).with_context(|| format!("reading {}", plan_file.display()))
+    };
+    Ok(match action {
+        "run" => plan_list(read("members")?),
+        "part" => plan_list(read(&format!("{}.members", step.name()))?),
+        "skipped" if status == Status::NotRun => plan_list(read("members")?),
+        _ => Vec::new(),
+    })
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -474,22 +495,14 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
     };
     let action = value(&format!("{}.action", step.name()))?;
-    let members = if step.per_member() {
-        match action {
-            "run" => plan_list(value("members")?),
-            "part" => plan_list(value(&format!("{}.members", step.name()))?),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
+    let members = planned_members_for_step(*step, action, *status, &plan, &plan_file)?;
     let judged = match evidence {
         Some(evidence) if matches!(*status, Status::Fail | Status::Waived) => {
             evidence.judge(*step, &members)
         }
         _ => Judged::default(),
     };
-    let earned = if step.counts_passes() {
+    let earned = if step.counts_passes() && *status != Status::NotRun {
         let kept = plan_list(value(&format!("{}.earned", step.name()))?);
         runs::earned_the_plan_kept_for(records, &id, &kept)
             .with_context(|| format!("{} is not recorded", step.name()))?
@@ -542,7 +555,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         runs::line_keyed(&id, &unit_name, &outcome(None, unit_status), key)
     };
     output::append(&runs::file_for(records, &id), &text)?;
-    if step.counts_passes() {
+    if step.counts_passes() && *status != Status::NotRun {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
         runs::write_earned_for(records, &id, &kept)?;

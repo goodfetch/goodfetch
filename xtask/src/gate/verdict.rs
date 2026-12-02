@@ -25,6 +25,18 @@ use crate::junit::{self, Ending};
 use crate::known_failures::{self, Entry as KnownFailure};
 use crate::{git, output};
 
+/// Policy overrides accepted by `xtask gate verify` only when explicitly
+/// passed by the launcher or owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerifyPolicy {
+    /// Accept `waived` units solely for waivable `T2` steps recorded on `head`
+    /// during an explicit `--observe-t2` merge (`E7`, ADR 0135 `P1`/`P2`).
+    pub(super) allow_observe_t2_waived: bool,
+    /// Owner-only override (`--skip-stress`, ADR 0064 / ADR 0135): accept
+    /// `not-run` solely for `Step::Stress` recorded on `head` and its tree.
+    pub(super) skip_stress: bool,
+}
+
 /// Checks the verdict of the run on `head`, checked out: each required unit of
 /// `form` has a signed green result, run on `head`'s own tree or reused from
 /// an earlier run whose own signed record holds that green result, on an
@@ -34,7 +46,7 @@ use crate::{git, output};
 /// problem on stderr and fails.
 #[expect(
     clippy::too_many_arguments,
-    reason = "verdict::verify checks head, form, host slot, age limit, docs build dir, and observe-t2 allowance"
+    reason = "verdict::verify checks head, form, host slot, age limit, docs build dir, and policy overrides"
 )]
 pub(super) fn verify(
     environment: &Environment,
@@ -45,7 +57,7 @@ pub(super) fn verify(
     now: u64,
     docs_build_dir: &Path,
     host_tag: Option<&str>,
-    allow_observe_t2_waived: bool,
+    policy: VerifyPolicy,
 ) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let head = git::commit(root, head)?;
@@ -94,14 +106,7 @@ pub(super) fn verify(
                 &mut origins,
                 &mut earlier,
                 (root, records, key, docs_build_dir),
-                (
-                    &head,
-                    &tree,
-                    &record.host,
-                    form,
-                    now,
-                    allow_observe_t2_waived,
-                ),
+                (&head, &tree, &record.host, form, now, policy),
                 (&record.units, &members),
                 step,
             );
@@ -124,12 +129,12 @@ fn verify_step_units(
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
     paths: (&Path, &Path, &Key, &Path),
-    context: (&str, &str, &str, Form, u64, bool),
+    context: (&str, &str, &str, Form, u64, VerifyPolicy),
     (record_units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
     step: Step,
 ) {
-    let (head, tree, _host, form, now, allow_observe_t2_waived) = context;
-    let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
+    let (head, tree, host, form, now, policy) = context;
+    let allow_waived = policy.allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
     let units: Vec<Option<&str>> = if step.per_member() {
         members.iter().map(String::as_str).map(Some).collect()
     } else {
@@ -147,7 +152,7 @@ fn verify_step_units(
                         origins,
                         earlier,
                         paths,
-                        context,
+                        (head, tree, host, form, now, policy.allow_observe_t2_waived),
                         (name, &label, &key_name),
                         outcome,
                     );
@@ -164,7 +169,19 @@ fn verify_step_units(
                 }
             }
             Some(not_run) => {
-                if let Some(covering) = step.covered_by() {
+                if step == Step::Stress && policy.skip_stress {
+                    if not_run.origin != head {
+                        problems.push(format!(
+                            "{name}{label} not-run outcome originated on {}, not {head}",
+                            short(&not_run.origin)
+                        ));
+                    } else if not_run.tree != tree {
+                        problems.push(format!(
+                            "{name}{label} recorded not-run on tree {}, not {head}'s",
+                            not_run.tree
+                        ));
+                    }
+                } else if let Some(covering) = step.covered_by() {
                     verify_covered_unit(
                         problems,
                         origins,

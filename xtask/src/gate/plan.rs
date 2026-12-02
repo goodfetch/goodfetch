@@ -606,6 +606,10 @@ pub(crate) struct Head<'a> {
     /// steps (`Reach::Job(Job::Docs)`) run only when true and are cleanly
     /// marked [`Action::NotReached`] on non-site Markdown or R&D-only changes.
     pub(crate) change_selects_docs: bool,
+    /// Owner-only override (`--skip-stress`, ADR 0064 / ADR 0135): marks
+    /// `Step::Stress` as [`Action::Skipped`] and records `stress:*` as
+    /// `not-run` rather than executing it or faking `pass`.
+    pub(crate) skip_stress: bool,
 }
 
 /// The CI image the head's tree pins, and the repository whose pull
@@ -689,6 +693,9 @@ pub(crate) enum Action {
     /// in `Form::Docs` / `Form::Quick`, and the change since `base` does not
     /// select `Job::Docs` (`N5`, spec `#4339` / `#4344`).
     NotReached { why: String },
+    /// Runs nothing and records `not-run`: skipped by an explicit owner-only
+    /// override such as `--skip-stress` (ADR 0064 / ADR 0135).
+    Skipped { why: String },
 }
 
 /// Conditional fast path for non-site changes in `Form::Docs` and `Form::Quick`
@@ -809,6 +816,13 @@ pub(crate) fn plan(
                     Action::Left {
                         owner: Owner::of(step),
                         by: Layer::Release,
+                    },
+                )
+            } else if step == Step::Stress && head.skip_stress {
+                carrying_nothing(
+                    step,
+                    Action::Skipped {
+                        why: "the owner passed --skip-stress (ADR 0064 / ADR 0135)".to_owned(),
                     },
                 )
             } else if let Some(not_reached) = not_reached_in_form(step, head) {

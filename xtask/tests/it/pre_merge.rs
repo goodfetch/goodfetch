@@ -6154,3 +6154,97 @@ fn dag_closes_record_on_normal_pass_and_fail() {
         "failing planned run concluding normally must emit _gate-close"
     );
 }
+
+/// `#4369` (AS2, ADR 0064 / ADR 0135): `ci/pre-merge.sh t2 --skip-stress`
+/// forwards `--skip-stress` to `_gate-plan` and `xtask gate run`, skips
+/// executing `stress`, and records `stress` as `not-run` (never `pass`).
+#[test]
+fn pre_merge_skip_stress_plans_skipped_records_not_run_and_skips_stress_execution() {
+    // 1. Plan marks `stress.action=skipped`: stress never executes and is
+    //    recorded as `not-run`.
+    let ws = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&ws);
+    std::fs::write(
+        stand_in.join("plan"),
+        plan(
+            &ws,
+            "none",
+            "planned",
+            "-",
+            "-",
+            &[(
+                "stress",
+                "skipped",
+                "-",
+                "the owner passed --skip-stress (ADR 0064 / ADR 0135)",
+            )],
+        ),
+    )
+    .unwrap();
+    let run = pre_merge(&ws, &stand_in, &["t2", "--skip-stress"]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|c| c == "_gate-plan t2 merge --skip-stress"),
+        "pre-merge --skip-stress must pass --skip-stress to _gate-plan: {:?}",
+        run.gate
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|c| c == "stress" || c.starts_with("stress ")),
+        "pre-merge --skip-stress must never execute stress: {:?}",
+        run.calls
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|c| c == "_gate-record merge planned stress not-run"),
+        "pre-merge --skip-stress must record stress as not-run: {:?}",
+        run.gate
+    );
+    assert!(
+        !run.gate
+            .iter()
+            .any(|c| c == "_gate-record merge planned stress pass"),
+        "pre-merge --skip-stress must never fake pass for stress: {:?}",
+        run.gate
+    );
+    assert_eq!(run.close, vec!["_gate-close planned".to_owned()]);
+
+    // 2. Even if the plan still marks `stress.action=run`, `xtask gate run --skip-stress`
+    //    independently skips stress and records `not-run`.
+    let ws2 = Workspace::from_fixture("empty");
+    let stand_in2 = stand_in_just(&ws2);
+    std::fs::write(stand_in2.join("plan"), no_earlier_run(&ws2, "planned")).unwrap();
+    let run2 = pre_merge(&ws2, &stand_in2, &["t2", "--skip-stress"]);
+    assert_eq!(
+        run2.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run2.stdout,
+        run2.stderr
+    );
+    assert!(
+        !run2
+            .calls
+            .iter()
+            .any(|c| c == "stress" || c.starts_with("stress ")),
+        "gate run --skip-stress must skip stress even on a run plan: {:?}",
+        run2.calls
+    );
+    assert!(
+        run2.gate
+            .iter()
+            .any(|c| c == "_gate-record merge planned stress not-run"),
+        "gate run --skip-stress must record stress as not-run: {:?}",
+        run2.gate
+    );
+}

@@ -22,6 +22,7 @@ const BUILTIN_CALIBRATION_TOML: &str = include_str!("../calibration.toml");
 
 /// Errors produced when loading, validating, or saving [`CalibrationConfig`].
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CalibrationConfigError {
     /// Filesystem I/O error.
     #[error("calibration config I/O error ({context}): {source}")]

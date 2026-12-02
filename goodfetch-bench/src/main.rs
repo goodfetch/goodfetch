@@ -25,7 +25,8 @@ use goodfetch_bench::ablation::{
 use goodfetch_bench::baseline::{Baseline0Request, run_baseline_0};
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{
-    CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_DEV_QUIET_CORES, run_calibrate_aa,
+    CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, DEFAULT_DEV_QUIET_CORES,
+    run_calibrate_aa,
 };
 use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
@@ -526,6 +527,12 @@ struct CalibrateAaArgs {
     /// Deterministic PRNG seed for interleaving and dry-run synthesis.
     #[arg(long, default_value_t = 4178)]
     seed: u64,
+    /// Layer 1 brick `<family>/<case>` executed by live A/A probes.
+    #[arg(long, default_value = DEFAULT_AA_PROBE_BRICK)]
+    probe_brick: String,
+    /// Distinct rebuild binary paths compared to isolate `sigma_build` (repeatable).
+    #[arg(long = "compare-binary")]
+    compare_binaries: Vec<PathBuf>,
     /// Run platform pre-check and calibration pipeline with synthetic A/A samples (no timed workload execution).
     #[arg(long)]
     dry_run: bool,
@@ -675,6 +682,8 @@ fn run_calibrate_aa_cli(args: CalibrateAaArgs) -> ExitCode {
         blocks: args.blocks,
         alpha,
         seed: args.seed,
+        probe_brick: args.probe_brick,
+        compare_binaries: args.compare_binaries,
         dry_run: args.dry_run,
         allow_dev_slot: args.allow_dev_slot,
         allow_invalidated_artifact: args.allow_invalidated_artifact,

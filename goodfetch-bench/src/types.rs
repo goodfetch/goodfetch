@@ -166,18 +166,28 @@ impl NetworkLatencyProfile {
         !matches!(self, Self::None)
     }
 
-    /// Resolves the [`NetworkShaperMode`] for this profile and `--netem` flag.
+    /// Resolves and validates the [`NetworkShaperMode`] for this profile and `--netem` flag.
     ///
-    /// When `require_netem` is `true`, always returns [`NetworkShaperMode::KernelTcNetem`]
-    /// so hosts without kernel `tc netem` fail closed with `UnsupportedOnOs`.
-    #[must_use]
-    pub const fn resolve_shaper_mode(self, require_netem: bool) -> NetworkShaperMode {
+    /// Fails closed when `require_netem` is `true` with [`NetworkLatencyProfile::None`],
+    /// because `--netem` requires a shaped profile (`rtt-0`, `rtt-20`, `rtt-100`, or `rtt-300`)
+    /// so `HostIdentity` and the Proving ground invocation never disagree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string if `require_netem` is combined with `None`.
+    pub fn resolve_shaper_mode(self, require_netem: bool) -> Result<NetworkShaperMode, String> {
         if require_netem {
-            NetworkShaperMode::KernelTcNetem
+            if !self.is_shaped() {
+                return Err(
+                    "`--netem` requires a shaped `--network-profile` (`rtt-0`, `rtt-20`, `rtt-100`, or `rtt-300`), not `none`"
+                        .to_owned(),
+                );
+            }
+            Ok(NetworkShaperMode::KernelTcNetem)
         } else if self.is_shaped() {
-            NetworkShaperMode::ProvingGroundUserSpace
+            Ok(NetworkShaperMode::ProvingGroundUserSpace)
         } else {
-            NetworkShaperMode::None
+            Ok(NetworkShaperMode::None)
         }
     }
 }

@@ -5,11 +5,6 @@
 //! Size: one concern — end-to-end Baseline 0 campaign orchestration, self-checks,
 //! private archival bundle writer, E-Divisive checkpoint emitter, and Innovation Brief renderer.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "baseline-0 orchestrator manages report artifacts, private archive bundles, and checkpoint JSONL synchronously (STYLE.md)"
-)]
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -18,7 +13,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ablation::{AblationProduct, AblationRequest, run_ablation_with_backend};
+use crate::ablation::{
+    AblationProduct, AblationReport, AblationRequest, run_ablation_with_backend_locked,
+};
 use crate::backend::HostBackend;
 use crate::bricks::all_bricks;
 use crate::calibration::{
@@ -26,26 +23,32 @@ use crate::calibration::{
     save_calibration_to_path,
 };
 use crate::compare::{
-    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign_with_backend,
-    selected_axis_pairs,
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED,
+    run_competitive_campaign_with_backend_locked, selected_axis_pairs,
 };
-use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind, default_workspace_root};
 use crate::extraction::{
-    DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction_with_backend,
+    DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionReport, ExtractionRequest,
+    run_extraction_with_backend_locked,
 };
 use crate::identity::HostIdentity;
 use crate::open_loop::{
-    ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop_with_backend,
+    ArrivalSchedule, OpenLoopReport, OpenLoopRequest, OpenLoopTarget,
+    run_open_loop_with_backend_locked,
 };
 use crate::release_gate::{
     ReleaseGateDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
     evaluate_release_gate_input,
 };
-use crate::runner::{MicroRunRequest, run_micro_with_backend};
-use crate::schema::{MeasurementMode, MicroError};
-use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
+use crate::runner::{MicroRunRequest, run_micro_with_backend_locked};
+use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
+use crate::session::{
+    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
+    write_pretty_json,
+};
 use crate::trial_schema::{
-    InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, serialize_ndjson,
+    InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, parse_ndjson,
+    serialize_ndjson,
 };
 use crate::types::{
     CpuUsage, ExecutionClass, MemoryBreakdown, NetworkLatencyProfile, NetworkShaperMode,
@@ -105,6 +108,39 @@ pub struct Baseline0CampaignPlan {
     pub network_shaper: NetworkShaperMode,
 }
 
+/// Summary of captured Layer 1 and Layer 2 artifacts retained from a Baseline 0 run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedLayerArtifacts {
+    /// Number of Layer 1 `TrialArtifact`s captured.
+    pub layer1_micro_artifacts: usize,
+    /// Number of Layer 2 `AblationReport`s captured (`foxhound` + `collie`).
+    pub layer2_ablation_reports: usize,
+    /// Whether the Layer 2 extraction Pareto report was captured.
+    pub layer2_extraction_captured: bool,
+    /// Whether the Layer 2 open-loop `HdrHistogram` report was captured.
+    pub layer2_open_loop_captured: bool,
+}
+
+/// Raw captured Layer 1–3 outputs before archival persistence.
+struct LiveLayerOutputs {
+    layer1_micro: Vec<TrialArtifact>,
+    layer2_ablation: Vec<AblationReport>,
+    layer2_extraction: Option<ExtractionReport>,
+    layer2_open_loop: Option<OpenLoopReport>,
+    layer3_trials: Vec<Layer3TrialRecord>,
+}
+
+impl LiveLayerOutputs {
+    fn summary(&self) -> CapturedLayerArtifacts {
+        CapturedLayerArtifacts {
+            layer1_micro_artifacts: self.layer1_micro.len(),
+            layer2_ablation_reports: self.layer2_ablation.len(),
+            layer2_extraction_captured: self.layer2_extraction.is_some(),
+            layer2_open_loop_captured: self.layer2_open_loop.is_some(),
+        }
+    }
+}
+
 /// Automated Baseline 0 artifact self-check verdict (`#4179` AC2 & AC3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
@@ -135,11 +171,11 @@ pub struct Baseline0SelfCheck {
 pub struct EDivisiveHostFingerprint {
     /// Host CPU model string.
     pub cpu_model: String,
-    /// Kernel release string.
+    /// Kernel release string (`uname -sr` on Unix, matching `xtask perf`).
     pub kernel: String,
-    /// Rust compiler version string.
+    /// Rust compiler version string (`rustc --version`).
     pub rustc_version: String,
-    /// CI image digest or local digest string.
+    /// CI image digest (`goodfetch-ci:<16-hex>` of `ci/image/Containerfile`, or `"none"`).
     pub ci_image_digest: String,
 }
 
@@ -284,6 +320,8 @@ pub struct Baseline0Report {
     pub calibration: CalibrationConfig,
     /// Executed Layers 1–3 campaign plan.
     pub plan: Baseline0CampaignPlan,
+    /// Summary of captured Layer 1 and Layer 2 artifacts.
+    pub captured_layers: CapturedLayerArtifacts,
     /// Complete host identity card.
     pub host: HostIdentity,
     /// Automated self-check verdict (`0` `invalidated_host`, `100%` `same_work` + oracle).
@@ -383,6 +421,7 @@ pub fn run_baseline_0_with_backend(
             execution_class,
             allow_invalidated_artifact: false,
             requires_timed_gate: true,
+            lock_already_held: false,
             page_cache: PageCacheMode::Unchanged,
             network_shaper: plan.network_shaper,
             quiet_cores: &[],
@@ -393,19 +432,30 @@ pub fn run_baseline_0_with_backend(
         backend,
     )?;
 
+    let workspace_root = default_workspace_root();
     let commit = req
         .commit
         .clone()
-        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+        .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
 
-    let trials = if req.dry_run {
-        synthesize_baseline_0_layer3_trials(&commit, &session.host_identity, &plan)
+    let outputs = if req.dry_run {
+        LiveLayerOutputs {
+            layer1_micro: Vec::new(),
+            layer2_ablation: Vec::new(),
+            layer2_extraction: None,
+            layer2_open_loop: None,
+            layer3_trials: synthesize_baseline_0_layer3_trials(
+                &commit,
+                &session.host_identity,
+                &plan,
+            ),
+        }
     } else {
         execute_live_baseline_0_layers(req, backend, &plan)?
     };
 
     let rate_card = ComputeRateCard::default_public();
-    let views = build_views(&trials, &rate_card)?;
+    let views = build_views(&outputs.layer3_trials, &rate_card)?;
 
     let mut required_families: BTreeMap<String, Vec<String>> = BTreeMap::new();
     required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
@@ -414,7 +464,7 @@ pub fn run_baseline_0_with_backend(
         candidate_version: req.candidate_version.clone(),
         required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
         required_families,
-        candidate_trials: trials.clone(),
+        candidate_trials: outputs.layer3_trials.clone(),
         candidate_trials_path: None,
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
@@ -424,8 +474,9 @@ pub fn run_baseline_0_with_backend(
         declared_views_valid: Some(true),
     };
     let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
-    let self_check = run_baseline_0_self_checks(&trials, &release_gate, execution_class);
-    let innovation_brief = render_innovation_brief(&trials, &views);
+    let self_check =
+        run_baseline_0_self_checks(&outputs.layer3_trials, &release_gate, execution_class);
+    let innovation_brief = render_innovation_brief(&outputs.layer3_trials, &views);
 
     let smoke_reproduction_command =
         "just bench micro html/dom-parse --mode counted --skip-valgrind".to_owned();
@@ -449,12 +500,14 @@ pub fn run_baseline_0_with_backend(
             checkpoint_path,
             &commit,
             &session.host_identity,
+            &workspace_root,
             metrics,
         )?)
     } else {
         None
     };
 
+    let captured_layers = outputs.summary();
     let mut report = Baseline0Report {
         schema_version: BASELINE_0_REPORT_SCHEMA_VERSION.to_owned(),
         dry_run: req.dry_run,
@@ -463,6 +516,7 @@ pub fn run_baseline_0_with_backend(
         publishable: !req.dry_run && execution_class.publishable() && self_check.passed,
         calibration: calibration.clone(),
         plan,
+        captured_layers,
         host: session.host_identity,
         self_check,
         release_gate,
@@ -474,7 +528,13 @@ pub fn run_baseline_0_with_backend(
     };
 
     if let Some(archive_dir) = req.archive_dir.as_deref() {
-        let bundle = write_private_archive_bundle(archive_dir, &report, &trials, &calibration)?;
+        let bundle = write_private_archive_bundle(
+            archive_dir,
+            &report,
+            &outputs.layer3_trials,
+            &calibration,
+        )?;
+        persist_layer_artifacts(archive_dir, &outputs)?;
         report.archive = Some(bundle);
     }
 
@@ -560,6 +620,10 @@ pub fn run_baseline_0_self_checks(
 /// # Errors
 ///
 /// Returns [`MicroError`] on I/O or serialization failure.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes private archive bundle directories synchronously from baseline-0"
+)]
 pub fn write_private_archive_bundle(
     archive_dir: &Path,
     report: &Baseline0Report,
@@ -626,16 +690,96 @@ pub fn write_private_archive_bundle(
     Ok(bundle)
 }
 
+fn persist_layer_artifacts(
+    archive_dir: &Path,
+    outputs: &LiveLayerOutputs,
+) -> Result<(), MicroError> {
+    if !outputs.layer1_micro.is_empty() {
+        write_pretty_json(
+            Some(&archive_dir.join("layer1-micro.json")),
+            &outputs.layer1_micro,
+            "layer1-micro.json",
+        )?;
+    }
+    if !outputs.layer2_ablation.is_empty() {
+        write_pretty_json(
+            Some(&archive_dir.join("layer2-ablation.json")),
+            &outputs.layer2_ablation,
+            "layer2-ablation.json",
+        )?;
+    }
+    if let Some(extraction) = &outputs.layer2_extraction {
+        write_pretty_json(
+            Some(&archive_dir.join("layer2-extraction.json")),
+            extraction,
+            "layer2-extraction.json",
+        )?;
+    }
+    if let Some(open_loop) = &outputs.layer2_open_loop {
+        write_pretty_json(
+            Some(&archive_dir.join("layer2-open-loop.json")),
+            open_loop,
+            "layer2-open-loop.json",
+        )?;
+    }
+    Ok(())
+}
+
+/// Detects the host fingerprint matching `xtask/src/perf/reference_cache.rs::HostFingerprint::detect`
+/// (`cpu_model`, `uname -sr` kernel, `rustc --version`, and `goodfetch-ci:<16-hex>` digest of
+/// `ci/image/Containerfile` or `"none"`).
+#[must_use]
+pub fn detect_edivisive_fingerprint(
+    host: &HostIdentity,
+    workspace_root: &Path,
+) -> EDivisiveHostFingerprint {
+    let kernel = command_stdout("uname", &["-sr"]).unwrap_or_else(|| host.kernel.clone());
+    let rustc_version =
+        command_stdout("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
+    let ci_image_digest = detect_ci_image_digest(workspace_root);
+    EDivisiveHostFingerprint {
+        cpu_model: host.cpu_model.clone(),
+        kernel,
+        rustc_version,
+        ci_image_digest,
+    }
+}
+
+/// Computes `goodfetch-ci:<16-hex-sha256>` of `ci/image/Containerfile` matching
+/// `xtask/src/perf/reference_cache.rs::detect_ci_image_digest` (returns `"none"` if absent).
+#[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads ci/image/Containerfile synchronously to match xtask HostFingerprint::detect"
+)]
+pub fn detect_ci_image_digest(workspace_root: &Path) -> String {
+    let containerfile = workspace_root.join("ci/image/Containerfile");
+    let Ok(bytes) = std::fs::read(&containerfile) else {
+        return "none".to_owned();
+    };
+    let digest = sha256_bytes(&bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("goodfetch-ci:{hex}")
+}
+
 /// Appends one schema-v1 E-Divisive checkpoint JSONL line to `path` matching
 /// `xtask/src/perf/checkpoint_series.rs::Checkpoint`.
 ///
 /// # Errors
 ///
 /// Returns [`MicroError`] on I/O or serialization failure.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "appends E-Divisive checkpoint JSONL line synchronously to host-local file"
+)]
 pub fn emit_edivisive_checkpoint(
     path: &Path,
     commit: &str,
     host: &HostIdentity,
+    workspace_root: &Path,
     metrics: BTreeMap<String, f64>,
 ) -> Result<EDivisiveCheckpoint, MicroError> {
     let checkpoint = EDivisiveCheckpoint {
@@ -643,12 +787,7 @@ pub fn emit_edivisive_checkpoint(
         commit: commit.to_owned(),
         recorded_at: format_utc_now(),
         kind: "milestone".to_owned(),
-        fingerprint: EDivisiveHostFingerprint {
-            cpu_model: host.cpu_model.clone(),
-            kernel: host.kernel.clone(),
-            rustc_version: format!("goodfetch-bench-{}", env!("CARGO_PKG_VERSION")),
-            ci_image_digest: "local-host".to_owned(),
-        },
+        fingerprint: detect_edivisive_fingerprint(host, workspace_root),
         metrics,
     };
 
@@ -805,12 +944,17 @@ pub fn render_innovation_brief(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "live Layers 1-3 dispatcher keeps all four locked layer invocations cohesive under the outer host lock"
+)]
 fn execute_live_baseline_0_layers(
     req: &Baseline0Request,
     backend: &dyn HostBackend,
     plan: &Baseline0CampaignPlan,
-) -> Result<Vec<Layer3TrialRecord>, MicroError> {
-    // Layer 1: all 8 atomic families, --mode both.
+) -> Result<LiveLayerOutputs, MicroError> {
+    // Layer 1: all 8 atomic families, --mode both (outer baseline-0 holds the host lock).
+    let mut layer1_micro = Vec::with_capacity(plan.layer1_families.len());
     for family in &plan.layer1_families {
         let micro_req = MicroRunRequest {
             target: family.clone(),
@@ -831,12 +975,13 @@ fn execute_live_baseline_0_layers(
             build_profile: Some("release".to_owned()),
             reproduction_command: format!("just bench micro {family} --mode both"),
         };
-        let _ = run_micro_with_backend(&micro_req, backend)?;
+        layer1_micro.push(run_micro_with_backend_locked(&micro_req, backend, true)?);
     }
 
     // Layer 2: Foxhound 12 features + Collie 6 controls + 5-template extraction + open-loop.
+    let mut layer2_ablation = Vec::with_capacity(2);
     for product in [AblationProduct::Foxhound, AblationProduct::Collie] {
-        let abl_req = AblationRequest {
+        let ablation_request = AblationRequest {
             product,
             feature: None,
             mode: MeasurementMode::Both,
@@ -859,10 +1004,14 @@ fn execute_live_baseline_0_layers(
             reproduction_command: format!("just bench ablation --product {}", product.label()),
             json_out: None,
         };
-        let _ = run_ablation_with_backend(&abl_req, backend)?;
+        layer2_ablation.push(run_ablation_with_backend_locked(
+            &ablation_request,
+            backend,
+            true,
+        )?);
     }
 
-    let ext_req = ExtractionRequest {
+    let extraction_request = ExtractionRequest {
         seed: DEFAULT_CORPUS_SEED,
         pages_per_template: DEFAULT_PAGES_PER_TEMPLATE,
         local_corpus: None,
@@ -881,9 +1030,13 @@ fn execute_live_baseline_0_layers(
         reproduction_command: "just bench extraction".to_owned(),
         json_out: None,
     };
-    let _ = run_extraction_with_backend(&ext_req, backend)?;
+    let layer2_extraction = Some(run_extraction_with_backend_locked(
+        &extraction_request,
+        backend,
+        true,
+    )?);
 
-    let ol_req = OpenLoopRequest {
+    let open_loop_request = OpenLoopRequest {
         target: None,
         schedule: ArrivalSchedule::ConstantRate {
             rate_per_sec: 100.0,
@@ -903,23 +1056,42 @@ fn execute_live_baseline_0_layers(
         reproduction_command: "just bench open-loop".to_owned(),
         json_out: None,
     };
-    let _ = run_open_loop_with_backend(&ol_req, backend)?;
+    let layer2_open_loop = Some(run_open_loop_with_backend_locked(
+        &open_loop_request,
+        backend,
+        true,
+    )?);
 
     // Layer 3: --tier core across 0 / 20 / 100 / 300 ms profiles.
-    execute_live_layer3_profiles(req, backend, plan)
+    let layer3_trials = execute_live_layer3_profiles(req, backend, plan)?;
+
+    Ok(LiveLayerOutputs {
+        layer1_micro,
+        layer2_ablation,
+        layer2_extraction,
+        layer2_open_loop,
+        layer3_trials,
+    })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads per-profile Layer 3 NDJSON ledger from a dedicated TempDir synchronously"
+)]
 fn execute_live_layer3_profiles(
     req: &Baseline0Request,
     backend: &dyn HostBackend,
     plan: &Baseline0CampaignPlan,
 ) -> Result<Vec<Layer3TrialRecord>, MicroError> {
+    let temp_dir = tempfile::tempdir().map_err(|source| MicroError::Io {
+        context: "creating temporary directory for Baseline 0 Layer 3 NDJSON ledgers".to_owned(),
+        source,
+    })?;
     let mut all_trials = Vec::new();
     for &profile in &plan.layer3_network_profiles {
-        let tmp_ndjson = std::env::temp_dir().join(format!(
-            "goodfetch-baseline-0-{}.ndjson",
-            profile.proving_ground_arg()
-        ));
+        let tmp_ndjson = temp_dir
+            .path()
+            .join(format!("layer3-{}.ndjson", profile.proving_ground_arg()));
         let cmp_req = CompareRequest {
             campaign: format!("baseline-0-{}", profile.proving_ground_arg()),
             tier: CampaignTier::Core,
@@ -953,13 +1125,22 @@ fn execute_live_layer3_profiles(
                 }
             ),
         };
-        let _ = run_competitive_campaign_with_backend(&cmp_req, backend)?;
-        if let Ok(raw) = std::fs::read_to_string(&tmp_ndjson)
-            && let Ok(mut parsed) = crate::trial_schema::parse_ndjson(&raw)
-        {
-            all_trials.append(&mut parsed);
-        }
-        let _ = std::fs::remove_file(&tmp_ndjson);
+        let _ = run_competitive_campaign_with_backend_locked(&cmp_req, backend, true)?;
+        let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
+            context: format!(
+                "reading Layer 3 NDJSON ledger `{}` for profile `{}`",
+                tmp_ndjson.display(),
+                profile.proving_ground_arg()
+            ),
+            source,
+        })?;
+        let mut parsed = parse_ndjson(&raw).map_err(|err| {
+            MicroError::InvalidArgument(format!(
+                "parsing Layer 3 NDJSON ledger `{}`: {err}",
+                tmp_ndjson.display()
+            ))
+        })?;
+        all_trials.append(&mut parsed);
     }
 
     Ok(all_trials)
@@ -1142,6 +1323,10 @@ fn render_baseline_0_markdown(
     out
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes rendered Markdown and NDJSON artifacts synchronously from baseline-0"
+)]
 fn write_text_file(path: &Path, content: &str, label: &str) -> Result<(), MicroError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1157,24 +1342,164 @@ fn write_text_file(path: &Path, content: &str, label: &str) -> Result<(), MicroE
     })
 }
 
-fn format_utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let z = days.cast_signed() + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+#[expect(
+    clippy::disallowed_methods,
+    reason = "queries host rustc/uname metadata synchronously for E-Divisive HostFingerprint parity"
+)]
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest used to compute the 16-hex
+/// `goodfetch-ci:<hex>` digest of `ci/image/Containerfile` without adding new
+/// crate dependencies to `goodfetch-bench`.
+#[expect(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "FIPS 180-4 SHA-256 round constants and working variables follow standard specification names a..h"
+)]
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }

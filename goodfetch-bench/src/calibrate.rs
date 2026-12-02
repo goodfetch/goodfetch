@@ -5,14 +5,15 @@
 //! `AllowedCPUs`, PSI `cpu`/`memory`/`io`, `tc netem`, THP, `valgrind`,
 //! `samply`, `perf_event_paranoid`, disjoint Proving ground vs tool core plan,
 //! and recorded server CPU headroom) under the exclusive host lock, runs
-//! intra-binary A/A (`B = 15`, verifying empirical FPR `<= alpha`), decomposes
-//! `(sigma_exec, sigma_build, sigma_env)` across fresh rebuilds and `envp`
-//! padding (`0`, `1 KiB`, `8 KiB`), compares `strict-exclusive` vs
-//! `dev-isolated` (4-core quiet share), derives `(B, rope_delta)` with
-//! `B >= 5`, and runs automated calibration artifact self-checks.
+//! intra-binary A/A (`B = 15`, verifying empirical false-positive rate
+//! `<= alpha`), decomposes `(sigma_exec, sigma_build, sigma_env)` across
+//! distinct rebuild binaries and `envp` padding (`0`, `1 KiB`, `8 KiB`),
+//! compares `strict-exclusive` vs `dev-isolated` (4-core quiet share), derives
+//! `(B, rope_delta)` with `B >= 5`, and runs automated calibration artifact
+//! self-checks.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chacha20::ChaCha20Rng;
@@ -39,6 +40,9 @@ pub const CALIBRATE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.calibrate-aa.
 
 /// Default number of interleaved paired blocks for intra-binary A/A calibration.
 pub const DEFAULT_AA_BLOCKS: u32 = 15;
+
+/// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
+pub const DEFAULT_AA_PROBE_BRICK: &str = "html/dom-parse";
 
 /// Deterministic `envp` padding sizes (bytes) used to isolate `sigma_env`
 /// (`0`, `1 KiB`, `8 KiB`).
@@ -84,16 +88,18 @@ pub struct IntraBinaryAaResult {
     pub blocks: u32,
     /// Target two-sided significance threshold `alpha`.
     pub alpha: f64,
+    /// Student-t critical value computed for `df = B - 1` at two-sided `alpha`.
+    pub t_critical: f64,
     /// Paired intra-block log-ratios `ln(arm_b / arm_a)`.
     pub pair_log_ratios: Vec<f64>,
-    /// Number of A/A null Monte Carlo replicates evaluated.
+    /// Number of A/A null sign-flip replicates evaluated.
     pub replicates_tested: usize,
-    /// Number of false-positive rejections at level `alpha`.
+    /// Number of false-positive rejections (`|t| > t_critical`) at level `alpha`.
     pub false_positives: usize,
     /// Empirical false-positive rate (`false_positives / replicates_tested`).
-    pub empirical_fpr: f64,
-    /// Whether `empirical_fpr <= alpha`.
-    pub fpr_within_alpha: bool,
+    pub empirical_false_positive_rate: f64,
+    /// Whether `empirical_false_positive_rate <= alpha`.
+    pub false_positive_rate_within_alpha: bool,
     /// Estimated execution noise `sigma_exec` on the log-ratio scale.
     pub sigma_exec: f64,
     /// Number of blocks invalidated by host noise.
@@ -114,7 +120,7 @@ pub struct VarianceDecomposition {
     pub sigma_total: f64,
     /// Tested `envp` padding sizes in bytes (`[0, 1024, 8192]`).
     pub envp_padding_bytes: Vec<usize>,
-    /// Number of independent builds compared for `sigma_build`.
+    /// Number of distinct build binaries compared for `sigma_build`.
     pub builds_compared: usize,
 }
 
@@ -146,7 +152,7 @@ pub struct CalibrationSelfCheck {
     /// `true` iff every automated calibration invariant passed.
     pub passed: bool,
     /// Empirical A/A false-positive rate `<= alpha`.
-    pub fpr_ok: bool,
+    pub false_positive_rate_ok: bool,
     /// Zero `invalidated_host` blocks in retained `strict-exclusive` data.
     pub zero_strict_invalidated_host: bool,
     /// Derived paired block count `B >= 5`.
@@ -168,6 +174,11 @@ pub struct CalibrateAaRequest {
     pub alpha: f64,
     /// Deterministic PRNG seed for interleaving and dry-run synthesis.
     pub seed: u64,
+    /// Layer 1 brick `<family>/<case>` executed by live A/A probes (default: `html/dom-parse`).
+    pub probe_brick: String,
+    /// Optional distinct rebuild binary paths compared to measure `sigma_build`
+    /// (when fewer than 2 paths are supplied, `builds_compared = 1` and `sigma_build = 0.0`).
+    pub compare_binaries: Vec<PathBuf>,
     /// Run full platform pre-check, lock, and mathematical calibration pipeline
     /// using deterministic synthetic A/A samples without spawning timed binaries.
     pub dry_run: bool,
@@ -194,6 +205,8 @@ impl Default for CalibrateAaRequest {
             blocks: DEFAULT_AA_BLOCKS,
             alpha: cal.alpha,
             seed: 4178,
+            probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+            compare_binaries: Vec::new(),
             dry_run: false,
             allow_dev_slot: false,
             allow_invalidated_artifact: false,
@@ -219,7 +232,7 @@ pub struct CalibrateAaReport {
     pub publishable: bool,
     /// Complete host platform pre-check record.
     pub precheck: PlatformPreCheckRecord,
-    /// Intra-binary A/A result (`B = 15`, FPR `<= alpha`).
+    /// Intra-binary A/A result (`B = 15`, false-positive rate `<= alpha`).
     pub intra_binary_aa: IntraBinaryAaResult,
     /// Variance decomposition `(sigma_exec, sigma_build, sigma_env)`.
     pub variance: VarianceDecomposition,
@@ -286,6 +299,7 @@ pub fn run_calibrate_aa_with_backend(
             execution_class,
             allow_invalidated_artifact: req.allow_invalidated_artifact,
             requires_timed_gate: true,
+            lock_already_held: false,
             page_cache: PageCacheMode::Unchanged,
             network_shaper: NetworkShaperMode::None,
             quiet_cores: &quiet_cores,
@@ -449,9 +463,32 @@ pub fn decompose_variance(
     }
 }
 
-/// Evaluates intra-binary A/A paired log-ratios and verifies empirical
-/// false-positive rate `<= alpha` via deterministic sign-flip permutation
-/// replicates under the true A/A null (`mean = 0`).
+/// Computes the two-sided Student-t critical value `t_{1 - alpha/2, df}` for
+/// arbitrary degrees of freedom `df >= 1` and significance level `alpha` in
+/// `(0, 1)` via Abramowitz & Stegun 26.2.23 normal quantile + Cornish-Fisher
+/// expansion.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "degrees of freedom fit cleanly in f64"
+)]
+pub fn student_t_critical(df: usize, alpha: f64) -> f64 {
+    let clamped_alpha = alpha.clamp(1e-6, 0.999);
+    let z = inverse_standard_normal(1.0 - clamped_alpha / 2.0);
+    let v = df.max(1) as f64;
+    let z2 = z * z;
+    let z3 = z2 * z;
+    let z5 = z3 * z2;
+    let z7 = z5 * z2;
+    let c1 = (z3 + z) / (4.0 * v);
+    let c2 = (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * v * v);
+    let c3 = (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * v * v * v);
+    z + c1 + c2 + c3
+}
+
+/// Evaluates intra-binary A/A paired log-ratios and verifies pure statistical
+/// empirical false-positive rate `<= alpha` via deterministic sign-flip
+/// permutation replicates under the true A/A null (`mean = 0`, zero ROPE masking).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -465,17 +502,15 @@ pub fn evaluate_intra_binary_aa(
 ) -> IntraBinaryAaResult {
     let pair_sd = sample_std_dev(pair_log_ratios);
     let sigma_exec = pair_sd / 2.0_f64.sqrt();
-    let replicates = 1_000usize;
+    let replicates = 2_000usize;
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
 
-    // Two-sided Student-t critical value (df = B - 1; for B = 15, df = 14) paired
-    // with the minimum practical equivalence margin (ROPE floor 0.02) matching
-    // `stats::compare_paired_blocks`'s confirmatory decision rule.
-    let n = pair_log_ratios.len().max(1) as f64;
-    let t_crit = if alpha <= 0.01 { 2.977 } else { 2.145 };
-    let rope_floor = 0.02_f64;
+    let count = pair_log_ratios.len().max(1);
+    let df = count.saturating_sub(1).max(1);
+    let n = count as f64;
+    let t_critical = student_t_critical(df, alpha);
     let mut false_positives = 0usize;
 
     for _ in 0..replicates {
@@ -486,20 +521,21 @@ pub fn evaluate_intra_binary_aa(
         let mean = flipped.iter().sum::<f64>() / n;
         let sd = sample_std_dev(&flipped);
         let se = sd / n.sqrt();
-        if se > 1e-12 && (mean / se).abs() > t_crit && mean.abs() > rope_floor {
+        if se > 1e-12 && (mean / se).abs() > t_critical {
             false_positives += 1;
         }
     }
 
-    let empirical_fpr = false_positives as f64 / replicates as f64;
+    let empirical_false_positive_rate = false_positives as f64 / replicates as f64;
     IntraBinaryAaResult {
         blocks: u32::try_from(pair_log_ratios.len()).unwrap_or(u32::MAX),
         alpha,
+        t_critical,
         pair_log_ratios: pair_log_ratios.to_vec(),
         replicates_tested: replicates,
         false_positives,
-        empirical_fpr,
-        fpr_within_alpha: empirical_fpr <= alpha,
+        empirical_false_positive_rate,
+        false_positive_rate_within_alpha: empirical_false_positive_rate <= alpha,
         sigma_exec,
         invalidated_host_blocks,
     }
@@ -516,11 +552,11 @@ pub fn run_calibration_self_checks(
 ) -> CalibrationSelfCheck {
     let mut failures = Vec::new();
 
-    let fpr_ok = aa.fpr_within_alpha;
-    if !fpr_ok {
+    let false_positive_rate_ok = aa.false_positive_rate_within_alpha;
+    if !false_positive_rate_ok {
         failures.push(format!(
-            "empirical A/A FPR ({:.4}) exceeded alpha ({:.4})",
-            aa.empirical_fpr, aa.alpha
+            "empirical A/A false-positive rate ({:.4}) exceeded alpha ({:.4})",
+            aa.empirical_false_positive_rate, aa.alpha
         ));
     }
 
@@ -567,7 +603,7 @@ pub fn run_calibration_self_checks(
 
     CalibrationSelfCheck {
         passed: failures.is_empty(),
-        fpr_ok,
+        false_positive_rate_ok,
         zero_strict_invalidated_host,
         derived_blocks_ge_floor,
         variance_components_finite,
@@ -619,11 +655,16 @@ fn measure_live_aa_samples(
         .core_assignment
         .as_ref()
         .map_or_else(Vec::new, |c| c.tool_cores.clone());
+    let workdir = tempfile::tempdir().map_err(|source| MicroError::Io {
+        context: "creating temporary directory for calibrate-aa worker outputs".to_owned(),
+        source,
+    })?;
+    let worker_out = workdir.path().join("aa-worker-out.json");
 
     let mut pair_log_ratios = Vec::with_capacity(req.blocks as usize);
     for _ in 0..req.blocks {
-        let a = run_aa_probe(backend, &exe, &tool_cores, 0)?;
-        let b = run_aa_probe(backend, &exe, &tool_cores, 0)?;
+        let a = run_aa_probe(backend, &exe, &req.probe_brick, &worker_out, &tool_cores, 0)?;
+        let b = run_aa_probe(backend, &exe, &req.probe_brick, &worker_out, &tool_cores, 0)?;
         pair_log_ratios.push((b / a.max(1e-9)).ln());
     }
 
@@ -632,27 +673,45 @@ fn measure_live_aa_samples(
         let mut samples = Vec::with_capacity(3);
         for _ in 0..3 {
             samples.push(
-                run_aa_probe(backend, &exe, &tool_cores, pad)?
-                    .max(1e-9)
-                    .ln(),
+                run_aa_probe(
+                    backend,
+                    &exe,
+                    &req.probe_brick,
+                    &worker_out,
+                    &tool_cores,
+                    pad,
+                )?
+                .max(1e-9)
+                .ln(),
             );
         }
         let mean = samples.iter().sum::<f64>() / 3.0;
         env_means.push(mean);
     }
 
-    // Inter-build samples (3 independent invocations with cold/warm separation).
-    let mut build_means = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let t = run_aa_probe(backend, &exe, &tool_cores, 0)?.max(1e-9).ln();
-        build_means.push(t);
+    // Inter-build variance component: only compares genuinely distinct binaries supplied
+    // via `--compare-binary`; when fewer than 2 distinct binaries are provided, reports
+    // `builds_compared = 1` and `sigma_build = 0.0` rather than re-running the same binary.
+    let mut build_means = Vec::new();
+    if req.compare_binaries.len() >= 2 {
+        for bin in &req.compare_binaries {
+            let mut samples = Vec::with_capacity(3);
+            for _ in 0..3 {
+                samples.push(
+                    run_aa_probe(backend, bin, &req.probe_brick, &worker_out, &tool_cores, 0)?
+                        .max(1e-9)
+                        .ln(),
+                );
+            }
+            build_means.push(samples.iter().sum::<f64>() / 3.0);
+        }
     }
 
     // Dev-isolated 4-core noise envelope comparison.
     let mut dev_pairs = Vec::with_capacity(MIN_CALIBRATED_BLOCKS as usize);
     for _ in 0..MIN_CALIBRATED_BLOCKS {
-        let a = run_aa_probe(backend, &exe, quiet_cores, 0)?;
-        let b = run_aa_probe(backend, &exe, quiet_cores, 0)?;
+        let a = run_aa_probe(backend, &exe, &req.probe_brick, &worker_out, quiet_cores, 0)?;
+        let b = run_aa_probe(backend, &exe, &req.probe_brick, &worker_out, quiet_cores, 0)?;
         dev_pairs.push((b / a.max(1e-9)).ln());
     }
     let dev_sigma = sample_std_dev(&dev_pairs) / 2.0_f64.sqrt();
@@ -667,7 +726,9 @@ fn measure_live_aa_samples(
 
 fn run_aa_probe(
     backend: &dyn HostBackend,
-    exe: &std::path::Path,
+    exe: &Path,
+    probe_brick: &str,
+    worker_out: &Path,
     cores: &[u32],
     envp_pad_bytes: usize,
 ) -> Result<f64, MicroError> {
@@ -680,10 +741,18 @@ fn run_aa_probe(
     }
     let spec = CommandSpec {
         program: exe.to_path_buf(),
-        args: vec!["micro".to_owned(), "--list".to_owned()],
+        args: vec![
+            "__worker".to_owned(),
+            "--brick".to_owned(),
+            probe_brick.to_owned(),
+            "--mode".to_owned(),
+            "wall".to_owned(),
+            "--out".to_owned(),
+            worker_out.display().to_string(),
+        ],
         cwd: None,
         env,
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60),
         pinned_cores: cores.to_vec(),
         page_cache: PageCacheMode::Unchanged,
         sample_interval: Duration::from_millis(50),
@@ -704,6 +773,20 @@ fn sample_std_dev(values: &[f64]) -> f64 {
     let mean = values.iter().sum::<f64>() / n;
     let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
     var.max(0.0).sqrt()
+}
+
+/// Rational approximation for the standard normal inverse CDF `Phi^{-1}(p)`
+/// (Abramowitz & Stegun 26.2.23, max absolute error `< 4.5e-4`).
+fn inverse_standard_normal(p: f64) -> f64 {
+    let q = if p > 0.5 { 1.0 - p } else { p };
+    let t = (-2.0 * q.max(1e-12).ln()).sqrt();
+    let num = 0.010_328_f64.mul_add(t, 0.802_853).mul_add(t, 2.515_517);
+    let den = 0.001_308_f64
+        .mul_add(t, 0.189_269)
+        .mul_add(t, 1.432_788)
+        .mul_add(t, 1.0);
+    let z = t - num / den;
+    if p > 0.5 { z } else { -z }
 }
 
 #[expect(

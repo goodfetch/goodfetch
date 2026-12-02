@@ -33,6 +33,9 @@ pub struct HostSessionParams<'a> {
     pub allow_invalidated_artifact: bool,
     /// Whether this invocation performs timed wall/CPU/RAM measurements requiring host lock + quiet gate.
     pub requires_timed_gate: bool,
+    /// Set to `true` only by an outer orchestrator (such as `baseline-0`) that already holds
+    /// the exclusive host lock continuously across nested sub-campaigns.
+    pub lock_already_held: bool,
     /// OS page-cache conditioning mode.
     pub page_cache: PageCacheMode,
     /// Network latency/loss shaper mode (`none`, `tc-netem`, or `proving-ground-userspace`).
@@ -90,7 +93,7 @@ pub fn open_host_session(
     params: &HostSessionParams<'_>,
     backend: &dyn HostBackend,
 ) -> Result<ActiveHostSession, MicroError> {
-    let lock = if params.requires_timed_gate {
+    let lock = if params.requires_timed_gate && !params.lock_already_held {
         let lock_path = params.lock_path.map_or_else(
             || HostLockManager::lock_path_in(&std::env::temp_dir()),
             Path::to_path_buf,
@@ -235,4 +238,51 @@ pub fn write_pretty_json<T: Serialize>(
 #[must_use]
 pub fn opt_path(path: Option<&PathBuf>) -> Option<&Path> {
     path.map(PathBuf::as_path)
+}
+
+/// Formats the current wall-clock UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "stamps wall-clock UTC timestamps for benchmark artifacts via SystemTime::now (STYLE.md)"
+)]
+pub fn format_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
+    let z = days.cast_signed() + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Resolves the Git `HEAD` commit SHA in `workspace_root` (falling back to `"unknown"`).
+#[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "resolves git HEAD SHA synchronously for benchmark provenance"
+)]
+pub fn resolve_git_head_sha(workspace_root: &Path) -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
 }

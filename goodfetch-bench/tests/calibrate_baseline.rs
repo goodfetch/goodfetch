@@ -1,46 +1,51 @@
 //! Hermetic unit + integration tests for Spec #4145 harness code:
 //! - Persistent calibration config (`calibration.toml` -> `stats`, `compare`, `release_gate`)
 //! - End-to-end network shaping (`tc netem` fail-closed `UnsupportedOnOs` + Proving ground shaper)
-//! - `just bench calibrate-aa` (`PlatformPreCheckRecord`, A/A FPR, variance decomposition, class comparison)
+//! - `just bench calibrate-aa` (`PlatformPreCheckRecord`, A/A false-positive rate, variance decomposition, class comparison)
 //! - `just bench baseline-0` (Layers 1-3 orchestrator, self-checks, `release-gate` `baseline_established`,
 //!   private archival bundle, E-Divisive checkpoint JSONL, verbatim reproduction command, Innovation Brief)
 #![expect(
     clippy::disallowed_methods,
-    reason = "synchronous integration tests write and inspect temporary fixture files"
+    clippy::disallowed_types,
+    reason = "synchronous integration tests write temporary fixture files and record mock backend calls under std::sync::Mutex"
 )]
 
-use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use goodfetch_bench::baseline::{
     BASELINE_0_COLLIE_ABLATION_CONTROLS, BASELINE_0_EXTRACTION_TEMPLATES,
     BASELINE_0_FOXHOUND_ABLATION_FEATURES, BASELINE_0_LAYER1_FAMILIES,
     BASELINE_0_REPORT_SCHEMA_VERSION, Baseline0Request, EDIVISIVE_CHECKPOINT_SCHEMA_VERSION,
-    EDivisiveCheckpoint, extract_reproduction_command, parse_smoke_reproduction_command,
-    run_baseline_0_self_checks, run_baseline_0_with_backend,
+    EDivisiveCheckpoint, detect_ci_image_digest, extract_reproduction_command,
+    parse_smoke_reproduction_command, run_baseline_0_self_checks, run_baseline_0_with_backend,
 };
 use goodfetch_bench::calibrate::{
-    CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest, DEFAULT_AA_BLOCKS,
+    CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK,
     ENVP_PADDING_SIZES_BYTES, decompose_variance, run_calibrate_aa_with_backend,
+    student_t_critical,
 };
 use goodfetch_bench::calibration::{
-    CalibrationConfig, MIN_CALIBRATED_BLOCKS, load_builtin_calibration, load_calibration_from_path,
+    MIN_CALIBRATED_BLOCKS, load_builtin_calibration, load_calibration_from_path,
 };
+use goodfetch_bench::competitor::default_workspace_root;
 use goodfetch_bench::proving_ground::build_serve_command_args;
 use goodfetch_bench::release_gate::ReleaseGateDecisionKind;
 use goodfetch_bench::session::{HostSessionParams, open_host_session};
 use goodfetch_bench::stats::PairedStatsConfig;
 use goodfetch_bench::trial_schema::{InvalidationState, parse_ndjson};
 use goodfetch_bench::types::{
-    CommandSpec, CoreIsolationMode, ExecutionClass, HostCapabilities, HostError, HostFailureStatus,
-    HostProbe, NetworkLatencyProfile, NetworkShaperMode, OptionalCapabilities,
-    OptionalCapabilityState, PageCacheMode, ThermalState, TransparentHugePagesState, WorkloadRun,
+    CommandSpec, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, HostError,
+    HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile, NetworkShaperMode,
+    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
+    ThermalState, TransparentHugePagesState, WorkloadRun,
 };
 use goodfetch_bench::{HostBackend, HostIdentity, HostSystemMetadata, IdentityContext};
 
 struct MockHostBackend {
     caps: HostCapabilities,
     probe: HostProbe,
+    recorded_args: Mutex<Vec<Vec<String>>>,
 }
 
 impl MockHostBackend {
@@ -89,6 +94,7 @@ impl MockHostBackend {
                 thermal_state: ThermalState::Nominal,
                 thp_state: TransparentHugePagesState::Madvise,
             },
+            recorded_args: Mutex::new(Vec::new()),
         }
     }
 }
@@ -129,10 +135,38 @@ impl HostBackend for MockHostBackend {
         Ok(())
     }
 
-    fn run_workload(&self, _spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
-        Err(HostError::Io {
-            context: "mock backend does not spawn real workloads".to_owned(),
-            source: std::io::Error::other("mock"),
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "small test call index fits losslessly in f64"
+    )]
+    fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        let mut guard = self
+            .recorded_args
+            .lock()
+            .expect("invariant: mock lock not poisoned");
+        let idx = guard.len();
+        guard.push(spec.args.clone());
+        let jitter = if idx.is_multiple_of(2) {
+            0.0005
+        } else {
+            -0.0005
+        };
+        let wall = 0.050 + jitter + ((idx % 5) as f64) * 0.0001;
+        Ok(WorkloadRun {
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: ProcessTreeUsage {
+                wall_seconds: wall,
+                cpu: CpuUsage {
+                    user_seconds: wall * 0.8,
+                    system_seconds: wall * 0.1,
+                },
+                peak_memory_bytes: 32 * 1024 * 1024,
+                ram_gb_seconds: 0.03 * wall,
+                memory_samples: 2,
+                memory_breakdown: MemoryBreakdown::default(),
+                processes_observed: 1,
+            },
+            surviving_children: 0,
         })
     }
 }
@@ -167,6 +201,26 @@ fn calibration_loader_rejects_invalid_blocks_below_floor() {
 }
 
 #[test]
+fn netem_flag_with_unshaped_network_profile_fails_closed() {
+    let err = NetworkLatencyProfile::None
+        .resolve_shaper_mode(true)
+        .expect_err("--netem with --network-profile none must fail closed");
+    assert!(err.contains("--netem"), "unexpected error: {err}");
+    assert_eq!(
+        NetworkLatencyProfile::Rtt100
+            .resolve_shaper_mode(true)
+            .expect("rtt-100 with --netem should resolve"),
+        NetworkShaperMode::KernelTcNetem
+    );
+    assert_eq!(
+        NetworkLatencyProfile::Rtt20
+            .resolve_shaper_mode(false)
+            .expect("rtt-20 without --netem should use userspace shaper"),
+        NetworkShaperMode::ProvingGroundUserSpace
+    );
+}
+
+#[test]
 fn host_session_fails_closed_when_netem_requested_without_kernel_support() {
     let backend = MockHostBackend::quiet_linux(false);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -177,6 +231,7 @@ fn host_session_fails_closed_when_netem_requested_without_kernel_support() {
             execution_class: ExecutionClass::StrictExclusive,
             allow_invalidated_artifact: false,
             requires_timed_gate: true,
+            lock_already_held: false,
             page_cache: PageCacheMode::Unchanged,
             network_shaper: NetworkShaperMode::KernelTcNetem,
             quiet_cores: &[],
@@ -197,29 +252,72 @@ fn host_session_fails_closed_when_netem_requested_without_kernel_support() {
 }
 
 #[test]
-fn host_session_stamps_network_shaper_mode_into_host_identity() {
+fn host_session_allows_nested_held_lock_while_rejecting_external_contention() {
     let backend = MockHostBackend::quiet_linux(true);
     let dir = tempfile::tempdir().expect("tempdir");
-    let lock_path = dir.path().join("host.lock");
-    let session = open_host_session(
+    let lock_path = dir.path().join("shared.lock");
+
+    let _outer = open_host_session(
         &HostSessionParams {
-            lock_label: "compare-netem-ok",
+            lock_label: "baseline-0",
             execution_class: ExecutionClass::StrictExclusive,
             allow_invalidated_artifact: false,
             requires_timed_gate: true,
+            lock_already_held: false,
             page_cache: PageCacheMode::Unchanged,
             network_shaper: NetworkShaperMode::KernelTcNetem,
             quiet_cores: &[],
             lock_path: Some(&lock_path),
             build_profile: "release",
-            reproduction_command: "goodfetch-bench compare --netem --network-profile rtt-100",
+            reproduction_command: "just bench baseline-0",
         },
         &backend,
     )
-    .expect("session with tc netem capability should succeed");
+    .expect("outer baseline-0 session should acquire lock");
+
+    let nested = open_host_session(
+        &HostSessionParams {
+            lock_label: "compare",
+            execution_class: ExecutionClass::StrictExclusive,
+            allow_invalidated_artifact: false,
+            requires_timed_gate: true,
+            lock_already_held: true,
+            page_cache: PageCacheMode::Unchanged,
+            network_shaper: NetworkShaperMode::KernelTcNetem,
+            quiet_cores: &[],
+            lock_path: Some(&lock_path),
+            build_profile: "release",
+            reproduction_command: "just bench compare --netem --network-profile rtt-100",
+        },
+        &backend,
+    )
+    .expect("nested sub-campaign with lock_already_held=true must not self-contend");
     assert_eq!(
-        session.host_identity.network_shaper_mode,
+        nested.host_identity.network_shaper_mode,
         NetworkShaperMode::KernelTcNetem
+    );
+
+    let Err(contended) = open_host_session(
+        &HostSessionParams {
+            lock_label: "competing-process",
+            execution_class: ExecutionClass::StrictExclusive,
+            allow_invalidated_artifact: false,
+            requires_timed_gate: true,
+            lock_already_held: false,
+            page_cache: PageCacheMode::Unchanged,
+            network_shaper: NetworkShaperMode::None,
+            quiet_cores: &[],
+            lock_path: Some(&lock_path),
+            build_profile: "release",
+            reproduction_command: "just bench compare",
+        },
+        &backend,
+    ) else {
+        panic!("external caller without lock_already_held must fail closed with HostLockHeld");
+    };
+    assert!(
+        contended.to_string().contains("lock"),
+        "expected lock contention error, got: {contended}"
     );
 }
 
@@ -263,8 +361,6 @@ fn proving_ground_serve_args_wire_netem_and_userspace_shaper_profiles() {
             .any(|w| w == ["--network-profile", "rtt-300"])
     );
     assert!(proxy_300.windows(2).any(|w| w == ["--shaper", "proxy"]));
-
-    let _unused: BTreeMap<String, CalibrationConfig> = BTreeMap::new();
 }
 
 #[test]
@@ -279,6 +375,8 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         blocks: DEFAULT_AA_BLOCKS,
         alpha: 0.05,
         seed: 4178,
+        probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+        compare_binaries: Vec::new(),
         dry_run: true,
         allow_dev_slot: false,
         allow_invalidated_artifact: false,
@@ -334,12 +432,17 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         "proving ground and tool cores must be disjoint"
     );
 
-    // Intra-binary A/A (B = 15, FPR <= alpha).
+    // Intra-binary A/A (B = 15, pure statistical false-positive rate <= alpha).
     assert_eq!(report.intra_binary_aa.blocks, 15);
     assert!(
-        report.intra_binary_aa.fpr_within_alpha,
-        "empirical FPR {} exceeded alpha {}",
-        report.intra_binary_aa.empirical_fpr, report.intra_binary_aa.alpha
+        (report.intra_binary_aa.t_critical - 2.145).abs() < 0.02,
+        "t_critical for df=14 alpha=0.05 should be ~2.145, got {}",
+        report.intra_binary_aa.t_critical
+    );
+    assert!(
+        report.intra_binary_aa.false_positive_rate_within_alpha,
+        "empirical false-positive rate {} exceeded alpha {}",
+        report.intra_binary_aa.empirical_false_positive_rate, report.intra_binary_aa.alpha
     );
     assert_eq!(report.intra_binary_aa.invalidated_host_blocks, 0);
 
@@ -371,6 +474,46 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
 }
 
 #[test]
+fn calibrate_aa_live_probe_uses_worker_brick_and_dynamic_student_t() {
+    // Student-t critical values must vary with both df and alpha.
+    let small_df_crit = student_t_critical(4, 0.05);
+    let mid_df_crit = student_t_critical(14, 0.05);
+    let large_df_crit = student_t_critical(100, 0.05);
+    let strict_alpha_crit = student_t_critical(14, 0.01);
+    assert!(small_df_crit > mid_df_crit && mid_df_crit > large_df_crit);
+    assert!(strict_alpha_crit > mid_df_crit);
+
+    // Live calibrate-aa with injected mock backend invokes `__worker --brick html/dom-parse`
+    // and reports builds_compared == 1 when no distinct compare binaries are supplied.
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = CalibrateAaRequest {
+        blocks: 5,
+        alpha: 0.05,
+        seed: 4178,
+        probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+        compare_binaries: Vec::new(),
+        dry_run: false,
+        lock_path: Some(dir.path().join("live-cal.lock")),
+        ..CalibrateAaRequest::default()
+    };
+    let report = run_calibrate_aa_with_backend(&req, &backend).expect("mock live calibrate-aa");
+    assert_eq!(report.variance.builds_compared, 1);
+    assert!((report.variance.sigma_build - 0.0).abs() < 1e-12);
+    let recorded = backend
+        .recorded_args
+        .lock()
+        .expect("invariant: mock lock not poisoned");
+    assert_ne!(*recorded, Vec::<Vec<String>>::new());
+    assert!(
+        recorded.iter().all(|args| args
+            .windows(2)
+            .any(|w| w == ["--brick", DEFAULT_AA_PROBE_BRICK])),
+        "every live A/A probe must run the real Layer 1 worker brick, got: {recorded:?}"
+    );
+}
+
+#[test]
 fn variance_decomposition_separates_exec_build_and_env_components() {
     let intra = vec![0.01, -0.01, 0.02, -0.02, 0.005, -0.005];
     let builds = vec![0.0, 0.03, -0.03];
@@ -398,7 +541,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
 
     let req = Baseline0Request {
         candidate_version: "0.1.0-baseline0".to_owned(),
-        commit: Some("deadbeef1234567890".to_owned()),
+        commit: None,
         calibration_config: None,
         dry_run: true,
         allow_dev_slot: false,
@@ -415,6 +558,10 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     assert_eq!(report.schema_version, BASELINE_0_REPORT_SCHEMA_VERSION);
     assert!(report.dry_run);
     assert!(!report.publishable, "dry-run must never be publishable");
+    assert_ne!(
+        report.commit, "0000000000000000000000000000000000000000",
+        "commit: None must resolve HEAD rather than hardcoding zeros"
+    );
 
     // Layers 1-3 plan completeness.
     assert_eq!(
@@ -472,7 +619,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     assert!(archive.innovation_brief_md.is_file());
     assert!(archive.manifest_json.is_file());
 
-    // #4180 E-Divisive checkpoint JSONL compatibility.
+    // #4180 E-Divisive checkpoint JSONL compatibility with xtask HostFingerprint::detect.
     let ckpt_raw = std::fs::read_to_string(&checkpoint_path).expect("read checkpoint jsonl");
     let lines: Vec<&str> = ckpt_raw.lines().collect();
     assert_eq!(lines.len(), 1);
@@ -482,9 +629,20 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         parsed_ckpt.schema_version,
         EDIVISIVE_CHECKPOINT_SCHEMA_VERSION
     );
-    assert_eq!(parsed_ckpt.commit, "deadbeef1234567890");
+    assert_eq!(parsed_ckpt.commit, report.commit);
     assert_eq!(parsed_ckpt.kind, "milestone");
     assert!(!parsed_ckpt.metrics.is_empty());
+    assert!(
+        parsed_ckpt.fingerprint.rustc_version.starts_with("rustc "),
+        "fingerprint rustc_version should match `rustc --version`, got `{}`",
+        parsed_ckpt.fingerprint.rustc_version
+    );
+    let expected_ci_digest = detect_ci_image_digest(&default_workspace_root());
+    assert_eq!(parsed_ckpt.fingerprint.ci_image_digest, expected_ci_digest);
+    assert!(
+        expected_ci_digest == "none" || expected_ci_digest.starts_with("goodfetch-ci:"),
+        "unexpected ci_image_digest format: {expected_ci_digest}"
+    );
 
     // #4180 Verbatim reproduction command extraction & smoke validation.
     let extracted_cmd = extract_reproduction_command(&report.report_markdown)

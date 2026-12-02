@@ -32,7 +32,10 @@ use crate::identity::HostIdentity;
 use crate::pgo::disclose_profile_pgo;
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
-use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
+use crate::session::{
+    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
+    write_pretty_json,
+};
 use crate::stats::{PairedStatsConfig, StandingComparison, compare_paired_blocks};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -249,13 +252,21 @@ pub fn run_competitive_campaign(req: &CompareRequest) -> Result<CompetitiveRepor
 /// # Errors
 ///
 /// Returns [`MicroError`] on invalid manifests, PGO overlap, or infrastructure failure.
+pub fn run_competitive_campaign_with_backend(
+    req: &CompareRequest,
+    backend: &dyn HostBackend,
+) -> Result<CompetitiveReport, MicroError> {
+    run_competitive_campaign_with_backend_locked(req, backend, false)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "2-axis campaign orchestrator keeps PGO checks, host session, interleaved block loop, redo merge, and report assembly cohesive"
 )]
-pub fn run_competitive_campaign_with_backend(
+pub(crate) fn run_competitive_campaign_with_backend_locked(
     req: &CompareRequest,
     backend: &dyn HostBackend,
+    lock_already_held: bool,
 ) -> Result<CompetitiveReport, MicroError> {
     let workspace_root = req
         .workspace_root
@@ -303,13 +314,17 @@ pub fn run_competitive_campaign_with_backend(
     } else {
         ExecutionClass::StrictExclusive
     };
-    let network_shaper = req.network_profile.resolve_shaper_mode(req.netem);
+    let network_shaper = req
+        .network_profile
+        .resolve_shaper_mode(req.netem)
+        .map_err(MicroError::InvalidArgument)?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
             execution_class,
             allow_invalidated_artifact: req.allow_invalidated_artifact,
             requires_timed_gate: true,
+            lock_already_held,
             page_cache: PageCacheMode::Unchanged,
             network_shaper,
             quiet_cores: &[],
@@ -778,41 +793,6 @@ pub fn compute_targets_summary(views: &[CellThreePlusOneViews], site_pages: u64)
         }
     }
     summary
-}
-
-fn resolve_git_head_sha(workspace_root: &std::path::Path) -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(workspace_root)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|sha| !sha.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn format_utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
-    let z = days.cast_signed() + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 fn shuffle_indices(indices: &mut [usize], rng: &mut ChaCha20Rng) {

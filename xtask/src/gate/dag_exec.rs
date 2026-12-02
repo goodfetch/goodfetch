@@ -1362,7 +1362,10 @@ impl ProcessStepExecutor {
         }
 
         let mut non_rust_waived = false;
-        if !state.halt_kind.is_halted() && !state.suite_compile_failed && !self.interrupted() {
+        if !state.halt_kind.is_halted()
+            && (!state.suite_compile_failed || !self.fail_fast)
+            && !self.interrupted()
+        {
             let nr = self.run_non_rust_dag(
                 step_name,
                 suite_name,
@@ -1372,20 +1375,7 @@ impl ProcessStepExecutor {
                 chunked_rust,
                 &paths,
             )?;
-            if nr.status != 0 && state.overall == 0 {
-                state.overall = nr.status;
-            }
-            if nr.raw_status != 0 && state.raw_overall == 0 {
-                state.raw_overall = nr.raw_status;
-            }
-            if nr.any_waived {
-                state.any_waived = true;
-                non_rust_waived = true;
-            }
-            if nr.halt_kind.is_halted() {
-                state.halt_kind = nr.halt_kind;
-                state.breaker_reason = nr.breaker_reason.or_else(|| self.is_dirty_halted());
-            }
+            non_rust_waived = state.merge_non_rust(nr, self.is_dirty_halted());
         }
 
         self.finalize_chunked_suite(
@@ -1605,7 +1595,10 @@ impl ProcessStepExecutor {
         };
 
         for (idx, chunk) in batches.iter().enumerate() {
-            if state.halt_kind.is_halted() || self.interrupted() {
+            if state.halt_kind.is_halted()
+                || (state.suite_compile_failed && self.fail_fast)
+                || self.interrupted()
+            {
                 continue;
             }
             self.run_one_rust_chunk(
@@ -1775,10 +1768,7 @@ impl ProcessStepExecutor {
             if state.suite_nextest_status == 0 || chunk_status != 100 {
                 state.suite_nextest_status = chunk_status;
             }
-            if chunk_compile_error {
-                state.suite_compile_failed = true;
-                state.halt_kind = HaltKind::CircuitBreaker;
-            } else if !state.halt_kind.is_halted()
+            if !state.halt_kind.is_halted()
                 && self.fail_fast
                 && let Some(reason) = self.check_t2_circuit_breaker(
                     step_name,
@@ -1790,6 +1780,12 @@ impl ProcessStepExecutor {
             {
                 state.breaker_reason = Some(reason);
                 state.halt_kind = HaltKind::CircuitBreaker;
+            }
+            if chunk_compile_error {
+                state.suite_compile_failed = true;
+                if self.fail_fast && !state.halt_kind.is_halted() {
+                    state.halt_kind = HaltKind::CircuitBreaker;
+                }
             }
         }
         Ok(())
@@ -2128,6 +2124,25 @@ struct ChunkedSuiteState {
     any_waived: bool,
     breaker_reason: Option<String>,
     doctests_failed: bool,
+}
+
+impl ChunkedSuiteState {
+    fn merge_non_rust(&mut self, nr: NonRustOutcome, dirty: Option<String>) -> bool {
+        if nr.status != 0 && self.overall == 0 {
+            self.overall = nr.status;
+        }
+        if nr.raw_status != 0 && self.raw_overall == 0 {
+            self.raw_overall = nr.raw_status;
+        }
+        if nr.any_waived {
+            self.any_waived = true;
+        }
+        if nr.halt_kind.is_halted() {
+            self.halt_kind = nr.halt_kind;
+            self.breaker_reason = nr.breaker_reason.or(dirty);
+        }
+        nr.any_waived
+    }
 }
 
 struct NonRustOutcome {

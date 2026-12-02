@@ -3,6 +3,9 @@
 //! packages only, or reuses the green result that a gate run on an ancestor
 //! head recorded. The choice reads what `xtask affected` selects for the
 //! change since the head each green result was produced on, never a guess.
+//!
+//! Size: one cohesive concern — the incremental gate's reuse and narrowing
+//! rules over prior gate runs, touched inputs, and earned stress passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 

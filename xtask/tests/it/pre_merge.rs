@@ -277,12 +277,30 @@ write_standin_manifest() {{
       runners="$runners{{\"runner\":\"$1\",\"exit_status\":$rc,\"junit_paths\":[\"$1.xml\"]}}"
     fi
   }}
-  add_xml nextest target/nextest/t2/junit.xml
-  add_xml nextest target/nextest/ci/junit.xml
-  add_xml nextest target/nextest/quick/junit.xml
-  add_xml vitest target/junit/vitest.xml
-  add_xml playwright target/junit/playwright.xml
-  add_xml pytest target/junit/pytest.xml
+  case "$call_args" in
+    *"--vitest-only"*)
+      add_xml vitest target/junit/vitest.xml
+      ;;
+    *"--playwright-only"*)
+      add_xml playwright target/junit/playwright.xml
+      ;;
+    *"--pytest-only"*)
+      add_xml pytest target/junit/pytest.xml
+      ;;
+    *"--rust-only"*)
+      add_xml nextest target/nextest/t2/junit.xml
+      add_xml nextest target/nextest/ci/junit.xml
+      add_xml nextest target/nextest/quick/junit.xml
+      ;;
+    *)
+      add_xml nextest target/nextest/t2/junit.xml
+      add_xml nextest target/nextest/ci/junit.xml
+      add_xml nextest target/nextest/quick/junit.xml
+      add_xml vitest target/junit/vitest.xml
+      add_xml playwright target/junit/playwright.xml
+      add_xml pytest target/junit/pytest.xml
+      ;;
+  esac
   if [ "$step" = smoke-journeys ]; then
     for sxml in target/smoke-junit/*.xml; do
       [ -f "$sxml" ] || continue
@@ -1756,19 +1774,14 @@ fn a_failed_stress_run_is_recorded_with_when_it_began() {
 /// failure, records every member red, and the step stays red throughout.
 /// The stress run follows whichever it was.
 #[rstest]
-#[case::the_audit_passes(
-    "",
-    Some(100),
-    true,
-    "pre-merge fail --evidence-dir target/gate-evidence/001-pre-merge"
-)]
-#[case::the_audit_fails("features-audit=1\n", Some(1), true, "pre-merge fail")]
-#[case::another_failure("test pre-merge --rust-only=3\n", Some(3), false, "pre-merge fail")]
+#[case::the_audit_passes("", Some(100), true, true)]
+#[case::the_audit_fails("features-audit=1\n", Some(1), true, false)]
+#[case::another_failure("test pre-merge --rust-only=3\n", Some(3), false, false)]
 fn a_pre_merge_suite_red_in_nextest_alone_still_runs_the_exercise_audit(
     #[case] audit: &str,
     #[case] code: Option<i32>,
     #[case] audited: bool,
-    #[case] recorded: &str,
+    #[case] expects_evidence: bool,
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
@@ -1814,12 +1827,37 @@ fn a_pre_merge_suite_red_in_nextest_alone_still_runs_the_exercise_audit(
         "{:?}",
         run.calls
     );
-    assert!(
-        run.gate
-            .contains(&format!("_gate-record merge planned {recorded}")),
-        "{:?}",
-        run.gate
-    );
+    if expects_evidence {
+        let record = run
+            .gate
+            .iter()
+            .find(|line| line.starts_with("_gate-record merge planned pre-merge fail "))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected pre-merge fail record with evidence: {:?}",
+                    run.gate
+                )
+            });
+        let ev_dirs: Vec<&str> = record
+            .split_whitespace()
+            .skip_while(|&w| w != "--evidence-dir")
+            .collect();
+        assert!(
+            record.contains("--evidence-dir target/gate-evidence/001-pre-merge-chunk-1")
+                && record.contains("-pre-merge-vitest")
+                && record.contains("-pre-merge-playwright")
+                && record.contains("-pre-merge-pytest")
+                && ev_dirs.iter().filter(|&&w| w == "--evidence-dir").count() == 4,
+            "expected split pre-merge evidence dirs in record: {record}"
+        );
+    } else {
+        assert!(
+            run.gate
+                .contains(&"_gate-record merge planned pre-merge fail".to_owned()),
+            "{:?}",
+            run.gate
+        );
+    }
     assert!(
         run.calls.iter().any(|call| call == "stress"),
         "{:?}",
@@ -4344,12 +4382,15 @@ fn pre_merge_passes_explicit_xtask_arg_and_ignores_ambient_env() {
     let stand_in = stand_in_just(&workspace);
     let xtask_calls = stand_in.join("explicit-xtask-calls");
     let explicit_xtask = stand_in.join("gated-xtask");
+    let real_xtask = env!("CARGO_BIN_EXE_xtask");
     std::fs::write(
         &explicit_xtask,
         format!(
             "#!/bin/sh\necho \"$*\" >>\"{}\"\n\
              if [ \"$1\" = gate ] && [ \"$2\" = host-check ]; then\n\
                printf 'allocated_cpus=4\\nallowed_cpus=0-3\\nmemory_high_gib=8\\nnextest_test_threads=4\\ncargo_build_jobs=4\\n'\n\
+             elif [ \"$1\" = gate ] && [ \"$2\" = run ]; then\n\
+               exec \"{real_xtask}\" \"$@\"\n\
              fi\n",
             xtask_calls.display()
         ),
@@ -4627,10 +4668,14 @@ fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_
 if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
   mkdir -p target/nextest/t2
   printf '<testsuites><testsuite name="crate-a::it"><testcase name="rust_ok" time="0.1"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
-elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --non-rust-only ]; then
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --vitest-only ]; then
   mkdir -p target/junit
   printf '<testsuites><testsuite name="sdks/ts"><testcase classname="a.test.ts" name="vitest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/vitest.xml
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --playwright-only ]; then
+  mkdir -p target/junit
   printf '<testsuites><testsuite name="docs/e2e"><testcase classname="docs.spec.ts" name="pw_ok" time="0.2"/></testsuite></testsuites>\n' >target/junit/playwright.xml
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --pytest-only ]; then
+  mkdir -p target/junit
   printf '<testsuites><testsuite name="pytest"><testcase classname="tests.test_py" name="pytest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/pytest.xml
 elif [ "$1" = journeys ]; then
   rm -f target/junit/*.xml
@@ -5222,16 +5267,21 @@ fi
     assert_eq!(ok_summary["missing_tests_count"], 0, "{ok_summary}");
 }
 
+struct T2SmokeDedupConfig<'a> {
+    nextest_xml: Option<&'a str>,
+    nextest_exit: i32,
+    vitest_xml: Option<&'a str>,
+    vitest_exit: i32,
+    pytest_xml: Option<&'a str>,
+    pytest_exit: i32,
+    t2_reused: bool,
+}
+
 /// Fixture `T2` gate workspace with one smoke Journey (`J-001`) across
 /// nextest, Vitest, and pytest, where `smoke-journeys` runs the real
 /// `xtask journeys select --smoke` against the `GOODFETCH_T2_SMOKE_EVIDENCE`
 /// handed off by `ci/pre-merge.sh`.
-fn t2_smoke_dedup_fixture(
-    t2_vitest_xml: Option<&str>,
-    t2_pytest_xml: Option<&str>,
-    t2_exit: i32,
-    t2_reused: bool,
-) -> (Workspace, PathBuf, PathBuf) {
+fn t2_smoke_dedup_fixture(cfg: &T2SmokeDedupConfig<'_>) -> (Workspace, PathBuf, PathBuf) {
     let workspace = Workspace::from_fixture("journey-listings");
     workspace.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
     workspace.edit(
@@ -5254,13 +5304,16 @@ fn t2_smoke_dedup_fixture(
     workspace.commit_all();
     let stand_in = stand_in_just(&workspace);
     let selected_file = stand_in.join("smoke-selected.tsv");
-    if let Some(xml) = t2_vitest_xml {
+    if let Some(xml) = cfg.nextest_xml {
+        std::fs::write(stand_in.join("t2-nextest.xml"), xml).unwrap();
+    }
+    if let Some(xml) = cfg.vitest_xml {
         std::fs::write(stand_in.join("t2-vitest.xml"), xml).unwrap();
     }
-    if let Some(xml) = t2_pytest_xml {
+    if let Some(xml) = cfg.pytest_xml {
         std::fs::write(stand_in.join("t2-pytest.xml"), xml).unwrap();
     }
-    if t2_reused {
+    if cfg.t2_reused {
         let reused_plan = plan(
             &workspace,
             "earlier",
@@ -5275,11 +5328,26 @@ fn t2_smoke_dedup_fixture(
     let original = std::fs::read_to_string(&just_path).unwrap();
     let xtask = env!("CARGO_BIN_EXE_xtask");
     let hook = format!(
-        r#"if [ "$*" = "_suite t2 all" ]; then
-  mkdir -p target/junit
-  if [ -f "{vitest_src}" ]; then cp "{vitest_src}" target/junit/vitest.xml; fi
-  if [ -f "{pytest_src}" ]; then cp "{pytest_src}" target/junit/pytest.xml; fi
-  exit {t2_exit}
+        r#"if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --rust-only ]; then
+  if [ -f "{nextest_src}" ]; then
+    mkdir -p target/nextest/t2
+    cp "{nextest_src}" target/nextest/t2/junit.xml
+  fi
+  exit {nextest_exit}
+fi
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --vitest-only ]; then
+  if [ -f "{vitest_src}" ]; then
+    mkdir -p target/junit
+    cp "{vitest_src}" target/junit/vitest.xml
+  fi
+  exit {vitest_exit}
+fi
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --pytest-only ]; then
+  if [ -f "{pytest_src}" ]; then
+    mkdir -p target/junit
+    cp "{pytest_src}" target/junit/pytest.xml
+  fi
+  exit {pytest_exit}
 fi
 if [ "$*" = "journeys --smoke --junit target/smoke-junit" ]; then
   if [ -n "${{GOODFETCH_T2_SMOKE_EVIDENCE:-}}" ]; then
@@ -5290,8 +5358,12 @@ if [ "$*" = "journeys --smoke --junit target/smoke-junit" ]; then
   exit 0
 fi
 "#,
+        nextest_src = stand_in.join("t2-nextest.xml").display(),
         vitest_src = stand_in.join("t2-vitest.xml").display(),
         pytest_src = stand_in.join("t2-pytest.xml").display(),
+        nextest_exit = cfg.nextest_exit,
+        vitest_exit = cfg.vitest_exit,
+        pytest_exit = cfg.pytest_exit,
         selected = selected_file.display(),
     );
     let patched = original.replacen(
@@ -5309,8 +5381,15 @@ fn t2_gate_deduplicates_smoke_journeys_when_t2_suite_proves_all_smoke_variants()
 <testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#;
     let pytest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#;
-    let (workspace, stand_in, selected_file) =
-        t2_smoke_dedup_fixture(Some(vitest_xml), Some(pytest_xml), 0, false);
+    let (workspace, stand_in, selected_file) = t2_smoke_dedup_fixture(&T2SmokeDedupConfig {
+        nextest_xml: None,
+        nextest_exit: 0,
+        vitest_xml: Some(vitest_xml),
+        vitest_exit: 0,
+        pytest_xml: Some(pytest_xml),
+        pytest_exit: 0,
+        t2_reused: false,
+    });
 
     let run = pre_merge_with_env(
         &workspace,
@@ -5374,29 +5453,21 @@ fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_
     #[case] observe_t2: bool,
     #[case] expected_runners: &[&str],
 ) {
-    let (workspace, stand_in, selected_file) =
-        t2_smoke_dedup_fixture(vitest_xml, pytest_xml, t2_exit, t2_reused);
-    if t2_exit == 100 {
-        // Put an unlisted failure in nextest JUnit with GOODFETCH_OBSERVE_T2=1 so
-        // evaluate_t2_ratchet records `waived`, which must fail closed for N2 dedup.
-        let just_path = stand_in.join("just");
-        let original = std::fs::read_to_string(&just_path).unwrap();
-        let patched = original.replacen(
-            "exit 100",
-            r#"mkdir -p target/nextest/t2 && printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::unlisted_new_bug"><failure message="new"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
-  if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
-    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
-    cp target/nextest/t2/junit.xml "$GOODFETCH_EVIDENCE_DIR/nextest.xml"
-    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
-    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
-    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
-    trap - EXIT
-  fi
-  exit 100"#,
-            1,
-        );
-        std::fs::write(&just_path, patched).unwrap();
-    }
+    // When `t2_exit == 100`, put an unlisted failure in nextest JUnit with
+    // `GOODFETCH_OBSERVE_T2=1` so `evaluate_t2_ratchet` records `waived`, which
+    // must fail closed for N2 dedup.
+    let nextest_xml = (t2_exit == 100).then_some(
+        r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::unlisted_new_bug"><failure message="new"/></testcase></testsuite></testsuites>"#,
+    );
+    let (workspace, stand_in, selected_file) = t2_smoke_dedup_fixture(&T2SmokeDedupConfig {
+        nextest_xml,
+        nextest_exit: t2_exit,
+        vitest_xml,
+        vitest_exit: 0,
+        pytest_xml,
+        pytest_exit: 0,
+        t2_reused,
+    });
 
     let mut env = vec![
         ("GOODFETCH_GATE_CGROUP", "off"),
@@ -5428,14 +5499,10 @@ fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_
 }
 
 fn run_t2_dedup_manifest_case(
-    vitest_xml: &str,
-    pytest_xml: &str,
-    t2_exit: i32,
+    cfg: &T2SmokeDedupConfig<'_>,
     extra_known_toml: Option<&str>,
-    exit_patch: &str,
 ) -> (Run, Vec<String>) {
-    let (workspace, stand_in, selected_file) =
-        t2_smoke_dedup_fixture(Some(vitest_xml), Some(pytest_xml), t2_exit, false);
+    let (workspace, stand_in, selected_file) = t2_smoke_dedup_fixture(cfg);
     if let Some(extra) = extra_known_toml {
         let merged = format!(
             "{}\n{extra}\n",
@@ -5444,10 +5511,6 @@ fn run_t2_dedup_manifest_case(
         workspace.write("ci/known-failures.toml", merged.as_bytes());
         workspace.commit_all();
     }
-    let just_path = stand_in.join("just");
-    let original = std::fs::read_to_string(&just_path).unwrap();
-    let patched = original.replacen(&format!("exit {t2_exit}"), exit_patch, 1);
-    std::fs::write(&just_path, patched).unwrap();
     let run = pre_merge_with_env(
         &workspace,
         &stand_in,
@@ -5476,23 +5539,20 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
     let vitest_ok = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#;
     let vitest_known_fail = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/><testcase classname="sdks/typescript/collie/tests/other.test.ts" name="vitest_known_bug" time="0.1"><failure message="known"/></testcase></testsuite></testsuites>"#;
     let pytest_ok = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#;
+    let nextest_known_fail = r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="known"/></testcase></testsuite></testsuites>"#;
 
     // (a) strict T2 pass: nextest exits 100 (known failure), vitest/pytest exit 0 -> ["nextest"]
     let (run_a, runners_a) = run_t2_dedup_manifest_case(
-        vitest_ok,
-        pytest_ok,
-        100,
+        &T2SmokeDedupConfig {
+            nextest_xml: Some(nextest_known_fail),
+            nextest_exit: 100,
+            vitest_xml: Some(vitest_ok),
+            vitest_exit: 0,
+            pytest_xml: Some(pytest_ok),
+            pytest_exit: 0,
+            t2_reused: false,
+        },
         None,
-        r#"mkdir -p target/nextest/t2 && printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="known"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
-  if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
-    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
-    cp target/nextest/t2/junit.xml "$GOODFETCH_EVIDENCE_DIR/nextest.xml"
-    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
-    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
-    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
-    trap - EXIT
-  fi
-  exit 100"#,
     );
     assert_eq!(
         run_a.code,
@@ -5510,20 +5570,18 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
 
     // (b) strict T2 pass: vitest exits 1 (known failure), pytest exits 0 -> ["nextest", "vitest"]
     let (run_b, runners_b) = run_t2_dedup_manifest_case(
-        vitest_known_fail,
-        pytest_ok,
-        1,
+        &T2SmokeDedupConfig {
+            nextest_xml: None,
+            nextest_exit: 0,
+            vitest_xml: Some(vitest_known_fail),
+            vitest_exit: 1,
+            pytest_xml: Some(pytest_ok),
+            pytest_exit: 0,
+            t2_reused: false,
+        },
         Some(
             "[[failure]]\nrunner = \"vitest\"\nid = \"vitest_known_bug\"\nissue = 4259\nrecorded_at = \"2026-11-30\"\nreason = \"Known vitest failure.\"",
         ),
-        r#"if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
-    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
-    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
-    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
-    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":1,"runners":[{"runner":"vitest","exit_status":1,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
-    trap - EXIT
-  fi
-  exit 1"#,
     );
     assert_eq!(
         run_b.code,
@@ -5618,7 +5676,7 @@ fn observe_t2_records_waived_and_preserves_raw_telemetry_and_artifacts() {
     let just_path = stand_in.join("just");
     let orig = std::fs::read_to_string(&just_path).unwrap();
     let hook = r#"
-if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --rust-only ]; then
   mkdir -p target/nextest/t2
   printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
   exit 100
@@ -5686,12 +5744,12 @@ fn observe_t2_keeps_stress_formal_crash_and_breaker_blocking() {
         (
             "crash",
             "t2-suite",
-            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then exit 101; fi"#,
+            r#"if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --rust-only ]; then exit 101; fi"#,
         ),
         (
             "breaker-halt",
             "t2-suite",
-            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+            r#"if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --rust-only ]; then
   mkdir -p target/nextest/t2
   printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
   exit 100

@@ -22,7 +22,12 @@ use goodfetch_bench::ablation::foxhound::run_foxhound_attached_engine;
 use goodfetch_bench::ablation::{
     AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
 };
+use goodfetch_bench::baseline::{Baseline0Request, run_baseline_0};
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::calibrate::{
+    CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_DEV_QUIET_CORES, run_calibrate_aa,
+};
+use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
     CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign,
 };
@@ -35,7 +40,7 @@ use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarge
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
-use goodfetch_bench::types::{ExecutionClass, PageCacheMode};
+use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::heap::Counting;
@@ -75,6 +80,12 @@ enum Command {
     ReleaseGate(ReleaseGateArgs),
     /// Run a Layer 3 orthogonal 2-axis competitive campaign (`Base | Peak` x `Default | Matched`).
     Compare(CompareArgs),
+    /// Run CCX53 platform pre-check and empirical A/A variance calibration (`#4178`).
+    #[command(name = "calibrate-aa")]
+    CalibrateAa(CalibrateAaArgs),
+    /// Run full Layers 1-3 Baseline 0 campaign, self-checks, release-gate, private archival, E-Divisive checkpoint, and Innovation Brief (`#4179`, `#4180`).
+    #[command(name = "baseline-0")]
+    Baseline0(Baseline0Args),
     /// Internal first-party Foxhound competitive adapter speaking symmetric `cold`/`warm` NDJSON.
     #[command(name = "__competitor-foxhound", hide = true)]
     CompetitorFoxhound(FirstPartyAdapterArgs),
@@ -434,6 +445,10 @@ struct FirstPartyAdapterArgs {
 }
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct exposes independent boolean switches (include_base_default, allow_dev_slot, allow_invalidated_artifact, netem)"
+)]
 struct CompareArgs {
     /// Campaign name stamped onto every NDJSON trial record.
     #[arg(long, default_value = "layer3-compare")]
@@ -447,9 +462,9 @@ struct CompareArgs {
     /// Scenarios to execute (repeatable; defaults to raw, polite, extraction).
     #[arg(long = "scenario")]
     scenarios: Vec<String>,
-    /// Number of interleaved paired blocks `B`.
-    #[arg(long, default_value_t = 5)]
-    blocks: u32,
+    /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).
+    #[arg(long)]
+    blocks: Option<u32>,
     /// Pages per crawl scenario trial.
     #[arg(long, default_value_t = 10)]
     pages: u64,
@@ -468,6 +483,12 @@ struct CompareArgs {
     /// Allow invalidated artifact emission on dev host noise.
     #[arg(long)]
     allow_invalidated_artifact: bool,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[arg(long, value_enum, default_value_t = NetworkLatencyProfile::None)]
+    network_profile: NetworkLatencyProfile,
+    /// Require Linux kernel `tc netem` shaper (fails closed with `unsupported_on_os` if unavailable).
+    #[arg(long)]
+    netem: bool,
     /// Deterministic interleaving seed.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
     seed: u64,
@@ -494,6 +515,77 @@ struct CompareArgs {
     lock_path: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct CalibrateAaArgs {
+    /// Number of interleaved paired blocks `B` for intra-binary A/A (default: 15).
+    #[arg(long, default_value_t = DEFAULT_AA_BLOCKS)]
+    blocks: u32,
+    /// Two-sided significance level `alpha` (defaults to `calibration.toml`).
+    #[arg(long)]
+    alpha: Option<f64>,
+    /// Deterministic PRNG seed for interleaving and dry-run synthesis.
+    #[arg(long, default_value_t = 4178)]
+    seed: u64,
+    /// Run platform pre-check and calibration pipeline with synthetic A/A samples (no timed workload execution).
+    #[arg(long)]
+    dry_run: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` runs to emit an `invalidated_host` artifact on quiet-host breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Explicit comma-separated 4-core quiet share for `dev-isolated` class comparison.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Optional path to write the derived `calibration.toml`.
+    #[arg(long)]
+    write_config: Option<PathBuf>,
+    /// Optional path to write the JSON `CalibrateAaReport`.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Optional lock file override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Baseline0Args {
+    /// Candidate version label stamped onto `release-gate` and archive metadata.
+    #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+    candidate_version: String,
+    /// Optional git commit SHA override.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Optional explicit `calibration.toml` path (defaults to built-in `calibration.toml`).
+    #[arg(long)]
+    calibration_config: Option<PathBuf>,
+    /// Run full orchestration, self-checks, release-gate, archive, checkpoint, and Innovation Brief with fixture trials (zero timed benchmarks).
+    #[arg(long)]
+    dry_run: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Use Proving ground user-space latency proxy instead of requiring Linux kernel `tc netem`.
+    #[arg(long)]
+    allow_userspace_shaper: bool,
+    /// Optional private archive bundle output directory (`goodfetch/local-controlled-reports`).
+    #[arg(long)]
+    archive_dir: Option<PathBuf>,
+    /// Optional append-only local E-Divisive checkpoint JSONL output path.
+    #[arg(long)]
+    checkpoint_out: Option<PathBuf>,
+    /// Optional Baseline 0 Innovation Brief Markdown output path.
+    #[arg(long)]
+    brief_out: Option<PathBuf>,
+    /// Optional full Baseline 0 JSON report output path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Optional lock file override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -504,6 +596,8 @@ fn main() -> ExitCode {
         Command::Validate(args) => run_validate_cli(args),
         Command::ReleaseGate(args) => run_release_gate_cli(&args),
         Command::Compare(args) => run_compare_cli(args),
+        Command::CalibrateAa(args) => run_calibrate_aa_cli(args),
+        Command::Baseline0(args) => run_baseline_0_cli(args),
         Command::CompetitorFoxhound(args) => {
             match run_foxhound_competitor_cli(args.spec.as_deref(), args.out.as_deref(), args.warm)
             {
@@ -529,6 +623,91 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_baseline_0_cli(args: Baseline0Args) -> ExitCode {
+    let req = Baseline0Request {
+        candidate_version: args.candidate_version,
+        commit: args.commit,
+        calibration_config: args.calibration_config,
+        dry_run: args.dry_run,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_userspace_shaper: args.allow_userspace_shaper,
+        lock_path: args.lock_path,
+        archive_dir: args.archive_dir,
+        checkpoint_out: args.checkpoint_out,
+        brief_out: args.brief_out,
+        json_out: args.json,
+        reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
+    };
+    match run_baseline_0(&req) {
+        Ok(report) => {
+            if req.json_out.is_none()
+                && let Ok(json) = serde_json::to_string_pretty(&report)
+            {
+                println!("{json}");
+            }
+            if report.self_check.passed {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "error: baseline-0 self-check failed: {}",
+                    report.self_check.failures.join("; ")
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_calibrate_aa_cli(args: CalibrateAaArgs) -> ExitCode {
+    let alpha = args
+        .alpha
+        .unwrap_or_else(|| load_builtin_calibration().alpha);
+    let quiet_cores = if args.quiet_cores.is_empty() {
+        DEFAULT_DEV_QUIET_CORES.to_vec()
+    } else {
+        args.quiet_cores
+    };
+    let req = CalibrateAaRequest {
+        blocks: args.blocks,
+        alpha,
+        seed: args.seed,
+        dry_run: args.dry_run,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        quiet_cores,
+        lock_path: args.lock_path,
+        write_config: args.write_config,
+        json_out: args.json,
+        reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
+    };
+    match run_calibrate_aa(&req) {
+        Ok(report) => {
+            if req.json_out.is_none()
+                && let Ok(json) = serde_json::to_string_pretty(&report)
+            {
+                println!("{json}");
+            }
+            if report.self_check.passed {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "error: calibrate-aa self-check failed: {}",
+                    report.self_check.failures.join("; ")
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_compare_cli(args: CompareArgs) -> ExitCode {
     let lifecycle = match args.lifecycle.as_str() {
         "cold" => LifecycleKind::Cold,
@@ -538,18 +717,23 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let blocks = args
+        .blocks
+        .unwrap_or_else(|| load_builtin_calibration().blocks);
     let req = CompareRequest {
         campaign: args.campaign,
         tier: args.tier,
         competitors: args.competitors,
         scenarios: args.scenarios,
-        blocks: args.blocks,
+        blocks,
         pages: args.pages,
         concurrency: args.concurrency,
         lifecycle,
         include_base_default: args.include_base_default,
         allow_dev_slot: args.allow_dev_slot,
         allow_invalidated_artifact: args.allow_invalidated_artifact,
+        network_profile: args.network_profile,
+        netem: args.netem,
         seed: args.seed,
         trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
         redo_ledger: args.redo,

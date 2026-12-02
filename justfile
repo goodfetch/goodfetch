@@ -2759,7 +2759,9 @@ mcp-inspector artifact="all":
 #   just bench open-loop [--target daemon-rpc|goodfetch-mcp|live-view|collie-pool|politeness-jitter] [--schedule constant-rate|poisson] [--rate <rps>] [--requests <n>] [--trials <n>] [--json <path>]
 #   just bench ablation --product foxhound|collie [--feature <name>] [--mode wall|counted|both] [--allow-dev-slot] [--dry-run] [--json <path>]
 #   just bench validate <competitor-or-dir>
-#   just bench compare [--tier core|full] [--competitor <name>...] [--scenario <name>...] [--blocks <n>] [--json <path>]
+#   just bench compare [--tier core|full] [--competitor <name>...] [--scenario <name>...] [--blocks <n>] [--network-profile none|rtt-0|rtt-20|rtt-100|rtt-300] [--netem] [--json <path>]
+#   just bench calibrate-aa [--blocks <n>] [--alpha <f>] [--dry-run] [--write-config <path>] [--json <path>]
+#   just bench baseline-0 [--calibration-config <path>] [--dry-run] [--allow-userspace-shaper] [--archive-dir <dir>] [--checkpoint-out <path>] [--brief-out <path>] [--json <path>]
 #   just bench release-gate <input.json> [--mode release|patch-correctness-only]
 bench *args:
     cargo run --release -p goodfetch-bench --bin goodfetch-bench -- {{ args }}

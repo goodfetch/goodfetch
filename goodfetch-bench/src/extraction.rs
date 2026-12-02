@@ -344,6 +344,7 @@ pub fn run_extraction_with_backend(
             allow_invalidated_artifact: request.allow_invalidated_artifact,
             requires_timed_gate: true,
             page_cache: PageCacheMode::Warm,
+            network_shaper: crate::types::NetworkShaperMode::None,
             quiet_cores: &request.quiet_cores,
             lock_path: request.lock_path.as_deref(),
             build_profile: &request.build_profile,

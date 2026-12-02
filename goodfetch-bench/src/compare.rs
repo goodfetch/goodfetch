@@ -38,7 +38,7 @@ use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
     apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
-use crate::types::{ExecutionClass, PageCacheMode, RunTermination};
+use crate::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode, RunTermination};
 use crate::validate::{build_smoke_spec, matches_scenario_host};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
@@ -148,6 +148,10 @@ pub struct TargetsSummary {
 
 /// Request parameters for [`run_competitive_campaign`].
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "campaign request exposes independent boolean CLI switches (include_base_default, allow_dev_slot, allow_invalidated_artifact, netem)"
+)]
 pub struct CompareRequest {
     /// Campaign name stamped on every trial record.
     pub campaign: String,
@@ -171,6 +175,10 @@ pub struct CompareRequest {
     pub allow_dev_slot: bool,
     /// Allow invalidated artifact emission instead of aborting on dev host noise.
     pub allow_invalidated_artifact: bool,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
+    /// Require Linux kernel `tc netem` shaper (fails closed with `UnsupportedOnOs` if unavailable).
+    pub netem: bool,
     /// Deterministic interleaving seed.
     pub seed: u64,
     /// Per-trial wall timeout.
@@ -295,6 +303,7 @@ pub fn run_competitive_campaign_with_backend(
     } else {
         ExecutionClass::StrictExclusive
     };
+    let network_shaper = req.network_profile.resolve_shaper_mode(req.netem);
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -302,6 +311,7 @@ pub fn run_competitive_campaign_with_backend(
             allow_invalidated_artifact: req.allow_invalidated_artifact,
             requires_timed_gate: true,
             page_cache: PageCacheMode::Unchanged,
+            network_shaper,
             quiet_cores: &[],
             lock_path: req.lock_path.as_deref(),
             build_profile: "release",
@@ -310,7 +320,12 @@ pub fn run_competitive_campaign_with_backend(
         backend,
     )?;
 
-    let pg = ProvingGroundHandle::start(req.seed, req.proving_ground_bin.as_deref())?;
+    let pg = ProvingGroundHandle::start_with_network(
+        req.seed,
+        req.proving_ground_bin.as_deref(),
+        req.network_profile,
+        network_shaper,
+    )?;
     let mut new_records = Vec::new();
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
@@ -832,6 +847,8 @@ mod tests {
             include_base_default: false,
             allow_dev_slot: true,
             allow_invalidated_artifact: true,
+            network_profile: NetworkLatencyProfile::None,
+            netem: false,
             seed: 42,
             trial_timeout: Duration::from_secs(10),
             workspace_root: Some(ws),

@@ -35,6 +35,8 @@ pub struct HostSessionParams<'a> {
     pub requires_timed_gate: bool,
     /// OS page-cache conditioning mode.
     pub page_cache: PageCacheMode,
+    /// Network latency/loss shaper mode (`none`, `tc-netem`, or `proving-ground-userspace`).
+    pub network_shaper: NetworkShaperMode,
     /// Reserved quiet-share cores for `dev-isolated` runs.
     pub quiet_cores: &'a [u32],
     /// Optional explicit lock path override (used by parallel tests).
@@ -106,7 +108,7 @@ pub fn open_host_session(
             execution_class: params.execution_class,
             workload_kind: WorkloadKind::TimedWall,
             page_cache: params.page_cache,
-            network_shaper: NetworkShaperMode::None,
+            network_shaper: params.network_shaper,
             logical_cpus,
             reserved_quiet_cores: params.quiet_cores.to_vec(),
             allow_invalidated_artifact: params.execution_class == ExecutionClass::DevIsolated
@@ -146,7 +148,7 @@ pub fn open_host_session(
             }
         }
     } else {
-        validate_capabilities(&caps, params.page_cache, NetworkShaperMode::None)?;
+        validate_capabilities(&caps, params.page_cache, params.network_shaper)?;
         let cores = plan_disjoint_cores(
             logical_cpus,
             caps.core_isolation,
@@ -170,7 +172,7 @@ pub fn open_host_session(
         execution_class: params.execution_class,
         core_assignment: core_assignment.clone(),
         page_cache_mode: params.page_cache,
-        network_shaper_mode: NetworkShaperMode::None,
+        network_shaper_mode: params.network_shaper,
         reproduction_command: params.reproduction_command.to_owned(),
     };
     let mut host_identity = backend.build_identity(&ctx)?;

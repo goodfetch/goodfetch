@@ -17,6 +17,7 @@ use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
+use crate::calibration::load_builtin_calibration;
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
 use crate::views::{ComputeRateCard, geometric_mean};
@@ -115,16 +116,18 @@ pub struct PairedStatsConfig {
 }
 
 impl PairedStatsConfig {
-    /// Default confirmatory configuration targeting `candidate_arm`.
+    /// Default confirmatory configuration targeting `candidate_arm`, seeded
+    /// from [`load_builtin_calibration`] (`goodfetch-bench/calibration.toml`).
     #[must_use]
     pub fn confirmatory(candidate_arm: impl Into<String>) -> Self {
+        let cal = load_builtin_calibration();
         Self {
             candidate_arm: candidate_arm.into(),
             primary_metrics: BTreeMap::new(),
-            rope_delta: 0.05,
-            alpha: 0.05,
+            rope_delta: cal.rope_delta,
+            alpha: cal.alpha,
             correction: CorrectionMode::HolmBonferroni,
-            bootstrap_resamples: DEFAULT_BOOTSTRAP_RESAMPLES,
+            bootstrap_resamples: cal.bootstrap_resamples,
             rate_card: ComputeRateCard::default_public(),
         }
     }

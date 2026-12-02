@@ -8,49 +8,53 @@ import { playScript } from "@goodfetch/test-support";
 import { describe, expect, it } from "vitest";
 import { FoxhoundDatasetLoader } from "../src/index.ts";
 
-describe("FoxhoundDatasetLoader lazy streaming contract (Scripted engine)", () => {
-  it(
-    "cancels run.records after two Documents and preserves authoritative provenance",
-    { tags: ["adapter:langchain", "story:11-1138"] },
-    async () => {
-      const played = playScript("run/foxhound-loader-lazy.json");
-      await using foxhound = await connectOver(played.transport);
+describe(
+  "FoxhoundDatasetLoader lazy streaming contract (Scripted engine)",
+  { tags: ["hermetic"] },
+  () => {
+    it(
+      "cancels run.records after two Documents and preserves authoritative provenance",
+      { tags: ["adapter:langchain", "story:11-1138"] },
+      async () => {
+        const played = playScript("run/foxhound-loader-lazy.json");
+        await using foxhound = await connectOver(played.transport);
 
-      const loader = new FoxhoundDatasetLoader({
-        foxhound,
-        runId: "lazy-run",
-        dataset: "catalog",
-        contentField: "body",
-        // Deliberately request conflicting provenance keys (`url`, `number`) to prove
-        // authoritative Record metadata is never overwritten by `record.value`.
-        metadataFields: ["category", "url", "number"],
-        follow: false,
-      });
+        const loader = new FoxhoundDatasetLoader({
+          foxhound,
+          runId: "lazy-run",
+          dataset: "catalog",
+          contentField: "body",
+          // Deliberately request conflicting provenance keys (`url`, `number`) to prove
+          // authoritative Record metadata is never overwritten by `record.value`.
+          metadataFields: ["category", "url", "number"],
+          follow: false,
+        });
 
-      const collected = [];
-      for await (const doc of loader.lazyLoad()) {
-        collected.push(doc);
-        if (collected.length === 2) {
-          break;
+        const collected = [];
+        for await (const doc of loader.lazyLoad()) {
+          collected.push(doc);
+          if (collected.length === 2) {
+            break;
+          }
         }
-      }
 
-      await foxhound.close();
-      expect(played.done()).toEqual({ kind: "finished" });
-      expect(collected).toHaveLength(2);
-      expect(collected[0]?.pageContent).toBe("Item 1 body");
-      expect(collected[0]?.metadata).toEqual({
-        run_id: "lazy-run",
-        dataset: "catalog",
-        number: 1,
-        url: "https://shop.test/item/1",
-        request_id: "req-1",
-        committed_at: "2026-11-29T00:00:01.000Z",
-        category: "cat-1",
-      });
-      expect(collected[1]?.pageContent).toBe("Item 2 body");
-      expect(collected[1]?.metadata["number"]).toBe(2);
-      expect(collected[1]?.metadata["category"]).toBe("cat-2");
-    },
-  );
-});
+        await foxhound.close();
+        expect(played.done()).toEqual({ kind: "finished" });
+        expect(collected).toHaveLength(2);
+        expect(collected[0]?.pageContent).toBe("Item 1 body");
+        expect(collected[0]?.metadata).toEqual({
+          run_id: "lazy-run",
+          dataset: "catalog",
+          number: 1,
+          url: "https://shop.test/item/1",
+          request_id: "req-1",
+          committed_at: "2026-11-29T00:00:01.000Z",
+          category: "cat-1",
+        });
+        expect(collected[1]?.pageContent).toBe("Item 2 body");
+        expect(collected[1]?.metadata["number"]).toBe(2);
+        expect(collected[1]?.metadata["category"]).toBe("cat-2");
+      },
+    );
+  },
+);

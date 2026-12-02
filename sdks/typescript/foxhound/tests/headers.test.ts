@@ -26,7 +26,7 @@ function fastSiteSettings(provingGround: {
   };
 }
 
-describe("Request headers on seeds and enqueue (Attached engine)", () => {
+describe("Request headers on seeds and enqueue (Attached engine)", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 3660);
   test.override("withBrowser", false);

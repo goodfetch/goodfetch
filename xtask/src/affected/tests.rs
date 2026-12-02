@@ -25,6 +25,7 @@ fn library(name: &str, folder: &str, dependencies: &[&str]) -> Crate {
         benches: BTreeSet::new(),
         executable: false,
         runs: BTreeSet::new(),
+        reads: BTreeSet::new(),
     }
 }
 
@@ -60,12 +61,22 @@ fn running(runs: &[&str], krate: Crate) -> Crate {
     }
 }
 
+/// A crate whose tests read files inside the non-Rust package folders `reads`.
+fn reading(reads: &[&str], krate: Crate) -> Crate {
+    Crate {
+        reads: reads.iter().map(|folder| RepoPath::new(*folder)).collect(),
+        ..krate
+    }
+}
+
 fn package(ecosystem: Ecosystem, name: &str, folder: &str, dependencies: &[&str]) -> Package {
+    let dependencies = names(dependencies);
     Package {
         ecosystem,
         name: name.to_owned(),
         folder: RepoPath::new(folder),
-        dependencies: names(dependencies),
+        runtime_dependencies: dependencies.clone(),
+        dependencies,
         runs: BTreeSet::new(),
         loaded_by_every_run: false,
     }
@@ -75,6 +86,21 @@ fn package(ecosystem: Ecosystem, name: &str, folder: &str, dependencies: &[&str]
 fn package_running(runs: &[&str], package: Package) -> Package {
     Package {
         runs: names(runs),
+        ..package
+    }
+}
+
+/// Adds dev-only or test-imported workspace dependencies (which affect
+/// runner selection but not `runtime_dependencies` / `krate.reads`).
+fn package_dev_depending(dev_dependencies: &[&str], mut package: Package) -> Package {
+    package.dependencies.extend(names(dev_dependencies));
+    package
+}
+
+/// Marks a package as loaded by every run of its ecosystem's runner.
+fn package_loaded_by_every_run(package: Package) -> Package {
+    Package {
+        loaded_by_every_run: true,
         ..package
     }
 }
@@ -826,6 +852,8 @@ fn shared_crate_change_selects_both_products_tests() {
     jobs=["pre-merge","sinks","perf","visual","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier
     vitest-packages=test-support/typescript widgets
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -861,6 +889,8 @@ fn a_change_to_a_crates_tests_folder_reaches_its_tests_alone() {
     jobs=["pre-merge","sinks"]
     crates=goodfetch-collie
     vitest-packages=
+    vitest-t2-tiers=
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -1164,6 +1194,8 @@ fn foxhound_side_change_outside_any_package_selects_all_of_foxhounds_tests() {
     jobs=["pre-merge","sinks","perf","docs"]
     crates=goodfetch-conformance goodfetch-foxhound goodfetch-frontier goodfetch-sink-kafka goodfetch-sink-s3 goodfetch-sink-shared
     vitest-packages=sdks/typescript/foxhound
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=sdks/python/foxhound
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=goodfetch-sink-kafka goodfetch-sink-s3
@@ -1182,6 +1214,8 @@ fn workspace_input_change_selects_everything() {
     jobs=["pre-merge","sinks","perf","visual","docs","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier goodfetch-protocol goodfetch-proving-ground goodfetch-sink-kafka goodfetch-sink-s3 goodfetch-sink-shared goodfetch-test-support xtask
     vitest-packages=sdks/typescript/collie sdks/typescript/collie-client sdks/typescript/foxhound test-support/typescript widgets widgets/extra
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=sdks/python/collie sdks/python/collie-client sdks/python/foxhound test-support/python
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=goodfetch-sink-kafka goodfetch-sink-s3
@@ -1255,6 +1289,55 @@ fn t2_affected_selection_covers_each_surface(
             .split_whitespace()
             .any(|m| m == expected_member),
         "expected `{expected_member}` in `{key}`:\n{selection}"
+    );
+}
+
+#[rstest]
+#[case::ts_sdk_source_runs_unit_and_hermetic_only(
+    &["sdks/typescript/collie/src/index.ts"],
+    "hermetic",
+    "!browser && !container && !registry"
+)]
+#[case::browser_component_test_triggers_browser_tier(
+    &["widgets/src/button.test.tsx"],
+    "hermetic browser",
+    "!container && !registry"
+)]
+#[case::container_harness_triggers_container_tier(
+    &["test-support/typescript/src/integrations.ts"],
+    "hermetic container",
+    "!browser && !registry"
+)]
+#[case::install_harness_triggers_registry_tier(
+    &["sdks/typescript/collie/tests/install.install.test.ts"],
+    "hermetic registry",
+    "!browser && !container"
+)]
+#[case::package_manifest_triggers_registry_tier(
+    &["sdks/typescript/collie/package.json"],
+    "hermetic registry",
+    "!browser && !container"
+)]
+#[case::rust_executable_build_closure_triggers_all_heavy_vitest_tiers(
+    &["crates/goodfetch-engine/src/lib.rs"],
+    "hermetic browser container registry",
+    ""
+)]
+fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
+    #[case] paths: &[&str],
+    #[case] expected_tiers: &str,
+    #[case] expected_filter: &str,
+) {
+    let selection = select_paths(paths);
+    assert_eq!(
+        value(&selection, "vitest-t2-tiers"),
+        expected_tiers,
+        "{selection}"
+    );
+    assert_eq!(
+        value(&selection, "vitest-t2-tags-filter"),
+        expected_filter,
+        "{selection}"
     );
 }
 
@@ -1560,4 +1643,358 @@ fn zeng_triad_regression_fixtures_close_all_four_readers_blind_spots(
         conformance, expected_wide,
         "expected wide={expected_wide} for changed={changed}:\n{selection}"
     );
+}
+
+#[test]
+fn dual_manifest_adapter_folders_preserve_per_runner_identity_for_python_ts_and_shared_edits() {
+    use Ecosystem::{Python, TypeScript};
+
+    let mut workspace = fixture();
+    for (ts_name, py_name, folder) in [
+        (
+            "@goodfetch/collie-langchain",
+            "goodfetch-collie-langchain",
+            "adapters/collie/langchain",
+        ),
+        (
+            "@goodfetch/foxhound-langchain",
+            "goodfetch-foxhound-langchain",
+            "adapters/foxhound/langchain",
+        ),
+    ] {
+        workspace
+            .packages
+            .push(package(TypeScript, ts_name, folder, &[]));
+        workspace
+            .packages
+            .push(package(Python, py_name, folder, &[]));
+    }
+
+    for (folder, py_file, ts_file, shared_file) in [
+        (
+            "adapters/collie/langchain",
+            "adapters/collie/langchain/src/goodfetch_collie_langchain/tools.py",
+            "adapters/collie/langchain/src/index.ts",
+            "adapters/collie/langchain/README.md",
+        ),
+        (
+            "adapters/foxhound/langchain",
+            "adapters/foxhound/langchain/src/goodfetch_foxhound_langchain/tools.py",
+            "adapters/foxhound/langchain/src/index.ts",
+            "adapters/foxhound/langchain/README.md",
+        ),
+    ] {
+        // Planted break: Python-only edit in a dual-manifest folder selects only `pytest:<folder>`.
+        let py_sel = select(
+            &workspace,
+            &[RepoPath::new(py_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            py_sel.members(),
+            names(&[&format!("pytest:{folder}")]),
+            "{py_sel}"
+        );
+
+        // TypeScript-only edit in a dual-manifest folder selects only `ts:<folder>`.
+        let ts_sel = select(
+            &workspace,
+            &[RepoPath::new(ts_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            ts_sel.members(),
+            names(&[&format!("ts:{folder}")]),
+            "{ts_sel}"
+        );
+
+        // Shared file (README.md) in a dual-manifest folder selects both ecosystems.
+        let both_sel = select(
+            &workspace,
+            &[RepoPath::new(shared_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            both_sel.members(),
+            names(&[&format!("ts:{folder}"), &format!("pytest:{folder}")]),
+            "{both_sel}"
+        );
+    }
+
+    // WorkspaceMembers emits prefixed identities for dual-manifest folders and resolves folders back.
+    let members = WorkspaceMembers { workspace };
+    let all: BTreeSet<String> = members.all().map(|(name, _)| name).collect();
+    assert!(all.contains("ts:adapters/collie/langchain"));
+    assert!(all.contains("pytest:adapters/collie/langchain"));
+    assert!(!all.contains("adapters/collie/langchain"));
+    assert_eq!(
+        members
+            .folder("pytest:adapters/collie/langchain")
+            .as_deref(),
+        Some("adapters/collie/langchain")
+    );
+    assert_eq!(
+        members.folder("ts:adapters/foxhound/langchain").as_deref(),
+        Some("adapters/foxhound/langchain")
+    );
+}
+
+#[rstest]
+#[case::typescript_sdk_direct("sdks/typescript/foxhound/src/generated/types.ts", true)]
+#[case::typescript_sdk_transitive_dep("sdks/typescript/collie-client/src/index.ts", true)]
+#[case::python_sdk_direct(
+    "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py",
+    true
+)]
+#[case::unrelated_package("widgets/src/index.ts", false)]
+fn crate_reading_non_rust_packages_selects_its_tests_alone(
+    #[case] changed_path: &str,
+    #[case] selected: bool,
+) {
+    let mut workspace = fixture();
+    let foxhound = workspace
+        .crates
+        .iter_mut()
+        .find(|krate| krate.name == "goodfetch-foxhound")
+        .unwrap();
+    *foxhound = with_benches(
+        &["instructions"],
+        reading(
+            &["sdks/typescript/foxhound", "sdks/python/foxhound"],
+            std::mem::replace(foxhound, library("placeholder", "crates/placeholder", &[])),
+        ),
+    );
+    let selection = select(
+        &workspace,
+        &[RepoPath::new(changed_path)],
+        &ChangedParts::default(),
+    );
+
+    let expected_crates = if selected { "goodfetch-foxhound" } else { "" };
+    assert_eq!(value(&selection, "crates"), expected_crates, "{selection}");
+    // Tests alone are reached: bench targets and dependants stay out.
+    assert_eq!(value(&selection, "bench-targets"), "", "{selection}");
+    assert!(!selection.selects(Job::Perf), "{selection}");
+
+    // Removing the read edge drops the crate from selection.
+    let without_edge = select(
+        &fixture(),
+        &[RepoPath::new(changed_path)],
+        &ChangedParts::default(),
+    );
+    assert_eq!(value(&without_edge, "crates"), "", "{without_edge}");
+}
+
+/// Fixture mirroring the repository's `test-support/*` runner fan-out,
+/// `package.runs` on both Products, and dev/import cycles between
+/// `test-support/*` and both SDKs, plus `reads` on `goodfetch-collie`,
+/// `goodfetch-foxhound`, and `goodfetch-test-support`.
+fn fixture_with_reads_and_test_support_cycles() -> Workspace {
+    let mut workspace = fixture();
+    for krate in &mut workspace.crates {
+        match krate.name.as_str() {
+            "goodfetch-collie" => {
+                krate.reads = ["sdks/typescript/collie", "sdks/python/collie"]
+                    .into_iter()
+                    .map(RepoPath::new)
+                    .collect();
+            }
+            "goodfetch-foxhound" => {
+                krate.reads = ["sdks/typescript/foxhound", "sdks/python/foxhound"]
+                    .into_iter()
+                    .map(RepoPath::new)
+                    .collect();
+            }
+            "goodfetch-test-support" => {
+                krate.reads = [RepoPath::new("test-support/typescript")]
+                    .into_iter()
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    for pkg in &mut workspace.packages {
+        let placeholder = package(pkg.ecosystem, "", "", &[]);
+        let current = std::mem::replace(pkg, placeholder);
+        *pkg = match current.name.as_str() {
+            "@goodfetch/test-support" => package_loaded_by_every_run(package_dev_depending(
+                &["@goodfetch/collie", "@goodfetch/foxhound"],
+                package_running(
+                    &[
+                        "goodfetch-collie",
+                        "goodfetch-foxhound",
+                        "goodfetch-proving-ground",
+                    ],
+                    current,
+                ),
+            )),
+            "goodfetch-test-support" => package_loaded_by_every_run(package_dev_depending(
+                &["goodfetch-collie", "goodfetch-foxhound"],
+                package_running(
+                    &[
+                        "goodfetch-collie",
+                        "goodfetch-foxhound",
+                        "goodfetch-proving-ground",
+                    ],
+                    current,
+                ),
+            )),
+            "@goodfetch/collie" | "@goodfetch/foxhound" => {
+                package_dev_depending(&["@goodfetch/test-support"], current)
+            }
+            "goodfetch-collie" | "goodfetch-foxhound" => {
+                package_dev_depending(&["goodfetch-test-support"], current)
+            }
+            _ => current,
+        };
+    }
+    workspace
+}
+
+/// Regression for K1 (#4299): `krate.reads` must not leak across Foxhound and
+/// Collie via `package.runs`, `loaded_by_every_run`, or dev/import cycles
+/// through `test-support/*`, while preserving transitive runtime dependencies.
+#[rstest]
+#[case::foxhound_only_rust_change(
+    "crates/foxhound/goodfetch-frontier/src/lib.rs",
+    &["goodfetch-frontier", "goodfetch-foxhound"],
+    &["goodfetch-collie"],
+)]
+#[case::foxhound_only_typescript_sdk(
+    "sdks/typescript/foxhound/tests/crawl.test.ts",
+    &["goodfetch-foxhound"],
+    &["goodfetch-collie", "goodfetch-test-support"],
+)]
+#[case::foxhound_only_python_sdk(
+    "sdks/python/foxhound/tests/test_crawl.py",
+    &["goodfetch-foxhound"],
+    &["goodfetch-collie"],
+)]
+#[case::collie_only_python_sdk(
+    "sdks/python/collie/src/goodfetch_collie/__init__.py",
+    &["goodfetch-collie"],
+    &["goodfetch-foxhound"],
+)]
+#[case::python_test_support_only(
+    "test-support/python/src/goodfetch_test_support/tools.py",
+    &[],
+    &["goodfetch-collie", "goodfetch-foxhound"],
+)]
+#[case::shared_typescript_client_reaches_both_products(
+    "sdks/typescript/collie-client/src/index.ts",
+    &["goodfetch-collie", "goodfetch-foxhound"],
+    &["goodfetch-test-support"],
+)]
+#[case::shared_python_client_reaches_both_products(
+    "sdks/python/collie-client/src/goodfetch_collie_client/__init__.py",
+    &["goodfetch-collie", "goodfetch-foxhound"],
+    &[],
+)]
+fn crate_reads_keeps_foxhound_and_collie_isolated_across_runs_and_dev_cycles(
+    #[case] changed_path: &str,
+    #[case] expected_present: &[&str],
+    #[case] expected_absent: &[&str],
+) {
+    let workspace = fixture_with_reads_and_test_support_cycles();
+    let selection = select(
+        &workspace,
+        &[RepoPath::new(changed_path)],
+        &ChangedParts::default(),
+    );
+    let crates_line = value(&selection, "crates");
+    let crates: BTreeSet<&str> = crates_line.split_whitespace().collect();
+    for name in expected_present {
+        assert!(
+            crates.contains(name),
+            "expected `{name}` to be selected for `{changed_path}`:\n{selection}"
+        );
+    }
+    for name in expected_absent {
+        assert!(
+            !crates.contains(name),
+            "expected `{name}` NOT to be selected for `{changed_path}`:\n{selection}"
+        );
+    }
+}
+
+/// Guard-v2-verified zero-step narrowed entries (`R4`, #4347): editing only
+/// `ci/just/dev.just` (with no test literal-reader hitting it) routes to
+/// `gate=quick` (never `gate=full` or `gate=docs`), even when paired with a
+/// document edit, while a non-zero-step narrowed domain file such as
+/// `ci/just/formal.just` stays `gate=full`, and a test literal-reader naming
+/// `ci/just/dev.just` widens to `gate=full`.
+#[test]
+fn zero_step_narrowed_dev_just_routes_to_quick_unless_read_by_a_test() {
+    let dev_only = select_paths(&["ci/just/dev.just"]);
+    assert_eq!(value(&dev_only, "gate"), "quick", "{dev_only}");
+    assert_eq!(value(&dev_only, "jobs"), "[]", "{dev_only}");
+
+    let dev_and_doc = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
+    assert_eq!(value(&dev_and_doc, "gate"), "quick", "{dev_and_doc}");
+    assert_eq!(value(&dev_and_doc, "jobs"), "[\"docs\"]", "{dev_and_doc}");
+
+    let formal = select_paths(&["ci/just/formal.just"]);
+    assert_eq!(value(&formal, "gate"), "full", "{formal}");
+
+    let (widened, conformance_selected) = selection_with_readers(
+        &[(
+            "crates/goodfetch-conformance/src/lib.rs",
+            "const DEV_RECIPES: &str = \"ci/just/dev.just\";\n",
+        )],
+        "ci/just/dev.just",
+    );
+    assert!(
+        conformance_selected,
+        "expected literal reader crate to be selected:\n{widened}"
+    );
+    assert_eq!(value(&widened, "gate"), "full", "{widened}");
+}
+
+/// `.just` domain recipe files strip `#` comments in `tests_read_elsewhere`
+/// just like the root `justfile` (`R4`, #4347), so a `#`-commented test path
+/// inside a `.just` file does not falsely widen selection while an uncommented
+/// recipe line naming the test path does.
+#[test]
+fn dot_just_files_strip_hash_comments_in_reader_scan() {
+    let (_comment_only, comment_hits) = selection_with_readers(
+        &[(
+            "ci/just/dev.just",
+            "# crates/goodfetch-collie/tests/it/log.rs\ndev-helper:\n    echo ok\n",
+        )],
+        "crates/goodfetch-collie/tests/it/log.rs",
+    );
+    assert!(
+        !comment_hits,
+        "commented path in .just file must not widen selection"
+    );
+
+    let (_active_line, active_hits) = selection_with_readers(
+        &[(
+            "ci/just/dev.just",
+            "dev-helper:\n    cat crates/goodfetch-collie/tests/it/log.rs\n",
+        )],
+        "crates/goodfetch-collie/tests/it/log.rs",
+    );
+    assert!(
+        active_hits,
+        "uncommented path in .just file must widen selection"
+    );
+}
+
+/// K4 (`R4`, #4347): Scripts executed directly by live `xtask` tests
+/// (`ci/t3-run.sh`, `ci/mutants.sh`, `ci/backstop-green.sh`) must select
+/// `gate=full` rather than `gate=quick`, while `ci/just/dev.just` stays
+/// `gate=quick`.
+#[test]
+fn xtask_tested_ci_scripts_select_full_while_dev_just_stays_quick() {
+    for script in ["ci/t3-run.sh", "ci/mutants.sh", "ci/backstop-green.sh"] {
+        let out = select_paths(&[script]);
+        assert_eq!(
+            value(&out, "gate"),
+            "full",
+            "editing {script} must select gate=full:\n{out}"
+        );
+    }
+    let dev = select_paths(&["ci/just/dev.just"]);
+    assert_eq!(value(&dev, "gate"), "quick", "{dev}");
 }

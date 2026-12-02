@@ -24,7 +24,7 @@ async function nextFrames(): Promise<void> {
   }
 }
 
-test("hovering", async () => {
+test("hovering", { tags: ["browser"] }, async () => {
   const trigger = renderTrigger();
 
   await userEvent.hover(trigger);
@@ -32,7 +32,7 @@ test("hovering", async () => {
   expect(trigger.matches(":hover")).toBe(true);
 });
 
-test("not hovered", async () => {
+test("not hovered", { tags: ["browser"] }, async () => {
   const trigger = renderTrigger();
 
   await nextFrames();

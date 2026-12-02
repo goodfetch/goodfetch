@@ -40,7 +40,7 @@ function getFrom(address: string, path: string, headers: IncomingHttpHeaders): P
   });
 }
 
-describe("provingGround", () => {
+describe("provingGround", { tags: ["hermetic"] }, () => {
   test.override("provingGroundSeed", 341);
 
   test("answers on its address with the seed asked for", async ({ provingGround }) => {

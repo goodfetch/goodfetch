@@ -63,7 +63,7 @@ function extractLastToolPayload(
   return undefined;
 }
 
-describe("@goodfetch/collie-mastra peer range cells", () => {
+describe("@goodfetch/collie-mastra peer range cells", { tags: ["hermetic"] }, () => {
   test(
     "drives a Mastra Agent tool loop against pinned lowest peer (@mastra/core@1.0.0)",
     { tags: ["adapter:mastra", "story:11-244"] },

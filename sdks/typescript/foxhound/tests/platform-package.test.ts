@@ -55,7 +55,7 @@ function installedProject(project: string, engine: string): string {
   return executable;
 }
 
-describe("@goodfetch/foxhound installed with its platform package", () => {
+describe("@goodfetch/foxhound installed with its platform package", { tags: ["hermetic"] }, () => {
   test(
     "starts the executable the platform package holds, whatever Collie's engine-path variable names",
     { tags: ["story:11-1001", "story:11-1007"] },

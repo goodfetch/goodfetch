@@ -14,6 +14,7 @@
 import { sep } from "node:path";
 import { readFeatureIds } from "@goodfetch/test-support/features";
 import type { ServedOptions } from "@goodfetch/test-support/playwright";
+import { resolvePlaywrightWorkers } from "@goodfetch/test-support/runner-grants";
 import { defineConfig, type PlaywrightTestConfig } from "@playwright/test";
 import { PLAYWRIGHT_VISUAL_TESTS, visualConfig } from "@goodfetch/test-support/visual-config";
 
@@ -33,21 +34,38 @@ const ignored = [
 
 // The docs site's tests (`website/tests/`) read the built site, which their
 // setup project builds once per run before any of them starts, every kept
-// version included (TESTING.md, Docs site). Only their own projects run
-// them, on Chromium, and in the Release suite on Firefox and WebKit too,
-// but for the link check, which opens no browser.
+// version included (TESTING.md, Docs site). In merge gates (`N3`, #4340), the
+// dedicated `docs-site-build` gate step builds the site first and sets
+// `GOODFETCH_DOCS_SITE_PREBUILT=1` so Playwright skips rebuilding inside setup,
+// while ad-hoc local Playwright runs leave it unset and auto-build as before.
+// When `GOODFETCH_DOCS_AXE_SEPARATE=1` is set outside the Release suite, the
+// dedicated `docs-site-axe` gate step owns the 32 axe shards on Chromium so
+// `docs-site` skips duplicating them. Only their own projects run them, on
+// Chromium, and in the Release suite on Firefox and WebKit too, but for the
+// link check, which opens no browser.
 const docsSiteTests = new RegExp(`^${root}/website/tests/[^/]+\\.spec\\.ts$`);
 const docsSiteBuild = new RegExp(`^${root}/website/tests/build\\.setup\\.ts$`);
 const docsSiteLinks = new RegExp(`^${root}/website/tests/links\\.spec\\.ts$`);
+const docsSitePrebuilt = process.env["GOODFETCH_DOCS_SITE_PREBUILT"] === "1";
+const docsAxeSeparate =
+  process.env["GOODFETCH_DOCS_AXE_SEPARATE"] === "1" &&
+  process.env["GOODFETCH_TEST_SUITE"] !== "release";
+const docsLinksSeparate =
+  process.env["GOODFETCH_DOCS_LINKS_SEPARATE"] === "1" &&
+  process.env["GOODFETCH_TEST_SUITE"] !== "release";
+const DOCS_SITE_AXE_GREP = /every page of next passes axe/;
 const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webkit")[]) =>
   browserNames.map((browserName) => ({
     name: browserName === "chromium" ? "docs-site" : `docs-site-${browserName}`,
     testMatch: docsSiteTests,
     testIgnore:
       browserName === "chromium"
-        ? [PLAYWRIGHT_VISUAL_TESTS]
+        ? docsLinksSeparate
+          ? [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks]
+          : [PLAYWRIGHT_VISUAL_TESTS]
         : [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks],
-    dependencies: ["docs-site-build"],
+    ...(browserName === "chromium" && docsAxeSeparate ? { grepInvert: DOCS_SITE_AXE_GREP } : {}),
+    dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
     use: { browserName },
   }));
 
@@ -96,7 +114,7 @@ const liveProjects: ServedProject[] =
         {
           name: "docs-external-links",
           testMatch: new RegExp(`^${root}/website/tests/live/external-links\\.live\\.ts$`),
-          dependencies: ["docs-site-build"],
+          dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
         },
         {
           name: "docs-deploy-smoke",
@@ -116,9 +134,10 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   retries: 0,
   failOnFlakyTests: true,
   fullyParallel: true,
-  // Bound concurrent Chromium process trees on shared multi-slot hosts
-  // (defaults to 50% of logical CPUs = 16 browser trees on a 32-thread host).
-  workers: process.env["CI"] ? 8 : 4,
+  // Honor explicit budget-derived worker grants inside a gate
+  // (`GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS`, #4329) while keeping
+  // bounded local defaults outside a gate.
+  workers: resolvePlaywrightWorkers(process.env),
   timeout: 300_000,
   reportSlowTests: { max: 0, threshold: 30_000 },
   reporter: [["list"], ["junit", { outputFile: "target/junit/playwright.xml" }]],
@@ -127,7 +146,7 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   use: { trace: "retain-on-failure" },
   projects: [
     { name: "default", testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests] },
-    { name: "docs-site-build", testMatch: docsSiteBuild },
+    ...(docsSitePrebuilt ? [] : [{ name: "docs-site-build", testMatch: docsSiteBuild }]),
     ...docsSiteProjects(["chromium"]),
     ...releaseProjects,
     ...liveProjects,

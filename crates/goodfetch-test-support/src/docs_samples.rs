@@ -229,6 +229,34 @@ pub struct RunnerCountReport {
     pub product: String,
     /// Number of cases executed.
     pub count: usize,
+    /// Active gate or suite run ID, when set via `GOODFETCH_DOCS_SAMPLES_RUN_ID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Returns the external per-run counts directory for docs-samples runner
+/// reports (`GOODFETCH_DOCS_SAMPLES_COUNTS_DIR` when set, otherwise
+/// `<target>/docs-samples-counts` beside `manifest_dir`).
+#[must_use]
+pub fn docs_samples_counts_dir(manifest_dir: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("GOODFETCH_DOCS_SAMPLES_COUNTS_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    manifest_dir
+        .parent()
+        .unwrap_or(manifest_dir)
+        .join("docs-samples-counts")
+}
+
+/// Returns the active docs-samples run ID from `GOODFETCH_DOCS_SAMPLES_RUN_ID`
+/// when set and non-empty.
+#[must_use]
+pub fn active_docs_samples_run_id() -> Option<String> {
+    std::env::var("GOODFETCH_DOCS_SAMPLES_RUN_ID")
+        .ok()
+        .filter(|value| !value.is_empty())
 }
 
 /// Parsed `.trycmd` console command block.

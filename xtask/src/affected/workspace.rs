@@ -76,6 +76,11 @@ pub(crate) struct Crate {
     /// reaches its tests, not its bench targets or its dependants (issue
     /// 2090's F9).
     pub(crate) runs: BTreeSet<String>,
+    /// The non-Rust workspace package folders (pnpm or uv) whose files its
+    /// tests read at run time, from `[package.metadata.goodfetch] reads`: a
+    /// change to one (or a package it depends on) reaches its tests alone,
+    /// not its bench targets or its dependants (#4299).
+    pub(crate) reads: BTreeSet<RepoPath>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +99,11 @@ pub(crate) struct Package {
     /// The members of its own workspace it depends on, or its files
     /// import.
     pub(crate) dependencies: BTreeSet<String>,
+    /// The members of its own workspace it depends on at run time (excluding
+    /// dev-dependencies, dependency groups and scanned source imports), used
+    /// to trace `[package.metadata.goodfetch] reads` without leaking through
+    /// `test-support/*` dev/import cycles (#4299).
+    pub(crate) runtime_dependencies: BTreeSet<String>,
     /// The crates whose executables its tests run through the test tool
     /// manifest, from `goodfetch.runs` in `package.json` or
     /// `[tool.goodfetch] runs` in `pyproject.toml`: a change to one reaches
@@ -116,7 +126,7 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     let mut visual_tests = Vec::new();
     find_visual_tests(root, root, &mut visual_tests)?;
     visual_tests.sort();
-    let crates = crates(cargo, root)?;
+    let crates = crates(cargo, root, &packages)?;
     let kennel = kennel(cargo, root, &crates)?;
     let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
     let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
@@ -184,6 +194,12 @@ fn kennel(cargo: &OsStr, root: &Path, crates: &[Crate]) -> Result<Kennel> {
                 .filter(|name| root_crate(name))
                 .cloned(),
         );
+        if !package.reads().is_empty() {
+            bail!(
+                "{}: `[package.metadata.goodfetch] reads` is not supported in the Kennel workspace",
+                package.name
+            );
+        }
         found.runs.extend(package.runs());
     }
     Ok(found)
@@ -260,12 +276,14 @@ fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
     Ok(RepoPath::new(segments.join("/")))
 }
 
-fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
+fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>> {
     let packages = metadata::packages(cargo, root)?;
     let members: BTreeSet<&str> = packages
         .iter()
         .map(|package| package.name.as_str())
         .collect();
+    let non_rust_folders: BTreeSet<&RepoPath> =
+        non_rust.iter().map(|package| &package.folder).collect();
     packages
         .iter()
         .map(|package| {
@@ -273,6 +291,16 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                 .manifest_path
                 .parent()
                 .with_context(|| format!("{} has no folder", package.manifest_path.display()))?;
+            let reads: BTreeSet<RepoPath> = package.reads().into_iter().map(RepoPath::new).collect();
+            for target in &reads {
+                if !non_rust_folders.contains(target) {
+                    bail!(
+                        "{}: `[package.metadata.goodfetch] reads` names `{}` which is not a pnpm or uv workspace package folder",
+                        package.name,
+                        target.as_str()
+                    );
+                }
+            }
             Ok(Crate {
                 name: package.name.clone(),
                 folder: relative(root, folder)?,
@@ -302,6 +330,7 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                     .iter()
                     .any(|target| target.kind.iter().any(|kind| kind == "bin")),
                 runs: package.runs().into_iter().collect(),
+                reads,
             })
         })
         .collect()
@@ -393,6 +422,16 @@ fn typescript_packages(root: &Path) -> Result<Vec<Package>> {
             .cloned()
             .chain(imported)
             .collect(),
+            runtime_dependencies: [
+                &manifest.dependencies,
+                &manifest.peer_dependencies,
+                &manifest.optional_dependencies,
+            ]
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .filter(|name| names.contains(*name))
+            .cloned()
+            .collect(),
             name: manifest.name,
             runs: runs(manifest.goodfetch),
             folder,
@@ -477,10 +516,14 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
             bail!("{} has no [project] table", folder.display());
         };
         let runs = runs(pyproject.tool.and_then(|tool| tool.goodfetch));
-        let requirements: Vec<String> = project
+        let runtime_requirements: Vec<String> = project
             .dependencies
             .iter()
             .chain(project.optional_dependencies.values().flatten())
+            .cloned()
+            .collect();
+        let requirements: Vec<String> = runtime_requirements
+            .iter()
             .cloned()
             .chain(
                 pyproject
@@ -495,16 +538,17 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
             relative(root, &folder)?,
             python_name(&project.name),
             requirements,
+            runtime_requirements,
             runs,
             plugin,
         ));
     }
     let names: BTreeSet<String> = members
         .iter()
-        .map(|(_, name, _, _, _)| name.clone())
+        .map(|(_, name, _, _, _, _)| name.clone())
         .collect();
     let mut packages = Vec::new();
-    for (folder, name, requirements, runs, plugin) in members {
+    for (folder, name, requirements, runtime_requirements, runs, plugin) in members {
         let mut imported = imports::of_folder(&root.join(folder.as_str()), &["py"], |text| {
             imports::python(text, &names)
         })?;
@@ -516,6 +560,11 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
                 .map(|requirement| python_name(requirement))
                 .filter(|dependency| names.contains(dependency))
                 .chain(imported)
+                .collect(),
+            runtime_dependencies: runtime_requirements
+                .iter()
+                .map(|requirement| python_name(requirement))
+                .filter(|dependency| names.contains(dependency))
                 .collect(),
             name,
             folder,

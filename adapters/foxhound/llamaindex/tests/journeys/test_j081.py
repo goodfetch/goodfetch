@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -53,27 +52,20 @@ def _invoke_runner(
     payload: dict[str, Any],
     run_env: Mapping[str, str],
 ) -> dict[str, Any]:
-    env_python = (
-        PACKAGE_DIR
-        / ".venv"
-        / ("Scripts" if sys.platform == "win32" else "bin")
-        / ("python.exe" if sys.platform == "win32" else "python")
-    )
-    cmd = (
-        [str(env_python), str(RUNNER_PATH), command]
-        if env_python.is_file()
-        else [
-            "uv",
-            "run",
-            "--frozen",
-            "--offline",
-            "--directory",
-            str(PACKAGE_DIR),
-            "python",
-            str(RUNNER_PATH),
-            command,
-        ]
-    )
+    # Always invoke via `uv run --frozen --offline` so parallel pytest-xdist
+    # workers synchronize on uv's `.venv` lock instead of racing on a partially
+    # populated `.venv/bin/python`.
+    cmd = [
+        "uv",
+        "run",
+        "--frozen",
+        "--offline",
+        "--directory",
+        str(PACKAGE_DIR),
+        "python",
+        str(RUNNER_PATH),
+        command,
+    ]
     env = {
         **dict(run_env),
         "PATH": os.environ.get("PATH", ""),

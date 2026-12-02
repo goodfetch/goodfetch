@@ -70,7 +70,7 @@ function environment(): NodeJS.ProcessEnv {
   return env;
 }
 
-describe("measureRepeatability", () => {
+describe("measureRepeatability", { tags: ["browser"] }, () => {
   test("finds that a case rendering the same pixels every run repeats", async ({ processes }) => {
     const root = project({ "still.visual.spec.ts": spec({ moving: false }) });
 

@@ -306,6 +306,9 @@ pub(crate) enum Command {
         /// Optional relative source file path for cost-tier classification.
         #[arg(long)]
         file: Option<String>,
+        /// Optional declarative test tags (for example Vitest cost tags `hermetic`, `browser`, `container`, `registry`).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
 }
 
@@ -342,8 +345,18 @@ impl ExitTier {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn exit_tier(runner: Runner, test: &TestId, test_file: Option<&str>) -> ExitTier {
-    if crate::runners::is_heavy_test(runner, test, test_file) {
+    exit_tier_with_tags(runner, test, test_file, &[])
+}
+
+pub(crate) fn exit_tier_with_tags(
+    runner: Runner,
+    test: &TestId,
+    test_file: Option<&str>,
+    tags: &[String],
+) -> ExitTier {
+    if crate::runners::is_heavy_test_with_tags(runner, test, test_file, tags) {
         ExitTier::HeavyT3
     } else {
         ExitTier::Lightweight
@@ -393,9 +406,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::ExitPlan { runner, id, file } => {
+        Command::ExitPlan {
+            runner,
+            id,
+            file,
+            tags,
+        } => {
             let test = TestId::parse(runner, &id)?;
-            let tier = exit_tier(runner, &test, file.as_deref());
+            let tier = exit_tier_with_tags(runner, &test, file.as_deref(), &tags);
             output::line(&format!(
                 "runner={}\nid={}\nheavy={}\nwindow={}\nrequired_runs={}",
                 runner.name(),

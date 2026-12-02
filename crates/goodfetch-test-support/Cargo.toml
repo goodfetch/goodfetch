@@ -83,10 +83,11 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 bindgen.workspace = true
 
 # Its integration tests start the Proving ground and both Products'
-# executables through the test tool manifest, so a change to any runs them
-# (TESTING.md, Commands).
+# executables through the test tool manifest and read TypeScript test-support
+# fixtures, so a change to any runs them (TESTING.md, Commands; #4299).
 [package.metadata.goodfetch]
 runs = ["goodfetch-collie", "goodfetch-foxhound", "goodfetch-proving-ground"]
+reads = ["test-support/typescript"]
 
 [package.metadata.cargo-shear]
 ignored = ["bindgen"]

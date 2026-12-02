@@ -7,7 +7,7 @@ import { readFeatureIds, refuseUnknownCovers } from "@goodfetch/test-support/fea
 
 const fixtures = fileURLToPath(new URL("fixtures/features/", import.meta.url));
 
-describe("readFeatureIds", () => {
+describe("readFeatureIds", { tags: ["hermetic"] }, () => {
   test("gives every Feature ID of the inventory, a retired one included", () => {
     expect(readFeatureIds(`${fixtures}valid`)).toEqual(["operation:sample.echo", "story:1-3"]);
   });
@@ -22,7 +22,7 @@ describe("readFeatureIds", () => {
   });
 });
 
-describe("refuseUnknownCovers", () => {
+describe("refuseUnknownCovers", { tags: ["hermetic"] }, () => {
   const metadata = { features: ["operation:sample.echo", "story:1-3"] };
 
   test("accepts covers annotations of listed Features beside other annotations", () => {

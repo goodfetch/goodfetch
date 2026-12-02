@@ -58,7 +58,7 @@ const COVERS_ALL = [
   "setting:network.throttle",
 ] as const;
 
-describe("Browser setup as typed SessionSettings (Scripted engine)", () => {
+describe("Browser setup as typed SessionSettings (Scripted engine)", { tags: ["hermetic"] }, () => {
   test(
     "sends all 12 browser setup keys on an Attached engine",
     { tags: ["client_case/session-browser-setup-settings", "attached", ...COVERS_ALL] },
@@ -111,7 +111,7 @@ describe("Browser setup as typed SessionSettings (Scripted engine)", () => {
   );
 });
 
-describe("Browser setup observed on a Proving ground page", () => {
+describe("Browser setup observed on a Proving ground page", { tags: ["browser"] }, () => {
   test.override("provingGroundSeed", 1305);
   test.override("withBrowser", true);
 

@@ -64,7 +64,7 @@ function makeN8nCtx(
   } as unknown as IExecuteFunctions;
 }
 
-describe("a Foxhound Integration on a Collie Daemon", () => {
+describe("a Foxhound Integration on a Collie Daemon", { tags: ["hermetic"] }, () => {
   test.override({ product: "collie", withDaemon: true, withHttpListener: true });
 
   test(

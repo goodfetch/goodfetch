@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ValidateFunction } from "ajv/dist/2020.js";
+import { requireCostTag } from "./cost-tags.ts";
 import { TestSupportError } from "./errors.ts";
 import type { ProcessRecord, RecordedProcess } from "./process-record.ts";
 import type { DaemonDescription } from "./daemon.ts";
@@ -151,6 +152,12 @@ export async function startTestEnv(start: TestEnvStart): Promise<StartedTestEnv>
       : ["--proving-ground", String(start.provingGroundSeed)];
   const daemon = start.daemon === undefined ? [] : [`--daemon=${start.daemon}`];
   const httpListener = start.httpListener === true ? ["--http-listener"] : [];
+  if (start.browser === true) {
+    requireCostTag("browser", "startTestEnv({ browser: true })");
+  }
+  if (start.browserDownload !== undefined) {
+    requireCostTag("browser", "startTestEnv({ browserDownload })");
+  }
   const browser = start.browser === true ? ["--browser"] : [];
   const browserDownload =
     start.browserDownload === undefined ? [] : [`--browser-download=${start.browserDownload}`];

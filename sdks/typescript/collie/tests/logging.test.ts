@@ -14,120 +14,132 @@ function fromEngineLog(logged: readonly Logged[]): Logged[] {
   return logged.filter(({ fields }) => fields?.["source"] === "engine");
 }
 
-describe("the host's logger on the Scripted engine as the Attached engine", () => {
-  test(
-    "sends the logger's level in hello, and again before a start only once it changed",
-    { tags: ["client_case/log-level-follows-the-logger", "attached", "story:11-26"] },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-follows-the-logger.json");
-      const { logger, logged } = capturingLogger("debug");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
+describe(
+  "the host's logger on the Scripted engine as the Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "sends the logger's level in hello, and again before a start only once it changed",
+      { tags: ["client_case/log-level-follows-the-logger", "attached", "story:11-26"] },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-follows-the-logger.json");
+        const { logger, logged } = capturingLogger("debug");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
 
-      await (await collie.start({ runId: "first" })).finish();
-      await (await collie.start({ runId: "second" })).finish();
-      logger.level = "warn";
-      await (await collie.start({ runId: "third" })).finish();
-      await collie.close();
+        await (await collie.start({ runId: "first" })).finish();
+        await (await collie.start({ runId: "second" })).finish();
+        logger.level = "warn";
+        await (await collie.start({ runId: "third" })).finish();
+        await collie.close();
 
-      await clientCase.check(
-        "the engine read hello at debug, no change for the second start and one change to warn before the third, so it wrote no failure",
-        () => expect(logged.filter(({ method }) => method === "warn")).toEqual([]),
-      );
-    },
-  );
+        await clientCase.check(
+          "the engine read hello at debug, no change for the second start and one change to warn before the third, so it wrote no failure",
+          () => expect(logged.filter(({ method }) => method === "warn")).toEqual([]),
+        );
+      },
+    );
 
-  test(
-    "goes on with a start whose new level the engine refused, warns, and tells it again at the next start",
-    { tags: ["attached", "story:11-26"] },
-    async ({ testEnv }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-refused.json");
-      const { logger, logged } = capturingLogger("debug");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
+    test(
+      "goes on with a start whose new level the engine refused, warns, and tells it again at the next start",
+      { tags: ["attached", "story:11-26"] },
+      async ({ testEnv }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-refused.json");
+        const { logger, logged } = capturingLogger("debug");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
 
-      logger.level = "warn";
-      await (await collie.start({ runId: "first" })).finish();
-      await (await collie.start({ runId: "second" })).finish();
-      await collie.close();
+        logger.level = "warn";
+        await (await collie.start({ runId: "first" })).finish();
+        await (await collie.start({ runId: "second" })).finish();
+        await collie.close();
 
-      // Without the engine `connect()` reached, logged at info, which engine-choice.test.ts checks.
-      const afterConnect = logged.filter(({ fields }) => fields?.["engine"] === undefined);
-      expect(afterConnect.map(({ method, fields }) => [method, fields?.["logLevel"]])).toEqual([
-        ["warn", "warn"],
-      ]);
-    },
-  );
+        // Without the engine `connect()` reached, logged at info, which engine-choice.test.ts checks.
+        const afterConnect = logged.filter(({ fields }) => fields?.["engine"] === undefined);
+        expect(afterConnect.map(({ method, fields }) => [method, fields?.["logLevel"]])).toEqual([
+          ["warn", "warn"],
+        ]);
+      },
+    );
 
-  test(
-    "hands each of the engine's log events to the logger at its level",
-    { tags: ["client_case/engine-logs-reach-the-logger", "attached", "story:11-25"] },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "connect/engine-logs-reach-the-logger.json");
-      const { logger, logged } = capturingLogger("trace");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-      await collie.close();
+    test(
+      "hands each of the engine's log events to the logger at its level",
+      { tags: ["client_case/engine-logs-reach-the-logger", "attached", "story:11-25"] },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(
+          testEnv,
+          "collie",
+          "connect/engine-logs-reach-the-logger.json",
+        );
+        const { logger, logged } = capturingLogger("trace");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
+        await collie.close();
 
-      const events = fromEngineLog(logged);
-      clientCase.message(events);
-      await clientCase.check(
-        "each event reached the logger's method of its level, trace at debug",
-        () =>
-          expect(events.map(({ method }) => method)).toEqual([
-            "error",
-            "warn",
-            "info",
-            "debug",
-            "debug",
+        const events = fromEngineLog(logged);
+        clientCase.message(events);
+        await clientCase.check(
+          "each event reached the logger's method of its level, trace at debug",
+          () =>
+            expect(events.map(({ method }) => method)).toEqual([
+              "error",
+              "warn",
+              "info",
+              "debug",
+              "debug",
+            ]),
+        );
+        await clientCase.check("each event kept its target, its fields and its dropped count", () =>
+          expect(events.map(({ fields }) => fields)).toEqual([
+            {
+              source: "engine",
+              target: "goodfetch::rpc::dispatch",
+              fields: { operation: "run.start" },
+            },
+            { source: "engine", target: "goodfetch::page", dropped: 3 },
+            { source: "engine", target: "goodfetch::run" },
+            {
+              source: "engine",
+              target: "goodfetch::rpc::dispatch",
+              fields: { method: "run.start", id: 7 },
+            },
+            { source: "engine", target: "goodfetch::page::cdp" },
           ]),
-      );
-      await clientCase.check("each event kept its target, its fields and its dropped count", () =>
-        expect(events.map(({ fields }) => fields)).toEqual([
-          {
-            source: "engine",
-            target: "goodfetch::rpc::dispatch",
-            fields: { operation: "run.start" },
-          },
-          { source: "engine", target: "goodfetch::page", dropped: 3 },
-          { source: "engine", target: "goodfetch::run" },
-          {
-            source: "engine",
-            target: "goodfetch::rpc::dispatch",
-            fields: { method: "run.start", id: 7 },
-          },
-          { source: "engine", target: "goodfetch::page::cdp" },
-        ]),
-      );
-      await clientCase.check("the engine read hello at trace, so it wrote no failure", () =>
-        expect(logged.filter(({ fields }) => fields?.["source"] === "engine stderr")).toEqual([]),
-      );
-    },
-  );
+        );
+        await clientCase.check("the engine read hello at trace, so it wrote no failure", () =>
+          expect(logged.filter(({ fields }) => fields?.["source"] === "engine stderr")).toEqual([]),
+        );
+      },
+    );
 
-  test(
-    "writes nothing to stdout or stderr with no logger, even for the engine's log events",
-    { tags: ["story:11-25"] },
-    async ({ testEnv, processes }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "connect/engine-logs-without-a-logger.json");
-      const program = processes.spawn(
-        process.execPath,
-        [join(import.meta.dirname, "fixtures", "unlogged.ts")],
-        { env },
-      );
-      const stdout: Buffer[] = [];
-      const stderr: Buffer[] = [];
-      program.child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
-      program.child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
-      program.child.stdin.end();
+    test(
+      "writes nothing to stdout or stderr with no logger, even for the engine's log events",
+      { tags: ["story:11-25"] },
+      async ({ testEnv, processes }) => {
+        const env = scriptedEngineEnv(
+          testEnv,
+          "collie",
+          "connect/engine-logs-without-a-logger.json",
+        );
+        const program = processes.spawn(
+          process.execPath,
+          [join(import.meta.dirname, "fixtures", "unlogged.ts")],
+          { env },
+        );
+        const stdout: Buffer[] = [];
+        const stderr: Buffer[] = [];
+        program.child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
+        program.child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
+        program.child.stdin.end();
 
-      const exit = await program.exit;
+        const exit = await program.exit;
 
-      expect({
-        exit,
-        stdout: Buffer.concat(stdout).toString(),
-        stderr: Buffer.concat(stderr).toString(),
-      }).toEqual({ exit: { code: 0, signal: null }, stdout: "", stderr: "" });
-    },
-  );
-});
+        expect({
+          exit,
+          stdout: Buffer.concat(stdout).toString(),
+          stderr: Buffer.concat(stderr).toString(),
+        }).toEqual({ exit: { code: 0, signal: null }, stdout: "", stderr: "" });
+      },
+    );
+  },
+);

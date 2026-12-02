@@ -27,7 +27,7 @@ const CHECK_FAIL_RECOVER =
 
 test(
   "J-060@adapter-langchain",
-  { tags: ["J-060", "adapter-langchain"] },
+  { tags: ["browser", "J-060", "adapter-langchain"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;

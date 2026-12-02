@@ -66,7 +66,7 @@ function pageState(): Readonly<Record<string, unknown>> {
   };
 }
 
-describe("browserState", () => {
+describe("browserState", { tags: ["browser"] }, () => {
   test.for(settings)("sets the $name", async ({ state, readBack, expected }) => {
     await browserState(state);
 

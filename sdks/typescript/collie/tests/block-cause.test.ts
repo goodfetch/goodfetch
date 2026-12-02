@@ -9,7 +9,7 @@ import { describe, expect, expectTypeOf } from "vitest";
 /** The values a generated open type names: its members but the bare string. */
 type Named<Open> = Open extends string ? (string extends Open ? never : Open) : never;
 
-describe("a Block cause", () => {
+describe("a Block cause", { tags: ["hermetic"] }, () => {
   test("names each cause Collie produces", () => {
     expectTypeOf<Named<BlockCause>>().toEqualTypeOf<
       "challenge" | "captcha" | "rate_limit" | "ip_block" | "payment_required" | "consent_required"

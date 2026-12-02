@@ -164,7 +164,7 @@ async function playCookiesAndStorage(
   );
 }
 
-describe("Cookies and page storage (SDK-only)", () => {
+describe("Cookies and page storage (SDK-only)", { tags: ["hermetic"] }, () => {
   test(
     "cookies-and-page-storage-sdk-only (attached)",
     { tags: ["client_case/cookies-and-page-storage-sdk-only", "attached", ...COVERS_TAGS] },
@@ -225,7 +225,7 @@ describe("Cookies and page storage (SDK-only)", () => {
   );
 });
 
-describe("Cookies and page storage on Proving ground", () => {
+describe("Cookies and page storage on Proving ground", { tags: ["browser"] }, () => {
   test.override("provingGroundSeed", 1317);
   test.override("withBrowser", true);
 

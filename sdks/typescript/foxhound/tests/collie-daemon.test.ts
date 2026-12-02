@@ -41,7 +41,7 @@ async function besideABusyCollieDaemon(
   }
 }
 
-describe("Foxhound.connect() beside a busy Collie Daemon", () => {
+describe("Foxhound.connect() beside a busy Collie Daemon", { tags: ["hermetic"] }, () => {
   test(
     "with engine auto, runs Foxhound's Attached engine, says why in engine().fallback and warns once",
     { tags: ["story:11-1006", "error:not_in_product"] },

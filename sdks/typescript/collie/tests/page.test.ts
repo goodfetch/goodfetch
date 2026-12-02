@@ -19,7 +19,7 @@ import {
 import { describe, expect } from "vitest";
 import { fillTheForm } from "./programs/form.ts";
 
-describe("a program's pages on an Attached engine", () => {
+describe("a program's pages on an Attached engine", { tags: ["browser"] }, () => {
   test.override("provingGroundSeed", 2400);
   test.override("withBrowser", true);
 
@@ -162,7 +162,7 @@ describe("a program's pages on an Attached engine", () => {
 /** The Proving ground's host of edge cases of the HTTP layer. */
 const FETCH_EDGE = "fetch-edge.test";
 
-describe("a page's responses on an Attached engine", () => {
+describe("a page's responses on an Attached engine", { tags: ["browser"] }, () => {
   test.override("provingGroundSeed", 3394);
   test.override("withBrowser", true);
 
@@ -328,158 +328,164 @@ describe("a page's responses on an Attached engine", () => {
   );
 });
 
-describe("page.request through the page's Session on an Attached engine", () => {
-  test.override("provingGroundSeed", 1303);
-  test.override("withBrowser", true);
+describe(
+  "page.request through the page's Session on an Attached engine",
+  { tags: ["browser"] },
+  () => {
+    test.override("provingGroundSeed", 1303);
+    test.override("withBrowser", true);
 
-  test(
-    "sends the cookie a page of its Session got, through the Run's proxy",
-    {
-      tags: [
-        "client_case/page-request-sends-the-sessions-cookie-through-its-proxy",
-        "attached",
-        "story:11-87",
-        "operation:page.request",
-      ],
-    },
-    async ({ env, provingGround, clientCase }) => {
-      const openProxy = provingGround.fixtures.proxies["open"];
-      const storage = provingGroundUrl(provingGround, "scope.test", "/storage?mark=page-request");
-      const about = provingGroundUrl(provingGround, "scope.test", "/about?by=page-request");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      await using collie = await Collie.connect({ env });
-      const run = await collie.start({ settings: { proxy: { server: `http://${openProxy}` } } });
-      const page = await run.newPage();
-      await page.goto(storage);
+    test(
+      "sends the cookie a page of its Session got, through the Run's proxy",
+      {
+        tags: [
+          "client_case/page-request-sends-the-sessions-cookie-through-its-proxy",
+          "attached",
+          "story:11-87",
+          "operation:page.request",
+        ],
+      },
+      async ({ env, provingGround, clientCase }) => {
+        const openProxy = provingGround.fixtures.proxies["open"];
+        const storage = provingGroundUrl(provingGround, "scope.test", "/storage?mark=page-request");
+        const about = provingGroundUrl(provingGround, "scope.test", "/about?by=page-request");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        await using collie = await Collie.connect({ env });
+        const run = await collie.start({ settings: { proxy: { server: `http://${openProxy}` } } });
+        const page = await run.newPage();
+        await page.goto(storage);
 
-      const response = await page.request(about);
-      await run.finish();
-      const observations = await provingGroundObservations(provingGround);
-      const sent = observations.requests
-        .filter(({ host, target }) => host === "scope.test" && target === "/about?by=page-request")
-        .map(({ cookies }) => cookies);
+        const response = await page.request(about);
+        await run.finish();
+        const observations = await provingGroundObservations(provingGround);
+        const sent = observations.requests
+          .filter(
+            ({ host, target }) => host === "scope.test" && target === "/about?by=page-request",
+          )
+          .map(({ cookies }) => cookies);
 
-      await clientCase.check("`page.request` from the Session answers 200", () =>
-        expect(response.status()).toBe(200),
-      );
-      await clientCase.check("it sends the cookie a page of its Session got", () =>
-        expect(sent).toEqual([[["mark", "page-request"]]]),
-      );
-      await clientCase.check("it leaves through the Run's proxy", () =>
-        expect(observations).toMatchObject({
-          relays: expect.arrayContaining([
-            expect.objectContaining({
-              proxy: "open",
-              outcome: "relayed",
-              target: expect.stringMatching(/\/about\?by=page-request$/),
-            }),
-          ]),
-        }),
-      );
-    },
-  );
-
-  test(
-    "follows its maxRedirects, answering the 3xx at 0, and refuses a count above 19",
-    {
-      tags: [
-        "client_case/page-request-follows-its-max-redirects-and-refuses-a-count-above-19",
-        "attached",
-        "story:11-87",
-        "operation:page.request",
-        "error:too_many_redirects",
-        "error:setting_invalid",
-      ],
-    },
-    async ({ env, provingGround, clientCase }) => {
-      const chain = provingGroundUrl(provingGround, FETCH_EDGE, "/redirect/hops/5");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      await using collie = await Collie.connect({ env });
-      const run = await collie.start();
-      const page = await run.newPage();
-
-      const refused = await goodfetchFailure(page.request(chain, { maxRedirects: 20 }));
-      const unfollowed = await page.request(chain, { maxRedirects: 0 });
-      const within = await page.request(chain, { maxRedirects: 5 });
-      const past = await goodfetchFailure(page.request(chain, { maxRedirects: 3 }));
-
-      await clientCase.check("`maxRedirects` 20 is refused, naming the option", () =>
-        expect(refused).toMatchObject({
-          code: "setting_invalid",
-          details: { key: "max_redirects" },
-        }),
-      );
-      await clientCase.check("`maxRedirects` 0 answers the 3xx itself", () => {
-        expect(unfollowed.status()).toBe(302);
-        expect(unfollowed.url()).toMatch(/\/redirect\/hops\/5$/);
-        expect(unfollowed.headers()["location"]).toBe("/redirect/hops/4");
-      });
-      await clientCase.check("a chain within its count answers its last response", () => {
-        expect(within.status()).toBe(200);
-        expect(within.url()).toMatch(/\/redirect\/hops\/0$/);
-      });
-      await clientCase.check(
-        "past its count, `too_many_redirects` names the chain, its hops and the option",
-        () =>
-          expect(past).toMatchObject({
-            code: "too_many_redirects",
-            url: chain,
-            details: {
-              hops: [expect.any(String), expect.any(String), expect.any(String)],
-              limit: { kind: "option", name: "max_redirects", count: 3 },
-            },
+        await clientCase.check("`page.request` from the Session answers 200", () =>
+          expect(response.status()).toBe(200),
+        );
+        await clientCase.check("it sends the cookie a page of its Session got", () =>
+          expect(sent).toEqual([[["mark", "page-request"]]]),
+        );
+        await clientCase.check("it leaves through the Run's proxy", () =>
+          expect(observations).toMatchObject({
+            relays: expect.arrayContaining([
+              expect.objectContaining({
+                proxy: "open",
+                outcome: "relayed",
+                target: expect.stringMatching(/\/about\?by=page-request$/),
+              }),
+            ]),
           }),
-      );
-    },
-  );
+        );
+      },
+    );
 
-  test(
-    "raises BlockedError on a challenge page and a 429 with retryAfter without retiring the Session or Page",
-    { tags: ["story:8-63", "error:blocked", "operation:page.goto"] },
-    async ({ env, provingGround }) => {
-      const corpusBase = await taskStartUrl(provingGround, "access/5");
-      const interstitial = new URL("/corpus/interstitial", corpusBase).href;
-      const rateLimit = new URL("/corpus/rate-limit", corpusBase).href;
-      const article = new URL("/corpus/article", corpusBase).href;
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      await using collie = await Collie.connect({ env });
-      const run = await collie.start();
-      const session = await run.newSession();
-      const page = await session.newPage();
-      const pagesBefore = await session.pages();
-      expect(pagesBefore).toHaveLength(1);
+    test(
+      "follows its maxRedirects, answering the 3xx at 0, and refuses a count above 19",
+      {
+        tags: [
+          "client_case/page-request-follows-its-max-redirects-and-refuses-a-count-above-19",
+          "attached",
+          "story:11-87",
+          "operation:page.request",
+          "error:too_many_redirects",
+          "error:setting_invalid",
+        ],
+      },
+      async ({ env, provingGround, clientCase }) => {
+        const chain = provingGroundUrl(provingGround, FETCH_EDGE, "/redirect/hops/5");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        await using collie = await Collie.connect({ env });
+        const run = await collie.start();
+        const page = await run.newPage();
 
-      const challenge = await goodfetchFailure(page.goto(interstitial));
-      expect(challenge).toBeInstanceOf(BlockedError);
-      expect(challenge).toMatchObject({
-        code: "blocked",
-        url: interstitial,
-        retryAfter: null,
-        details: { cause: "challenge", status: 403, retry_after: null },
-      });
-      expect(page.session()).toBe(session);
-      expect(await session.pages()).toEqual(pagesBefore);
+        const refused = await goodfetchFailure(page.request(chain, { maxRedirects: 20 }));
+        const unfollowed = await page.request(chain, { maxRedirects: 0 });
+        const within = await page.request(chain, { maxRedirects: 5 });
+        const past = await goodfetchFailure(page.request(chain, { maxRedirects: 3 }));
 
-      const before = Date.now();
-      const limited = await goodfetchFailure(page.goto(rateLimit));
-      expect(limited).toBeInstanceOf(BlockedError);
-      expect(limited).toMatchObject({
-        code: "blocked",
-        url: rateLimit,
-        details: { cause: "rate_limit", status: 429 },
-      });
-      if (!(limited instanceof BlockedError) || limited.retryAfter === null) {
-        throw new Error("expected BlockedError with retryAfter on /corpus/rate-limit");
-      }
-      const waitMs = limited.retryAfter.getTime() - before;
-      expect(waitMs).toBeGreaterThanOrEqual(110_000);
-      expect(waitMs).toBeLessThanOrEqual(150_000);
-      expect(page.session()).toBe(session);
-      expect(await session.pages()).toEqual(pagesBefore);
+        await clientCase.check("`maxRedirects` 20 is refused, naming the option", () =>
+          expect(refused).toMatchObject({
+            code: "setting_invalid",
+            details: { key: "max_redirects" },
+          }),
+        );
+        await clientCase.check("`maxRedirects` 0 answers the 3xx itself", () => {
+          expect(unfollowed.status()).toBe(302);
+          expect(unfollowed.url()).toMatch(/\/redirect\/hops\/5$/);
+          expect(unfollowed.headers()["location"]).toBe("/redirect/hops/4");
+        });
+        await clientCase.check("a chain within its count answers its last response", () => {
+          expect(within.status()).toBe(200);
+          expect(within.url()).toMatch(/\/redirect\/hops\/0$/);
+        });
+        await clientCase.check(
+          "past its count, `too_many_redirects` names the chain, its hops and the option",
+          () =>
+            expect(past).toMatchObject({
+              code: "too_many_redirects",
+              url: chain,
+              details: {
+                hops: [expect.any(String), expect.any(String), expect.any(String)],
+                limit: { kind: "option", name: "max_redirects", count: 3 },
+              },
+            }),
+        );
+      },
+    );
 
-      const recovered = await page.goto(article);
-      expect(recovered?.status()).toBe(200);
-      expect(await session.pages()).toEqual(pagesBefore);
-    },
-  );
-});
+    test(
+      "raises BlockedError on a challenge page and a 429 with retryAfter without retiring the Session or Page",
+      { tags: ["story:8-63", "error:blocked", "operation:page.goto"] },
+      async ({ env, provingGround }) => {
+        const corpusBase = await taskStartUrl(provingGround, "access/5");
+        const interstitial = new URL("/corpus/interstitial", corpusBase).href;
+        const rateLimit = new URL("/corpus/rate-limit", corpusBase).href;
+        const article = new URL("/corpus/article", corpusBase).href;
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        await using collie = await Collie.connect({ env });
+        const run = await collie.start();
+        const session = await run.newSession();
+        const page = await session.newPage();
+        const pagesBefore = await session.pages();
+        expect(pagesBefore).toHaveLength(1);
+
+        const challenge = await goodfetchFailure(page.goto(interstitial));
+        expect(challenge).toBeInstanceOf(BlockedError);
+        expect(challenge).toMatchObject({
+          code: "blocked",
+          url: interstitial,
+          retryAfter: null,
+          details: { cause: "challenge", status: 403, retry_after: null },
+        });
+        expect(page.session()).toBe(session);
+        expect(await session.pages()).toEqual(pagesBefore);
+
+        const before = Date.now();
+        const limited = await goodfetchFailure(page.goto(rateLimit));
+        expect(limited).toBeInstanceOf(BlockedError);
+        expect(limited).toMatchObject({
+          code: "blocked",
+          url: rateLimit,
+          details: { cause: "rate_limit", status: 429 },
+        });
+        if (!(limited instanceof BlockedError) || limited.retryAfter === null) {
+          throw new Error("expected BlockedError with retryAfter on /corpus/rate-limit");
+        }
+        const waitMs = limited.retryAfter.getTime() - before;
+        expect(waitMs).toBeGreaterThanOrEqual(110_000);
+        expect(waitMs).toBeLessThanOrEqual(150_000);
+        expect(page.session()).toBe(session);
+        expect(await session.pages()).toEqual(pagesBefore);
+
+        const recovered = await page.goto(article);
+        expect(recovered?.status()).toBe(200);
+        expect(await session.pages()).toEqual(pagesBefore);
+      },
+    );
+  },
+);

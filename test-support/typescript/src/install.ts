@@ -23,6 +23,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "smol-toml";
 import { TestSupportError } from "./errors.ts";
+import { requireCostTag } from "./cost-tags.ts";
 import { ProcessRecord, type Exit } from "./process-record.ts";
 
 /** A package manager the harness installs with. */
@@ -93,6 +94,7 @@ export interface Registry {
  * `folder`; `publish_failed` when it does not start.
  */
 export async function startRegistry(folder: string): Promise<Registry> {
+  requireCostTag("registry", "startRegistry");
   const storage = join(folder, "storage");
   mkdirSync(storage, { recursive: true });
   // No uplink and no middleware: the audit middleware would forward to
@@ -337,6 +339,7 @@ export interface PackedProject {
  * the manager is not installed.
  */
 export async function installPacked(options: InstallOptions): Promise<PackedProject> {
+  requireCostTag("registry", "installPacked");
   const { manager, registry, processes } = options;
   const project = join(options.folder, `${manager} café`);
   const home = join(options.folder, "home");

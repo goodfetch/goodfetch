@@ -91,68 +91,72 @@ async function checkPlayed(clientCase: ClientCaseRecord, answered: Played): Prom
   );
 }
 
-describe("A Collie Connection with resolveSecret on the Scripted engine", () => {
-  test(
-    "answers caller: references at the moment of use and redacts failures",
-    {
-      tags: ["client_case/caller-secret-resolution", "attached", "story:11-98"],
-    },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/caller-secret-resolution.json");
-      const answered = await played((resolveSecret, logger) =>
+describe(
+  "A Collie Connection with resolveSecret on the Scripted engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "answers caller: references at the moment of use and redacts failures",
+      {
+        tags: ["client_case/caller-secret-resolution", "attached", "story:11-98"],
+      },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/caller-secret-resolution.json");
+        const answered = await played((resolveSecret, logger) =>
+          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+          Collie.connect({ env, resolveSecret, logger }),
+        );
+
+        await checkPlayed(clientCase, answered);
+      },
+    );
+
+    test(
+      "answers caller: references from a Daemon and redacts failures",
+      {
+        tags: ["client_case/caller-secret-resolution", "daemon", "story:11-98"],
+      },
+      async ({ testEnv, processes, clientCase }) => {
+        const daemon = await startScriptedDaemon(
+          testEnv,
+          processes,
+          "run/caller-secret-resolution-from-a-daemon.json",
+          "socket",
+        );
+        const answered = await played((resolveSecret, logger) =>
+          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+          Collie.connect({ env: testEnv.env, engine: "daemon", resolveSecret, logger }),
+        );
+        const exit = await daemon.exit;
+
+        await checkPlayed(clientCase, answered);
+        await clientCase.check(
+          "the Daemon played its script through, so no canary reached the JSON-RPC error",
+          () => expect(exit).toMatchObject({ code: 0 }),
+        );
+      },
+    );
+
+    test(
+      "without resolveSecret, a caller: reference fails with secret_unavailable naming resolveSecret",
+      { tags: ["story:11-98", "error:secret_unavailable"] },
+      async ({ env }) => {
+        const home = env["GOODFETCH_HOME"];
+        expect(home).toBeDefined();
+        await appendFile(
+          join(home ?? "", "0.0", "configuration.toml"),
+          'run_state.key_reference = "caller:run_key"\n',
+        );
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        Collie.connect({ env, resolveSecret, logger }),
-      );
-
-      await checkPlayed(clientCase, answered);
-    },
-  );
-
-  test(
-    "answers caller: references from a Daemon and redacts failures",
-    {
-      tags: ["client_case/caller-secret-resolution", "daemon", "story:11-98"],
-    },
-    async ({ testEnv, processes, clientCase }) => {
-      const daemon = await startScriptedDaemon(
-        testEnv,
-        processes,
-        "run/caller-secret-resolution-from-a-daemon.json",
-        "socket",
-      );
-      const answered = await played((resolveSecret, logger) =>
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        Collie.connect({ env: testEnv.env, engine: "daemon", resolveSecret, logger }),
-      );
-      const exit = await daemon.exit;
-
-      await checkPlayed(clientCase, answered);
-      await clientCase.check(
-        "the Daemon played its script through, so no canary reached the JSON-RPC error",
-        () => expect(exit).toMatchObject({ code: 0 }),
-      );
-    },
-  );
-
-  test(
-    "without resolveSecret, a caller: reference fails with secret_unavailable naming resolveSecret",
-    { tags: ["story:11-98", "error:secret_unavailable"] },
-    async ({ env }) => {
-      const home = env["GOODFETCH_HOME"];
-      expect(home).toBeDefined();
-      await appendFile(
-        join(home ?? "", "0.0", "configuration.toml"),
-        'run_state.key_reference = "caller:run_key"\n',
-      );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      await using collie = await Collie.connect({ env, engine: "attached" });
-      const failed = await goodfetchFailure(collie.start());
-      expect(failed).toBeInstanceOf(SecretUnavailableError);
-      expect(failed.details).toMatchObject({
-        provider: "caller",
-        failure: "resolver_failed",
-      });
-      expect(failed.fix).toContain("resolveSecret");
-    },
-  );
-});
+        await using collie = await Collie.connect({ env, engine: "attached" });
+        const failed = await goodfetchFailure(collie.start());
+        expect(failed).toBeInstanceOf(SecretUnavailableError);
+        expect(failed.details).toMatchObject({
+          provider: "caller",
+          failure: "resolver_failed",
+        });
+        expect(failed.fix).toContain("resolveSecret");
+      },
+    );
+  },
+);

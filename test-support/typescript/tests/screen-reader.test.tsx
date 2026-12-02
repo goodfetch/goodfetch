@@ -15,7 +15,7 @@ function mount(html: string): HTMLElement {
   return container;
 }
 
-test("reads a component's roles and names in order", async () => {
+test("reads a component's roles and names in order", { tags: ["browser"] }, async () => {
   const container = mount(
     `<nav aria-label="Runs"><h2>Runs</h2><button type="button">Start a run</button><button type="button" aria-label="Delete the run"><svg aria-hidden="true" width="8" height="8"></svg></button></nav>`,
   );
@@ -34,7 +34,7 @@ test("reads a component's roles and names in order", async () => {
   ]);
 });
 
-test("reads an icon button without a name as a bare button", async () => {
+test("reads an icon button without a name as a bare button", { tags: ["browser"] }, async () => {
   const container = mount(
     `<button type="button"><svg aria-hidden="true" width="8" height="8"></svg></button>`,
   );
@@ -43,7 +43,7 @@ test("reads an icon button without a name as a bare button", async () => {
   expect(await reader.spokenPhraseLog()).toEqual(["button"]);
 });
 
-test("announces a live region's change", async () => {
+test("announces a live region's change", { tags: ["browser"] }, async () => {
   const container = mount(`<button type="button">Start a run</button><p role="status"></p>`);
   const status = container.querySelector("p");
   container.querySelector("button")?.addEventListener("click", () => {

@@ -68,6 +68,8 @@ fn base_and_head_mode_selects_what_the_head_changed() {
     jobs=["pre-merge","sinks","perf"]
     crates=goodfetch-engine goodfetch-frontier
     vitest-packages=
+    vitest-t2-tiers=
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-s3
     sinks-touched=
@@ -281,6 +283,8 @@ fn local_mode_reads_uncommitted_and_untracked_changes() {
     jobs=["pre-merge","sinks"]
     crates=goodfetch-frontier
     vitest-packages=sdks/typescript/collie-client sdks/typescript/foxhound
+    vitest-t2-tiers=hermetic registry
+    vitest-t2-tags-filter=!browser && !container
     pytest-packages=sdks/python/collie-client sdks/python/foxhound
     sinks=goodfetch-sink-s3
     sinks-touched=
@@ -503,4 +507,205 @@ fn a_change_to_testing_md_takes_the_gate_of_the_parts_it_changes(
         (value(&local, "gate"), value(&committed, "gate")),
         (gate.to_owned(), gate.to_owned())
     );
+}
+
+/// A crate declaring `[package.metadata.goodfetch] reads` for a TypeScript or
+/// Python workspace package is selected when only that package changes, and
+/// dropped if the read edge is removed (#4299).
+#[rstest]
+#[case::typescript_sdk("sdks/typescript/foxhound/src/generated/types.ts")]
+#[case::python_sdk("sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py")]
+fn change_to_a_non_rust_package_selects_the_crates_whose_tests_read_it(#[case] changed_path: &str) {
+    let workspace = repository();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/python/foxhound", "sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare non-Rust package reads");
+    workspace.git(&["tag", "with-reads"]);
+
+    workspace.write(changed_path, b"// Changed SDK file.\n");
+    commit_all(&workspace, "Change the SDK package");
+
+    let with_edge = workspace.xtask(&["affected", "--base", "with-reads", "--head", "change"]);
+    assert_eq!(with_edge.code, 0, "{}", with_edge.stderr);
+    assert_eq!(value(&with_edge, "crates"), "goodfetch-frontier");
+    assert_eq!(value(&with_edge, "bench-targets"), "");
+
+    // Removing the read edge drops the crate from selection.
+    let without_workspace = repository();
+    without_workspace.write(changed_path, b"// Changed SDK file.\n");
+    commit_all(&without_workspace, "Change the SDK package without reads");
+
+    let without_edge = without_workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(without_edge.code, 0, "{}", without_edge.stderr);
+    assert_eq!(value(&without_edge, "crates"), "");
+}
+
+/// `[package.metadata.goodfetch] reads` fails closed when it names a folder
+/// that is not a pnpm or uv workspace package (#4299).
+#[test]
+fn unknown_reads_package_folder_fails_closed() {
+    let workspace = repository();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/typescript/does-not-exist"]
+"#,
+    );
+    commit_all(&workspace, "Declare unknown package read");
+
+    let outcome = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_ne!(outcome.code, 0, "{}", outcome.stdout);
+    assert!(
+        outcome.stderr.contains("sdks/typescript/does-not-exist"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// `[package.metadata.goodfetch] reads` is not supported in the Kennel
+/// workspace and fails `xtask affected` closed (#4299).
+#[test]
+fn kennel_reads_metadata_fails_closed() {
+    let workspace = repository();
+    with_a_kennel(&workspace);
+    workspace.write(
+        "kennel/crates/goodfetch-kennel/Cargo.toml",
+        br#"[package]
+name = "goodfetch-kennel"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../../crates/goodfetch-engine" }
+
+[package.metadata.goodfetch]
+runs = ["goodfetch-proving-ground"]
+reads = ["sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare reads in Kennel manifest");
+
+    let outcome = workspace.xtask(&["affected", "--base", "with-kennel", "--head", "change"]);
+    assert_ne!(outcome.code, 0, "{}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("is not supported in the Kennel workspace"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// `xtask/Cargo.toml` declares `[package.metadata.goodfetch] reads` for every
+/// non-Rust package read by `package_readmes.rs` and `release_publish.rs`
+/// (#4299).
+#[test]
+fn xtask_manifest_reads_covers_non_rust_packages_read_by_its_tests() {
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", manifest_path.display()));
+    let manifest: toml::Value = toml::from_str(&text)
+        .unwrap_or_else(|error| panic!("parsing {}: {error}", manifest_path.display()));
+    let reads: std::collections::BTreeSet<&str> =
+        manifest["package"]["metadata"]["goodfetch"]["reads"]
+            .as_array()
+            .expect("xtask/Cargo.toml must declare [package.metadata.goodfetch] reads")
+            .iter()
+            .map(|entry| entry.as_str().expect("reads entries must be strings"))
+            .collect();
+
+    for expected in [
+        "adapters/collie/ai-sdk",
+        "adapters/collie/langchain",
+        "adapters/collie/mastra",
+        "integrations/collie/activepieces",
+        "integrations/collie/n8n",
+        "sdks/python/collie",
+        "sdks/python/collie-client",
+        "sdks/typescript/collie",
+        "sdks/typescript/collie-client",
+        "test-support/typescript",
+    ] {
+        assert!(
+            reads.contains(expected),
+            "xtask/Cargo.toml [package.metadata.goodfetch] reads is missing `{expected}`: {reads:?}"
+        );
+    }
+}
+
+/// Editing only a Guard-v2-verified zero-step narrowed domain recipe file
+/// (`ci/just/dev.just`) produces `gate=quick` (never `gate=full` or
+/// `gate=docs`), while a literal-reader test naming it or a non-zero-step
+/// domain recipe file (`ci/just/formal.just`) produces `gate=full` (`R4`, #4347).
+#[test]
+fn dev_just_edit_routes_to_quick_unless_read_by_a_test() {
+    let workspace = repository();
+    workspace.write("ci/just/dev.just", b"fmt:\n    echo fmt\n");
+    commit_all(&workspace, "Edit dev helper recipe");
+
+    let dev_only = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(dev_only.code, 0, "{}", dev_only.stderr);
+    assert_eq!(value(&dev_only, "gate"), "quick", "{}", dev_only.stdout);
+    assert_eq!(value(&dev_only, "jobs"), "[]", "{}", dev_only.stdout);
+
+    // Adding a test literal-reader in a crate widens to gate=full.
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"pub const RECIPES: &str = \"ci/just/dev.just\";\n",
+    );
+    workspace.git(&["checkout", "main"]);
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"pub const RECIPES: &str = \"ci/just/dev.just\";\n",
+    );
+    commit_all(&workspace, "Add reader on main");
+    workspace.git(&["checkout", "change"]);
+    workspace.git(&["merge", "--no-edit", "main"]);
+    workspace.write("ci/just/dev.just", b"fmt:\n    echo fmt2\n");
+    commit_all(&workspace, "Edit dev helper again");
+
+    let with_reader = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(with_reader.code, 0, "{}", with_reader.stderr);
+    assert_eq!(
+        value(&with_reader, "gate"),
+        "full",
+        "{}",
+        with_reader.stdout
+    );
+    assert!(
+        value(&with_reader, "crates").contains("goodfetch-conformance"),
+        "{}",
+        with_reader.stdout
+    );
+
+    // Non-zero-step narrowed domain file routes to gate=full.
+    let formal_ws = repository();
+    formal_ws.write("ci/just/formal.just", b"miri:\n    echo miri\n");
+    commit_all(&formal_ws, "Edit formal recipe");
+    let formal = formal_ws.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(formal.code, 0, "{}", formal.stderr);
+    assert_eq!(value(&formal, "gate"), "full", "{}", formal.stdout);
 }

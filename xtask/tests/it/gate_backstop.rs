@@ -129,6 +129,10 @@ pub(crate) fn backstop_repository() -> Workspace {
                 &repository_script("gate-worktree.sh"),
             ),
             (
+                "ci/preserved-target-dirs.txt",
+                &repository_script("preserved-target-dirs.txt"),
+            ),
+            (
                 "ci/backstop-green.sh",
                 &repository_script("backstop-green.sh"),
             ),

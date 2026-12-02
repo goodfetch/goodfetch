@@ -432,10 +432,45 @@ pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64
     }
 }
 
+/// Which non-Rust members the split non-Rust DAG runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NonRustScope {
+    /// Full-workspace `--shuffled-all` across Vitest, Playwright, and pytest
+    /// (`Form::All` / `T3`, `Batch`, `Changed`, `Action::Run`, or `Release`).
+    #[default]
+    ShuffledAll,
+    /// Member-scoped `Form::T2` (`N7`, owner decision `P12`, spec `#4342` /
+    /// `#4345`): invoke only the runners owning at least one planned non-Rust
+    /// member, passing those planned members without `--shuffled-all` so the
+    /// head's tree-derived order seed still orders affected packages while
+    /// untouched non-Rust suites carry signed ancestor passes.
+    Members {
+        vitest: Vec<String>,
+        playwright: Vec<String>,
+        pytest: Vec<String>,
+    },
+}
+
+impl NonRustScope {
+    /// Whether at least one non-Rust test runner must execute.
+    pub(crate) const fn has_runners(&self) -> bool {
+        match self {
+            Self::ShuffledAll => true,
+            Self::Members {
+                vitest,
+                playwright,
+                pytest,
+            } => !vitest.is_empty() || !playwright.is_empty() || !pytest.is_empty(),
+        }
+    }
+}
+
 struct RunnerNodeSpec<'a> {
     name: &'a str,
     suite_name: &'a str,
     flag: &'a str,
+    shuffled_all: bool,
+    members: &'a [String],
     depends_on: Vec<String>,
     extra_env: Vec<(&'static str, String)>,
     cpu_tokens: usize,
@@ -459,16 +494,17 @@ fn non_rust_runner_node(spec: RunnerNodeSpec<'_>) -> DagNode {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value)),
     );
+    let mut just = vec!["test".to_owned(), spec.suite_name.to_owned()];
+    if spec.shuffled_all {
+        just.push("--shuffled-all".to_owned());
+    }
+    just.push(spec.flag.to_owned());
+    just.extend(spec.members.iter().cloned());
     DagNode {
         name: spec.name.to_owned(),
         kind: Kind::Step,
         stage: Stage::T2Integration,
-        just: vec![
-            "test".to_owned(),
-            spec.suite_name.to_owned(),
-            "--shuffled-all".to_owned(),
-            spec.flag.to_owned(),
-        ],
+        just,
         depends_on: spec.depends_on,
         skip_if_failed: Vec::new(),
         pre_skipped_reason: None,
@@ -482,97 +518,58 @@ fn non_rust_runner_node(spec: RunnerNodeSpec<'_>) -> DagNode {
     }
 }
 
-/// Builds the split non-Rust suite DAG (`vitest`, `playwright`, `pytest`, and
-/// post-runner `docs-samples-check`; `S4`, spec `#4312` / `#4333`).
-///
-/// When `budget_cores >= NON_RUST_OVERLAP_MIN_CORES`, Playwright, Vitest, and
-/// pytest have no mutual serial edges and overlap under [`TokenPool`] CPU and
-/// memory token caps (Playwright is ordered first so it always starts at `t=0`
-/// alongside Vitest/pytest). Below `20` cores, the three runners carry
-/// [`ExclusiveToken::NonRustSerial`] and serial dependency edges
-/// (`vitest -> playwright -> pytest`) at their full per-runner grants.
-pub(crate) fn build_non_rust_dag(
-    suite_name: &str,
-    budget_cores: usize,
-    budget_memory_gib: u64,
+struct ResolvedNonRustScope<'a> {
+    shuffled_all: bool,
+    vitest: Option<&'a [String]>,
+    playwright: Option<&'a [String]>,
+    pytest: Option<&'a [String]>,
+}
+
+impl<'a> ResolvedNonRustScope<'a> {
+    fn from_scope(scope: &'a NonRustScope) -> Self {
+        match scope {
+            NonRustScope::ShuffledAll => Self {
+                shuffled_all: true,
+                vitest: Some(&[]),
+                playwright: Some(&[]),
+                pytest: Some(&[]),
+            },
+            NonRustScope::Members {
+                vitest,
+                playwright,
+                pytest,
+            } => Self {
+                shuffled_all: false,
+                vitest: (!vitest.is_empty()).then_some(vitest.as_slice()),
+                playwright: (!playwright.is_empty()).then_some(playwright.as_slice()),
+                pytest: (!pytest.is_empty()).then_some(pytest.as_slice()),
+            },
+        }
+    }
+}
+
+fn build_docs_samples_check_node(
+    base_dep: Vec<String>,
+    resolved: &ResolvedNonRustScope<'_>,
     rust_doctests_dep: Option<&str>,
     doctests_failed: bool,
-) -> Vec<DagNode> {
-    let grants = derive_non_rust_grants(budget_cores, budget_memory_gib);
-    let exclusive = (!grants.overlap).then_some(ExclusiveToken::NonRustSerial);
-    let base_dep: Vec<String> = rust_doctests_dep.into_iter().map(str::to_owned).collect();
-
-    let vitest = non_rust_runner_node(RunnerNodeSpec {
-        name: "vitest",
-        suite_name,
-        flag: "--vitest-only",
-        depends_on: base_dep.clone(),
-        extra_env: vec![(
-            "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS",
-            grants.vitest_workers.to_string(),
-        )],
-        cpu_tokens: grants.vitest_workers,
-        memory_gib_tokens: grants.vitest_memory_gib,
-        exclusive,
-    });
-
-    let mut playwright_deps = base_dep.clone();
-    if !grants.overlap {
-        playwright_deps.push("vitest".to_owned());
-    }
-    let playwright = non_rust_runner_node(RunnerNodeSpec {
-        name: "playwright",
-        suite_name,
-        flag: "--playwright-only",
-        depends_on: playwright_deps,
-        extra_env: vec![
-            (
-                "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS",
-                grants.playwright_workers.to_string(),
-            ),
-            (
-                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY",
-                grants.docs_page_concurrency.to_string(),
-            ),
-            (
-                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY",
-                grants.docs_axe_concurrency.to_string(),
-            ),
-        ],
-        cpu_tokens: grants.playwright_workers,
-        memory_gib_tokens: grants.playwright_memory_gib,
-        exclusive,
-    });
-
-    let mut pytest_deps = base_dep.clone();
-    if !grants.overlap {
-        pytest_deps.push("playwright".to_owned());
-    }
-    let pytest = non_rust_runner_node(RunnerNodeSpec {
-        name: "pytest",
-        suite_name,
-        flag: "--pytest-only",
-        depends_on: pytest_deps,
-        extra_env: vec![(
-            "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS",
-            grants.pytest_workers.to_string(),
-        )],
-        cpu_tokens: grants.pytest_workers,
-        memory_gib_tokens: grants.pytest_memory_gib,
-        exclusive,
-    });
-
+) -> DagNode {
     let mut docs_deps = base_dep;
-    docs_deps.extend([
-        "vitest".to_owned(),
-        "playwright".to_owned(),
-        "pytest".to_owned(),
-    ]);
-    let mut docs_skip_if_failed = vec!["vitest".to_owned()];
+    let mut docs_skip_if_failed = Vec::new();
+    if resolved.vitest.is_some() {
+        docs_deps.push("vitest".to_owned());
+        docs_skip_if_failed.push("vitest".to_owned());
+    }
+    if resolved.playwright.is_some() {
+        docs_deps.push("playwright".to_owned());
+    }
+    if resolved.pytest.is_some() {
+        docs_deps.push("pytest".to_owned());
+    }
     if let Some(dep) = rust_doctests_dep {
         docs_skip_if_failed.push(dep.to_owned());
     }
-    let docs_samples_check = DagNode {
+    DagNode {
         name: "docs-samples-check".to_owned(),
         kind: Kind::Step,
         stage: Stage::T2Integration,
@@ -588,13 +585,119 @@ pub(crate) fn build_non_rust_dag(
             memory_gib_tokens: 1,
             exclusive: None,
         },
+    }
+}
+
+/// Builds the split non-Rust suite DAG (`vitest`, `playwright`, `pytest`, and
+/// post-runner `docs-samples-check`; `S4`, spec `#4312` / `#4333`, extended
+/// for member-scoped `T2` under `N7`, spec `#4342` / `#4345`).
+///
+/// When `budget_cores >= NON_RUST_OVERLAP_MIN_CORES`, Playwright, Vitest, and
+/// pytest have no mutual serial edges and overlap under [`TokenPool`] CPU and
+/// memory token caps (Playwright is ordered first so it always starts at `t=0`
+/// alongside Vitest/pytest). Below `20` cores, the present runners carry
+/// [`ExclusiveToken::NonRustSerial`] and serial dependency edges in
+/// `vitest -> playwright -> pytest` order at their full per-runner grants.
+pub(crate) fn build_non_rust_dag(
+    suite_name: &str,
+    budget_cores: usize,
+    budget_memory_gib: u64,
+    rust_doctests_dep: Option<&str>,
+    doctests_failed: bool,
+    scope: &NonRustScope,
+) -> Vec<DagNode> {
+    let grants = derive_non_rust_grants(budget_cores, budget_memory_gib);
+    let exclusive = (!grants.overlap).then_some(ExclusiveToken::NonRustSerial);
+    let base_dep: Vec<String> = rust_doctests_dep.into_iter().map(str::to_owned).collect();
+    let resolved = ResolvedNonRustScope::from_scope(scope);
+    let serial_deps = |prev: Option<&str>| {
+        let mut deps = base_dep.clone();
+        if !grants.overlap
+            && let Some(prev) = prev
+        {
+            deps.push(prev.to_owned());
+        }
+        deps
     };
 
-    if grants.overlap {
-        vec![playwright, vitest, pytest, docs_samples_check]
+    let mut last_serial: Option<&str> = None;
+    let vitest = resolved.vitest.map(|members| {
+        last_serial = Some("vitest");
+        non_rust_runner_node(RunnerNodeSpec {
+            name: "vitest",
+            suite_name,
+            flag: "--vitest-only",
+            shuffled_all: resolved.shuffled_all,
+            members,
+            depends_on: base_dep.clone(),
+            extra_env: vec![(
+                "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS",
+                grants.vitest_workers.to_string(),
+            )],
+            cpu_tokens: grants.vitest_workers,
+            memory_gib_tokens: grants.vitest_memory_gib,
+            exclusive,
+        })
+    });
+    let playwright = resolved.playwright.map(|members| {
+        let deps = serial_deps(last_serial);
+        last_serial = Some("playwright");
+        non_rust_runner_node(RunnerNodeSpec {
+            name: "playwright",
+            suite_name,
+            flag: "--playwright-only",
+            shuffled_all: resolved.shuffled_all,
+            members,
+            depends_on: deps,
+            extra_env: vec![
+                (
+                    "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS",
+                    grants.playwright_workers.to_string(),
+                ),
+                (
+                    "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY",
+                    grants.docs_page_concurrency.to_string(),
+                ),
+                (
+                    "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY",
+                    grants.docs_axe_concurrency.to_string(),
+                ),
+            ],
+            cpu_tokens: grants.playwright_workers,
+            memory_gib_tokens: grants.playwright_memory_gib,
+            exclusive,
+        })
+    });
+    let pytest = resolved.pytest.map(|members| {
+        non_rust_runner_node(RunnerNodeSpec {
+            name: "pytest",
+            suite_name,
+            flag: "--pytest-only",
+            shuffled_all: resolved.shuffled_all,
+            members,
+            depends_on: serial_deps(last_serial),
+            extra_env: vec![(
+                "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS",
+                grants.pytest_workers.to_string(),
+            )],
+            cpu_tokens: grants.pytest_workers,
+            memory_gib_tokens: grants.pytest_memory_gib,
+            exclusive,
+        })
+    });
+
+    let docs_samples_check =
+        build_docs_samples_check_node(base_dep, &resolved, rust_doctests_dep, doctests_failed);
+    let ordered = if grants.overlap {
+        [playwright, vitest, pytest]
     } else {
-        vec![vitest, playwright, pytest, docs_samples_check]
-    }
+        [vitest, playwright, pytest]
+    };
+    ordered
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(docs_samples_check))
+        .collect()
 }
 
 /// Key-value text reader matching `ci/output-value.sh`: requires every queried
@@ -2079,7 +2182,14 @@ smoke-journeys.action=run\n";
             (24, 64, 12, 12, 12),
             (28, 107, 14, 12, 12),
         ] {
-            let nodes = super::build_non_rust_dag("t2", cores, mem, None, false);
+            let nodes = super::build_non_rust_dag(
+                "t2",
+                cores,
+                mem,
+                None,
+                false,
+                &super::NonRustScope::ShuffledAll,
+            );
             let fake = Arc::new(FakeExecutor::new(25));
             let config = SchedulerConfig {
                 total_cpu: cores,
@@ -2122,7 +2232,8 @@ smoke-journeys.action=run\n";
         }
 
         // Tight RAM container at >= 20 cores must still respect memory token budget.
-        let low_ram_nodes = super::build_non_rust_dag("t2", 24, 12, None, false);
+        let low_ram_nodes =
+            super::build_non_rust_dag("t2", 24, 12, None, false, &super::NonRustScope::ShuffledAll);
         let low_ram_fake = Arc::new(FakeExecutor::new(15));
         let low_ram_cfg = SchedulerConfig {
             total_cpu: 24,
@@ -2155,7 +2266,14 @@ smoke-journeys.action=run\n";
         for (cores, expected_pw, expected_vitest, expected_pytest) in
             [(12usize, 6usize, 8usize, 8usize), (19, 9, 12, 12)]
         {
-            let nodes = super::build_non_rust_dag("t2", cores, 45, None, false);
+            let nodes = super::build_non_rust_dag(
+                "t2",
+                cores,
+                45,
+                None,
+                false,
+                &super::NonRustScope::ShuffledAll,
+            );
             let fake = Arc::new(FakeExecutor::new(15));
             let config = SchedulerConfig {
                 total_cpu: cores,
@@ -2206,7 +2324,14 @@ smoke-journeys.action=run\n";
                 ("playwright", 2, "target/junit/playwright.xml"),
                 ("pytest", 3, "target/junit/pytest.xml"),
             ] {
-                let nodes = super::build_non_rust_dag("t2", cores, 64, None, false);
+                let nodes = super::build_non_rust_dag(
+                    "t2",
+                    cores,
+                    64,
+                    None,
+                    false,
+                    &super::NonRustScope::ShuffledAll,
+                );
                 let mut fake = FakeExecutor::new(10);
                 fake.fail_steps.insert(failing.to_owned(), exit_code);
                 let fake = Arc::new(fake);
@@ -2281,6 +2406,7 @@ smoke-journeys.action=run\n";
                 64,
                 Some("rust-doctests"),
                 doctests_failed,
+                &super::NonRustScope::ShuffledAll,
             ));
             nodes
         };
@@ -2382,7 +2508,14 @@ smoke-journeys.action=run\n";
                     .lock()
                     .unwrap()
                     .release_compute(request.node.demand);
-                let sub_nodes = build_non_rust_dag("t2", 24, 64, None, false);
+                let sub_nodes = build_non_rust_dag(
+                    "t2",
+                    24,
+                    64,
+                    None,
+                    false,
+                    &super::NonRustScope::ShuffledAll,
+                );
                 let sub_cfg = SchedulerConfig {
                     total_cpu: 24,
                     total_memory_gib: 64,
@@ -2612,5 +2745,63 @@ smoke-journeys.action=run\n";
             .unwrap();
         assert_eq!(t2.action, StepAction::Reuse);
         assert_eq!(t2.verdict, StepVerdict::Reused);
+    }
+
+    #[test]
+    fn build_non_rust_dag_member_scoped_omits_shuffled_all_and_unused_runners() {
+        // Zero non-Rust members: only `docs-samples-check` remains.
+        let empty = super::NonRustScope::Members {
+            vitest: Vec::new(),
+            playwright: Vec::new(),
+            pytest: Vec::new(),
+        };
+        assert!(!empty.has_runners());
+        let empty_nodes = super::build_non_rust_dag("t2", 24, 64, None, false, &empty);
+        let empty_names: Vec<&str> = empty_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(empty_names, vec!["docs-samples-check"]);
+        assert_eq!(empty_nodes[0].depends_on, Vec::<String>::new());
+        assert_eq!(empty_nodes[0].skip_if_failed, Vec::<String>::new());
+
+        // TS-only subset below 20 cores: only vitest -> playwright -> docs-samples-check,
+        // without `--shuffled-all` and without pytest.
+        let ts_only = super::NonRustScope::Members {
+            vitest: vec!["website".to_owned()],
+            playwright: vec!["website".to_owned()],
+            pytest: Vec::new(),
+        };
+        assert!(ts_only.has_runners());
+        let serial_nodes = super::build_non_rust_dag("t2", 12, 45, None, false, &ts_only);
+        let serial_names: Vec<&str> = serial_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            serial_names,
+            vec!["vitest", "playwright", "docs-samples-check"]
+        );
+        assert_eq!(
+            serial_nodes[0].just,
+            vec!["test", "t2", "--vitest-only", "website"]
+        );
+        assert_eq!(
+            serial_nodes[1].just,
+            vec!["test", "t2", "--playwright-only", "website"]
+        );
+        assert_eq!(serial_nodes[1].depends_on, vec!["vitest"]);
+        assert_eq!(serial_nodes[2].depends_on, vec!["vitest", "playwright"]);
+
+        // Python-only subset above 20 cores: only pytest + docs-samples-check.
+        let py_only = super::NonRustScope::Members {
+            vitest: Vec::new(),
+            playwright: Vec::new(),
+            pytest: vec!["sdks/python/collie-client".to_owned()],
+        };
+        let py_nodes = super::build_non_rust_dag("t2", 24, 64, None, false, &py_only);
+        let py_names: Vec<&str> = py_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(py_names, vec!["pytest", "docs-samples-check"]);
+        assert_eq!(
+            py_nodes[0].just,
+            vec!["test", "t2", "--pytest-only", "sdks/python/collie-client"]
+        );
+        assert_eq!(py_nodes[0].depends_on, Vec::<String>::new());
+        assert_eq!(py_nodes[1].depends_on, vec!["pytest"]);
+        assert_eq!(py_nodes[1].skip_if_failed, Vec::<String>::new());
     }
 }

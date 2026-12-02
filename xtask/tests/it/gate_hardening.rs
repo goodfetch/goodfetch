@@ -2151,3 +2151,192 @@ fn docs_site_axe_record_fails_closed_on_observe_waived_and_bare_pass() {
         observe_verify.stderr
     );
 }
+
+fn install_empty_js_listing_stubs(workspace: &Workspace) {
+    workspace.write(".gitignore", b"node_modules/\n");
+    commit_all(workspace, "Ignore node_modules for runner listing stubs");
+    workspace.write("node_modules/.bin/vitest", b"#!/bin/sh\nprintf '[]\\n'\n");
+    workspace.write(
+        "node_modules/vitest/package.json",
+        br#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
+    );
+    workspace.write(
+        "node_modules/vitest/node.mjs",
+        b"export function parseCLI() { return { filter: [], options: {} }; }\nexport async function createVitest() { return { collect: async () => ({ testModules: [], unhandledErrors: [] }), close: async () => {} }; }\n",
+    );
+    workspace.write(
+        "node_modules/.bin/playwright",
+        b"#!/bin/sh\nprintf '{\"config\":{\"rootDir\":\".\"},\"suites\":[]}\\n'\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for bin in ["node_modules/.bin/vitest", "node_modules/.bin/playwright"] {
+            let p = workspace.path().join(bin);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+fn strip_record_sigs(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            line.rsplit_once('\t')
+                .map_or_else(|| line.to_owned(), |(body, _)| body.to_owned())
+        })
+        .collect()
+}
+
+fn assert_t2_verify_rejects_tampered_red_and_wrong_tree(
+    workspace: &Workspace,
+    records: &Path,
+    first: &str,
+    second: &str,
+) {
+    let active_tag = |head: &str| {
+        std::fs::read_to_string(records.join(format!("{head}.active")))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let active_file = |head: &str| records.join(format!("{head}--{}.tsv", active_tag(head)));
+    let rewrite_signed_legacy = |head: &str, keyed_path: &Path, body_lines: &[String]| {
+        let refs: Vec<&str> = body_lines.iter().map(String::as_str).collect();
+        let _ = std::fs::remove_file(keyed_path);
+        write_signed_record(workspace, records, head, &refs);
+    };
+
+    let second_record = active_file(second);
+    let original_second = std::fs::read_to_string(&second_record).unwrap();
+    let tampered = original_second.replace(
+        "t2-suite:sdks/typescript/collie-client\tpass\t",
+        "t2-suite:sdks/typescript/collie-client\tfail\t",
+    );
+    assert_ne!(
+        tampered, original_second,
+        "second record must contain carried t2-suite:sdks/typescript/collie-client:\n{original_second}"
+    );
+    std::fs::write(&second_record, &tampered).unwrap();
+    assert_ne!(
+        verify_at(workspace, records, second, "t2", "1800000100").code,
+        0,
+        "verify --form t2 must reject tampered/forged carried unit"
+    );
+
+    std::fs::write(&second_record, &original_second).unwrap();
+    let first_tag = active_tag(first);
+    let first_record = active_file(first);
+    let original_first = std::fs::read_to_string(&first_record).unwrap();
+    let red_first: Vec<String> = strip_record_sigs(&original_first)
+        .into_iter()
+        .map(|l| {
+            l.replace(
+                "t2-suite:sdks/typescript/collie-client\tpass\t",
+                "t2-suite:sdks/typescript/collie-client\tfail\t",
+            )
+        })
+        .collect();
+    rewrite_signed_legacy(first, &first_record, &red_first);
+    assert_ne!(
+        verify_at(workspace, records, second, "t2", "1800000100").code,
+        0,
+        "verify --form t2 must reject carried unit whose ancestor record is red"
+    );
+
+    let _ = std::fs::remove_file(records.join(format!("{first}.tsv")));
+    std::fs::write(&first_record, &original_first).unwrap();
+    std::fs::write(
+        records.join(format!("{first}.active")),
+        format!("{first_tag}\n"),
+    )
+    .unwrap();
+    let first_tree = workspace
+        .git(&["rev-parse", "--verify", &format!("{first}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let fake_tree = "0".repeat(40);
+    let wrong_tree_lines: Vec<String> = strip_record_sigs(&original_second)
+        .into_iter()
+        .map(|l| {
+            l.replace(
+                &format!("t2-suite:sdks/typescript/collie-client\tpass\t{first}\t{first_tree}\t"),
+                &format!("t2-suite:sdks/typescript/collie-client\tpass\t{first}\t{fake_tree}\t"),
+            )
+        })
+        .collect();
+    rewrite_signed_legacy(second, &second_record, &wrong_tree_lines);
+    let wrong_tree = verify_at(workspace, records, second, "t2", "1800000100");
+    assert_ne!(
+        wrong_tree.code, 0,
+        "verify --form t2 must reject carried unit with wrong tree"
+    );
+    assert!(
+        wrong_tree.stderr.contains(&fake_tree) || wrong_tree.stderr.contains("tree"),
+        "expected wrong-tree diagnostic:\n{}",
+        wrong_tree.stderr
+    );
+}
+
+/// `N7` (`#4345`, owner decision `P12`): `xtask gate verify --form t2` accepts
+/// carried non-Rust `t2-suite` units against signed ancestor records, and
+/// rejects forged, red, stale (past `MAX_AGE`), or wrong-tree carried units.
+#[test]
+fn t2_verify_accepts_carried_non_rust_units_and_rejects_forged_red_stale_or_wrong_tree() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    install_empty_js_listing_stubs(&workspace);
+    let first = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let t2_steps_out = workspace.xtask(&["gate", "steps", "--form", "t2"]);
+    assert_eq!(t2_steps_out.code, 0, "{}", t2_steps_out.stderr);
+    let t2_step_names: BTreeSet<String> = t2_steps_out
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("steps="))
+        .flat_map(|v| v.split_whitespace())
+        .map(str::to_owned)
+        .collect();
+    let only_t2 = |actions: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        actions
+            .iter()
+            .filter(|(step, _)| t2_step_names.contains(*step))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+
+    let plan1 = plan_raw(&workspace, &records, "", &["--form", "t2"]);
+    assert_eq!(plan1.code, 0, "{}", plan1.stderr);
+    let (_, _, actions1) = parse_plan_actions(&plan1);
+    record_all_planned(&workspace, &records, &first, &only_t2(&actions1), &[]);
+    assert_eq!(verify_at(&workspace, &records, &first, "t2", NOW).code, 0);
+
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"pub fn conformance() -> u32 { 2 }\n",
+    );
+    commit_all(&workspace, "Touch leaf Rust crate only");
+    let second = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let plan2 = plan_raw(&workspace, &records, "", &["--form", "t2"]);
+    assert_eq!(plan2.code, 0, "{}", plan2.stderr);
+    let (_, _, actions2) = parse_plan_actions(&plan2);
+    assert_eq!(actions2.get("t2-suite").map(String::as_str), Some("part"));
+    assert_eq!(
+        value(&plan2, "t2-suite.members"),
+        "goodfetch-conformance",
+        "untouched non-Rust SDK members must be carried, not rerun:\n{}",
+        plan2.stdout
+    );
+
+    record_all_planned(&workspace, &records, &second, &only_t2(&actions2), &[]);
+    let ok = verify_at(&workspace, &records, &second, "t2", "1800000100");
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(ok.stdout.contains(&format!("origin\t{first}")));
+
+    let stale = verify_at(&workspace, &records, &second, "t2", "1800090000");
+    assert_ne!(stale.code, 0);
+    assert!(stale.stderr.contains("stale"), "{}", stale.stderr);
+
+    assert_t2_verify_rejects_tampered_red_and_wrong_tree(&workspace, &records, &first, &second);
+}

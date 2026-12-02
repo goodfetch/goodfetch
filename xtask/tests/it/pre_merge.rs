@@ -3108,18 +3108,23 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
 
     for expected in [
         "_test-tools",
-        "test t2 --shuffled-all --vitest-only",
-        "test t2 --shuffled-all --playwright-only",
-        "test t2 --shuffled-all --pytest-only",
+        "test t2 --vitest-only website bench README.md sdks/typescript/collie",
+        "test t2 --playwright-only website bench sdks/typescript/collie",
+        "test t2 --pytest-only pypkg sdks/typescript/collie",
         "_docs-samples-check",
     ] {
         let count = run.calls.iter().filter(|c| c.as_str() == expected).count();
         assert_eq!(
             count, 1,
-            "expected `{expected}` to run exactly once in split non-Rust DAG: {:?}",
+            "expected `{expected}` to run exactly once in member-scoped split non-Rust DAG: {:?}",
             run.calls
         );
     }
+    assert!(
+        !run.calls.iter().any(|c| c.contains("--shuffled-all")),
+        "member-scoped T2 part must not pass --shuffled-all: {:?}",
+        run.calls
+    );
     assert!(
         !run.calls.iter().any(|c| c.contains("--non-rust-only")),
         "chunked T2 suite must split non-Rust runners instead of calling --non-rust-only: {:?}",
@@ -3455,8 +3460,10 @@ fn run_split_non_rust_overlap_probe(
     expected_pytest: usize,
 ) {
     let workspace = Workspace::from_fixture("empty");
+    workspace.write("website/package.json", b"{}\n");
+    workspace.write("pypkg/pyproject.toml", b"[project]\nname = \"pypkg\"\n");
     let stand_in = stand_in_just(&workspace);
-    let members = "crate-a crate-b crate-c website";
+    let members = "crate-a crate-b crate-c website pypkg";
     let part_plan = plan(
         &workspace,
         "earlier",
@@ -3523,12 +3530,18 @@ fn run_split_non_rust_overlap_probe(
         let nr_seq: Vec<&str> = run
             .calls
             .iter()
-            .filter_map(|c| match c.as_str() {
-                "test t2 --shuffled-all --vitest-only" => Some("vitest"),
-                "test t2 --shuffled-all --playwright-only" => Some("playwright"),
-                "test t2 --shuffled-all --pytest-only" => Some("pytest"),
-                "_docs-samples-check" => Some("docs-samples-check"),
-                _ => None,
+            .filter_map(|c| {
+                if c.contains("--vitest-only") {
+                    Some("vitest")
+                } else if c.contains("--playwright-only") {
+                    Some("playwright")
+                } else if c.contains("--pytest-only") {
+                    Some("pytest")
+                } else if c == "_docs-samples-check" {
+                    Some("docs-samples-check")
+                } else {
+                    None
+                }
             })
             .collect();
         assert_eq!(
@@ -3570,8 +3583,10 @@ fn t2_split_non_rust_single_unit_failure_is_isolated_with_junit_and_not_masked(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write("ci/known-failures.toml", b"");
+    workspace.write("website/package.json", b"{}\n");
+    workspace.write("pypkg/pyproject.toml", b"[project]\nname = \"pypkg\"\n");
     let stand_in = stand_in_just(&workspace);
-    let members = "crate-a crate-b crate-c website";
+    let members = "crate-a crate-b crate-c website pypkg";
     let part_plan = plan(
         &workspace,
         "earlier",
@@ -3678,8 +3693,10 @@ esac
 fn t2_split_non_rust_docs_samples_check_skips_when_rust_doctests_fail() {
     let workspace = Workspace::from_fixture("empty");
     workspace.write("ci/known-failures.toml", b"");
+    workspace.write("website/package.json", b"{}\n");
+    workspace.write("pypkg/pyproject.toml", b"[project]\nname = \"pypkg\"\n");
     let stand_in = stand_in_just(&workspace);
-    let members = "crate-a crate-b crate-c website";
+    let members = "crate-a crate-b crate-c website pypkg";
     let part_plan = plan(
         &workspace,
         "earlier",
@@ -4258,23 +4275,90 @@ fn split_non_rust_dag_runs_for_small_prs_and_t3_and_extracts_docs_samples_when_m
         run_zero_rust.calls
     );
     assert!(
-        !run_zero_rust
-            .calls
-            .iter()
-            .any(|c| c.starts_with("test t2 ") && !c.contains("--shuffled-all")),
+        !run_zero_rust.calls.iter().any(|c| c.starts_with("test t2 ")
+            && !c.contains("--vitest-only")
+            && !c.contains("--playwright-only")
+            && !c.contains("--pytest-only")),
         "0-Rust-crate part run should not invoke Rust nextest batch: {:?}",
         run_zero_rust.calls
     );
     for expected in [
-        "test t2 --shuffled-all --vitest-only",
-        "test t2 --shuffled-all --playwright-only",
-        "test t2 --shuffled-all --pytest-only",
+        "test t2 --vitest-only website",
+        "test t2 --playwright-only website",
         "_docs-samples-check",
     ] {
         assert!(
             run_zero_rust.calls.iter().any(|c| c == expected),
-            "expected `{expected}` in 0-Rust/T3 run: {:?}",
+            "expected `{expected}` in member-scoped 0-Rust T2 part run: {:?}",
             run_zero_rust.calls
+        );
+    }
+    assert!(
+        !run_zero_rust
+            .calls
+            .iter()
+            .any(|c| c.contains("--pytest-only")),
+        "TS-only T2 part run must not invoke pytest: {:?}",
+        run_zero_rust.calls
+    );
+    assert!(
+        !run_zero_rust
+            .calls
+            .iter()
+            .any(|c| c.contains("--shuffled-all")),
+        "member-scoped T2 part run must not pass --shuffled-all: {:?}",
+        run_zero_rust.calls
+    );
+}
+
+/// Leaf Rust-only `t2-suite.action=part` (`N7`, owner decision `P12`):
+/// invokes ONLY the planned Rust crate and zero non-Rust runners.
+#[test]
+fn t2_leaf_rust_part_skips_all_non_rust_runners() {
+    let workspace3 = Workspace::from_fixture("empty");
+    workspace3.write("website/package.json", b"{}\n");
+    workspace3.write("pypkg/pyproject.toml", b"[project]\nname = \"pypkg\"\n");
+    workspace3.write("target/docs-samples/manifest.json", b"{\"samples\":[]}\n");
+    let stand_in3 = stand_in_just(&workspace3);
+    let rust_only_plan = plan(
+        &workspace3,
+        "earlier",
+        "planned",
+        "crate-leaf website pypkg",
+        "-",
+        &[("t2-suite", "part", "crate-leaf", "only crate-leaf changed")],
+    );
+    std::fs::write(stand_in3.join("plan"), rust_only_plan).unwrap();
+
+    let run_rust_only = pre_merge_with_env(
+        &workspace3,
+        &stand_in3,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run_rust_only.code, Some(0), "{}", run_rust_only.stderr);
+    assert!(
+        run_rust_only
+            .calls
+            .iter()
+            .any(|c| c == "test t2 crate-leaf"),
+        "expected leaf Rust crate to run: {:?}",
+        run_rust_only.calls
+    );
+    for forbidden in [
+        "--vitest-only",
+        "--playwright-only",
+        "--pytest-only",
+        "--shuffled-all",
+        "_test-tools",
+    ] {
+        assert!(
+            !run_rust_only.calls.iter().any(|c| c.contains(forbidden)),
+            "leaf Rust-only T2 part must not invoke `{forbidden}`: {:?}",
+            run_rust_only.calls
         );
     }
 }
@@ -4820,6 +4904,8 @@ fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_
     let workspace = Workspace::from_fixture("empty");
     workspace.git(&["init", "--quiet"]);
     workspace.write("README.md", b"# fixture\n");
+    workspace.write("website/package.json", b"{}\n");
+    workspace.write("pypkg/pyproject.toml", b"[project]\nname = \"pypkg\"\n");
     workspace.git(&["add", "--all"]);
     workspace.git(&["commit", "--quiet", "--no-verify", "-m", "fixture"]);
 
@@ -4834,9 +4920,14 @@ fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_
         &workspace,
         "earlier",
         "planned",
-        "crate-a crate-b",
+        "crate-a crate-b website pypkg",
         "-",
-        &[("t2-suite", "part", "crate-a crate-b", "members to rerun")],
+        &[(
+            "t2-suite",
+            "part",
+            "crate-a crate-b website pypkg",
+            "members to rerun",
+        )],
     );
     std::fs::write(stand_in.join("plan"), part_plan).unwrap();
 
@@ -4849,13 +4940,13 @@ fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_
 if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
   mkdir -p target/nextest/t2
   printf '<testsuites><testsuite name="crate-a::it"><testcase name="rust_ok" time="0.1"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
-elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --vitest-only ]; then
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --vitest-only ]; then
   mkdir -p target/junit
   printf '<testsuites><testsuite name="sdks/ts"><testcase classname="a.test.ts" name="vitest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/vitest.xml
-elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --playwright-only ]; then
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --playwright-only ]; then
   mkdir -p target/junit
   printf '<testsuites><testsuite name="docs/e2e"><testcase classname="docs.spec.ts" name="pw_ok" time="0.2"/></testsuite></testsuites>\n' >target/junit/playwright.xml
-elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --pytest-only ]; then
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = --pytest-only ]; then
   mkdir -p target/junit
   printf '<testsuites><testsuite name="pytest"><testcase classname="tests.test_py" name="pytest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/pytest.xml
 elif [ "$1" = journeys ]; then

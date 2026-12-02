@@ -974,8 +974,14 @@ fn judge(
     }
     // These runners order a member's tests by the seed the tree under test
     // gives (`ci/order-seed.sh`): a result on another tree ran in another
-    // order, so it is not this tree's verdict.
+    // order, so it is not this tree's verdict. Under owner decision `P12`
+    // (`N7`, spec #4342 / #4345), `Form::T2` (outside Release) scopes
+    // tree-seeded ordering to affected members so untouched non-Rust members
+    // carry valid signed ancestor passes, while `T3` (`Form::All`), `Batch`,
+    // `Changed`, `Quick`, `Preflight`, and `Layer::Release` retain full
+    // cross-tree order invalidation across every shuffled member.
     if step.orders_by_the_head()
+        && (head.form != Form::T2 || head.layer == Layer::Release)
         && member.is_some_and(|member| head.shuffled.contains(member))
         && outcome.tree != head.tree
     {
@@ -1072,7 +1078,13 @@ fn still_holds(
             Reach::Members => member.is_some_and(|member| {
                 touched.members.contains(member)
                     || touched.evidence.contains_key(member)
-                    || (member == UNOWNED && !touched.members.is_empty())
+                    || (member == UNOWNED
+                        && if head.form == Form::T2 && head.layer != Layer::Release {
+                            touched.jobs.contains(&Job::Docs)
+                                || touched.members.iter().any(|m| head.shuffled.contains(m))
+                        } else {
+                            !touched.members.is_empty()
+                        })
             }),
         };
     if reached {

@@ -27,8 +27,8 @@ use anyhow::{Context as _, Result};
 use super::budget::DEFAULT_MIN_FREE_GB;
 use super::dag::{
     DagNode, FailureClass, FatalGateError, HaltKind, KeyValues, NON_RUST_OVERLAP_MIN_CORES,
-    PlanHeader, RawExecutionResult, RecordStatus, ResourceDemand, SchedulerConfig, StepAction,
-    StepExecutionRequest, StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag,
+    NonRustScope, PlanHeader, RawExecutionResult, RecordStatus, ResourceDemand, SchedulerConfig,
+    StepAction, StepExecutionRequest, StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag,
     build_non_rust_dag, parse_listing, schedule_dag_with_pool,
 };
 use super::host;
@@ -1063,6 +1063,19 @@ impl ProcessStepExecutor {
         (HaltKind::None, None)
     }
 
+    fn is_rust_crate(&self, member: &str) -> bool {
+        if member.starts_with("nextest:") {
+            return true;
+        }
+        member != "-"
+            && !member.contains('/')
+            && !member.starts_with(':')
+            && !member.contains(':')
+            && !self.root.join(member).join("package.json").is_file()
+            && !self.root.join(member).join("pyproject.toml").is_file()
+            && !self.root.join(member).is_file()
+    }
+
     fn rust_crates_for_suite(&self, request: &StepExecutionRequest) -> Vec<String> {
         let members: &[String] = if request.action == StepAction::Part {
             &request.members
@@ -1071,16 +1084,77 @@ impl ProcessStepExecutor {
         };
         members
             .iter()
-            .filter(|m| {
-                m.as_str() != "-"
-                    && !m.contains('/')
-                    && !m.starts_with(':')
-                    && !self.root.join(m).join("package.json").is_file()
-                    && !self.root.join(m).join("pyproject.toml").is_file()
-                    && !self.root.join(m).is_file()
-            })
+            .filter(|m| self.is_rust_crate(m))
             .cloned()
             .collect()
+    }
+
+    fn non_rust_scope_for_suite(
+        &self,
+        request: &StepExecutionRequest,
+        step_name: &str,
+    ) -> NonRustScope {
+        // Under owner decision `P12` (`N7`, spec `#4342` / `#4345`), `Form::T2`
+        // `Part` runs scope non-Rust execution to planned non-Rust members
+        // only (passing the head's order seed without `--shuffled-all` widening
+        // to untouched packages). Full `Action::Run`, `Form::All` (`T3`),
+        // `Batch`, `Changed`, and `Release` keep full-workspace `--shuffled-all`.
+        if step_name != "t2-suite"
+            || self.form != Form::T2
+            || self.layer == "release"
+            || request.action != StepAction::Part
+        {
+            return NonRustScope::ShuffledAll;
+        }
+        let mut vitest = Vec::new();
+        let mut playwright = Vec::new();
+        let mut pytest = Vec::new();
+        for member in &request.members {
+            if member == "-" || self.is_rust_crate(member) {
+                continue;
+            }
+            if member.starts_with("ts:") {
+                vitest.push(member.clone());
+                playwright.push(member.clone());
+            } else if member.starts_with("vitest:") {
+                vitest.push(member.clone());
+            } else if member.starts_with("playwright:") {
+                playwright.push(member.clone());
+            } else if member.starts_with("pytest:") {
+                pytest.push(member.clone());
+            } else {
+                let path = self.root.join(member);
+                let has_pkg = path.join("package.json").is_file();
+                let has_py = path.join("pyproject.toml").is_file();
+                if has_pkg || has_py {
+                    if has_pkg {
+                        vitest.push(member.clone());
+                        playwright.push(member.clone());
+                    }
+                    if has_py {
+                        pytest.push(member.clone());
+                    }
+                } else if member.ends_with(".spec.ts") {
+                    playwright.push(member.clone());
+                } else if Path::new(member)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+                {
+                    pytest.push(member.clone());
+                } else if path.is_file() {
+                    vitest.push(member.clone());
+                } else {
+                    vitest.push(member.clone());
+                    playwright.push(member.clone());
+                    pytest.push(member.clone());
+                }
+            }
+        }
+        NonRustScope::Members {
+            vitest,
+            playwright,
+            pytest,
+        }
     }
 
     fn maybe_run_features_audit(
@@ -1377,14 +1451,17 @@ impl ProcessStepExecutor {
             self.run_post_chunk_rust_checks(step_name, rust_crates, &paths, &mut state)?;
         }
 
+        let non_rust_scope = self.non_rust_scope_for_suite(request, step_name);
         let mut non_rust_waived = false;
         if !state.halt_kind.is_halted()
             && (!state.suite_compile_failed || !self.fail_fast)
             && !self.interrupted()
+            && (non_rust_scope.has_runners() || !rust_crates.is_empty())
         {
             let nr = self.run_non_rust_dag(
                 step_name,
                 suite_name,
+                &non_rust_scope,
                 extra_env,
                 state.doctests_failed,
                 request.node.demand,
@@ -1815,6 +1892,7 @@ impl ProcessStepExecutor {
         &self,
         step_name: &str,
         suite_name: &str,
+        scope: &NonRustScope,
         extra_env: &[(&str, &str)],
         doctests_failed: bool,
         parent_demand: ResourceDemand,
@@ -1827,7 +1905,7 @@ impl ProcessStepExecutor {
         }
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
 
-        if suite_name != "quick" && !tools_already_built {
+        if scope.has_runners() && suite_name != "quick" && !tools_already_built {
             let tools_status = self.run_non_rust_tools_setup(step_name, &target)?;
             if self.interrupted() || tools_status != 0 {
                 return Ok(NonRustOutcome {
@@ -1846,6 +1924,7 @@ impl ProcessStepExecutor {
             self.budget_memory_gib,
             None,
             doctests_failed,
+            scope,
         );
         let sub_config = SchedulerConfig {
             total_cpu: self.budget_cores,

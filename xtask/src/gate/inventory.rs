@@ -771,7 +771,7 @@ fn planned_units_for_members(
             &mut units,
         );
     }
-    if matches!(step, "quick" | "t2-suite" | "pre-merge") {
+    if matches!(step, "quick" | "pre-merge") {
         let non_rust: BTreeSet<&'static str> = manifests
             .iter()
             .flat_map(|(_, m)| &m.runners)
@@ -1369,6 +1369,56 @@ mod tests {
         let runners = determine_runners("quick", &raw, None, &[], &BTreeMap::new(), false);
         assert!(!runners.contains(&Runner::Playwright), "{runners:?}");
         assert!(runners.contains(&Runner::Vitest), "{runners:?}");
+    }
+
+    #[test]
+    fn t2_suite_part_scopes_inventory_to_planned_non_rust_members_only() {
+        let raw = vec!["ts:website".to_owned()];
+        let runners = BTreeSet::from([Runner::Vitest, Runner::Playwright]);
+        let manifest = EvidenceManifest {
+            schema_version: 1,
+            invocation_id: "001".to_owned(),
+            step: "t2-suite".to_owned(),
+            chunk: None,
+            exit_status: 0,
+            runners: vec![crate::junit::manifest::RunnerEvidence {
+                runner: "vitest".to_owned(),
+                exit_status: 0,
+                junit_paths: vec!["vitest.xml".to_owned()],
+            }],
+            non_test_failures: Vec::new(),
+        };
+        let expected = BTreeMap::from([
+            (
+                UnitKey::new(Runner::Vitest, "website"),
+                BTreeSet::from(["website/tests/a.test.ts > ok".to_owned()]),
+            ),
+            (
+                UnitKey::new(Runner::Vitest, "sdks/typescript/collie"),
+                BTreeSet::from(["sdks/typescript/collie/tests/b.test.ts > untouched".to_owned()]),
+            ),
+            (
+                UnitKey::new(Runner::Playwright, "website"),
+                BTreeSet::from(["website/tests/p.spec.ts › ok".to_owned()]),
+            ),
+        ]);
+        let units = planned_units_for_members(
+            "t2-suite",
+            &raw,
+            None,
+            &runners,
+            &[(PathBuf::from("ev"), manifest)],
+            &expected,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            units,
+            BTreeSet::from([
+                UnitKey::new(Runner::Vitest, "website"),
+                UnitKey::new(Runner::Playwright, "website"),
+            ]),
+            "member-scoped t2-suite inventory must not pull in untouched non-Rust packages"
+        );
     }
 
     #[test]

@@ -4976,3 +4976,123 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
         "perf_base must skip waived perf on h2 and walk back to passing h1"
     );
 }
+
+/// Under owner decision `P12` (`N7`, spec `#4342` / `#4345`), `Form::T2`
+/// scopes tree-seeded non-Rust ordering to affected members so untouched
+/// TypeScript, Python, and `:unowned` suites carry valid signed ancestor green
+/// passes across a tree change, while `Form::All`, `Form::Batch`,
+/// `Form::Changed`, and `Layer::Release` still force full-workspace shuffled
+/// reruns across all non-Rust members.
+#[test]
+fn t2_scopes_non_rust_tree_ordering_to_affected_members_while_t3_batch_release_keep_full_shuffle() {
+    let mut all_members = members();
+    all_members.insert(UNOWNED.to_owned());
+    let shuffled = BTreeSet::from([
+        "sdks/python/collie-client".to_owned(),
+        "test-support/typescript".to_owned(),
+        UNOWNED.to_owned(),
+    ]);
+    let mut record = full_green_run();
+    for step in [Step::T2Suite, Step::PreMerge, Step::Stress] {
+        for member in &all_members {
+            record
+                .units
+                .insert(unit(step, Some(member)), green(EARLIER));
+        }
+    }
+
+    let plan_for = |form: Form, layer: Layer, touched: Touched| {
+        let lint_holds = || Ok(());
+        let head = Head {
+            base: BASE,
+            members: &all_members,
+            shuffled: &shuffled,
+            tree: HEAD_TREE,
+            host: HOST,
+            now: NOW,
+            lint: LintReads::new(&lint_holds),
+            form,
+            layer,
+            pin: PIN,
+            release_differs: &BTreeMap::new(),
+            change_selects_docs: false,
+        };
+        plan(
+            &head,
+            &earlier(Some(&record), &[]),
+            &touched_since_earlier(touched),
+        )
+    };
+
+    // 1. Leaf Rust crate PR in `Form::T2`: only the touched Rust crate reruns;
+    //    all untouched non-Rust members (Vitest, Playwright, pytest, `:unowned`)
+    //    carry their signed ancestor green passes.
+    let leaf_rust = Touched {
+        members: BTreeSet::from(["goodfetch-engine".to_owned()]),
+        crates: true,
+        ..Touched::default()
+    };
+    let t2_leaf = plan_for(Form::T2, Layer::Merge, leaf_rust.clone());
+    for step in [Step::T2Suite, Step::Stress] {
+        assert!(
+            matches!(
+                action(&t2_leaf, step),
+                Action::Part { members, .. }
+                    if members == &BTreeSet::from(["goodfetch-engine".to_owned()])
+            ),
+            "Form::T2 leaf Rust change must rerun only goodfetch-engine for {step:?}, got {:?}",
+            action(&t2_leaf, step)
+        );
+    }
+
+    // 2. Non-Rust subset PR in `Form::T2`: only the affected non-Rust member
+    //    (plus `:unowned` because a shuffled member changed) reruns; untouched
+    //    non-Rust members (such as Python) carry their ancestor green passes.
+    let subset_ts = Touched {
+        members: BTreeSet::from(["test-support/typescript".to_owned()]),
+        ..Touched::default()
+    };
+    let t2_subset = plan_for(Form::T2, Layer::Merge, subset_ts);
+    assert!(
+        matches!(
+            action(&t2_subset, Step::T2Suite),
+            Action::Part { members, .. }
+                if members == &BTreeSet::from([
+                    "test-support/typescript".to_owned(),
+                    UNOWNED.to_owned(),
+                ])
+        ),
+        "Form::T2 TS subset must carry untouched Python member, got {:?}",
+        action(&t2_subset, Step::T2Suite)
+    );
+
+    // 3. `Form::All` (`T3`), `Form::Batch`, `Form::Changed`, and `Layer::Release`
+    //    retain full-workspace cross-tree shuffled invalidation across every
+    //    non-Rust member even on a leaf Rust change.
+    let expected_all_with_leaf: BTreeSet<String> = shuffled
+        .iter()
+        .cloned()
+        .chain(["goodfetch-engine".to_owned()])
+        .collect();
+    for (form, step) in [
+        (Form::All, Step::PreMerge),
+        (Form::Batch, Step::PreMerge),
+        (Form::Changed, Step::PreMerge),
+    ] {
+        let p = plan_for(form, Layer::Merge, leaf_rust.clone());
+        assert!(
+            matches!(
+                action(&p, step),
+                Action::Part { members, .. } if members == &expected_all_with_leaf
+            ),
+            "{form:?} must still invalidate all shuffled members on tree change for {step:?}, got {:?}",
+            action(&p, step)
+        );
+    }
+    let release_plan = plan_for(Form::All, Layer::Release, leaf_rust);
+    assert!(
+        matches!(action(&release_plan, Step::PreMerge), Action::Run { .. }),
+        "Layer::Release must still invalidate every member on tree change, got {:?}",
+        action(&release_plan, Step::PreMerge)
+    );
+}

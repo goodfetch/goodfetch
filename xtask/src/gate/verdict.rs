@@ -128,7 +128,7 @@ fn verify_step_units(
     (record_units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
     step: Step,
 ) {
-    let (head, tree, _host, form, _now, allow_observe_t2_waived) = context;
+    let (head, tree, _host, form, now, allow_observe_t2_waived) = context;
     let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
     let units: Vec<Option<&str>> = if step.per_member() {
         members.iter().map(String::as_str).map(Some).collect()
@@ -155,7 +155,7 @@ fn verify_step_units(
                     problems,
                     origins,
                     earlier,
-                    (head, tree),
+                    (head, tree, now),
                     (name, &label, &key_name),
                     outcome,
                     allow_waived,
@@ -166,7 +166,7 @@ fn verify_step_units(
                 problems,
                 origins,
                 earlier,
-                (head, tree),
+                (head, tree, now),
                 (record_units, members),
                 (step, covering, member, &label),
             );
@@ -184,7 +184,7 @@ fn verify_covered_unit(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree): (&str, &str),
+    (head, tree, now): (&str, &str, u64),
     (units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
     (step, covering, member, label): (Step, Step, Option<&str>, &str),
 ) {
@@ -203,7 +203,7 @@ fn verify_covered_unit(
                     problems,
                     origins,
                     earlier,
-                    (head, tree),
+                    (head, tree, now),
                     (name, &cov_label, &cov_key),
                     outcome,
                     false,
@@ -224,7 +224,7 @@ fn verify_covered_unit(
             problems,
             origins,
             earlier,
-            (head, tree),
+            (head, tree, now),
             (name, label, &cov_key),
             outcome,
             false,
@@ -298,7 +298,7 @@ fn check_docs_axe_outcome(
             problems,
             origins,
             earlier,
-            (head, tree),
+            (head, tree, now),
             (name, label, checked_key),
             outcome,
             false,
@@ -403,7 +403,7 @@ fn check_outcome(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree): (&str, &str),
+    (head, tree, now): (&str, &str, u64),
     (name, label, checked_key): (&str, &str, &str),
     outcome: &Outcome,
     allow_waived: bool,
@@ -441,6 +441,11 @@ fn check_outcome(
                         outcome.tree
                     ));
                 }
+            } else if super::plan::past_max_age(now, outcome.at) {
+                problems.push(format!(
+                    "{name}{label} reuses a stale result from {} (older than a day)",
+                    short(&outcome.origin)
+                ));
             } else {
                 match earlier.holds(head, checked_key, outcome) {
                     Ok(()) => {

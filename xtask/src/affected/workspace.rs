@@ -76,6 +76,11 @@ pub(crate) struct Crate {
     /// reaches its tests, not its bench targets or its dependants (issue
     /// 2090's F9).
     pub(crate) runs: BTreeSet<String>,
+    /// The non-Rust workspace package folders (pnpm or uv) whose files its
+    /// tests read at run time, from `[package.metadata.goodfetch] reads`: a
+    /// change to one (or a package it depends on) reaches its tests alone,
+    /// not its bench targets or its dependants (#4299).
+    pub(crate) reads: BTreeSet<RepoPath>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +121,7 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     let mut visual_tests = Vec::new();
     find_visual_tests(root, root, &mut visual_tests)?;
     visual_tests.sort();
-    let crates = crates(cargo, root)?;
+    let crates = crates(cargo, root, &packages)?;
     let kennel = kennel(cargo, root, &crates)?;
     let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
     let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
@@ -260,12 +265,14 @@ fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
     Ok(RepoPath::new(segments.join("/")))
 }
 
-fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
+fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>> {
     let packages = metadata::packages(cargo, root)?;
     let members: BTreeSet<&str> = packages
         .iter()
         .map(|package| package.name.as_str())
         .collect();
+    let non_rust_folders: BTreeSet<&RepoPath> =
+        non_rust.iter().map(|package| &package.folder).collect();
     packages
         .iter()
         .map(|package| {
@@ -273,6 +280,16 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                 .manifest_path
                 .parent()
                 .with_context(|| format!("{} has no folder", package.manifest_path.display()))?;
+            let reads: BTreeSet<RepoPath> = package.reads().into_iter().map(RepoPath::new).collect();
+            for target in &reads {
+                if !non_rust_folders.contains(target) {
+                    bail!(
+                        "{}: `[package.metadata.goodfetch] reads` names `{}` which is not a pnpm or uv workspace package folder",
+                        package.name,
+                        target.as_str()
+                    );
+                }
+            }
             Ok(Crate {
                 name: package.name.clone(),
                 folder: relative(root, folder)?,
@@ -302,6 +319,7 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                     .iter()
                     .any(|target| target.kind.iter().any(|kind| kind == "bin")),
                 runs: package.runs().into_iter().collect(),
+                reads,
             })
         })
         .collect()

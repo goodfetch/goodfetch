@@ -25,6 +25,7 @@ fn library(name: &str, folder: &str, dependencies: &[&str]) -> Crate {
         benches: BTreeSet::new(),
         executable: false,
         runs: BTreeSet::new(),
+        reads: BTreeSet::new(),
     }
 }
 
@@ -56,6 +57,14 @@ fn testing_with(dev: &[&str], krate: Crate) -> Crate {
 fn running(runs: &[&str], krate: Crate) -> Crate {
     Crate {
         runs: names(runs),
+        ..krate
+    }
+}
+
+/// A crate whose tests read files inside the non-Rust package folders `reads`.
+fn reading(reads: &[&str], krate: Crate) -> Crate {
+    Crate {
+        reads: reads.iter().map(|folder| RepoPath::new(*folder)).collect(),
         ..krate
     }
 }
@@ -1560,4 +1569,50 @@ fn zeng_triad_regression_fixtures_close_all_four_readers_blind_spots(
         conformance, expected_wide,
         "expected wide={expected_wide} for changed={changed}:\n{selection}"
     );
+}
+
+#[rstest]
+#[case::typescript_sdk_direct("sdks/typescript/foxhound/src/generated/types.ts", true)]
+#[case::typescript_sdk_transitive_dep("sdks/typescript/collie-client/src/index.ts", true)]
+#[case::python_sdk_direct(
+    "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py",
+    true
+)]
+#[case::unrelated_package("widgets/src/index.ts", false)]
+fn crate_reading_non_rust_packages_selects_its_tests_alone(
+    #[case] changed_path: &str,
+    #[case] selected: bool,
+) {
+    let mut workspace = fixture();
+    let foxhound = workspace
+        .crates
+        .iter_mut()
+        .find(|krate| krate.name == "goodfetch-foxhound")
+        .unwrap();
+    *foxhound = with_benches(
+        &["instructions"],
+        reading(
+            &["sdks/typescript/foxhound", "sdks/python/foxhound"],
+            std::mem::replace(foxhound, library("placeholder", "crates/placeholder", &[])),
+        ),
+    );
+    let selection = select(
+        &workspace,
+        &[RepoPath::new(changed_path)],
+        &ChangedParts::default(),
+    );
+
+    let expected_crates = if selected { "goodfetch-foxhound" } else { "" };
+    assert_eq!(value(&selection, "crates"), expected_crates, "{selection}");
+    // Tests alone are reached: bench targets and dependants stay out.
+    assert_eq!(value(&selection, "bench-targets"), "", "{selection}");
+    assert!(!selection.selects(Job::Perf), "{selection}");
+
+    // Removing the read edge drops the crate from selection.
+    let without_edge = select(
+        &fixture(),
+        &[RepoPath::new(changed_path)],
+        &ChangedParts::default(),
+    );
+    assert_eq!(value(&without_edge, "crates"), "", "{without_edge}");
 }

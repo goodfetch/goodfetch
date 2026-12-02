@@ -3855,3 +3855,87 @@ fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
         "failing and unrun crates must be rerun: {rerun:?}"
     );
 }
+
+/// Editing only the TypeScript SDK plans `t2-suite` to run the Rust crate
+/// whose tests declare a `reads` edge to that SDK package, and removing the
+/// edge causes `t2-suite` to reuse that crate instead (#4299).
+#[test]
+fn editing_only_typescript_sdk_plans_t2_suite_for_rust_crate_reading_it() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare TS SDK read edge");
+
+    let first = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record(&workspace, &records, &first.head, "t2-suite", "pass");
+
+    workspace.write(
+        "sdks/typescript/foxhound/src/generated/types.ts",
+        b"export type Changed = true;\n",
+    );
+    commit_all(&workspace, "Edit only the TypeScript SDK");
+
+    let second = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(second.previous, first.head);
+    assert_eq!(
+        action(&second, "t2-suite").0,
+        "part",
+        "{}",
+        second.why["t2-suite"]
+    );
+    let rerun = members(&second, "t2-suite");
+    assert!(
+        rerun.contains("goodfetch-frontier"),
+        "t2-suite must run goodfetch-frontier when its read TS SDK changes: {rerun:?}"
+    );
+    assert!(
+        !rerun.contains("goodfetch-engine"),
+        "unrelated Rust crate must be reused: {rerun:?}"
+    );
+
+    // Without the read edge, editing only the TypeScript SDK reuses the crate.
+    let (without_workspace, _without_folder, without_records) = gated_repository(&[]);
+    let base = plan_with(
+        &without_workspace,
+        &without_records,
+        "CI=",
+        &["--form", "t2"],
+    );
+    record(
+        &without_workspace,
+        &without_records,
+        &base.head,
+        "t2-suite",
+        "pass",
+    );
+    without_workspace.write(
+        "sdks/typescript/foxhound/src/generated/types.ts",
+        b"export type Changed = true;\n",
+    );
+    commit_all(&without_workspace, "Edit only TS SDK without read edge");
+
+    let without_second = plan_with(
+        &without_workspace,
+        &without_records,
+        "CI=",
+        &["--form", "t2"],
+    );
+    let without_rerun = members(&without_second, "t2-suite");
+    assert!(
+        !without_rerun.contains("goodfetch-frontier"),
+        "removing the read edge must drop goodfetch-frontier from t2-suite: {without_rerun:?}"
+    );
+}

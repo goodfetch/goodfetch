@@ -528,14 +528,41 @@ fn names<'a>(crates: impl IntoIterator<Item = &'a &'a Crate>) -> BTreeSet<String
     crates.into_iter().map(|krate| krate.name.clone()).collect()
 }
 
+/// Resolves affected pnpm and uv package folders and records every Rust crate
+/// whose tests read one of them (`[package.metadata.goodfetch] reads`; #4299).
+fn select_packages(
+    workspace: &Workspace,
+    changed: &[&Package],
+    tested: &mut BTreeSet<String>,
+) -> (BTreeSet<RepoPath>, BTreeSet<RepoPath>) {
+    let vitest = package_folders(workspace, changed, Ecosystem::TypeScript);
+    let pytest = package_folders(workspace, changed, Ecosystem::Python);
+    tested.extend(
+        workspace
+            .crates
+            .iter()
+            .filter(|krate| {
+                krate
+                    .reads
+                    .iter()
+                    .any(|folder| vitest.contains(folder) || pytest.contains(folder))
+            })
+            .map(|krate| krate.name.clone()),
+    );
+    (vitest, pytest)
+}
+
 pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedParts) -> Selection {
     let products = products(paths);
     let Changed {
         mut jobs,
         crates: changed_crates,
-        tested,
+        mut tested,
         packages: changed_packages,
     } = changed(workspace, paths, products);
+
+    let (vitest_packages, pytest_packages) =
+        select_packages(workspace, &changed_packages, &mut tested);
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
     let built = with_dependants(
@@ -553,8 +580,6 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
             tested.contains(&krate.name) || built.iter().any(|other| other.name == krate.name)
         })
         .collect();
-    let vitest_packages = package_folders(workspace, &changed_packages, Ecosystem::TypeScript);
-    let pytest_packages = package_folders(workspace, &changed_packages, Ecosystem::Python);
     // A visual test exercises its own package and the packages it depends on.
     let reaches_a_visual_test = workspace.visual_tests.iter().any(|test| {
         matches!(owner(workspace, test), Some(Owner::Package(package)) if vitest_packages.contains(&package.folder))

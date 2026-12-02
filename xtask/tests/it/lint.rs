@@ -2,20 +2,10 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use crate::workspace::Workspace;
-
-fn write_executable(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
-}
+use crate::workspace::{Workspace, write_executable};
 
 fn copy_ci_scripts(workspace: &Workspace) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -222,5 +212,4 @@ fn fallback_lane_runs_formatting_and_non_cargo_checks_when_xtask_fails_to_build(
     );
     assert!(ran_text.contains("tool typos typos"), "{ran_text}");
     assert!(ran_text.contains("repository-files"), "{ran_text}");
-    let _ = PathBuf::new();
 }

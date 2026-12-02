@@ -39,6 +39,7 @@ pub(crate) struct TrackedBuildEnv {
     pub(crate) linux_x86_64_rustflags: Option<String>,
     pub(crate) sccache_verbatim_env_deps: Option<String>,
     pub(crate) rustc_wrapper: Option<String>,
+    pub(crate) goodfetch_sccache: Option<String>,
     pub(crate) tmpdir: Option<String>,
 }
 
@@ -178,6 +179,8 @@ impl Environment {
                 sccache_verbatim_env_deps: variable("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
                     .and_then(|value| value.into_string().ok()),
                 rustc_wrapper: variable("RUSTC_WRAPPER").and_then(|value| value.into_string().ok()),
+                goodfetch_sccache: variable("GOODFETCH_SCCACHE")
+                    .and_then(|value| value.into_string().ok()),
                 tmpdir: variable("TMPDIR").and_then(|value| value.into_string().ok()),
             },
             ci: variable("CI").is_some_and(|value| !value.is_empty()),

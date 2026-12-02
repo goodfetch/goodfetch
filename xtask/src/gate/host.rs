@@ -268,21 +268,12 @@ pub(super) fn probe_quiet_share_lock(lock_path: &Path, lock_held: bool) -> Quiet
             path: lock_path.to_path_buf(),
         };
     }
-    if let Some(parent) = lock_path.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        return QuietShareLockStatus::Unavailable {
+    if !lock_path.exists() {
+        return QuietShareLockStatus::Free {
             path: lock_path.to_path_buf(),
-            reason: error.to_string(),
         };
     }
-    let file = match OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-    {
+    let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
         Ok(file) => file,
         Err(error) => {
             return QuietShareLockStatus::Unavailable {
@@ -350,11 +341,15 @@ fn write_tracked_build_env_section(
     let expected_mold_flag =
         (host.os == HostOs::Linux && cfg!(target_arch = "x86_64") && mold_version.is_some())
             .then_some("-C link-arg=-fuse-ld=mold");
-    let expected_sccache_verbatim = build_env
+    let expected_sccache_verbatim = (build_env
         .rustc_wrapper
         .as_deref()
         .is_some_and(|w| w.contains("sccache"))
-        .then_some("CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,OUT_DIR,MIME_TYPES_GENERATED_PATH");
+        || build_env
+            .goodfetch_sccache
+            .as_deref()
+            .is_some_and(|w| w.contains("sccache")))
+    .then_some("CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,OUT_DIR,MIME_TYPES_GENERATED_PATH");
 
     let rows: [(&str, Option<&str>, Option<&str>); 7] = [
         (
@@ -468,7 +463,7 @@ pub(super) fn render_host_explain(
     let probe_names: Vec<String> = HOST_PROBES
         .iter()
         .chain(TOOLS.iter())
-        .map(|args| args.join(" "))
+        .map(|args| args.join(" ").replace('\n', "\\n"))
         .collect();
     let _ = writeln!(
         out,

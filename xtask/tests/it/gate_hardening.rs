@@ -477,29 +477,47 @@ fn every_gate_step_turns_red_on_a_planted_break() {
     }
 }
 
-fn write_executable_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, body).unwrap();
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).unwrap();
-}
-
-/// Prepares stand-in external tool shims in an external temp dir plus tracked
-/// `ci/` scripts inside `workspace` so the real `xtask lint` runner can execute
-/// every check class rapidly and deterministically while keeping the git tree
-/// clean across `gate plan` -> `xtask lint` -> `gate record` -> `gate verify`.
+/// Prepares stand-in external tool shims in an external temp dir plus real
+/// tracked `ci/` scripts inside `workspace` so the real `xtask lint` runner can
+/// execute every check class rapidly and deterministically while keeping the
+/// git tree clean across `gate plan` -> `xtask lint` -> `gate record` ->
+/// `gate verify`.
 fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
+    use crate::workspace::write_executable;
+    use std::os::unix::fs::PermissionsExt as _;
+
     std::fs::create_dir_all(bin_dir).unwrap();
     workspace.write("kennel/.gitkeep", b"");
 
+    // Seed valid published policy files and a fuzz crate manifest so the real
+    // `ci/repository-files.sh` and `ci/fuzz-check.sh` pass until a case plants
+    // a real break.
+    workspace.write("LICENSE-MIT", b"The Goodfetch contributors\n");
+    workspace.write("LICENSE-APACHE", b"The Goodfetch contributors\n");
+    workspace.write("TRADEMARKS.md", b"# Trademarks\n");
+    workspace.write(
+        "SECURITY.md",
+        b"## Reporting a vulnerability\n\
+          private vulnerability reporting\n\
+          ## Acknowledgement\n\
+          three business days\n\
+          ## Coordinated disclosure\n\
+          90 days\n\
+          ## What counts as a vulnerability\n\
+          trust boundary\n\
+          memory unsafety\n\
+          limit that never fires\n",
+    );
+    workspace.write(
+        "fuzz/Cargo.toml",
+        b"[package]\nname = \"fixture-fuzz\"\n[package.metadata]\ncargo-fuzz = true\n",
+    );
+    workspace.write("fuzz/Cargo.lock", b"# clean\n");
+
     // Stand-in `cargo`: checks `crates/` for `BAD_FMT_BREAK` on `fmt`,
-    // `Cargo.lock` for `BROKEN_LOCK` on `metadata`, and `crates/` for
+    // `fuzz/Cargo.lock` or `Cargo.lock` on `metadata`, and `crates/` for
     // `CLIPPY_BREAK` on `clippy`.
-    write_executable_script(
+    write_executable(
         &bin_dir.join("cargo"),
         "#!/usr/bin/env bash\n\
          set -euo pipefail\n\
@@ -512,6 +530,13 @@ fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
              exit 0\n\
              ;;\n\
            metadata)\n\
+             if [[ $* == *'--manifest-path fuzz/Cargo.toml'* ]]; then\n\
+               if grep -qs 'FUZZ_LOCK_DRIFT' fuzz/Cargo.lock 2>/dev/null; then\n\
+                 echo 'error: fuzz/Cargo.lock is out of date (FUZZ_LOCK_DRIFT)' >&2\n\
+                 exit 101\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
              if grep -qs 'BROKEN_LOCK' Cargo.lock 2>/dev/null; then\n\
                echo 'error: Cargo.lock is out of date (BROKEN_LOCK)' >&2\n\
                exit 101\n\
@@ -530,7 +555,7 @@ fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
     );
 
     // Stand-in `pnpm` and `uv` that fail only when a matching break marker is planted.
-    write_executable_script(
+    write_executable(
         &bin_dir.join("pnpm"),
         "#!/usr/bin/env bash\n\
          set -euo pipefail\n\
@@ -540,30 +565,21 @@ fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
          fi\n\
          exit 0\n",
     );
-    write_executable_script(&bin_dir.join("uv"), "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(&bin_dir.join("uv"), "#!/usr/bin/env bash\nexit 0\n");
 
-    // Stand-in `ci/` scripts that inspect real planted files in the workspace.
-    write_executable_script(
+    // Copy real owned policy and fuzz-lock scripts into the fixture workspace.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for rel in ["ci/repository-files.sh", "ci/fuzz-check.sh"] {
+        let dst = workspace.path().join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(repo_root.join(rel), &dst).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Minimal boundary shims for unrelated external-tool wrapper scripts.
+    write_executable(
         &workspace.path().join("ci/tool.sh"),
         "#!/usr/bin/env bash\nexit 0\n",
-    );
-    write_executable_script(
-        &workspace.path().join("ci/repository-files.sh"),
-        "#!/usr/bin/env bash\n\
-         if [[ -f docs/POLICY_BREAK.md ]]; then\n\
-           echo 'policy violation: forbidden file docs/POLICY_BREAK.md' >&2\n\
-           exit 1\n\
-         fi\n\
-         exit 0\n",
-    );
-    write_executable_script(
-        &workspace.path().join("ci/fuzz-check.sh"),
-        "#!/usr/bin/env bash\n\
-         if [[ -f fuzz/DRIFT_BREAK.lock ]]; then\n\
-           echo 'fuzz lockfile drift detected (DRIFT_BREAK.lock)' >&2\n\
-           exit 1\n\
-         fi\n\
-         exit 0\n",
     );
     for script in [
         "ci/copies.sh",
@@ -571,7 +587,7 @@ fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
         "ci/ignored-sources.sh",
         "ci/clippy-excluded.sh",
     ] {
-        write_executable_script(
+        write_executable(
             &workspace.path().join(script),
             "#!/usr/bin/env bash\nexit 0\n",
         );
@@ -585,7 +601,7 @@ fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
 fn write_xtask_lint_delegate(bin_dir: &Path) -> PathBuf {
     let delegate = bin_dir.join("xtask-delegate");
     let real_xtask = env!("CARGO_BIN_EXE_xtask");
-    write_executable_script(
+    crate::workspace::write_executable(
         &delegate,
         &format!(
             "#!/usr/bin/env bash\n\
@@ -624,15 +640,30 @@ fn assert_lint_results(case: &LintBreakCase, steps_dir: &Path) {
         case.class_name,
         case.expected_passing_sibling
     );
-    for dep in case.expected_skipped_dependents {
-        assert!(
-            results.contains(&format!(
-                "skipped\t{dep}\t{} did not pass",
-                case.expected_failed_check
-            )),
-            "class `{}`: expected dependent `{dep}` to be skipped because `{}` failed:\n{results}",
-            case.class_name,
-            case.expected_failed_check
+    let skipped: BTreeMap<&str, &str> = results
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let status = parts.next()?;
+            let name = parts.next()?;
+            let reason = parts.next()?;
+            (status == "skipped").then_some((name, reason))
+        })
+        .collect();
+    let expected_skipped: BTreeSet<&str> =
+        case.expected_skipped_dependents.iter().copied().collect();
+    let actual_skipped: BTreeSet<&str> = skipped.keys().copied().collect();
+    assert_eq!(
+        actual_skipped, expected_skipped,
+        "class `{}`: skipped checks must match only dependents of `{}`:\n{results}",
+        case.class_name, case.expected_failed_check
+    );
+    let expected_reason = format!("{} did not pass", case.expected_failed_check);
+    for (dep, reason) in &skipped {
+        assert_eq!(
+            *reason, expected_reason,
+            "class `{}`: unexpected skip reason for `{dep}`:\n{results}",
+            case.class_name
         );
     }
 
@@ -755,20 +786,20 @@ fn every_lint_check_class_turns_red_on_a_real_planted_break() {
         LintBreakCase {
             class_name: "document-policy",
             profile: "documents",
-            planted_file: "docs/POLICY_BREAK.md",
-            planted_bytes: b"# Forbidden policy file\n",
+            planted_file: "TRADEMARKS.md",
+            planted_bytes: b"",
             expected_failed_check: "repository-files",
-            expected_log_needle: "POLICY_BREAK.md",
+            expected_log_needle: "TRADEMARKS.md",
             expected_passing_sibling: "typos",
             expected_skipped_dependents: &[],
         },
         LintBreakCase {
             class_name: "drift-manifest",
             profile: "drift",
-            planted_file: "fuzz/DRIFT_BREAK.lock",
-            planted_bytes: b"stale\n",
+            planted_file: "fuzz/Cargo.lock",
+            planted_bytes: b"FUZZ_LOCK_DRIFT\n",
             expected_failed_check: "fuzz-lock",
-            expected_log_needle: "DRIFT_BREAK.lock",
+            expected_log_needle: "FUZZ_LOCK_DRIFT",
             expected_passing_sibling: "uv-lock",
             expected_skipped_dependents: &[],
         },
@@ -810,7 +841,12 @@ fn every_lint_check_class_turns_red_on_a_real_planted_break() {
             expected_failed_check: "cargo-lock",
             expected_log_needle: "BROKEN_LOCK",
             expected_passing_sibling: "oxlint",
-            expected_skipped_dependents: &["clippy", "clippy-excluded"],
+            expected_skipped_dependents: &[
+                "clippy",
+                "clippy-excluded",
+                "xtask-quarantine",
+                "xtask-chromium-surfaces",
+            ],
         },
     ];
 

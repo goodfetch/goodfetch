@@ -236,7 +236,7 @@ write_failure_summary() {
     if [[ -n $wt && -d $wt/target/steps ]]; then
       while IFS= read -r step_log; do
         log_sources+=("$step_log")
-      done < <(find "$wt/target/steps" -maxdepth 1 -type f -name '*.log' 2>/dev/null | sort)
+      done < <(find "$wt/target/steps" -maxdepth 2 -type f -name '*.log' 2>/dev/null | sort)
     fi
     [[ -f $run.log ]] && log_sources+=("$run.log")
     if ((${#log_sources[@]} > 0)); then

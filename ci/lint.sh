@@ -40,14 +40,50 @@ if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x $GOODFETCH_XTASK_BIN ]]; then
   exec "$GOODFETCH_XTASK_BIN" lint --profile "$profile" --cargo-profile "$cargo_profile"
 fi
 
+target_dir=${CARGO_TARGET_DIR:-target}
+xtask_bin="$target_dir/debug/xtask"
+
+# `fmt` and `types` contain zero `xtask` checks. Reuse a prebuilt `xtask`
+# binary when available, and otherwise run their checks directly through
+# `ci/keep-going.sh` without paying a Cargo build or failing when `xtask`
+# does not compile (e.g. `.githooks/pre-commit`).
+if [[ $profile == fmt || $profile == types ]]; then
+  if [[ -x $xtask_bin ]]; then
+    exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile"
+  fi
+  _lint_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+  # shellcheck source=ci/keep-going.sh
+  source "$_lint_dir/keep-going.sh"
+  steps_begin "$label"
+  if [[ $profile == fmt ]]; then
+    step cargo-fmt 'cargo fmt --all --check'
+    step kennel-fmt 'cd kennel && cargo fmt --check'
+    step oxfmt 'pnpm exec oxfmt --check .'
+    step ruff-format 'uv run ruff format --check .'
+  else
+    step tsc 'pnpm exec tsc -p tsconfig.json'
+    step pnpm-typecheck 'pnpm -r --if-present run typecheck'
+    step pyright 'uv run pyright'
+    step mypy 'uv run mypy .'
+  fi
+  steps_end
+fi
+
 build_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-xtask-build.XXXXXX")
 trap 'rm -f "$build_log"' EXIT
 
-if cargo build --quiet --bin xtask >"$build_log" 2>&1; then
+_xtask_started=$(date -u +%s)
+_xtask_rc=0
+cargo build --quiet --bin xtask >"$build_log" 2>&1 || _xtask_rc=$?
+_xtask_elapsed=$(($(date -u +%s) - _xtask_started))
+((_xtask_elapsed >= 0)) || _xtask_elapsed=0
+if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+  printf 'substep\txtask\t%s\t%s\n' "$_xtask_elapsed" "$_xtask_rc" >>"$GOODFETCH_GATE_TIMING_FILE" 2>/dev/null || true
+fi
+
+if ((_xtask_rc == 0)); then
   rm -f "$build_log"
   trap - EXIT
-  target_dir=${CARGO_TARGET_DIR:-target}
-  xtask_bin="$target_dir/debug/xtask"
   if [[ -x $xtask_bin ]]; then
     exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile"
   fi
@@ -62,8 +98,9 @@ _lint_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=ci/keep-going.sh
 source "$_lint_dir/keep-going.sh"
 steps_begin "$label"
-# Record the failed `xtask` build so `--after xtask` checks report as skipped.
-step xtask "cat '$build_log' >&2; exit 1"
+# Record the failed `xtask` build so `--after xtask` checks report as skipped,
+# without emitting a duplicate `0s` substep timing row.
+GOODFETCH_GATE_TIMING_FILE="" step xtask "cat '$build_log' >&2; exit 1"
 
 run_fmt_fallback() {
   step cargo-fmt 'cargo fmt --all --check'
@@ -133,6 +170,7 @@ case $profile in
     step zizmor 'env -u GITHUB_TOKEN -u GH_TOKEN -u ZIZMOR_GITHUB_TOKEN ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
     step actionlint 'ci/tool.sh actionlint actionlint'
     step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
+    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
     step tool-versions 'ci/tool-versions.sh'
     step ignored-sources 'ci/ignored-sources.sh'
     for xtask_step in \

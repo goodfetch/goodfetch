@@ -126,10 +126,8 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let label = arguments.profile.label().to_owned();
     let (steps_dir, outer_run) = resolve_steps_dir(
         &environment.root,
-        arguments
-            .steps_dir
-            .as_deref()
-            .or(environment.steps_dir.as_deref()),
+        arguments.steps_dir.as_deref(),
+        environment.steps_dir.as_deref(),
         &label,
     )?;
 
@@ -171,8 +169,26 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     }
 }
 
-fn resolve_steps_dir(root: &Path, explicit: Option<&Path>, label: &str) -> Result<(PathBuf, bool)> {
-    if let Some(dir) = explicit {
+fn resolve_steps_dir(
+    root: &Path,
+    cli_steps_dir: Option<&Path>,
+    env_steps_dir: Option<&Path>,
+    label: &str,
+) -> Result<(PathBuf, bool)> {
+    if let Some(dir) = cli_steps_dir {
+        let resolved = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        fs::create_dir_all(&resolved)
+            .with_context(|| format!("creating steps dir {}", resolved.display()))?;
+        fs::write(resolved.join("results"), "")
+            .with_context(|| format!("initializing {}/results", resolved.display()))?;
+        return Ok((resolved, true));
+    }
+
+    if let Some(dir) = env_steps_dir {
         let resolved = if dir.is_absolute() {
             dir.to_path_buf()
         } else {
@@ -398,6 +414,13 @@ fn advance_scheduler(
 
 /// Runs `checks` according to their resource classes and prerequisite edges.
 fn run_table(checks: &[CheckSpec], config: &RunnerConfig) -> Result<RunSummary> {
+    run_table_with(checks, config, execute_check)
+}
+
+fn run_table_with<F>(checks: &[CheckSpec], config: &RunnerConfig, runner: F) -> Result<RunSummary>
+where
+    F: Fn(&CheckSpec, &RunnerConfig, Option<&str>) -> CheckStatus + Sync,
+{
     validate_table(checks)?;
 
     let name_to_index: BTreeMap<&str, usize> = checks
@@ -422,7 +445,7 @@ fn run_table(checks: &[CheckSpec], config: &RunnerConfig) -> Result<RunSummary> 
         completed_queue: Vec::new(),
     });
     let woken = Condvar::new();
-    let io_lock = Mutex::new(());
+    let runner_ref = &runner;
 
     std::thread::scope(|scope| {
         loop {
@@ -434,10 +457,10 @@ fn run_table(checks: &[CheckSpec], config: &RunnerConfig) -> Result<RunSummary> 
             };
 
             for (idx, status, elapsed_secs) in tick.finished {
-                record_completion(&checks[idx], &status, elapsed_secs, config, &io_lock)?;
+                record_completion(&checks[idx], &status, elapsed_secs, config)?;
             }
             for (idx, dep) in tick.skipped {
-                record_skip(&checks[idx], &dep, config, &io_lock)?;
+                record_skip(&checks[idx], &dep, config)?;
             }
 
             for idx in tick.to_spawn {
@@ -450,7 +473,7 @@ fn run_table(checks: &[CheckSpec], config: &RunnerConfig) -> Result<RunSummary> 
                 let woken_ref = &woken;
                 scope.spawn(move || {
                     let started = Instant::now();
-                    let status = execute_check(check, config, token_for_check);
+                    let status = runner_ref(check, config, token_for_check);
                     let elapsed_secs = started.elapsed().as_secs();
                     let mut state = shared_ref
                         .lock()
@@ -656,9 +679,7 @@ fn record_completion(
     status: &CheckStatus,
     elapsed_secs: u64,
     config: &RunnerConfig,
-    io_lock: &Mutex<()>,
 ) -> Result<()> {
-    let _guard = io_lock.lock().expect("invariant: io mutex is not poisoned");
     match status {
         CheckStatus::Passed { log } => {
             output::line(&format!("== {}: passed ({elapsed_secs}s)", check.name));
@@ -676,6 +697,11 @@ fn record_completion(
                 check.name,
                 log.display()
             ));
+            if let Ok(diagnostics) = fs::read_to_string(log) {
+                for line in diagnostics.lines() {
+                    output::line(line);
+                }
+            }
             append_result_line(
                 &config.steps_dir,
                 "failed",
@@ -694,13 +720,7 @@ fn record_completion(
     Ok(())
 }
 
-fn record_skip(
-    check: &CheckSpec,
-    dep: &str,
-    config: &RunnerConfig,
-    io_lock: &Mutex<()>,
-) -> Result<()> {
-    let _guard = io_lock.lock().expect("invariant: io mutex is not poisoned");
+fn record_skip(check: &CheckSpec, dep: &str, config: &RunnerConfig) -> Result<()> {
     output::line(&format!(
         "== {}: skipped, because {dep} did not pass",
         check.name
@@ -789,8 +809,11 @@ mod tests {
         for exclusive in [
             "clippy",
             "clippy-excluded",
+            "xtask-codegen",
             "xtask-compat",
             "xtask-docs-samples",
+            "xtask-quarantine",
+            "xtask-chromium-surfaces",
             "competitors-install",
         ] {
             let entry = all
@@ -798,6 +821,16 @@ mod tests {
                 .find(|c| c.name == exclusive)
                 .unwrap_or_else(|| panic!("missing check {exclusive}"));
             assert_eq!(entry.resource_class, ResourceClass::ExclusiveTarget);
+        }
+        for cargo_dep in ["xtask-quarantine", "xtask-chromium-surfaces"] {
+            let entry = all
+                .iter()
+                .find(|c| c.name == cargo_dep)
+                .unwrap_or_else(|| panic!("missing check {cargo_dep}"));
+            assert!(
+                entry.after.iter().any(|dep| dep == "cargo-lock"),
+                "{cargo_dep} must depend on cargo-lock"
+            );
         }
 
         // Verify quarantine alone has QuarantineOnly token scope; zizmor is Scrubbed.
@@ -812,27 +845,42 @@ mod tests {
     }
 
     #[test]
-    fn worker_width_caps_concurrent_read_only_checks() {
+    fn cli_steps_dir_is_outer_run_and_truncates_stale_results() {
         let dir = tempfile::tempdir().unwrap();
-        let active_dir = dir.path().join("active");
-        let peak_file = dir.path().join("peak.txt");
-        fs::create_dir_all(&active_dir).unwrap();
+        let cli_dir = dir.path().join("cli-steps");
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::write(cli_dir.join("results"), "stale\tline\n").unwrap();
 
-        // Each check atomically creates a marker file, records the count of
-        // active markers, sleeps briefly, and removes its marker.
-        let make_cmd = |idx: usize| {
-            format!(
-                "marker='{}/m{idx}'; touch \"$marker\"; \
-                 count=$(ls -1 '{}' | wc -l | tr -d ' '); \
-                 echo \"$count\" >> '{}'; \
-                 sleep 0.15; \
-                 rm -f \"$marker\"",
-                active_dir.display(),
-                active_dir.display(),
-                peak_file.display()
-            )
-        };
+        let (resolved, outer) = resolve_steps_dir(
+            dir.path(),
+            Some(&cli_dir),
+            Some(Path::new("env-dir")),
+            "lint",
+        )
+        .unwrap();
+        assert!(outer);
+        assert_eq!(resolved, cli_dir);
+        assert_eq!(fs::read_to_string(cli_dir.join("results")).unwrap(), "");
 
+        let env_dir = dir.path().join("env-steps");
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::write(env_dir.join("results"), "existing\tline\n").unwrap();
+        let (resolved_env, outer_env) =
+            resolve_steps_dir(dir.path(), None, Some(&env_dir), "lint").unwrap();
+        assert!(!outer_env);
+        assert_eq!(resolved_env, env_dir);
+        assert_eq!(
+            fs::read_to_string(env_dir.join("results")).unwrap(),
+            "existing\tline\n"
+        );
+    }
+
+    #[test]
+    fn worker_width_caps_concurrent_read_only_checks() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
         let checks: Vec<CheckSpec> = (0..6)
             .map(|idx| {
                 shell_check(
@@ -840,66 +888,63 @@ mod tests {
                     &[],
                     ResourceClass::ReadOnly,
                     TokenScope::Scrubbed,
-                    &make_cmd(idx),
+                    "true",
                 )
             })
             .collect();
 
+        // A 2-thread barrier forces each pair of checks to overlap deterministically
+        // without wall-clock sleeps, proving both concurrency (peak == 2) and the cap.
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let barrier = Barrier::new(2);
+
         let config = test_config(dir.path(), 2);
-        let summary = run_table(&checks, &config).unwrap();
+        let summary = run_table_with(&checks, &config, |check, cfg, _| {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            barrier.wait();
+            active.fetch_sub(1, Ordering::SeqCst);
+            CheckStatus::Passed {
+                log: log_path_for(&cfg.steps_dir, &check.name),
+            }
+        })
+        .unwrap();
         assert!(summary.is_green(), "{summary:?}");
         assert_eq!(summary.passed, 6);
-
-        let samples: Vec<usize> = fs::read_to_string(&peak_file)
-            .unwrap()
-            .lines()
-            .map(|line| line.trim().parse::<usize>().unwrap())
-            .collect();
-        let peak = samples.into_iter().max().unwrap_or(0);
-        assert!(
-            peak <= 2,
-            "worker width 2 exceeded: observed peak concurrency {peak}"
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "worker width 2 must run exactly 2 read-only checks concurrently"
         );
     }
 
     #[test]
     fn exclusive_target_checks_never_overlap() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
-        let lock_marker = dir.path().join("exclusive.active");
-
-        let make_cmd = |idx: usize| {
-            format!(
-                "if ! (set -o noclobber; echo {idx} > '{}') 2>/dev/null; then \
-                   echo 'OVERLAP DETECTED' >&2; exit 9; \
-                 fi; \
-                 sleep 0.1; \
-                 rm -f '{}'",
-                lock_marker.display(),
-                lock_marker.display()
-            )
-        };
-
         let checks = vec![
             shell_check(
                 "ex-1",
                 &[],
                 ResourceClass::ExclusiveTarget,
                 TokenScope::Scrubbed,
-                &make_cmd(1),
+                "true",
             ),
             shell_check(
                 "ex-2",
                 &[],
                 ResourceClass::ExclusiveTarget,
                 TokenScope::Scrubbed,
-                &make_cmd(2),
+                "true",
             ),
             shell_check(
                 "ex-3",
                 &[],
                 ResourceClass::ExclusiveTarget,
                 TokenScope::Scrubbed,
-                &make_cmd(3),
+                "true",
             ),
             shell_check(
                 "ro-parallel",
@@ -910,15 +955,32 @@ mod tests {
             ),
         ];
 
+        let exclusive_active = AtomicUsize::new(0);
+        let overlap_detected = AtomicBool::new(false);
+
         let config = test_config(dir.path(), 4);
-        let summary = run_table(&checks, &config).unwrap();
+        let summary = run_table_with(&checks, &config, |check, cfg, _| {
+            if check.resource_class == ResourceClass::ExclusiveTarget {
+                if exclusive_active.fetch_add(1, Ordering::SeqCst) != 0 {
+                    overlap_detected.store(true, Ordering::SeqCst);
+                }
+                std::thread::yield_now();
+                exclusive_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            CheckStatus::Passed {
+                log: log_path_for(&cfg.steps_dir, &check.name),
+            }
+        })
+        .unwrap();
         assert!(
-            summary.is_green(),
-            "exclusive checks overlapped: {summary:?}"
+            !overlap_detected.load(Ordering::SeqCst),
+            "exclusive checks overlapped"
         );
+        assert!(summary.is_green(), "{summary:?}");
         assert_eq!(summary.passed, 4);
     }
 
+    #[cfg(unix)]
     #[test]
     fn keep_going_runs_siblings_and_skips_transitive_dependents() {
         let dir = tempfile::tempdir().unwrap();
@@ -978,6 +1040,7 @@ mod tests {
         assert!(timing.contains("substep\tsibling-ok\t"), "timing: {timing}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn token_scope_isolates_quarantine_and_scrubs_zizmor() {
         let dir = tempfile::tempdir().unwrap();

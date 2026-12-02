@@ -146,6 +146,23 @@ const EXECUTABLES_OUT: &str = "target/counts/executables";
 /// `E1.handled_page_wire_share` (ADR 0140).
 const CALLGRIND_NAMES_VARIABLE: &str = "GOODFETCH_CALLGRIND_NAMES";
 
+/// Companion workspace package selected alongside every `--profile bench`
+/// build in `xtask counts` (example builds in `Bench` / `BenchCallgrindNames`
+/// and B3's gungraun `cargo bench` targets) so Cargo resolver 3 unifies
+/// features identically across all of them and `sccache` serves the second
+/// compile (#3411).
+///
+/// `goodfetch-dev-workspace-hack` unifies every registry crate except the
+/// vendored `reqwest` fork (excluded in `.config/hakari.toml` so
+/// `cargo fmt --all` does not traverse `vendor/reqwest`). Selecting
+/// `goodfetch-crawl` (which depends on `goodfetch-fetch-tier` -> `reqwest`
+/// with `http2` and `rustls-no-provider`, and declares no `counts` example or
+/// `instructions`/`heap` bench of its own) unifies `reqwest` and its
+/// transitive dependents (`rmcp`, `goodfetch-dev-workspace-hack`,
+/// `goodfetch-test-support`) with zero extra compiled targets and zero
+/// changes to `goodfetch-engine`'s library features.
+const BENCH_FEATURE_UNIFIER_PACKAGE: &str = "goodfetch-crawl";
+
 /// The folder, in the workspace's target folder, that the build setting
 /// [`CALLGRIND_NAMES_VARIABLE`] builds in, named after the `cfg`.
 const CALLGRIND_NAMES_FOLDER: &str = "goodfetch_callgrind_names";
@@ -2127,6 +2144,43 @@ fn valgrind_cells(
         .collect())
 }
 
+/// The `cargo bench` command that runs one Valgrind target's benchmark for
+/// `family`, unifying Cargo features with [`BENCH_FEATURE_UNIFIER_PACKAGE`]
+/// so `sccache` shares compiled dependencies with B1/B4's `bench`-profile
+/// example builds (#3411).
+fn valgrind_bench_command(
+    family: &Family,
+    benchmark: &ValgrindBenchmark,
+    target: &str,
+    plant: Option<&str>,
+    gungraun_home: &Path,
+    root: &Path,
+    cargo: &OsStr,
+) -> Command {
+    let mut command = crate::child_cargo::command(cargo);
+    command
+        .args([
+            "bench",
+            "--locked",
+            "--package",
+            family.package,
+            "--package",
+            BENCH_FEATURE_UNIFIER_PACKAGE,
+        ])
+        .args(["--bench", target, "--"])
+        .arg(format!("*::{}::*", benchmark.function))
+        .current_dir(root)
+        .env("GUNGRAUN_HOME", gungraun_home)
+        // Its rows are read in the build `just perf` measures, with the
+        // wire's functions inlined, whatever the shell exports.
+        .env_remove(CALLGRIND_NAMES_VARIABLE)
+        .stderr(Stdio::inherit());
+    if let Some(plant) = plant {
+        command.env(PLANT_VARIABLE, plant);
+    }
+    command
+}
+
 /// Runs one Valgrind target's benchmark, each extra unit of `plant` done, and
 /// answers its figures.
 fn run_valgrind_target(
@@ -2144,20 +2198,15 @@ fn run_valgrind_target(
     // where a relative path would make a `target/` of the package's own.
     let gungraun_home =
         std::path::absolute(out.join("gungraun")).context("resolving gungraun's folder")?;
-    let mut command = crate::child_cargo::command(&environment.cargo);
-    command
-        .args(["bench", "--locked", "--package", family.package])
-        .args(["--bench", target, "--"])
-        .arg(format!("*::{}::*", benchmark.function))
-        .current_dir(&environment.root)
-        .env("GUNGRAUN_HOME", &gungraun_home)
-        // Its rows are read in the build `just perf` measures, with the
-        // wire's functions inlined, whatever the shell exports.
-        .env_remove(CALLGRIND_NAMES_VARIABLE)
-        .stderr(Stdio::inherit());
-    if let Some(plant) = plant {
-        command.env(PLANT_VARIABLE, plant);
-    }
+    let mut command = valgrind_bench_command(
+        family,
+        benchmark,
+        target,
+        plant,
+        &gungraun_home,
+        &environment.root,
+        &environment.cargo,
+    );
     let status = perf::gungraun_output(&mut command, &report)?
         .status()
         .with_context(|| format!("running {}'s {target} benchmark", family.name))?;
@@ -2442,11 +2491,11 @@ fn build_command(
         }
         BuildProfile::Bench => {
             command
-                .args(["--profile", "bench"])
+                .args(["-p", BENCH_FEATURE_UNIFIER_PACKAGE, "--profile", "bench"])
                 .env_remove(CALLGRIND_NAMES_VARIABLE);
         }
         BuildProfile::BenchCallgrindNames => {
-            command.args(["--profile", "bench"]);
+            command.args(["-p", BENCH_FEATURE_UNIFIER_PACKAGE, "--profile", "bench"]);
             if let Some(folder) = callgrind_names_dir {
                 command.args(["--target-dir"]).arg(folder);
             }

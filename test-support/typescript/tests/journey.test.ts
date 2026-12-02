@@ -208,19 +208,6 @@ describe("startJourneyRun", { tags: ["hermetic"] }, () => {
     expect(written(finished.path).proving_ground?.seed).toBe(961);
   });
 
-  test("starts a variant downloading its browser on an empty Browser cache beside its Proving ground", async ({
-    startRun,
-  }) => {
-    const run = await startRun("J-961.toml", "sdk-typescript", undefined, "served");
-
-    run.finish();
-
-    const cache = run.env["GOODFETCH_BROWSERS_PATH"];
-    expect(cache).toBeDefined();
-    expect(readdirSync(cache ?? "")).toEqual([]);
-    expect(run.provingGround?.seed).toBe(961);
-  });
-
   test("records the steps after a failed step not reached and the manual step manual", async ({
     startRun,
     processes,
@@ -301,6 +288,21 @@ describe("startJourneyRun", { tags: ["hermetic"] }, () => {
     await expect(startRun("J-961.toml", "cli")).rejects.toMatchObject({
       code: "surface_unlisted",
     });
+  });
+});
+
+describe("startJourneyRun", { tags: ["browser"] }, () => {
+  test("starts a variant downloading its browser on an empty Browser cache beside its Proving ground", async ({
+    startRun,
+  }) => {
+    const run = await startRun("J-961.toml", "sdk-typescript", undefined, "served");
+
+    run.finish();
+
+    const cache = run.env["GOODFETCH_BROWSERS_PATH"];
+    expect(cache).toBeDefined();
+    expect(readdirSync(cache ?? "")).toEqual([]);
+    expect(run.provingGround?.seed).toBe(961);
   });
 });
 

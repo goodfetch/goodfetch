@@ -20,6 +20,10 @@ fetch:
     ci/fuzz-check.sh fetch
     pnpm install --frozen-lockfile
     uv sync --frozen --all-extras
+    uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/mcp-frameworks
+    uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google-adk
+    uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
+    uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
     ci/lightpanda-fetch.sh
     ci/chrome-for-testing-fetch.sh
     ci/claude-code-fetch.sh

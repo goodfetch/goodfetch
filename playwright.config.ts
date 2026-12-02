@@ -146,7 +146,7 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   use: { trace: "retain-on-failure" },
   projects: [
     { name: "default", testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests] },
-    { name: "docs-site-build", testMatch: docsSiteBuild },
+    ...(docsSitePrebuilt ? [] : [{ name: "docs-site-build", testMatch: docsSiteBuild }]),
     ...docsSiteProjects(["chromium"]),
     ...releaseProjects,
     ...liveProjects,

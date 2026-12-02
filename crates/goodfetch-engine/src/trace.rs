@@ -367,7 +367,7 @@ impl RawMark {
 
     /// Its line, when it is one of `run_id`'s trace.
     pub(crate) fn line_of(&self, run_id: &RunId) -> Option<&Arc<RawCallLine>> {
-        self.line.as_ref().filter(|line| line.run() == run_id)
+        self.line.as_ref().filter(|line| line.is_for(run_id))
     }
 
     /// Its operation and arrival timestamp, when carried.

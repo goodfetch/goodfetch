@@ -56,9 +56,22 @@ impl<S: Default + Send + 'static> StateActor<S> {
         }
     }
 
-    /// Its owner.
-    pub(crate) fn owner(&self) -> &Arc<TaskOwner> {
-        &self.owner
+    /// A fresh actor with the same name and owner, which no job started yet.
+    pub(crate) fn fresh(&self) -> Self {
+        Self::of(self.name, Arc::clone(&self.owner))
+    }
+
+    /// Runs blocking `work` on this actor's owner under its blocking policy.
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`TaskStarter::blocking`](super::TaskStarter::blocking).
+    pub(crate) async fn blocking<T, F>(&self, work: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.owner.blocking(work).await
     }
 
     /// Starts the actor now if it is not running and may start, so later

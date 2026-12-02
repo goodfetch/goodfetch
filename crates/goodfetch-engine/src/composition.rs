@@ -684,6 +684,16 @@ impl Handler {
         self.operation
     }
 
+    /// Appends `guard` to the guards checked before this handler runs.
+    fn push_guard(&mut self, guard: &Guard) {
+        self.guards = self.guards.iter().chain([guard]).map(Arc::clone).collect();
+    }
+
+    /// Appends `enclose` to the wrappers applied to this handler's cancellable answers.
+    fn push_enclose(&mut self, enclose: &Enclose) {
+        self.encloses = self.encloses.iter().chain([enclose]).cloned().collect();
+    }
+
     /// Starts its call on `params`: the guards it asks, then the handler,
     /// which reads `params` before this returns, its answer ended at an
     /// enclosing call's end when its operation is cancellable.
@@ -954,12 +964,7 @@ impl Contribution {
     #[must_use]
     pub fn guarded(mut self, guard: &Guard) -> Self {
         for handler in &mut self.handlers {
-            handler.guards = handler
-                .guards
-                .iter()
-                .chain([guard])
-                .map(Arc::clone)
-                .collect();
+            handler.push_guard(guard);
         }
         self
     }
@@ -969,7 +974,7 @@ impl Contribution {
     #[must_use]
     pub fn enclosed(mut self, enclose: &Enclose) -> Self {
         for handler in &mut self.handlers {
-            handler.encloses = handler.encloses.iter().chain([enclose]).cloned().collect();
+            handler.push_enclose(enclose);
         }
         self
     }
@@ -1431,12 +1436,7 @@ impl Composition {
             for (operations, guard) in &contribution.operation_guards {
                 for &operation in *operations {
                     if let Some(handler) = handlers.get_mut(operation) {
-                        handler.guards = handler
-                            .guards
-                            .iter()
-                            .chain([guard])
-                            .map(Arc::clone)
-                            .collect();
+                        handler.push_guard(guard);
                     }
                 }
             }

@@ -163,7 +163,7 @@ struct RecordEnvelope<'a, R: Serialize + ?Sized> {
 /// Client grants it, and the way back to its Client.
 pub struct CallStream {
     notifier: CallNotifier,
-    pub(crate) credits: Credits,
+    credits: Credits,
 }
 
 impl CallStream {

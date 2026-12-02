@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 
+use super::docs_axe::{self, SiteEntry};
 use super::plan::{GateRun, Outcome, short, unit};
 use super::runs::{self, Key};
 use super::steps::{self, Form, Step};
@@ -27,14 +28,18 @@ use crate::{git, output};
 /// Checks the verdict of the run on `head`, checked out: each required unit of
 /// `form` has a signed green result, run on `head`'s own tree or reused from
 /// an earlier run whose own signed record holds that green result, on an
-/// ancestor with that ancestor's tree. Prints each such earlier run as an
-/// `origin\t<commit>` line, or each problem on stderr and fails.
+/// ancestor with that ancestor's tree (or, for content-keyed `docs-site-axe`
+/// outside `T3`, a valid unexpired signed entry in `docs-axe.tsv` on the same
+/// host). Prints each such earlier run as an `origin\t<commit>` line, or each
+/// problem on stderr and fails.
 pub(super) fn verify(
     environment: &Environment,
     records: &Path,
     key: &Key,
     head: &str,
     form: Form,
+    now: u64,
+    docs_build_dir: &Path,
 ) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let head = git::commit(root, head)?;
@@ -80,14 +85,26 @@ pub(super) fn verify(
                 let name = step.name();
                 let key_name = unit(step, member);
                 if let Some(outcome) = record.units.get(&key_name) {
-                    check_outcome(
-                        &mut problems,
-                        &mut origins,
-                        &mut earlier,
-                        (&head, &tree),
-                        (name, &label, &key_name),
-                        outcome,
-                    );
+                    if step == Step::DocsSiteAxe {
+                        check_docs_axe_outcome(
+                            &mut problems,
+                            &mut origins,
+                            &mut earlier,
+                            (root, records, key, docs_build_dir),
+                            (&head, &tree, &record.host, form, now),
+                            (name, &label, &key_name),
+                            outcome,
+                        );
+                    } else {
+                        check_outcome(
+                            &mut problems,
+                            &mut origins,
+                            &mut earlier,
+                            (&head, &tree),
+                            (name, &label, &key_name),
+                            outcome,
+                        );
+                    }
                 } else if let Some(covering) = step.covered_by() {
                     verify_covered_unit(
                         &mut problems,
@@ -166,6 +183,81 @@ fn verify_covered_unit(
             (name, label, &cov_key),
             outcome,
         ),
+    }
+}
+
+/// Checks a recorded `docs-site-axe` unit: rejects red outcomes, enforces that
+/// `T3` (`Form::All`) never reuses a cached verdict from another commit, and
+/// validates content-keyed entries against the HMAC-SHA256 signed
+/// `docs-axe.tsv` ledger, host fingerprint, `MAX_AGE`, and built site content
+/// key when present.
+fn check_docs_axe_outcome(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    earlier: &mut Earlier<'_>,
+    (root, records, key, docs_build_dir): (&Path, &Path, &Key, &Path),
+    (head, tree, host, form, now): (&str, &str, &str, Form, u64),
+    (name, label, checked_key): (&str, &str, &str),
+    outcome: &Outcome,
+) {
+    if !outcome.green {
+        problems.push(format!(
+            "{name} is red on {}{label}",
+            short(&outcome.origin)
+        ));
+        return;
+    }
+    if form == Form::All && outcome.origin != head {
+        problems.push(format!(
+            "{name}{label} reuses {} in a T3 full gate, which must audit docs accessibility fresh",
+            short(&outcome.origin)
+        ));
+        return;
+    }
+    if let Some(content_key) = &outcome.content_key {
+        let expected = SiteEntry {
+            content_key: content_key.clone(),
+            host: host.to_owned(),
+            origin: outcome.origin.clone(),
+            tree: outcome.tree.clone(),
+            at: outcome.at,
+            by: outcome.by,
+        };
+        if let Err(error) = docs_axe::verify_signed_entry(records, key, &expected, now) {
+            problems.push(format!(
+                "{name}{label} content-keyed verdict rejected: {error:#}"
+            ));
+            return;
+        }
+        if docs_build_dir.join("sitemap.xml").is_file() {
+            match docs_axe::compute_content_key(root, docs_build_dir) {
+                Ok(actual) if actual != *content_key => {
+                    problems.push(format!(
+                        "{name}{label} content key {content_key} does not match current built docs site {actual}"
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    problems.push(format!(
+                        "{name}{label} failed computing built docs site content key: {error:#}"
+                    ));
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+        if outcome.origin != head {
+            origins.insert(outcome.origin.clone());
+        }
+    } else {
+        check_outcome(
+            problems,
+            origins,
+            earlier,
+            (head, tree),
+            (name, label, checked_key),
+            outcome,
+        );
     }
 }
 

@@ -225,7 +225,7 @@ fi
 records=""
 if [[ -n $planning ]]; then
   narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_VITEST_T2_TAGS_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_AXE_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
@@ -581,6 +581,7 @@ clear_evidence() {
     stress) rm -rf target/stress-selection.tsv target/stress-red-commands.tsv target/junit/repeat-* ;;
     smoke-journeys) rm -rf target/smoke-junit target/non-junit-failure.txt ;;
     t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
+    docs-site-axe) rm -f target/junit/playwright-docs-axe.xml ;;
   esac
 }
 # When the gated step began, which a failed stress run's clean passes age from.
@@ -655,13 +656,16 @@ suite_audit_failed=0
 pre_merge_chunked=0
 # shellcheck disable=SC2329 # called through timed
 suite_and_audit() {
-  local status=0 audit_status=0
+  local status=0 audit_status=0 docs_env=()
   suite_nextest_status=0
   suite_audit_failed=0
+  if [[ -f target/docs-site/build/sitemap.xml ]]; then
+    docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1)
+  fi
   if [[ $suite_step == t2-suite ]]; then
-    GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just "${suite[@]}" || status=$?
+    env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just "${suite[@]}" || status=$?
   else
-    just "${suite[@]}" || status=$?
+    env ${docs_env[@]+"${docs_env[@]}"} just "${suite[@]}" || status=$?
   fi
   suite_nextest_status=$status
   [[ $suite_step == pre-merge ]] || return "$status"
@@ -754,15 +758,18 @@ pre_merge_suite_chunked() {
     fi
   done
   if [[ -z $halted ]]; then
-    local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
+    local non_rust_log="target/t2-logs/${step_name}-non-rust.log" docs_env=()
     rm -rf target/junit/*.xml target/non-junit-failure.txt
+    if [[ -f target/docs-site/build/sitemap.xml ]]; then
+      docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1)
+    fi
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi
     else
-      timed "$step_name" run_logged "$non_rust_log" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env ${docs_env[@]+"${docs_env[@]}"} just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status
@@ -865,6 +872,83 @@ red_elsewhere() {
   echo "Gate step $1: red ($why)"
   went_red "$1 ($why)" 1
 }
+# Runs the dedicated `docs-site-axe` gate step (`N3`, #4340; ADR 0135, ADR 0073):
+# computes the whole-site content key over the built docs site and audit inputs,
+# reuses a valid signed unexpired same-host pass when permitted (never under
+# `GOODFETCH_GATE_FULL=1`, `T3`, Release, `--observe-t2`, or quarantine), or
+# executes all 32 Playwright axe shards with the content-key-derived seed and
+# records a reusable signed pass only on positive 32-shard JUnit XML proof.
+run_docs_site_axe() {
+  if [[ ! -f target/docs-site/build/sitemap.xml ]]; then
+    gated docs-site-axe just docs-site-axe
+    return 0
+  fi
+  local status=0 lookup_args=() lookup_out="" key="" seed="" hit="" reason="" origin="" tree="" at="" by="" variables=""
+  mark_test_step docs-site-axe
+  clear_evidence docs-site-axe
+  if [[ -n $planning && $planned != none ]]; then
+    variables=$("$(dirname "${BASH_SOURCE[0]}")/gate-variables.sh")
+    lookup_args=(
+      --records "$records"
+      --head "$planned"
+      --form "$form"
+      --layer "$layer"
+      --now "$(date +%s)"
+      --environment "$variables"
+    )
+    [[ -z ${GOODFETCH_GATE_FULL:-} ]] || lookup_args+=(--full)
+    [[ ${GOODFETCH_OBSERVE_T2:-0} != 1 ]] || lookup_args+=(--observe-t2)
+    [[ -z ${GOODFETCH_T3_MODE:-} ]] || lookup_args+=(--t3-mode)
+    if ! lookup_out=$(just _gate-docs-axe lookup "${lookup_args[@]}"); then
+      status=$?
+      record docs-site-axe "$status"
+      went_red docs-site-axe "$status"
+      return 0
+    fi
+    key=$(output_value content_key "$lookup_out")
+    seed=$(output_value seed "$lookup_out")
+    hit=$(output_value hit "$lookup_out")
+    reason=$(output_value reason "$lookup_out")
+    if [[ $hit == true ]]; then
+      origin=$(output_value origin "$lookup_out")
+      tree=$(output_value tree "$lookup_out")
+      at=$(output_value at "$lookup_out")
+      by=$(output_value by "$lookup_out")
+      echo "Gate step docs-site-axe: reused signed content-keyed pass (${key:0:12}) from ${origin:0:10} ($reason)"
+      just _gate-record "$layer" "$planned" docs-site-axe pass \
+        --content-key "$key" \
+        --reused-origin "$origin" \
+        --reused-tree "$tree" \
+        --reused-at "$at" \
+        --reused-by "$by"
+      return 0
+    fi
+  else
+    lookup_out=$(just _gate-docs-axe key)
+    key=$(output_value content_key "$lookup_out")
+    seed=$(output_value seed "$lookup_out")
+  fi
+  timed docs-site-axe env GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEED="$seed" just docs-site-axe || status=$?
+  if [[ $form == t2 && $status -ne 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+    echo "note[observe-t2] gate step docs-site-axe exited $status during --observe-t2 ramp (non-blocking)" >&2
+    status=0
+  fi
+  if [[ -n $planning && $planned != none ]]; then
+    if [[ $status -eq 0 && ${GOODFETCH_OBSERVE_T2:-0} != 1 ]]; then
+      if ! just _gate-record "$layer" "$planned" docs-site-axe pass \
+        --content-key "$key" \
+        --junit target/junit/playwright-docs-axe.xml; then
+        status=$?
+      fi
+    elif [[ $status -eq 0 ]]; then
+      just _gate-record "$layer" "$planned" docs-site-axe pass --observe-t2
+    else
+      record docs-site-axe "$status"
+    fi
+  fi
+  [[ $status -eq 0 ]] || keep_results docs-site-axe
+  [[ $status -eq 0 ]] || went_red docs-site-axe "$status"
+}
 # A step on the host, as its plan has it: reused, run in part, or run in
 # full with its `just` command.
 run_step() {
@@ -879,6 +963,8 @@ run_step() {
     run)
       if [[ $step == pre-merge || $step == t2-suite ]]; then
         maybe_run_pre_merge "$step" run "$@"
+      elif [[ $step == docs-site-axe ]]; then
+        run_docs_site_axe
       else
         gated "$step" just "$@"
       fi

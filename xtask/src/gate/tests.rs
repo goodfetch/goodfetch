@@ -52,6 +52,7 @@ fn green(origin: &str) -> Outcome {
         at: NOW - 60,
         by: Layer::Merge,
         earned_on: None,
+        content_key: None,
     }
 }
 
@@ -450,7 +451,10 @@ fn a_change_that_reaches_nothing_reruns_only_the_global_checks() {
     let plan = planned(Some(&record), &touched_since_earlier(Touched::default()));
 
     let (full, part) = reruns(&plan);
-    assert_eq!(full, BTreeSet::from(ALWAYS));
+    let mut expected = BTreeSet::from(ALWAYS);
+    // T3 (`Form::All`) always bypasses cached docs-site accessibility verdicts (`N3`, #4340).
+    expected.insert("docs-site-axe");
+    assert_eq!(full, expected);
     assert!(part.is_empty());
     assert_eq!(
         action(&plan, Step::Perf),
@@ -473,7 +477,7 @@ fn a_change_to_one_package_reruns_its_tests_and_the_jobs_it_selects() {
 
     let (full, part) = reruns(&plan);
     let mut expected = BTreeSet::from(ALWAYS);
-    expected.extend(["linux", "visual"]);
+    expected.extend(["docs-site-axe", "linux", "visual"]);
     assert_eq!(full, expected);
     let only = vec!["test-support/typescript".to_owned()];
     assert_eq!(
@@ -1035,7 +1039,7 @@ fn a_moved_base_reruns_the_steps_that_compare_with_it() {
     ));
 
     let mut expected = BTreeSet::from(ALWAYS);
-    expected.extend(["perf", "stress"]);
+    expected.extend(["docs-site-axe", "perf", "stress"]);
     assert_eq!(full, expected);
 }
 
@@ -1104,6 +1108,7 @@ fn a_record_reads_back_as_written_and_its_last_line_for_a_unit_wins() {
             at: 20,
             by: Layer::Preflight,
             earned_on: None,
+            content_key: None,
         })
     );
     assert_eq!(
@@ -1167,6 +1172,7 @@ fn a_run_on_the_same_tree_reuses_the_checks_that_follow_from_the_tree_and_the_ho
             "commit-leaks",
             "audit",
             "notices",
+            "docs-site-axe",
         ])
     );
     assert!(part.is_empty());
@@ -1422,9 +1428,11 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 12] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 14] = [
         "cross-compile",
         "counts-fast",
+        "docs-site-build",
+        "docs-site-axe",
         "t2-suite",
         "smoke-journeys",
         "windows",
@@ -2302,7 +2310,7 @@ fn the_batch_form_runs_the_quick_forms_steps_and_the_pre_merge_suite() {
     let names: Vec<&str> = batch.iter().map(|entry| entry.name).collect();
 
     let mut expected = quick.clone();
-    expected.push("pre-merge");
+    expected.extend(["docs-site-build", "docs-site-axe", "pre-merge"]);
     assert_eq!(names, expected);
     let pre_merge = batch
         .iter()

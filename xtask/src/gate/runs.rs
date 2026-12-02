@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use super::docs_axe::CONTENT_KEY_PREFIX;
 use super::plan::{EarnedPasses, GateRun, Layer, Outcome};
 pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
@@ -52,7 +53,7 @@ fn parse_payload_line(
     match fields.as_slice() {
         ["base", commit] => *base = Some((*commit).to_owned()),
         ["host", fingerprint] => *host = Some((*fingerprint).to_owned()),
-        [unit, status, origin, tree, at, by, earned_on @ ..] if earned_on.len() <= 1 => {
+        [unit, status, origin, tree, at, by, extra @ ..] if extra.len() <= 1 => {
             let green = match *status {
                 PASS => true,
                 FAIL => false,
@@ -60,6 +61,13 @@ fn parse_payload_line(
             };
             let by = Layer::from_name(by)
                 .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?;
+            let (earned_on, content_key) = match extra.first().copied() {
+                Some(field) if let Some(key) = field.strip_prefix(CONTENT_KEY_PREFIX) => {
+                    (None, Some(key.to_owned()))
+                }
+                Some(commit) => (Some(commit.to_owned()), None),
+                None => (None, None),
+            };
             units.insert(
                 (*unit).to_owned(),
                 Outcome {
@@ -70,7 +78,8 @@ fn parse_payload_line(
                         .parse()
                         .with_context(|| format!("the time of {unit} is {at:?}"))?,
                     by,
-                    earned_on: earned_on.first().map(|commit| (*commit).to_owned()),
+                    earned_on,
+                    content_key,
                 },
             );
         }
@@ -166,6 +175,8 @@ pub(crate) fn line(head: &str, unit: &str, outcome: &Outcome, key: &Key) -> Stri
     );
     if let Some(earned_on) = &outcome.earned_on {
         let _ = write!(text, "\t{earned_on}");
+    } else if let Some(content_key) = &outcome.content_key {
+        let _ = write!(text, "\t{CONTENT_KEY_PREFIX}{content_key}");
     }
     signed_line(head, &text, key)
 }

@@ -67,6 +67,7 @@
 mod attribution;
 mod circuit_breaker;
 mod compare;
+mod docs_axe;
 mod duplicates;
 mod earlier;
 mod evidence;
@@ -145,6 +146,13 @@ pub(crate) enum Command {
         /// The gate form whose required steps must all hold (`all`, `quick`, `batch`).
         #[arg(long, value_enum, default_value = "all")]
         form: steps::Form,
+        /// Optional Unix timestamp for age-limit verification (defaults to current wall clock).
+        #[arg(long)]
+        now: Option<u64>,
+        /// Optional built docs-site directory for content-key verification
+        /// (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        docs_build_dir: Option<std::path::PathBuf>,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -248,6 +256,99 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: t3::Command,
     },
+    /// Content-keyed signed docs-site Playwright accessibility sweep ledger
+    /// (`N3`, spec `#4339` / `#4340`, owner decision `P9`).
+    DocsAxe {
+        #[command(subcommand)]
+        command: DocsAxeCommand,
+    },
+}
+
+/// Subcommands of `xtask gate docs-axe`.
+#[derive(clap::Subcommand)]
+pub(crate) enum DocsAxeCommand {
+    /// Computes the whole-site content key and content-key-derived sweep seed.
+    Key {
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+    },
+    /// Looks up a valid, unexpired, same-host signed accessibility sweep pass
+    /// for the current built docs site and audit inputs.
+    Lookup {
+        /// Shared gate records directory.
+        #[arg(long)]
+        records: std::path::PathBuf,
+        /// Host gate key; defaults to the host's key outside every worktree.
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Planned head whose `<head>.tsv` carries the host fingerprint.
+        #[arg(long)]
+        head: Option<String>,
+        /// Gate form (`t2`, `all`, `quick`, `batch`, `docs`).
+        #[arg(long, value_enum, default_value = "t2")]
+        form: steps::Form,
+        /// Layer executing the check (`merge`, `release`, ...).
+        #[arg(long, value_enum, default_value = "merge")]
+        layer: Layer,
+        /// Now, in seconds since the Unix epoch.
+        #[arg(long)]
+        now: u64,
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+        /// Step environment variables (`NAME=value` lines) when `--head` is omitted.
+        #[arg(long, default_value = "")]
+        environment: String,
+        /// Forced full gate (`GOODFETCH_GATE_FULL=1`): always bypasses cache.
+        #[arg(long)]
+        full: bool,
+        /// `--observe-t2` active: never reuses cached accessibility verdicts.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Waived failure status active: never reuses cached accessibility verdicts.
+        #[arg(long)]
+        waived: bool,
+        /// `T3` full run active: always bypasses cached accessibility verdicts.
+        #[arg(long)]
+        t3_mode: bool,
+    },
+    /// Records a signed content-keyed accessibility pass into `docs-axe.tsv`
+    /// only when Playwright JUnit XML proves all 32 shards passed with zero
+    /// missing/failed/skipped shards, `--observe-t2`/waived is off, and no
+    /// docs-site accessibility test is quarantined.
+    Record {
+        /// Shared gate records directory.
+        #[arg(long)]
+        records: std::path::PathBuf,
+        /// Host gate key; defaults to the host's key outside every worktree.
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Commit head that passed.
+        #[arg(long)]
+        head: String,
+        /// Layer that ran the sweep.
+        #[arg(long, value_enum, default_value = "merge")]
+        by: Layer,
+        /// Now, in seconds since the Unix epoch.
+        #[arg(long)]
+        now: u64,
+        /// Playwright JUnit XML file(s) proving all 32 accessibility shards passed.
+        #[arg(long)]
+        junit: Vec<std::path::PathBuf>,
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+        /// Step environment variables (`NAME=value` lines) when `<head>.tsv` is absent.
+        #[arg(long, default_value = "")]
+        environment: String,
+        /// `--observe-t2` active: refuses recording a reusable green entry.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Waived failure status active: refuses recording a reusable green entry.
+        #[arg(long)]
+        waived: bool,
+    },
 }
 
 /// What `xtask gate plan` takes.
@@ -350,9 +451,18 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             head,
             form,
+            now,
+            docs_build_dir,
         } => {
-            let key = resolve_key(environment, key.as_deref(), false)?;
-            return verdict::verify(environment, &environment.path(&records), &key, &head, form);
+            return run_verify(
+                environment,
+                &records,
+                key.as_deref(),
+                &head,
+                form,
+                now,
+                docs_build_dir.as_deref(),
+            );
         }
         Command::Compare {
             records,
@@ -383,30 +493,16 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             cores,
             cpus,
             memory_high_gib,
-        } => {
-            if !lock_held {
-                let lock_path = if let Some(path) = quiet_share_lock {
-                    environment.path(&path)
-                } else {
-                    let common = git::line(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-                };
-                host::check_quiet_share_lock(&lock_path)?;
-            }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
-            );
-            output::line(&host::render_budget(&budget));
-        }
+        } => run_host_check(
+            environment,
+            quiet_share_lock.as_deref(),
+            lock_held,
+            host::BudgetOverrides {
+                cores,
+                cpus_spec: cpus,
+                memory_high_gib,
+            },
+        )?,
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
@@ -427,8 +523,232 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             );
         }
         Command::T3 { command } => return t3::run(command, environment),
+        Command::DocsAxe { command } => run_docs_axe(command, environment)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_host_check(
+    environment: &Environment,
+    quiet_share_lock: Option<&Path>,
+    lock_held: bool,
+    overrides: host::BudgetOverrides,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    if !lock_held {
+        let lock_path = if let Some(path) = quiet_share_lock {
+            environment.path(path)
+        } else {
+            let common = git::line(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+            common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+        };
+        host::check_quiet_share_lock(&lock_path)?;
+    }
+    let budget = host::compute_budget(host::detect_host_capacity(), overrides);
+    output::line(&host::render_budget(&budget));
+    Ok(())
+}
+
+fn run_verify(
+    environment: &Environment,
+    records: &Path,
+    key: Option<&Path>,
+    head: &str,
+    form: steps::Form,
+    now: Option<u64>,
+    docs_build_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let key = resolve_key(environment, key, false)?;
+    let now = now.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(u64::MAX, |since| since.as_secs())
+    });
+    let build_dir = docs_build_dir.map_or_else(
+        || environment.root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(path),
+    );
+    verdict::verify(
+        environment,
+        &environment.path(records),
+        &key,
+        head,
+        form,
+        now,
+        &build_dir,
+    )
+}
+
+fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()> {
+    match command {
+        DocsAxeCommand::Key { build_dir } => {
+            let build_dir = resolve_docs_build_dir(environment, build_dir.as_deref());
+            let content_key = docs_axe::compute_content_key(&environment.root, &build_dir)?;
+            let seed = docs_axe::sweep_seed(&content_key)?;
+            output::line(&format!("content_key={content_key}\nseed={seed}"));
+            Ok(())
+        }
+        DocsAxeCommand::Lookup {
+            records,
+            key,
+            head,
+            form,
+            layer,
+            now,
+            build_dir,
+            environment: env_vars,
+            full,
+            observe_t2,
+            waived,
+            t3_mode,
+        } => {
+            let policy = docs_axe::CachePolicy::from_flags(
+                form,
+                layer,
+                (full, t3_mode),
+                (observe_t2, waived),
+                docs_axe::has_quarantined_docs_axe(&environment.root)?,
+            );
+            run_docs_axe_lookup(
+                environment,
+                &records,
+                key.as_deref(),
+                head.as_deref(),
+                build_dir.as_deref(),
+                &env_vars,
+                now,
+                policy,
+            )
+        }
+        DocsAxeCommand::Record {
+            records,
+            key,
+            head,
+            by,
+            now,
+            junit,
+            build_dir,
+            environment: env_vars,
+            observe_t2,
+            waived,
+        } => {
+            let policy = docs_axe::CachePolicy::from_flags(
+                steps::Form::T2,
+                by,
+                (false, false),
+                (observe_t2, waived),
+                docs_axe::has_quarantined_docs_axe(&environment.root)?,
+            );
+            run_docs_axe_record(
+                environment,
+                (&records, key.as_deref(), build_dir.as_deref()),
+                (&head, by, now, &env_vars),
+                &junit,
+                policy,
+            )
+        }
+    }
+}
+
+fn resolve_docs_build_dir(
+    environment: &Environment,
+    build_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    build_dir.map_or_else(
+        || environment.root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(path),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI lookup unpacks records, key, head, build dir, env vars, timestamp, and policy"
+)]
+fn run_docs_axe_lookup(
+    environment: &Environment,
+    records: &Path,
+    key: Option<&Path>,
+    head: Option<&str>,
+    build_dir: Option<&Path>,
+    env_vars: &str,
+    now: u64,
+    policy: docs_axe::CachePolicy,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(records);
+    let build_dir = resolve_docs_build_dir(environment, build_dir);
+    let content_key = docs_axe::compute_content_key(root, &build_dir)?;
+    let seed = docs_axe::sweep_seed(&content_key)?;
+    let key = resolve_key(environment, key, true)?;
+    let host = if let Some(head) = head.filter(|head| *head != NO_HEAD) {
+        runs::read(&records, head, &key)?.host
+    } else {
+        let worktree = host::worktree(root)?;
+        let variables = host::step_variables(env_vars, &worktree);
+        host::host_fingerprint(root, &environment.cargo, &variables)
+    };
+    match docs_axe::lookup_site_entry(&records, &key, &content_key, &host, now, policy)? {
+        docs_axe::LookupResult::Hit(entry) => {
+            output::line(&format!(
+                "content_key={content_key}\nseed={seed}\nhit=true\norigin={}\ntree={}\nat={}\nby={}\nreason=reused signed content-keyed accessibility pass",
+                entry.origin,
+                entry.tree,
+                entry.at,
+                entry.by.name()
+            ));
+        }
+        docs_axe::LookupResult::Miss { reason } => {
+            output::line(&format!(
+                "content_key={content_key}\nseed={seed}\nhit=false\nreason={reason}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_docs_axe_record(
+    environment: &Environment,
+    (records, key, build_dir): (&Path, Option<&Path>, Option<&Path>),
+    (head, by, now, env_vars): (&str, Layer, u64, &str),
+    junit: &[std::path::PathBuf],
+    policy: docs_axe::CachePolicy,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(records);
+    let build_dir = resolve_docs_build_dir(environment, build_dir);
+    policy.check_recordable()?;
+    let resolved_junit: Vec<std::path::PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    docs_axe::verify_junit_all_shards(&resolved_junit)?;
+    let content_key = docs_axe::compute_content_key(root, &build_dir)?;
+    let key = resolve_key(environment, key, true)?;
+    let head = git::commit(root, head)?;
+    let tree = git::line(
+        root,
+        &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+    )?;
+    let host = if let Ok(run) = runs::read(&records, &head, &key) {
+        run.host
+    } else {
+        let worktree = host::worktree(root)?;
+        let variables = host::step_variables(env_vars, &worktree);
+        host::host_fingerprint(root, &environment.cargo, &variables)
+    };
+    let entry = docs_axe::SiteEntry {
+        content_key: content_key.clone(),
+        host,
+        origin: head,
+        tree,
+        at: now,
+        by,
+    };
+    docs_axe::append_site_entry(&records, &entry, &key)?;
+    output::line(&format!("content_key={content_key}\nrecorded=true"));
+    Ok(())
 }
 
 /// Collects `.xml` files from explicit file or directory paths (recursively),
@@ -940,6 +1260,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         at: head.now,
         by: Layer::Merge,
         earned_on: None,
+        content_key: None,
     };
     let mut units = BTreeMap::new();
     for step in Step::ALL {

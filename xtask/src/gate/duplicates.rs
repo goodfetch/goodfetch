@@ -168,6 +168,7 @@ mod tests {
             at,
             by,
             earned_on: None,
+            content_key: None,
         };
         let mut units: BTreeMap<String, Outcome> = ran
             .iter()

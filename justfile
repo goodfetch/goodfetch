@@ -97,6 +97,43 @@ lint-documents:
     step repository-files 'ci/repository-files.sh'
     steps_end
 
+# Builds the deterministic Docusaurus docs site into `target/docs-site/build/`,
+# extracts docs samples, and verifies language-check parity (`N3`, #4340;
+# ADR 0135): runs in its own gate step before Playwright so gate runs pass
+# `GOODFETCH_DOCS_SITE_PREBUILT=1` instead of rebuilding inside Playwright setup.
+docs-site-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pnpm --filter @goodfetch/website run build
+    cargo run --quiet --bin xtask -- docs-samples extract
+    cargo run --quiet --bin xtask -- docs-samples check --language-check target/docs-site/language-check.json
+
+# Runs the 32 docs-site Playwright `axe` WCAG 2.2 AA accessibility shards
+# (16 light + 16 dark) over the prebuilt docs site with a content-key-derived
+# shuffle seed (`N3`, #4340; ADR 0135, ADR 0073).
+docs-site-axe:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    seed=${GOODFETCH_DOCS_AXE_SEED:-}
+    if [[ -z $seed ]]; then
+      source ci/output-value.sh
+      key_out=$(cargo run --quiet --bin xtask -- gate docs-axe key)
+      seed=$(output_value seed "$key_out")
+    fi
+    skip_playwright=()
+    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    while IFS= read -r argument; do
+      [[ -z "$argument" ]] || skip_playwright+=("$argument")
+    done < <(jq -r '.playwright[]' <<<"$exclusions")
+    mkdir -p target/junit
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE=target/junit/playwright-docs-axe.xml \
+      pnpm exec playwright test \
+        --project=docs-site \
+        --grep="every page of next passes axe" \
+        "--shuffle=$seed" \
+        ${skip_playwright[@]+"${skip_playwright[@]}"}
+
 # Extracts every docs and published-package README sample (enforcing ADR 0097's
 # cross-Product names check) and compares the manifest against `language-check`
 # (issue 150).
@@ -2584,6 +2621,10 @@ _gate-ingest-results form status:
 # ancestor's tree. Prints each reused ancestor as `origin\t<commit>`.
 _gate-verify form head:
     cargo run --quiet --bin xtask -- gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }}
+
+# Content-keyed docs-site Playwright accessibility sweep helper (`N3`, #4340).
+_gate-docs-axe *args:
+    cargo run --quiet --bin xtask -- gate docs-axe {{ args }}
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in

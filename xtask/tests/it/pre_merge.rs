@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 19] = [
+const ALL_HOST_CALLS: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -59,6 +59,8 @@ const ALL_HOST_CALLS: [&str; 19] = [
     "msrv",
     "journeys-tasks --check",
     "features-tests clients-tests",
+    "docs-site-build",
+    "docs-site-axe",
     "_suite pre-merge all",
     "features-audit",
     "stress",
@@ -66,7 +68,7 @@ const ALL_HOST_CALLS: [&str; 19] = [
 ];
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 19] = [
+const CHANGED_HOST_CALLS: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -82,6 +84,8 @@ const CHANGED_HOST_CALLS: [&str; 19] = [
     "msrv",
     "journeys-tasks --check",
     "features-tests clients-tests",
+    "docs-site-build",
+    "docs-site-axe",
     "_suite pre-merge",
     "features-audit",
     "stress",
@@ -238,6 +242,7 @@ if [ "$1" = _gate-steps ]; then
 fi
 if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
 if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
+if [ "$1" = _gate-docs-axe ]; then shift; exec "{xtask}" gate docs-axe "$@"; fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
 fi
@@ -701,7 +706,7 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 27] = [
+const RECORDED_STEPS: [&str; 29] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -717,6 +722,8 @@ const RECORDED_STEPS: [&str; 27] = [
     "msrv",
     "journeys-tasks",
     "features-tests",
+    "docs-site-build",
+    "docs-site-axe",
     "pre-merge",
     "stress",
     "kennel",
@@ -734,7 +741,7 @@ const RECORDED_STEPS: [&str; 27] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 18] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 20] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -750,6 +757,8 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 18] = [
     "msrv",
     "journeys-tasks --check",
     "features-tests clients-tests",
+    "docs-site-build",
+    "docs-site-axe",
     "_suite pre-merge all",
     "stress",
     "_kennel all",
@@ -1010,7 +1019,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    15,
+    17,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -1022,7 +1031,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    17,
+    19,
     "`stress.members=`"
 )]
 #[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]

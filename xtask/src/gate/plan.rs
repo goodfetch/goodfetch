@@ -221,6 +221,7 @@ impl Touched {
                 Job::PreMerge,
                 Job::Perf,
                 Job::Visual,
+                Job::Docs,
                 Job::Tlc,
                 Job::Miri,
                 Job::Loom,
@@ -316,6 +317,9 @@ pub(crate) struct Outcome {
     /// [`EarnedPasses`]. The result rests on a run this head never saw, so the
     /// backstop stresses it again.
     pub(crate) earned_on: Option<String>,
+    /// Whole-site SHA-256 content key for content-keyed `docs-site-axe` units
+    /// (`N3`, `#4340`), validated against `docs-axe.tsv` before merge.
+    pub(crate) content_key: Option<String>,
 }
 
 /// The clean passes a member's selected tests have toward their counts, from
@@ -806,6 +810,15 @@ fn judge(
     if matches!(step.reach(), Reach::Always) {
         return rerun("every run reruns it".to_owned());
     }
+    // Forced full gates (`full` clears `previous`), `T3` (`Form::All`), and
+    // Release-suite runs always audit docs accessibility fresh (ADR 0135 /
+    // ADR 0073, spec #4339 / #4340).
+    if step == Step::DocsSiteAxe && (head.form == Form::All || head.layer == Layer::Release) {
+        return rerun(
+            "T3 full gates and Release-suite runs always bypass cached accessibility verdicts"
+                .to_owned(),
+        );
+    }
     if rule == Rule::Pinned {
         let on = short(&previous.head);
         match hosted_pin(&previous.host) {
@@ -928,6 +941,9 @@ fn still_holds(
         return Err(format!("{input} changed since {origin}"));
     }
     let reached = touched.steps.contains(&step)
+        || (step == Step::DocsSiteAxe
+            && (touched.members.contains("test-support/typescript")
+                || touched.members.contains("website")))
         || match step.reach() {
             Reach::Always => true,
             // Judged by its tree, in `judge`.

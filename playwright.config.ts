@@ -33,12 +33,23 @@ const ignored = [
 
 // The docs site's tests (`website/tests/`) read the built site, which their
 // setup project builds once per run before any of them starts, every kept
-// version included (TESTING.md, Docs site). Only their own projects run
-// them, on Chromium, and in the Release suite on Firefox and WebKit too,
-// but for the link check, which opens no browser.
+// version included (TESTING.md, Docs site). In merge gates (`N3`, #4340), the
+// dedicated `docs-site-build` gate step builds the site first and sets
+// `GOODFETCH_DOCS_SITE_PREBUILT=1` so Playwright skips rebuilding inside setup,
+// while ad-hoc local Playwright runs leave it unset and auto-build as before.
+// When `GOODFETCH_DOCS_AXE_SEPARATE=1` is set outside the Release suite, the
+// dedicated `docs-site-axe` gate step owns the 32 axe shards on Chromium so
+// `docs-site` skips duplicating them. Only their own projects run them, on
+// Chromium, and in the Release suite on Firefox and WebKit too, but for the
+// link check, which opens no browser.
 const docsSiteTests = new RegExp(`^${root}/website/tests/[^/]+\\.spec\\.ts$`);
 const docsSiteBuild = new RegExp(`^${root}/website/tests/build\\.setup\\.ts$`);
 const docsSiteLinks = new RegExp(`^${root}/website/tests/links\\.spec\\.ts$`);
+const docsSitePrebuilt = process.env["GOODFETCH_DOCS_SITE_PREBUILT"] === "1";
+const docsAxeSeparate =
+  process.env["GOODFETCH_DOCS_AXE_SEPARATE"] === "1" &&
+  process.env["GOODFETCH_TEST_SUITE"] !== "release";
+const DOCS_SITE_AXE_GREP = /every page of next passes axe/;
 const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webkit")[]) =>
   browserNames.map((browserName) => ({
     name: browserName === "chromium" ? "docs-site" : `docs-site-${browserName}`,
@@ -47,7 +58,8 @@ const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webk
       browserName === "chromium"
         ? [PLAYWRIGHT_VISUAL_TESTS]
         : [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks],
-    dependencies: ["docs-site-build"],
+    ...(browserName === "chromium" && docsAxeSeparate ? { grepInvert: DOCS_SITE_AXE_GREP } : {}),
+    dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
     use: { browserName },
   }));
 
@@ -96,7 +108,7 @@ const liveProjects: ServedProject[] =
         {
           name: "docs-external-links",
           testMatch: new RegExp(`^${root}/website/tests/live/external-links\\.live\\.ts$`),
-          dependencies: ["docs-site-build"],
+          dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
         },
         {
           name: "docs-deploy-smoke",

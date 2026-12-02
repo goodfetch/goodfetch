@@ -64,6 +64,18 @@ pub(crate) enum Step {
     Proofs,
     Msrv,
     Quick,
+    /// Dedicated deterministic Docusaurus docs-site build, docs-samples
+    /// extraction, and language-check parity verification (ADR 0135, spec
+    /// `#4339` / `#4340`, `N3`): builds `target/docs-site/build` once before
+    /// docs-site Playwright tests run so Playwright consumes the prebuilt site
+    /// without rebuilding inside setup.
+    DocsSiteBuild,
+    /// Docs-site Playwright `axe` WCAG 2.2 AA accessibility sweep across all
+    /// 32 shards (16 light + 16 dark), keyed by the deterministic built site
+    /// and accessibility audit inputs with an HMAC-SHA256 signed content-keyed
+    /// ledger and content-key-derived shuffle seed (ADR 0135, ADR 0073, spec
+    /// `#4339` / `#4340`, `N3` / `P9`).
+    DocsSiteAxe,
     PreMerge,
     /// Calibrated `T2` integration suite (`just _suite t2 all`, spec `#4187` /
     /// `#4212`): runs nextest `[profile.t2]` (in-process unit tests plus all
@@ -138,7 +150,7 @@ impl Step {
     /// #4202). Local Wine execution (`Windows`) stays in full gates until
     /// native `windows-x64` Release suite certification passes green (`D6`,
     /// `#4210`).
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 35] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -170,6 +182,8 @@ impl Step {
         Self::Miri,
         Self::Loom,
         Self::Simulation,
+        Self::DocsSiteBuild,
+        Self::DocsSiteAxe,
         Self::PreMerge,
         Self::T2Suite,
         Self::Stress,
@@ -208,6 +222,8 @@ impl Step {
             | Self::Miri
             | Self::Loom
             | Self::Simulation
+            | Self::DocsSiteBuild
+            | Self::DocsSiteAxe
             | Self::PreMerge
             | Self::T2Suite
             | Self::Stress
@@ -241,6 +257,8 @@ impl Step {
             Self::Linux => "linux",
             Self::Visual => "visual",
             Self::Quick => "quick",
+            Self::DocsSiteBuild => "docs-site-build",
+            Self::DocsSiteAxe => "docs-site-axe",
             Self::PreMerge => "pre-merge",
             Self::T2Suite => "t2-suite",
             Self::Stress => "stress",
@@ -287,6 +305,7 @@ impl Step {
             // elsewhere they are a slice of it, in a container.
             Self::Linux | Self::SmokeJourneys => Reach::Job(Job::PreMerge),
             Self::Visual => Reach::Job(Job::Visual),
+            Self::DocsSiteBuild | Self::DocsSiteAxe => Reach::Job(Job::Docs),
             Self::Tlc => Reach::Job(Job::Tlc),
             Self::Miri => Reach::Job(Job::Miri),
             Self::Loom => Reach::Job(Job::Loom),
@@ -504,6 +523,8 @@ impl Owner {
                 step,
                 Step::CrossCompile
                     | Step::CountsFast
+                    | Step::DocsSiteBuild
+                    | Step::DocsSiteAxe
                     | Step::T2Suite
                     | Step::SmokeJourneys
                     | Step::Linux
@@ -612,7 +633,13 @@ const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
         Form::All | Form::Changed => step.covered_by().is_none(),
         Form::Quick => in_the_quick_form(step),
         Form::T2 => in_the_t2_form(step),
-        Form::Batch => in_the_quick_form(step) || matches!(step, Step::PreMerge),
+        Form::Batch => {
+            in_the_quick_form(step)
+                || matches!(
+                    step,
+                    Step::DocsSiteBuild | Step::DocsSiteAxe | Step::PreMerge
+                )
+        }
         Form::Docs => step.reads_the_commits(),
         Form::Preflight => matches!(step, Step::Counts | Step::Stress),
     }
@@ -636,6 +663,8 @@ const fn in_the_t2_form(step: Step) -> bool {
                 | Step::Tlc
                 | Step::Miri
                 | Step::Loom
+                | Step::DocsSiteBuild
+                | Step::DocsSiteAxe
                 | Step::T2Suite
                 | Step::Stress
                 | Step::SmokeJourneys

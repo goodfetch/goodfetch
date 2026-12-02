@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use super::attribution::{Evidence, Judged, StressEvidence};
+use super::docs_axe::{self, CachePolicy, SiteEntry};
 use super::plan::{Layer, Outcome, unit};
 use super::runs::{self, Key};
-use super::steps::Step;
+use super::steps::{Form, Step};
 use super::{Status, plan_list, plan_value};
 use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
@@ -43,7 +44,8 @@ pub(crate) struct Arguments {
     /// A failed step run per member's nextest JUnit file, or a folder
     /// of its `nextest*.xml` files, repeatable: each crate that passed
     /// in full by them records green, its other members red
-    /// (`attribution`). Without it every member of a failed step is red.
+    /// (`attribution`). Also carries Playwright JUnit XML proving all 32
+    /// accessibility shards passed when recording `docs-site-axe`.
     #[arg(long)]
     junit: Vec<PathBuf>,
     /// The stress run's selection, its `<count>\t<runner>\t<test ID>`
@@ -66,6 +68,33 @@ pub(crate) struct Arguments {
     /// recorded green; unrun crates remain red.
     #[arg(long)]
     halted: bool,
+    /// Whole-site SHA-256 content key for `docs-site-axe` (`N3`, `#4340`).
+    #[arg(long)]
+    content_key: Option<String>,
+    /// Built docs-site output directory when verifying or recording
+    /// `docs-site-axe` (defaults to `target/docs-site/build`).
+    #[arg(long)]
+    docs_build_dir: Option<PathBuf>,
+    /// Original commit of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires_all = ["content_key", "reused_tree", "reused_at", "reused_by"])]
+    reused_origin: Option<String>,
+    /// Original commit tree of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires = "reused_origin")]
+    reused_tree: Option<String>,
+    /// Original Unix timestamp of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires = "reused_origin")]
+    reused_at: Option<u64>,
+    /// Original layer of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, value_enum, requires = "reused_origin")]
+    reused_by: Option<Layer>,
+    /// Whether `--observe-t2` observation mode is active: forbids recording
+    /// or reusing content-keyed `docs-site-axe` ledger entries.
+    #[arg(long)]
+    observe_t2: bool,
+    /// Whether waived failure status is active: forbids recording or reusing
+    /// content-keyed `docs-site-axe` ledger entries.
+    #[arg(long)]
+    waived: bool,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -83,15 +112,28 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         red_commands,
         started,
         halted,
+        content_key,
+        docs_build_dir,
+        reused_origin,
+        reused_tree,
+        reused_at,
+        reused_by,
+        observe_t2,
+        waived,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
+    let resolved_junit: Vec<PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let resolved_docs_build = docs_build_dir.map_or_else(
+        || root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(&path),
+    );
     // The step's crates are read only for a result they can change.
     let evidence = if status == Status::Fail
         && step.per_member()
-        && (!junit.is_empty() || selection.is_some())
+        && (!resolved_junit.is_empty() || selection.is_some())
     {
         let members = WorkspaceMembers::read(&environment.cargo, root)?;
         let crates = members
@@ -107,7 +149,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             BTreeSet::new()
         };
         Some(Evidence {
-            junit: junit.iter().map(|path| environment.path(path)).collect(),
+            junit: resolved_junit.clone(),
             stress: selection
                 .zip(red_commands)
                 .map(|(selection, red_commands)| StressEvidence {
@@ -122,6 +164,12 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
     } else {
         None
     };
+    let reused = reused_origin.map(|origin| ReusedDocsAxe {
+        origin,
+        tree: reused_tree.expect("invariant: clap requires --reused-tree with --reused-origin"),
+        at: reused_at.expect("invariant: clap requires --reused-at with --reused-origin"),
+        by: reused_by.expect("invariant: clap requires --reused-by with --reused-origin"),
+    });
     record_run(
         root,
         &environment.path(&records),
@@ -133,8 +181,34 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             step,
             status,
             evidence,
+            docs_axe: DocsAxeEvidence {
+                content_key,
+                build_dir: resolved_docs_build,
+                junit: resolved_junit,
+                reused,
+                observe_t2,
+                waived,
+            },
         },
     )
+}
+
+/// Metadata for a reused content-keyed `docs-site-axe` pass.
+struct ReusedDocsAxe {
+    origin: String,
+    tree: String,
+    at: u64,
+    by: Layer,
+}
+
+/// Content-keyed recording evidence and guards for `Step::DocsSiteAxe`.
+struct DocsAxeEvidence {
+    content_key: Option<String>,
+    build_dir: PathBuf,
+    junit: Vec<PathBuf>,
+    reused: Option<ReusedDocsAxe>,
+    observe_t2: bool,
+    waived: bool,
 }
 
 /// A step's result, for the head its plan was made for.
@@ -146,6 +220,8 @@ struct Recorded {
     status: Status,
     /// What a failed step run per member's crates are judged by.
     evidence: Option<Evidence>,
+    /// Content-keyed recording parameters for `Step::DocsSiteAxe`.
+    docs_axe: DocsAxeEvidence,
 }
 
 /// The crates whose folders hold a committed insta snapshot (`.snap`).
@@ -174,6 +250,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         step,
         status,
         evidence,
+        docs_axe,
     } = recorded;
     let plan_file = runs::plan_file(records, head);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
@@ -186,17 +263,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
     let checked_out = git::commit(root, "HEAD")?;
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if &checked_out != head || dirty {
-        std::fs::remove_file(&plan_file)
-            .with_context(|| format!("removing {}", plan_file.display()))?;
-        bail!(
-            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
-            if dirty {
-                " with uncommitted changes"
-            } else {
-                ""
-            },
-            step.name()
-        );
+        return fail_mismatched_head(&plan_file, head, &checked_out, dirty, *step);
     }
     let value = |key: &str| {
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
@@ -235,9 +302,17 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             at: counted.map_or(*now, |passes| passes.at),
             by: *by,
             earned_on: counted.map(|passes| passes.origin.clone()),
+            content_key: None,
         }
     };
-    let text: String = if step.per_member() {
+    let text: String = if *step == Step::DocsSiteAxe
+        && *status == Status::Pass
+        && (docs_axe.reused.is_some()
+            || docs_axe.content_key.is_some()
+            || !docs_axe.junit.is_empty())
+    {
+        record_docs_site_axe(root, records, key, (head, &tree, *now, *by), docs_axe)?
+    } else if step.per_member() {
         members
             .iter()
             .map(|member| {
@@ -265,4 +340,114 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         runs::write_earned(records, head, &kept)?;
     }
     Ok(())
+}
+
+fn fail_mismatched_head(
+    plan_file: &Path,
+    head: &str,
+    checked_out: &str,
+    dirty: bool,
+    step: Step,
+) -> Result<()> {
+    std::fs::remove_file(plan_file).with_context(|| format!("removing {}", plan_file.display()))?;
+    bail!(
+        "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
+        if dirty {
+            " with uncommitted changes"
+        } else {
+            ""
+        },
+        step.name()
+    )
+}
+
+/// Validates fail-closed guards and renders the signed `docs-site-axe` record
+/// line (updating `docs-axe.tsv` on a fresh 32-shard pass, or verifying an
+/// existing signed ledger entry on reuse).
+fn record_docs_site_axe(
+    root: &Path,
+    records: &Path,
+    key: &Key,
+    (head, tree, now, by): (&str, &str, u64, Layer),
+    docs_axe: &DocsAxeEvidence,
+) -> Result<String> {
+    let quarantined = docs_axe::has_quarantined_docs_axe(root)?;
+    let policy = CachePolicy::from_flags(
+        Form::T2,
+        by,
+        (false, false),
+        (docs_axe.observe_t2, docs_axe.waived),
+        quarantined,
+    );
+    policy.check_recordable()?;
+    let existing_record = runs::read(records, head, key)?;
+    if let Some(reused) = &docs_axe.reused {
+        let content_key = docs_axe
+            .content_key
+            .as_deref()
+            .context("--reused-origin requires --content-key")?;
+        let expected = SiteEntry {
+            content_key: content_key.to_owned(),
+            host: existing_record.host,
+            origin: reused.origin.clone(),
+            tree: reused.tree.clone(),
+            at: reused.at,
+            by: reused.by,
+        };
+        docs_axe::verify_signed_entry(records, key, &expected, now)?;
+        if docs_axe.build_dir.join("sitemap.xml").is_file() {
+            let actual_key = docs_axe::compute_content_key(root, &docs_axe.build_dir)?;
+            anyhow::ensure!(
+                actual_key == content_key,
+                "reused docs-site-axe content key {content_key} does not match built site {actual_key}"
+            );
+        }
+        let reused_outcome = Outcome {
+            green: true,
+            origin: reused.origin.clone(),
+            tree: reused.tree.clone(),
+            at: reused.at,
+            by: reused.by,
+            earned_on: None,
+            content_key: Some(content_key.to_owned()),
+        };
+        return Ok(runs::line(
+            head,
+            &unit(Step::DocsSiteAxe, None),
+            &reused_outcome,
+            key,
+        ));
+    }
+    docs_axe::verify_junit_all_shards(&docs_axe.junit)?;
+    let computed = docs_axe::compute_content_key(root, &docs_axe.build_dir)?;
+    if let Some(given) = &docs_axe.content_key {
+        anyhow::ensure!(
+            given == &computed,
+            "given docs-site-axe content key {given} does not match computed key {computed}"
+        );
+    }
+    let entry = SiteEntry {
+        content_key: computed.clone(),
+        host: existing_record.host,
+        origin: head.to_owned(),
+        tree: tree.to_owned(),
+        at: now,
+        by,
+    };
+    docs_axe::append_site_entry(records, &entry, key)?;
+    let fresh_outcome = Outcome {
+        green: true,
+        origin: head.to_owned(),
+        tree: tree.to_owned(),
+        at: now,
+        by,
+        earned_on: None,
+        content_key: Some(computed),
+    };
+    Ok(runs::line(
+        head,
+        &unit(Step::DocsSiteAxe, None),
+        &fresh_outcome,
+        key,
+    ))
 }

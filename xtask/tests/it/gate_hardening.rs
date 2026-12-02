@@ -393,6 +393,9 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted t2-suite/smoke-journeys break.\n",
         ),
+        "docs-site-build" | "docs-site-axe" => {
+            ("t2", "docs/planted-break.md", b"# Planted break\n")
+        }
         other => panic!("missing planted-break case for gate step `{other}`"),
     }
 }
@@ -512,5 +515,481 @@ fn verify_t2_rejects_missing_smoke_journeys_when_only_xtask_pre_merge_is_green()
         verdict.stderr.contains("smoke-journeys has no result"),
         "expected missing smoke-journeys problem, got:\n{}",
         verdict.stderr
+    );
+}
+
+fn seed_docs_site_fixture(workspace: &Workspace) {
+    workspace.write(
+        "target/docs-site/build/sitemap.xml",
+        br#"<?xml version="1.0"?><urlset><url><loc>https://goodfetch.dev/docs/collie/install</loc></url></urlset>"#,
+    );
+    workspace.write(
+        "target/docs-site/build/collie/install.html",
+        b"<html><body><h1>Install</h1></body></html>",
+    );
+    workspace.write(
+        "pnpm-workspace.yaml",
+        b"catalog:\n  playwright: 1.64.1\n  \"@playwright/test\": 1.64.1\n",
+    );
+    workspace.write(
+        "test-support/typescript/package.json",
+        br#"{"dependencies":{"@axe-core/playwright":"4.14.0"}}"#,
+    );
+    workspace.write(
+        "test-support/typescript/src/accessibility.ts",
+        b"export const AXE_TAGS = ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa','best-practice'];\n",
+    );
+    workspace.write(
+        "test-support/typescript/src/playwright.ts",
+        b"export { AXE_TAGS } from './accessibility.ts';\n",
+    );
+    workspace.write("website/tests/pages.spec.ts", b"const AXE_SHARDS = 16;\n");
+    workspace.write("website/tests/site.ts", b"export const base = '/docs/';\n");
+    workspace.write("playwright.config.ts", b"export default {};\n");
+}
+
+fn docs_axe_junit_xml(
+    omit: Option<(&str, usize)>,
+    fail: Option<(&str, usize)>,
+    skip: Option<(&str, usize)>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">"#,
+    );
+    for theme in ["light", "dark"] {
+        for shard in 1..=16 {
+            if omit == Some((theme, shard)) {
+                continue;
+            }
+            let name =
+                format!("in the {theme} theme › every page of next passes axe (shard {shard}/16)");
+            if fail == Some((theme, shard)) {
+                let _ = write!(
+                    xml,
+                    r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.5"><failure message="axe">violation</failure></testcase>"#
+                );
+            } else if skip == Some((theme, shard)) {
+                let _ = write!(
+                    xml,
+                    r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.0"><skipped/></testcase>"#
+                );
+            } else {
+                let _ = write!(
+                    xml,
+                    r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.5"/>"#
+                );
+            }
+        }
+    }
+    xml.push_str("</testsuite></testsuites>");
+    xml
+}
+
+fn docs_axe_lookup(
+    workspace: &Workspace,
+    records: &Path,
+    head: &str,
+    now: &str,
+    extra: &[&str],
+) -> Outcome {
+    let rec = records.to_string_lossy();
+    let mut args = vec![
+        "gate",
+        "docs-axe",
+        "lookup",
+        "--records",
+        &rec,
+        "--head",
+        head,
+        "--now",
+        now,
+    ];
+    args.extend_from_slice(extra);
+    workspace.xtask(&args)
+}
+
+fn verify_at(workspace: &Workspace, records: &Path, head: &str, form: &str, now: &str) -> Outcome {
+    workspace.xtask(&[
+        "gate",
+        "verify",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+        "--form",
+        form,
+        "--now",
+        now,
+    ])
+}
+
+fn plan_t2_without_docs_axe(
+    workspace: &Workspace,
+    records: &Path,
+) -> (String, BTreeMap<String, String>) {
+    let plan_out = plan_raw(workspace, records, "CI=", &["--form", "t2"]);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    let (_, head, actions) = parse_plan_actions(&plan_out);
+    for (step, act) in &actions {
+        if (act == "run" || act == "part") && step != "docs-site-axe" {
+            record_step(workspace, records, &head, step, "pass");
+        }
+    }
+    (head, actions)
+}
+
+fn write_built_site(workspace: &Workspace, install_html: &[u8]) {
+    workspace.write(
+        "target/docs-site/build/sitemap.xml",
+        br#"<?xml version="1.0"?><urlset><url><loc>https://goodfetch.dev/docs/collie/install</loc></url></urlset>"#,
+    );
+    workspace.write("target/docs-site/build/collie/install.html", install_html);
+}
+
+fn record_docs_axe_fresh(
+    workspace: &Workspace,
+    records: &Path,
+    head: &str,
+    now: &str,
+    content_key: &str,
+    junit: &Path,
+) -> Outcome {
+    workspace.xtask(&[
+        "gate",
+        "record",
+        "--by",
+        "merge",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+        "--now",
+        now,
+        "--step",
+        "docs-site-axe",
+        "--status",
+        "pass",
+        "--content-key",
+        content_key,
+        "--junit",
+        &junit.to_string_lossy(),
+    ])
+}
+
+fn record_docs_axe_reused(
+    workspace: &Workspace,
+    records: &Path,
+    head: &str,
+    now: &str,
+    content_key: &str,
+    lookup: &Outcome,
+) -> Outcome {
+    workspace.xtask(&[
+        "gate",
+        "record",
+        "--by",
+        "merge",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+        "--now",
+        now,
+        "--step",
+        "docs-site-axe",
+        "--status",
+        "pass",
+        "--content-key",
+        content_key,
+        "--reused-origin",
+        &value(lookup, "origin"),
+        "--reused-tree",
+        &value(lookup, "tree"),
+        "--reused-at",
+        &value(lookup, "at"),
+        "--reused-by",
+        &value(lookup, "by"),
+    ])
+}
+
+/// N3 (`#4340`): two commits producing an identical built docs site reuse the
+/// signed content-keyed accessibility sweep pass with a content-key-derived
+/// sweep seed, while mutating any built file or audit input invalidates it.
+#[test]
+fn docs_site_axe_content_keyed_reuse_and_invalidation_end_to_end() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Add docs site audit inputs");
+    write_built_site(&workspace, b"<html><body><h1>Install</h1></body></html>");
+
+    let (first, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let lookup1 = docs_axe_lookup(&workspace, &records, &first, NOW, &["--form", "t2"]);
+    assert_eq!(lookup1.code, 0, "{}", lookup1.stderr);
+    assert_eq!(value(&lookup1, "hit"), "false");
+    let key1 = value(&lookup1, "content_key");
+    let seed1 = value(&lookup1, "seed");
+
+    let junit_path = records.join("playwright-docs-axe.xml");
+    std::fs::write(&junit_path, docs_axe_junit_xml(None, None, None)).unwrap();
+    let rec1 = record_docs_axe_fresh(&workspace, &records, &first, NOW, &key1, &junit_path);
+    assert_eq!(rec1.code, 0, "{}", rec1.stderr);
+    assert_eq!(verify_at(&workspace, &records, &first, "t2", NOW).code, 0);
+
+    // Second commit touches docs/ (so docs-site-build & docs-site-axe rerun)
+    // but produces the identical built docs site and audit inputs -> cache hit!
+    workspace.write("docs/comment-only.md", b"# Comment\n");
+    commit_all(&workspace, "Docs commit with identical built site");
+    let (second, second_actions) = plan_t2_without_docs_axe(&workspace, &records);
+    assert_eq!(
+        second_actions.get("docs-site-build").map(String::as_str),
+        Some("run")
+    );
+    assert_eq!(
+        second_actions.get("docs-site-axe").map(String::as_str),
+        Some("run")
+    );
+
+    let lookup2 = docs_axe_lookup(
+        &workspace,
+        &records,
+        &second,
+        "1800000100",
+        &["--form", "t2"],
+    );
+    assert_eq!(lookup2.code, 0, "{}", lookup2.stderr);
+    assert_eq!(value(&lookup2, "hit"), "true", "{}", lookup2.stdout);
+    assert_eq!(value(&lookup2, "content_key"), key1);
+    assert_eq!(
+        value(&lookup2, "seed"),
+        seed1,
+        "sweep seed must derive from content key, not commit tree"
+    );
+    assert_eq!(value(&lookup2, "origin"), first);
+
+    let rec2 = record_docs_axe_reused(&workspace, &records, &second, "1800000100", &key1, &lookup2);
+    assert_eq!(rec2.code, 0, "{}", rec2.stderr);
+    let v2 = verify_at(&workspace, &records, &second, "t2", "1800000100");
+    assert_eq!(v2.code, 0, "{}", v2.stderr);
+    assert!(
+        v2.stdout.contains(&format!("origin\t{first}")),
+        "{}",
+        v2.stdout
+    );
+
+    // Mutating built HTML changes content key and misses the cache.
+    write_built_site(
+        &workspace,
+        b"<html><body><h1>Install changed</h1></body></html>",
+    );
+    let lookup_changed = docs_axe_lookup(
+        &workspace,
+        &records,
+        &second,
+        "1800000200",
+        &["--form", "t2"],
+    );
+    assert_eq!(lookup_changed.code, 0, "{}", lookup_changed.stderr);
+    assert_eq!(value(&lookup_changed, "hit"), "false");
+    assert_ne!(value(&lookup_changed, "content_key"), key1);
+}
+
+/// N3 (`#4340`): fail-closed recording guards refuse fewer than 32 passing
+/// shards, failed/skipped shards, `--observe-t2`, `--waived`, and quarantined
+/// docs-site accessibility tests.
+#[test]
+fn docs_site_axe_fail_closed_recording_guards() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Add docs site fixture");
+    write_built_site(&workspace, b"<html><body><h1>Install</h1></body></html>");
+
+    let (head, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let rec_str = records.to_string_lossy();
+
+    for (label, xml) in [
+        (
+            "missing",
+            docs_axe_junit_xml(Some(("dark", 16)), None, None),
+        ),
+        (
+            "skipped",
+            docs_axe_junit_xml(None, None, Some(("light", 2))),
+        ),
+        ("failed", docs_axe_junit_xml(None, Some(("dark", 5)), None)),
+    ] {
+        let path = records.join(format!("{label}.xml"));
+        std::fs::write(&path, xml).unwrap();
+        let refused = workspace.xtask(&[
+            "gate",
+            "docs-axe",
+            "record",
+            "--records",
+            &rec_str,
+            "--head",
+            &head,
+            "--by",
+            "merge",
+            "--now",
+            NOW,
+            "--junit",
+            &path.to_string_lossy(),
+        ]);
+        assert_ne!(refused.code, 0, "{label} shard must be refused");
+    }
+    assert!(!records.join("docs-axe.tsv").exists());
+
+    let pass_xml = records.join("pass.xml");
+    std::fs::write(&pass_xml, docs_axe_junit_xml(None, None, None)).unwrap();
+    for flag in ["--observe-t2", "--waived"] {
+        let refused = workspace.xtask(&[
+            "gate",
+            "docs-axe",
+            "record",
+            "--records",
+            &rec_str,
+            "--head",
+            &head,
+            "--by",
+            "merge",
+            "--now",
+            NOW,
+            "--junit",
+            &pass_xml.to_string_lossy(),
+            flag,
+        ]);
+        assert_ne!(refused.code, 0, "{flag} must refuse recording");
+    }
+
+    workspace.write(
+        "quarantine.toml",
+        r#"[[test]]
+runner = "playwright"
+id = "website/tests/pages.spec.ts › in the light theme › every page of next passes axe (shard 1/16)"
+issue = 999
+date = 2026-12-01
+"#
+        .as_bytes(),
+    );
+    let rec_q = workspace.xtask(&[
+        "gate",
+        "docs-axe",
+        "record",
+        "--records",
+        &rec_str,
+        "--head",
+        &head,
+        "--by",
+        "merge",
+        "--now",
+        NOW,
+        "--junit",
+        &pass_xml.to_string_lossy(),
+    ]);
+    assert_ne!(rec_q.code, 0, "quarantined axe shard must refuse recording");
+}
+
+/// N3 (`#4340`): verification rejects tampered, unsigned, foreign-signed, or
+/// expired entries and forced full gates (`GOODFETCH_GATE_FULL=1`), `T3`, and
+/// Release runs always bypass cached accessibility verdicts.
+#[test]
+fn docs_site_axe_verify_rejects_tamper_expiry_and_bypasses_full_t3_release() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Add docs site fixture");
+    write_built_site(&workspace, b"<html><body><h1>Install</h1></body></html>");
+
+    let (head, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let content_key = value(
+        &workspace.xtask(&["gate", "docs-axe", "key"]),
+        "content_key",
+    );
+    let pass_xml = records.join("pass.xml");
+    std::fs::write(&pass_xml, docs_axe_junit_xml(None, None, None)).unwrap();
+    let rec_ok = workspace.xtask(&[
+        "gate",
+        "record",
+        "--by",
+        "merge",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--step",
+        "docs-site-axe",
+        "--status",
+        "pass",
+        "--content-key",
+        &content_key,
+        "--junit",
+        &pass_xml.to_string_lossy(),
+    ]);
+    assert_eq!(rec_ok.code, 0, "{}", rec_ok.stderr);
+
+    for extra in [
+        &["--full"][..],
+        &["--form", "all"][..],
+        &["--t3-mode"][..],
+        &["--layer", "release"][..],
+        &["--observe-t2"][..],
+    ] {
+        let out = docs_axe_lookup(&workspace, &records, &head, NOW, extra);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(value(&out, "hit"), "false", "{extra:?} must bypass cache");
+    }
+
+    let expired = verify_at(&workspace, &records, &head, "t2", "1800090000");
+    assert_ne!(expired.code, 0, "expired verdict must be rejected");
+    assert!(expired.stderr.contains("expired"), "{}", expired.stderr);
+
+    let foreign_key_path = records.join("foreign.key");
+    std::fs::write(
+        &foreign_key_path,
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
+    )
+    .unwrap();
+    let foreign = workspace.xtask(&[
+        "gate",
+        "verify",
+        "--records",
+        &records.to_string_lossy(),
+        "--key",
+        &foreign_key_path.to_string_lossy(),
+        "--head",
+        &head,
+        "--form",
+        "t2",
+        "--now",
+        NOW,
+    ]);
+    assert_ne!(foreign.code, 0, "foreign-signed verdict must be rejected");
+
+    let ledger_path = records.join("docs-axe.tsv");
+    let valid_ledger = std::fs::read_to_string(&ledger_path).unwrap();
+    std::fs::write(&ledger_path, valid_ledger.replace("merge", "preflight")).unwrap();
+    assert_ne!(
+        verify_at(&workspace, &records, &head, "t2", NOW).code,
+        0,
+        "tampered docs-axe.tsv must be rejected"
+    );
+
+    let unsigned = valid_ledger
+        .lines()
+        .map(|line| line.rsplit_once('\t').map_or(line, |(body, _)| body))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&ledger_path, format!("{unsigned}\n")).unwrap();
+    assert_ne!(
+        verify_at(&workspace, &records, &head, "t2", NOW).code,
+        0,
+        "unsigned docs-axe.tsv must be rejected"
     );
 }

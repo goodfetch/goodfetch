@@ -2705,3 +2705,199 @@ fn merge_pr_fails_closed_when_shared_quiet_share_lock_is_held() {
     );
     assert!(!gate_lock(&workspace).exists());
 }
+
+fn install_stepping_clock_and_v2_pre_merge(stand_in: &Path) {
+    let clock_file = stand_in.join("clock");
+    std::fs::write(&clock_file, "1800000000\n").unwrap();
+    let date_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$*\" = '-u +%s' ]; then\n\
+           now=$(cat \"{clock}\")\n\
+           echo $((now + 1)) >\"{clock}\"\n\
+           echo \"$now\"\n\
+         else\n\
+           exec /bin/date \"$@\"\n\
+         fi\n",
+        clock = clock_file.display(),
+    );
+    let date_path = stand_in.join("date");
+    std::fs::write(&date_path, date_script).unwrap();
+    std::fs::set_permissions(&date_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let just_path = stand_in.join("just");
+    let just_orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        "if [ \"$1\" = pre-merge ] && [ -n \"${{GOODFETCH_GATE_TIMING_FILE:-}}\" ]; then\n\
+           s0=$(cat \"{clock}\")\n\
+           s1=$((s0 + 40))\n\
+           s2=$((s1 + 60))\n\
+           echo \"$s2\" >\"{clock}\"\n\
+           printf 'phase\\tcompile\\t25\\t0\\t%s\\t%s\\thost-check\\n' \"$s0\" \"$((s0 + 25))\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'phase\\tlink\\t15\\t0\\t%s\\t%s\\thost-tests\\n' \"$((s0 + 25))\" \"$s1\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'step\\tcross-compile\\t40\\t0\\t%s\\t%s\\n' \"$s0\" \"$s1\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'substep\\txtask-compat\\t12\\t0\\t%s\\t%s\\n' \"$s1\" \"$((s1 + 12))\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'step\\tlint\\t60\\t0\\t%s\\t%s\\n' \"$s1\" \"$s2\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+         fi\n",
+        clock = clock_file.display(),
+    );
+    let patched_just = just_orig.replacen(
+        "echo 'the steps ran'\n",
+        &format!("echo 'the steps ran'\n{hook}"),
+        1,
+    );
+    std::fs::write(&just_path, patched_just).unwrap();
+}
+
+fn attributed_verdict_seconds(record: &serde_json::Value, rtv: u64) -> u64 {
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for key in ["lead_in", "steps", "substeps", "phases", "tail"] {
+        for item in record[key].as_array().unwrap() {
+            if let (Some(start), Some(end)) = (
+                item["start_offset_seconds"].as_u64(),
+                item["end_offset_seconds"].as_u64(),
+            ) {
+                let s = start.min(rtv);
+                let e = end.min(rtv);
+                if e > s {
+                    intervals.push((s, e));
+                }
+            }
+        }
+    }
+    intervals.sort_unstable();
+    let mut covered = 0u64;
+    if let Some(&(mut cur_s, mut cur_e)) = intervals.first() {
+        for &(s, e) in intervals.iter().skip(1) {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                covered += cur_e - cur_s;
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        covered += cur_e - cur_s;
+    }
+    covered
+}
+
+fn assert_telemetry_v2_attribution(rec: &serde_json::Value) {
+    assert_eq!(rec["schema_version"], 2);
+    assert_eq!(rec["compile_seconds"], 25);
+    assert_eq!(rec["link_seconds"], 15);
+    assert_eq!(rec["compat_check_seconds"], 12);
+    let rtv = rec["request_to_verdict_seconds"].as_u64().unwrap();
+    let covered = attributed_verdict_seconds(rec, rtv);
+    assert!(
+        rtv >= 100 && covered * 100 >= rtv * 98,
+        "covered {covered}/{rtv}\nrecord: {rec}"
+    );
+    let has_name = |field: &str, expected: &str| {
+        rec[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"].as_str() == Some(expected))
+    };
+    for expected in [
+        "read-pr",
+        "pre-filter",
+        "lock-wait",
+        "worktree-checkout",
+        "affected",
+        "compiler-cache",
+        "fetch",
+    ] {
+        assert!(
+            has_name("lead_in", expected),
+            "missing lead_in `{expected}` in {rec}"
+        );
+    }
+    for expected in ["verify", "merge-push", "stress-listings", "sweep-target"] {
+        assert!(
+            has_name("tail", expected),
+            "missing tail `{expected}` in {rec}"
+        );
+    }
+    assert!(!rec["cargo_builds"].as_array().unwrap().is_empty(), "{rec}");
+    assert!(
+        has_name("phases", "host-check") && has_name("substeps", "xtask-compat"),
+        "{rec}"
+    );
+}
+
+/// Telemetry v2 (`M1`, #4314): a fixture merge-gate run emits additive v2
+/// JSONL records with start/end offsets for lead-in, steps, substeps, phases,
+/// tail, execution mode, and per-Cargo-build events covering >= 98% of
+/// `request_to_verdict_seconds`, and archives pre-existing legacy v1 lines to
+/// `.v1.jsonl` without losing them in `xtask budgets --timings`.
+#[test]
+fn merge_gate_emits_telemetry_v2_with_full_offset_attribution_and_archives_v1() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings.jsonl");
+    let archive_path = workspace.path().join("gate-timings.v1.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let legacy_v1 = r#"{"recorded_at":"2026-11-30T04:00:00Z","pr":1,"head":"legacy111","gate":"quick","outcome":"pass","exit_status":0,"pre_filter_seconds":2,"lock_wait_seconds":5,"compile_seconds":20,"link_seconds":10,"compat_check_seconds":15,"request_to_verdict_seconds":60,"steps":[{"name":"lint","duration_seconds":30,"exit_status":0}]}"#;
+    std::fs::write(&timings_path, format!("{legacy_v1}\n")).unwrap();
+    install_stepping_clock_and_v2_pre_merge(&stand_in);
+
+    std::fs::write(stand_in.join("gate"), "full\n").unwrap();
+    let observe_run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--observe-t2"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(
+        observe_run.code,
+        Some(0),
+        "{}{}",
+        observe_run.stdout,
+        observe_run.stderr
+    );
+
+    std::fs::write(stand_in.join("gate"), "quick\n").unwrap();
+    let standard_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(
+        standard_run.code,
+        Some(0),
+        "{}{}",
+        standard_run.stdout,
+        standard_run.stderr
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&archive_path).unwrap().trim(),
+        legacy_v1
+    );
+    let active_raw = std::fs::read_to_string(&timings_path).unwrap();
+    let records: Vec<serde_json::Value> = active_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid v2 JSONL"))
+        .collect();
+    assert_eq!(records.len(), 2, "active:\n{active_raw}");
+    assert_eq!(records[0]["mode"], "observe-t2");
+    assert_eq!(records[1]["mode"], "standard");
+    assert_telemetry_v2_attribution(&records[0]);
+
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains("(3 runs, 0 failed)"),
+        "{}",
+        report.stdout
+    );
+}

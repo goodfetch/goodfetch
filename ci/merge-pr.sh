@@ -105,20 +105,113 @@ if [[ -z $run ]]; then
   exit "$(cat "$run.status")"
 fi
 
-# Structured per-gate timing telemetry (`T-A0`, ADR 0135): records every
+# Structured per-gate timing telemetry (`T-A0`, `M1`, ADR 0135): records every
 # invocation (passed, failed, pre-filter rejected, or stopped) into a shared
-# JSON Lines log so `xtask budgets --timings` reports all-attempts and
-# passed-only latency distributions without survivor bias.
+# JSON Lines log using additive schema v2 so `xtask budgets --timings` reports
+# all-attempts and passed-only latency distributions and complete start/end
+# offset attribution without survivor bias.
 timings_file=${GOODFETCH_GATE_TIMINGS:-$common/goodfetch-gate-timings.jsonl}
 timing_events="$run.timing.tsv"
 export GOODFETCH_GATE_TIMING_FILE="$timing_events"
 request_started_epoch=$(date -u +%s)
+phase_cursor=$request_started_epoch
+active_span_kind=""
+active_span_name=""
+active_span_started=""
 pre_filter_seconds=0
 lock_wait_seconds=0
 lock_wait_started=""
 head=""
 gate="read-pr"
 verdict_epoch=""
+gate_mode="standard"
+if [[ -n $full ]]; then
+  gate_mode="full"
+elif [[ -n $observe_t2 ]]; then
+  gate_mode="observe-t2"
+fi
+
+cargo_wrap_dir=""
+setup_cargo_timing_wrapper() {
+  local real_cargo
+  real_cargo=$(command -v cargo || true)
+  [[ -n $real_cargo && -x $real_cargo ]] || return 0
+  cargo_wrap_dir="$run.bin"
+  mkdir -p "$cargo_wrap_dir"
+  cat >"$cargo_wrap_dir/cargo" <<WRAPPER
+#!/usr/bin/env bash
+real_cargo=$(printf '%q' "$real_cargo")
+if [[ -z \${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+  exec "\$real_cargo" "\$@"
+fi
+label=""
+for arg in "\$@"; do
+  case \$arg in
+    --version | -V)
+      exec "\$real_cargo" "\$@"
+      ;;
+    +* | -*)
+      continue
+      ;;
+    *)
+      label=\$arg
+      break
+      ;;
+  esac
+done
+if [[ \$label == run ]]; then
+  prev=""
+  for arg in "\$@"; do
+    if [[ \$prev == --bin ]]; then
+      label="run:\$arg"
+      break
+    fi
+    prev=\$arg
+  done
+fi
+[[ -n \$label ]] || label="cargo"
+t0=\$(date -u +%s)
+rc=0
+"\$real_cargo" "\$@" || rc=\$?
+t1=\$(date -u +%s)
+dur=\$((t1 - t0))
+((dur >= 0)) || dur=0
+printf 'cargo_build\t%s\t%s\t%s\t%s\t%s\n' "\$label" "\$dur" "\$rc" "\$t0" "\$t1" >>"\$GOODFETCH_GATE_TIMING_FILE" || true
+exit "\$rc"
+WRAPPER
+  chmod +x "$cargo_wrap_dir/cargo"
+  export PATH="$cargo_wrap_dir:$PATH"
+}
+setup_cargo_timing_wrapper
+
+record_timing_event() {
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    if [[ $# -ge 7 && -n ${7:-} ]]; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    else
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    fi
+  fi
+}
+
+span_begin() {
+  active_span_kind=$1
+  active_span_name=$2
+  active_span_started=$phase_cursor
+}
+
+span_end() {
+  local rc=${1:-0} ended dur
+  [[ -n $active_span_name ]] || return 0
+  ended=$(date -u +%s)
+  dur=$((ended - active_span_started))
+  ((dur >= 0)) || dur=0
+  record_timing_event "$active_span_kind" "$active_span_name" "$dur" "$rc" "$active_span_started" "$ended"
+  phase_cursor=$ended
+  active_span_kind=""
+  active_span_name=""
+  active_span_started=""
+}
 
 record_gate_timing() {
   local exit_status=$1 ended_epoch verdict_at request_to_verdict recorded_at gate_label head_label
@@ -137,8 +230,8 @@ record_gate_timing() {
   perl -MFcntl=:flock -e '
     use strict;
     use warnings;
-    my ($out, $events, $recorded_at, $pr, $head, $gate, $exit_status,
-        $pre_filter, $lock_wait, $request_to_verdict) = @ARGV;
+    my ($out, $events, $recorded_at, $pr, $head, $gate, $mode, $exit_status,
+        $pre_filter, $lock_wait, $request_to_verdict, $req_start) = @ARGV;
     sub jstr {
       my ($s) = @_;
       $s =~ s/\\/\\\\/g;
@@ -148,17 +241,38 @@ record_gate_timing() {
       $s =~ s/\t/\\t/g;
       return qq{"$s"};
     }
+    sub offset_fields {
+      my ($start_epoch, $end_epoch, $req_start_epoch) = @_;
+      return "" unless defined $start_epoch && defined $end_epoch
+        && $start_epoch =~ /^\d+$/ && $end_epoch =~ /^\d+$/
+        && $req_start_epoch =~ /^\d+$/;
+      my $s = $start_epoch - $req_start_epoch;
+      $s = 0 if $s < 0;
+      my $e = $end_epoch - $req_start_epoch;
+      $e = $s if $e < $s;
+      return sprintf(qq{,"start_offset_seconds":%d,"end_offset_seconds":%d}, $s, $e);
+    }
+    sub span_json {
+      my ($name, $cat, $dur, $rc, $start_epoch, $end_epoch, $req_start_epoch) = @_;
+      my $cat_part = (defined $cat && $cat ne "") ? sprintf(qq{,"category":%s}, jstr($cat)) : "";
+      my $off_part = offset_fields($start_epoch, $end_epoch, $req_start_epoch);
+      return sprintf(
+        qq{{"name":%s%s,"duration_seconds":%d,"exit_status":%d%s}},
+        jstr($name), $cat_part, $dur + 0, $rc + 0, $off_part
+      );
+    }
     my ($compile, $link, $compat) = (0, 0, 0);
-    my @steps;
+    my (@steps, @substeps, @phases, @lead_in, @tail, @cargo_builds);
     if (-f $events && open my $efh, "<", $events) {
       while (my $line = <$efh>) {
         chomp $line;
-        my ($kind, $name, $dur, $rc) = split /\t/, $line, 4;
+        my ($kind, $name, $dur, $rc, $t0, $t1, $extra) = split /\t/, $line, 7;
         next unless defined $rc && $dur =~ /^\d+$/ && $rc =~ /^-?\d+$/;
         if ($kind eq "step") {
+          my $off = offset_fields($t0, $t1, $req_start);
           push @steps, sprintf(
-            qq{{"name":%s,"duration_seconds":%d,"exit_status":%d}},
-            jstr($name), $dur, $rc
+            qq{{"name":%s,"duration_seconds":%d,"exit_status":%d%s}},
+            jstr($name), $dur, $rc, $off
           );
           if ($name =~ /^(?:msrv|fuzz-check|sdk-features)$/) {
             $compile += $dur;
@@ -166,12 +280,15 @@ record_gate_timing() {
             $compat += $dur;
           }
         } elsif ($kind eq "substep") {
+          push @substeps, span_json($name, undef, $dur, $rc, $t0, $t1, $req_start);
           if ($name eq "xtask-compat" || $name eq "compat-check") {
             $compat += $dur;
           } elsif ($name =~ /^(?:clippy|clippy-excluded|xtask|fuzz-check|msrv)$/) {
             $compile += $dur;
           }
         } elsif ($kind eq "phase") {
+          my $phase_name = (defined $extra && $extra ne "") ? $extra : $name;
+          push @phases, span_json($phase_name, $name, $dur, $rc, $t0, $t1, $req_start);
           if ($name eq "compile") {
             $compile += $dur;
           } elsif ($name eq "link") {
@@ -179,26 +296,65 @@ record_gate_timing() {
           } elsif ($name eq "compat") {
             $compat += $dur;
           }
+        } elsif ($kind eq "lead_in") {
+          push @lead_in, span_json($name, undef, $dur, $rc, $t0, $t1, $req_start);
+        } elsif ($kind eq "tail") {
+          push @tail, span_json($name, undef, $dur, $rc, $t0, $t1, $req_start);
+        } elsif ($kind eq "cargo_build") {
+          push @cargo_builds, span_json($name, undef, $dur, $rc, $t0, $t1, $req_start);
         }
       }
       close $efh;
     }
     my $outcome = ($exit_status == 0) ? "pass" : "fail";
     my $steps_json = "[" . join(",", @steps) . "]";
+    my $substeps_json = "[" . join(",", @substeps) . "]";
+    my $phases_json = "[" . join(",", @phases) . "]";
+    my $lead_in_json = "[" . join(",", @lead_in) . "]";
+    my $tail_json = "[" . join(",", @tail) . "]";
+    my $cargo_builds_json = "[" . join(",", @cargo_builds) . "]";
     my $json = sprintf(
-      qq{{"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s}\n},
-      jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($outcome),
+      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s}\n},
+      jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($mode), jstr($outcome),
       $exit_status + 0, $pre_filter + 0, $lock_wait + 0, $compile + 0,
-      $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json
+      $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json,
+      $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json
     );
-    if (open my $fh, ">>", $out) {
+    if (open my $fh, "+>>", $out) {
       flock($fh, LOCK_EX);
+      seek($fh, 0, 0);
+      my (@legacy_v1, @kept_v2);
+      while (my $existing = <$fh>) {
+        next if $existing =~ /^\s*$/;
+        if ($existing =~ /"schema_version"\s*:\s*2\b/) {
+          push @kept_v2, $existing;
+        } else {
+          push @legacy_v1, $existing;
+        }
+      }
+      if (@legacy_v1) {
+        my $archive = $out;
+        if ($archive =~ /\.jsonl$/) {
+          $archive =~ s/\.jsonl$/.v1.jsonl/;
+        } else {
+          $archive .= ".v1.jsonl";
+        }
+        if (open my $afh, ">>", $archive) {
+          flock($afh, LOCK_EX);
+          print $afh @legacy_v1;
+          close $afh;
+        }
+        truncate($fh, 0);
+        seek($fh, 0, 0);
+        print $fh @kept_v2;
+      }
+      seek($fh, 0, 2);
       print $fh $json;
       close $fh;
     }
   ' "$timings_file" "$timing_events" "$recorded_at" "$number" "$head_label" \
-    "$gate_label" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
-    "$request_to_verdict" 2>/dev/null || true
+    "$gate_label" "$gate_mode" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
+    "$request_to_verdict" "$request_started_epoch" 2>/dev/null || true
   rm -f "$timing_events"
 }
 
@@ -208,9 +364,9 @@ record_gate_timing() {
 # failed step log without manual log diving.
 write_failure_summary() {
   local exit_status=$1 summary="$run.summary.txt" wt="${worktree:-}"
-  local failed_steps=() kind name _dur rc step_log line entry step_name
+  local failed_steps=() kind name _dur rc _rest step_log line entry step_name
   if [[ -f $timing_events ]]; then
-    while IFS=$'\t' read -r kind name _dur rc; do
+    while IFS=$'\t' read -r kind name _dur rc _rest; do
       if [[ $kind == step && $rc =~ ^-?[0-9]+$ && $rc != 0 ]]; then
         failed_steps+=("$name (exit $rc)")
       fi
@@ -291,14 +447,27 @@ locked=""
 on_exit() {
   local status=$?
   trap '' TERM HUP INT
+  if [[ -n $active_span_name ]]; then
+    span_end "$status"
+  fi
   if ((status != 0)); then
     write_failure_summary "$status"
   fi
-  record_gate_timing "$status"
   if [[ -n $started ]]; then
-    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") ||
+    local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
+    sweep_t0=$phase_cursor
+    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") || {
+      sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
+    }
+    sweep_t1=$(date -u +%s)
+    sweep_dur=$((sweep_t1 - sweep_t0))
+    ((sweep_dur >= 0)) || sweep_dur=0
+    record_timing_event tail sweep-target "$sweep_dur" "$sweep_rc" "$sweep_t0" "$sweep_t1"
+    phase_cursor=$sweep_t1
   fi
+  record_gate_timing "$status"
+  [[ -z $cargo_wrap_dir ]] || rm -rf "$cargo_wrap_dir"
   if declare -F gate_release_quiet_share_lock >/dev/null 2>&1; then
     gate_release_quiet_share_lock
   fi
@@ -575,8 +744,12 @@ pre_lock_filter() {
 # Before the lock and any wait, so a pull request the gate refuses is refused
 # at once and holds nothing.
 gate="read-pr"
+span_begin lead_in read-pr
 read_pull_request
+span_end 0
+span_begin lead_in pre-filter
 pre_lock_filter
+span_end 0
 gate="prepare"
 
 # One worktree for every gate, locked and held by one gate at a time, reset
@@ -587,7 +760,8 @@ source "$(dirname "$0")/gate-worktree.sh"
 source "$(dirname "$0")/output-value.sh"
 # shellcheck source=ci/gate-host.sh
 source "$(dirname "$0")/gate-host.sh"
-lock_wait_started=$(date -u +%s)
+span_begin lead_in lock-wait
+lock_wait_started=$phase_cursor
 gate_worktree_lock
 locked=1
 gate_acquire_quiet_share_lock "merge-pr:#$number" "$common"
@@ -625,14 +799,19 @@ while ahead=$(run_in_the_backstops_worktree "$$") && [[ -n $ahead ]]; do
   sleep 1
 done
 if [[ -n $lock_wait_started ]]; then
-  lock_wait_seconds=$((lock_wait_seconds + $(date -u +%s) - lock_wait_started))
+  span_end 0
+  lock_wait_seconds=$((lock_wait_seconds + phase_cursor - lock_wait_started))
   lock_wait_started=""
 fi
 # Called as a command of its own, so `set -e` holds in its body.
 if [[ -n $waiting_for ]]; then
   gate="read-pr"
+  span_begin lead_in read-pr
   read_pull_request
+  span_end 0
+  span_begin lead_in pre-filter
   pre_lock_filter
+  span_end 0
   gate="prepare"
 fi
 
@@ -718,13 +897,20 @@ merge_the_bases_tip() {
     fi
   fi
   if [[ -n $run_codegen ]]; then
+    local cg_t0 cg_t1 cg_rc=0
+    cg_t0=$(date -u +%s)
     if [[ $codegen_reason == fallback ]]; then
       echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
     fi
     if ! (cd "$worktree" && just codegen); then
+      cg_rc=1
+      cg_t1=$(date -u +%s)
+      record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" "$cg_rc" "$cg_t0" "$cg_t1"
       echo "error: \`just codegen\` failed on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and run \`just codegen\` there" >&2
       exit 1
     fi
+    cg_t1=$(date -u +%s)
+    record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" 0 "$cg_t0" "$cg_t1"
     # The recipe's cargo runs without `--locked`: a lock it rewrote is the
     # author's to settle, never the gate's to commit.
     if [[ -n $(cd "$worktree" && git status --porcelain -- Cargo.lock) ]]; then
@@ -766,15 +952,21 @@ merge_the_bases_tip() {
 }
 # Called as a command of its own, so `set -e` holds in its body.
 if [[ -n $with_base ]]; then
+  span_begin lead_in base-merge
   merge_the_bases_tip
+  span_end 0
 fi
 
+span_begin lead_in worktree-checkout
 gate_worktree_checkout "$head"
+span_end 0
 
 # The head's own `xtask affected` says what the change is; a selection
 # without a `gate=` line or with a gate this script does not know fails
 # before any step.
+span_begin lead_in affected
 selection=$(cd "$worktree" && cargo run --quiet --locked --bin xtask -- affected --base "origin/$base" --head "$head")
+span_end 0
 affected=$(output_value gate "$selection")
 case $affected in
   quick | docs | full) ;;
@@ -824,7 +1016,7 @@ echo "The gate is ${ran%,}"
 # cancels the pull-request workflow's hosted runs (ADR 0135's note of
 # 2026-11-25, the owner's « Fais-les en local, arrête le truc GitHub »).
 echo "Running the local gate ($gate) on #$number at $head in $worktree"
-started=$(date -u +%s)
+started=$phase_cursor
 status=0
 # In the background, since a shell runs a trap only once its foreground
 # command has ended and the gate's stop must not wait hours for that, and in a
@@ -836,11 +1028,23 @@ set -m
 (
   trap 'exit 143' TERM
   cd "$worktree"
+  sub_cursor=$phase_cursor
   # Before any build: whether the gate's checkout reuses the C and C++
   # objects other checkouts compiled (TESTING.md, Compiler cache); a gap
   # fails the gate.
-  COMPILER_CACHE_REQUIRED=1 "$compiler_cache"
-  just fetch
+  sub_rc=0
+  COMPILER_CACHE_REQUIRED=1 "$compiler_cache" || sub_rc=$?
+  sub_now=$(date -u +%s)
+  record_timing_event lead_in compiler-cache "$((sub_now - sub_cursor))" "$sub_rc" "$sub_cursor" "$sub_now"
+  ((sub_rc == 0)) || exit "$sub_rc"
+  sub_cursor=$sub_now
+
+  just fetch || sub_rc=$?
+  sub_now=$(date -u +%s)
+  record_timing_event lead_in fetch "$((sub_now - sub_cursor))" "$sub_rc" "$sub_cursor" "$sub_now"
+  ((sub_rc == 0)) || exit "$sub_rc"
+  sub_cursor=$sub_now
+
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
       GOODFETCH_OBSERVE_T2=1 just pre-merge "$gate"
@@ -854,12 +1058,16 @@ set -m
     # table: no figure past its threshold fails (ADR 0134, as amended on
     # 2026-10-22). So a read that fails, GitHub's API being down, is said and
     # leaves the verdict to the gate's steps.
+    perf_rc=0
     if GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}" cargo run --quiet --locked --bin xtask -- \
       perf pull-request --number "$number" --save target/perf-pull-request.json; then
       export GOODFETCH_PERF_PULL_REQUEST="$worktree/target/perf-pull-request.json"
     else
+      perf_rc=1
       echo "warning: the pull request's acceptance could not be read; the gate's steps decide" >&2
     fi
+    sub_now=$(date -u +%s)
+    record_timing_event lead_in perf-pull-request "$((sub_now - sub_cursor))" "$perf_rc" "$sub_cursor" "$sub_now"
     just pre-merge all
   fi
 ) &
@@ -867,9 +1075,12 @@ steps=$!
 set +m
 wait "$steps" || status=$?
 steps=""
+phase_cursor=$(date -u +%s)
 if ((status != 0)); then
-  verdict_epoch=$(date -u +%s)
+  verdict_epoch=$phase_cursor
+  span_begin tail keep-failed-gate
   keep_failed_gate
+  span_end 0
   exit "$status"
 fi
 # Before merging, verify the signed verdict of `head` (ADR 0135): every unit
@@ -877,19 +1088,25 @@ fi
 # an earlier signed run on an ancestor with that ancestor's tree. The merge
 # commit names every earlier run it reused, not only the nearest.
 if [[ $gate == all || $gate == quick || $gate == t2 ]]; then
+  span_begin tail verify
   if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just _gate-verify "$gate" "$head"; else just _gate-verify "$gate" "$head"; fi); then
-    verdict_epoch=$(date -u +%s)
+    span_end 1
+    verdict_epoch=$phase_cursor
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
+    span_begin tail keep-failed-gate
     keep_failed_gate
+    span_end 0
     exit 1
   fi
+  span_end 0
   origins=$(awk -F'\t' '$1 == "origin" { print $2 }' <<<"$verdict" | paste -sd, - | sed 's/,/, /g')
   if [[ -n $origins ]]; then
     ran+=" reusing the green results of the gate runs on $origins for the steps the change since did not reach (ADR 0135),"
   fi
 fi
-verdict_epoch=$(date -u +%s)
+verdict_epoch=$phase_cursor
 
+span_begin tail merge-push
 past=""
 [[ ${#cap[@]} -eq 0 ]] || past=" Merged past the merge cap: the owner passed --past-cap."
 gh pr merge "$number" --merge --match-head-commit "$head" \
@@ -899,6 +1116,7 @@ gh pr merge "$number" --merge --match-head-commit "$head" \
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
 echo "Merged #$number at $head"
 "$here/t3-debt.sh" record-merge || true
+span_end 0
 
 # The next gate's stress run reads its base's listings from here, the base
 # being the tip of the base branch it must contain: this merge, whose tree is
@@ -906,6 +1124,7 @@ echo "Merged #$number at $head"
 # only then; otherwise the next stress run lists its base from a checkout of
 # it, as it does without them. The head's test binaries are built, so listing
 # them takes seconds.
+span_begin tail stress-listings
 base_tip=$(git rev-parse "origin/$base")
 git fetch --quiet origin "$base" || true
 merged=$(git rev-parse "origin/$base")
@@ -934,3 +1153,4 @@ else
   rm -rf "$listings"
   echo "warning: the stress listings of $merged were not saved; the next stress run lists its base from a checkout" >&2
 fi
+span_end 0

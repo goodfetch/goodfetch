@@ -91,15 +91,16 @@ set -euo pipefail
 # Runs a step's command between the lines that say when it started and
 # ended, in UTC, and returns its exit status.
 timed() {
-  local step=$1 status=0 started elapsed
+  local step=$1 status=0 started ended elapsed
   shift
   started=$(date -u +%s)
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   "$@" || status=$?
-  elapsed=$(($(date -u +%s) - started))
+  ended=$(date -u +%s)
+  elapsed=$((ended - started))
   echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'step\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    printf 'step\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$started" "$ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
   fi
   return "$status"
 }
@@ -384,7 +385,12 @@ if [[ -n $planning ]]; then
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     fi
   fi
+  plan_started=$(date -u +%s)
   plan=$(just _gate-plan "$form" "$layer")
+  plan_ended=$(date -u +%s)
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'lead_in\tgate-plan\t%s\t0\t%s\t%s\n' "$((plan_ended - plan_started))" "$plan_started" "$plan_ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
   previous=$(output_value previous "$plan")
   planned=$(output_value head "$plan")
   perf_base=$(output_value perf.base "$plan")

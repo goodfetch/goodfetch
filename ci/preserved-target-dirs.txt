@@ -25,6 +25,7 @@ tla-tools
 
 # Preserved cross-target Cargo build folders (invalidated via external-input
 # stamps in `ci/target-stamp.sh` when toolchain/container inputs change)
+musl-check
 x86_64-unknown-linux-musl
 windows-check
 aarch64-apple-darwin

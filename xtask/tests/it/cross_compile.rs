@@ -244,6 +244,7 @@ fn run_logged_cargo_cross_compile(
         .current_dir(root)
         .env("PATH", path_env)
         .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("GOODFETCH_CROSS_COMPILE_SERIAL", "1")
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env_remove("GOODFETCH_GATE_TIMING_FILE");
     match ci {
@@ -529,10 +530,16 @@ fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let musl_sentinel = root.join("target/x86_64-unknown-linux-musl/sentinel");
+    let musl_sentinel = root.join("target/musl-check/sentinel");
     let win_sentinel = root.join("target/windows-check/sentinel");
+    let host_sentinel = root.join("target/debug/sentinel");
     let kennel_sentinel = root.join("target/aarch64-apple-darwin/sentinel");
-    for s in [&musl_sentinel, &win_sentinel, &kennel_sentinel] {
+    for s in [
+        &musl_sentinel,
+        &win_sentinel,
+        &host_sentinel,
+        &kennel_sentinel,
+    ] {
         std::fs::create_dir_all(s.parent().unwrap()).unwrap();
         std::fs::write(s, b"keep").unwrap();
     }
@@ -541,13 +548,15 @@ fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
     assert!(fixture.run().status.success());
     assert!(musl_sentinel.exists());
     assert!(win_sentinel.exists());
+    assert!(host_sentinel.exists());
     assert!(kennel_sentinel.exists());
 
-    // Mutate musl zig version -> empties ONLY musl dir.
+    // Mutate musl zig version -> empties ONLY musl-check dir.
     std::fs::write(&fixture.zig_ver_file, "0.17.1-v2\n").unwrap();
     assert!(fixture.run().status.success());
     assert!(!musl_sentinel.exists());
     assert!(win_sentinel.exists());
+    assert!(host_sentinel.exists());
     assert!(kennel_sentinel.exists());
 
     // Mutate Windows container digest -> empties ONLY windows-check.
@@ -556,6 +565,7 @@ fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
     assert!(fixture.run().status.success());
     assert!(musl_sentinel.exists());
     assert!(!win_sentinel.exists());
+    assert!(host_sentinel.exists());
     assert!(kennel_sentinel.exists());
 
     // Mutate xwin SDK cache xwin/DONE (real cargo-xwin marker) -> empties ONLY windows-check.
@@ -568,15 +578,538 @@ fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
     assert!(fixture.run().status.success());
     assert!(musl_sentinel.exists());
     assert!(!win_sentinel.exists());
+    assert!(host_sentinel.exists());
     assert!(kennel_sentinel.exists());
 
-    // Musl stamp includes Zig archive SHA-256 hashes from ci/musl/toolchain.sh.
-    let musl_stamp_text = std::fs::read_to_string(
-        root.join("target/x86_64-unknown-linux-musl/.goodfetch-input-stamp"),
-    )
-    .unwrap();
+    // Musl stamp lives under target/musl-check and includes Zig archive SHA-256 hashes.
+    let musl_stamp_text =
+        std::fs::read_to_string(root.join("target/musl-check/.goodfetch-input-stamp")).unwrap();
     assert!(
         musl_stamp_text.contains("zig_sha_x86_64=") && musl_stamp_text.contains("zig_sha_aarch64="),
         "musl stamp missing Zig archive SHA-256s:\n{musl_stamp_text}"
     );
+}
+
+fn install_stand_in_cargo(root: &Path, cargo_script: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stand_in = root.join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    for (name, body) in [
+        ("cargo", cargo_script),
+        ("rustc", "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n"),
+    ] {
+        let path = stand_in.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap()
+}
+
+fn assert_markers_in_order(stdout: &str, markers: &[&str]) {
+    let positions: Vec<usize> = markers
+        .iter()
+        .map(|m| {
+            stdout
+                .find(m)
+                .unwrap_or_else(|| panic!("missing `{m}` in stdout:\n{stdout}"))
+        })
+        .collect();
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "markers out of deterministic order: {positions:?}\n{stdout}"
+        );
+    }
+}
+
+fn parallel_barrier_cargo_script(records: &Path, barrier: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+lane="host"
+for arg in "$@"; do
+  case "$arg" in
+    *musl*) lane="musl" ;;
+    *windows*) lane="windows" ;;
+  esac
+done
+printf '%s\t%s\t%s\n' "$lane" "${{CARGO_BUILD_JOBS:-}}" "${{CARGO_TARGET_DIR:-}}" >>"{records}/$lane.tsv"
+if [ "$1" = "test" ] || [ "$lane" != "host" ]; then
+  : >"{barrier}/$lane.started"
+  waited=0
+  while [ ! -f "{barrier}/host.started" ] || [ ! -f "{barrier}/musl.started" ] || [ ! -f "{barrier}/windows.started" ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+    if [ "$waited" -ge 100 ]; then
+      echo "barrier timeout waiting for parallel lanes" >&2
+      exit 99
+    fi
+  done
+fi
+echo "lane-output:$lane:$1"
+"#,
+        records = records.display(),
+        barrier = barrier.display(),
+    )
+}
+
+#[test]
+fn cross_compile_parallel_splits_budget_overlaps_and_orders_output() {
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let barrier = root.join("barrier");
+    let records = root.join("records");
+    std::fs::create_dir_all(&barrier).unwrap();
+    std::fs::create_dir_all(&records).unwrap();
+
+    let cargo_script = parallel_barrier_cargo_script(&records, &barrier);
+    let path_env = install_stand_in_cargo(root, &cargo_script);
+    let timing_file = root.join("timing.tsv");
+    let out = Command::new("bash")
+        .arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", &path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_JOBS", "12")
+        .env("GOODFETCH_GATE_TIMING_FILE", &timing_file)
+        .env_remove("GOODFETCH_CROSS_COMPILE_SERIAL")
+        .env_remove("CI")
+        .output()
+        .expect("run parallel cross-compile");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "parallel cross-compile failed:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let read_jobs = |lane: &str| -> (usize, String) {
+        let content = std::fs::read_to_string(records.join(format!("{lane}.tsv"))).unwrap();
+        let cols: Vec<&str> = content.lines().next().unwrap().split('\t').collect();
+        (cols[1].parse().unwrap(), cols[2].to_owned())
+    };
+    let (host_jobs, host_target) = read_jobs("host");
+    let (musl_jobs, musl_target) = read_jobs("musl");
+    let (win_jobs, _) = read_jobs("windows");
+    assert_eq!((host_jobs, musl_jobs, win_jobs), (6, 3, 3));
+    assert!(musl_target.ends_with("/musl-check"), "{musl_target}");
+    assert!(!host_target.ends_with("/musl-check"), "{host_target}");
+
+    assert_markers_in_order(
+        &stdout,
+        &[
+            "== cross-compile[host-tests]:",
+            "== cross-compile[host-benches-examples]:",
+            "== cross-compile[linux-musl]:",
+            "== cross-compile[windows]:",
+        ],
+    );
+
+    let raw = std::fs::read_to_string(&timing_file).unwrap();
+    let phases: Vec<(String, u64, u64)> = raw
+        .lines()
+        .filter(|l| l.starts_with("phase\t"))
+        .map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 7, "malformed TSV row: `{line}`");
+            let t0: u64 = cols[4].parse().unwrap();
+            let t1: u64 = cols[5].parse().unwrap();
+            assert!(t1 >= t0);
+            (cols[6].to_owned(), t0, t1)
+        })
+        .collect();
+    assert_eq!(phases.len(), 4, "expected 4 phase rows: {phases:?}");
+    let span = |name: &str| -> (u64, u64) {
+        phases
+            .iter()
+            .find(|p| p.0 == name)
+            .map(|p| (p.1, p.2))
+            .unwrap()
+    };
+    let (h0, h1) = span("host-tests");
+    let (m0, m1) = span("linux-musl");
+    let (w0, w1) = span("windows");
+    assert!(
+        h0.max(m0).max(w0) <= h1.min(m1).min(w1),
+        "expected overlapping wall-clock intervals: {phases:?}"
+    );
+}
+
+#[rstest]
+#[case::budget_under_six("4", None)]
+#[case::serial_override("12", Some("1"))]
+fn cross_compile_falls_back_to_serial(#[case] jobs: &str, #[case] serial_env: Option<&str>) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let stand_in = root.join("stand-in");
+    let active_lock = root.join("active.lock");
+    let jobs_log = root.join("jobs.log");
+    std::fs::create_dir_all(&stand_in).unwrap();
+
+    // Fails immediately if two invocations ever run concurrently.
+    let cargo_script = format!(
+        r#"#!/bin/sh
+set -eu
+if ! mkdir "{lock}" 2>/dev/null; then
+  echo "overlap detected in serial mode" >&2
+  exit 88
+fi
+trap 'rmdir "{lock}"' EXIT
+printf '%s\n' "${{CARGO_BUILD_JOBS:-}}" >>"{jobs_log}"
+sleep 0.05
+"#,
+        lock = active_lock.display(),
+        jobs_log = jobs_log.display(),
+    );
+    std::fs::write(stand_in.join("cargo"), cargo_script).unwrap();
+    std::fs::set_permissions(
+        stand_in.join("cargo"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        stand_in.join("rustc"),
+        "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        stand_in.join("rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let timing_file = root.join("timing.tsv");
+    let mut cmd = Command::new("bash");
+    cmd.arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", &path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_JOBS", jobs)
+        .env("GOODFETCH_GATE_TIMING_FILE", &timing_file)
+        .env_remove("CI");
+    match serial_env {
+        Some(v) => {
+            cmd.env("GOODFETCH_CROSS_COMPILE_SERIAL", v);
+        }
+        None => {
+            cmd.env_remove("GOODFETCH_CROSS_COMPILE_SERIAL");
+        }
+    }
+    let out = cmd.output().expect("run serial cross-compile");
+    assert!(
+        out.status.success(),
+        "serial fallback failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded_jobs: Vec<String> = std::fs::read_to_string(&jobs_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded_jobs, vec![jobs; 4]);
+
+    let raw = std::fs::read_to_string(&timing_file).unwrap();
+    let intervals: Vec<(u64, u64)> = raw
+        .lines()
+        .filter(|l| l.starts_with("phase\t"))
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            (cols[4].parse().unwrap(), cols[5].parse().unwrap())
+        })
+        .collect();
+    assert_eq!(intervals.len(), 4);
+    for pair in intervals.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].0,
+            "serial intervals must be non-overlapping: {intervals:?}"
+        );
+    }
+}
+
+#[test]
+fn cross_compile_parallel_keep_going_reports_remaining_lanes_on_musl_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let stand_in = root.join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let cargo_script = r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *musl*) echo "planted musl failure" >&2; exit 1 ;;
+  esac
+done
+exit 0
+"#;
+    std::fs::write(stand_in.join("cargo"), cargo_script).unwrap();
+    std::fs::set_permissions(
+        stand_in.join("cargo"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        stand_in.join("rustc"),
+        "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        stand_in.join("rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let timing_file = root.join("timing.tsv");
+    let out = Command::new("bash")
+        .arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", &path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_JOBS", "12")
+        .env("GOODFETCH_GATE_TIMING_FILE", &timing_file)
+        .env_remove("GOODFETCH_CROSS_COMPILE_SERIAL")
+        .env_remove("CI")
+        .output()
+        .expect("run parallel keep-going cross-compile");
+    assert!(!out.status.success(), "expected failure on musl error");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("linux-musl"),
+        "stderr must name failing linux-musl lane:\n{stderr}"
+    );
+    for marker in [
+        "== cross-compile[host-tests]:",
+        "== cross-compile[host-benches-examples]:",
+        "== cross-compile[linux-musl]:",
+        "== cross-compile[windows]:",
+    ] {
+        assert!(stdout.contains(marker), "missing {marker} in:\n{stdout}");
+    }
+    let raw = std::fs::read_to_string(&timing_file).unwrap();
+    let results: Vec<(String, String)> = raw
+        .lines()
+        .filter(|l| l.starts_with("phase\t"))
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            (cols[6].to_owned(), cols[3].to_owned())
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![
+            ("host-tests".to_owned(), "0".to_owned()),
+            ("host-benches-examples".to_owned(), "0".to_owned()),
+            ("linux-musl".to_owned(), "1".to_owned()),
+            ("windows".to_owned(), "0".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn cross_compile_musl_check_is_preserved_and_sweepable() {
+    let registry_path = repo_root().join("ci/preserved-target-dirs.txt");
+    let content = std::fs::read_to_string(&registry_path).unwrap();
+    let entries: Vec<&str> = content
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert!(
+        entries.contains(&"musl-check"),
+        "ci/preserved-target-dirs.txt must include musl-check: {entries:?}"
+    );
+
+    // Confirm `xtask sweep-target` discovers profile folders under
+    // `target/musl-check/<triple>/debug` (depth 3 <= MAX_DEPTH = 4).
+    let workspace = Workspace::from_fixture("empty");
+    let profile = workspace
+        .path()
+        .join("target/musl-check/x86_64-unknown-linux-musl/debug");
+    let dep = profile.join("deps/libstale-0123456789abcdef.rlib");
+    let fp = profile.join(".fingerprint/stale-0123456789abcdef/dep-lib-stale");
+    std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(fp.parent().unwrap()).unwrap();
+    std::fs::write(&dep, b"artifact").unwrap();
+    std::fs::write(&fp, b"fingerprint").unwrap();
+
+    // Backdate files past 48h so sweep-target considers them unused.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(72);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(old)
+        .set_modified(old);
+    for path in [&dep, &fp] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+
+    let out = workspace.xtask(&[
+        "sweep-target",
+        "--target",
+        "target",
+        "--unused-hours",
+        "48",
+        "--dry-run",
+    ]);
+    assert_eq!(out.code, 0, "sweep-target failed:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("libstale-0123456789abcdef.rlib")
+            || out.stdout.contains("1 unit")
+            || out.stdout.contains("stale-0123456789abcdef"),
+        "expected sweep-target to discover stale unit under target/musl-check:\nstdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn cross_compile_sigterm_terminates_parallel_lanes_cleanly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let stand_in = root.join("stand-in");
+    let pids_dir = root.join("pids");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    std::fs::create_dir_all(&pids_dir).unwrap();
+
+    let cargo_script = format!(
+        r#"#!/bin/sh
+sleep 60 &
+child=$!
+printf '%s\n' "$child" >"{pids}/$$.pid"
+wait "$child"
+"#,
+        pids = pids_dir.display(),
+    );
+    std::fs::write(stand_in.join("cargo"), cargo_script).unwrap();
+    std::fs::set_permissions(
+        stand_in.join("cargo"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        stand_in.join("rustc"),
+        "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        stand_in.join("rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut child = Command::new("bash")
+        .arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", &path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_JOBS", "12")
+        .env_remove("GOODFETCH_CROSS_COMPILE_SERIAL")
+        .env_remove("CI")
+        .spawn()
+        .expect("spawn parallel cross-compile");
+
+    // Wait until all 3 parallel lanes have spawned their sleep children.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut child_pids = Vec::new();
+    while std::time::Instant::now() < deadline {
+        child_pids = std::fs::read_dir(&pids_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        if child_pids.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        child_pids.len() >= 3,
+        "expected 3 parallel lane sleep children, got {child_pids:?}"
+    );
+
+    // Send SIGTERM to ci/cross-compile.sh and wait for exit.
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+    let status = child.wait().expect("wait for cross-compile");
+    assert!(!status.success(), "terminated script must exit non-zero");
+
+    // Verify zero orphan child processes remain alive.
+    let reaped_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let alive: Vec<u32> = child_pids
+            .iter()
+            .copied()
+            .filter(|pid| {
+                Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < reaped_deadline,
+            "orphan child processes survived SIGTERM: {alive:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

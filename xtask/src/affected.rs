@@ -8,8 +8,10 @@
 mod git;
 mod imports;
 mod parts;
+mod path_rules;
 mod readers;
 mod selection;
+mod vitest_tiers;
 mod workspace;
 
 use std::ffi::OsStr;

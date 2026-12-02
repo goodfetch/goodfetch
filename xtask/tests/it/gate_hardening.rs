@@ -1815,7 +1815,12 @@ fn docs_and_quick_non_site_fast_path_and_signed_verdict_enforcement() {
     assert_eq!(ok_non_site.code, 0, "{}", ok_non_site.stderr);
 
     // Tampering with the signed record fails `verify --form docs`.
-    let record_file = records.join(format!("{non_site_head}.tsv"));
+    let active_file = records.join(format!("{non_site_head}.active"));
+    let record_file = if let Ok(tag) = std::fs::read_to_string(&active_file) {
+        records.join(format!("{non_site_head}--{}.tsv", tag.trim()))
+    } else {
+        records.join(format!("{non_site_head}.tsv"))
+    };
     let original = std::fs::read_to_string(&record_file).unwrap();
     let tampered = original.replacen("lint-documents\tpass", "lint-documents\tfail", 1);
     std::fs::write(&record_file, &tampered).unwrap();

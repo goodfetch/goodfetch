@@ -6,11 +6,16 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-use super::workspace::{Crate, Ecosystem, Model, Package, Workspace, is_visual_test};
+use super::path_rules::{
+    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_python_file,
+    is_typescript_file, is_visual_input, reaches_model,
+};
+use super::vitest_tiers::select_vitest_t2_tiers;
+use super::workspace::{Crate, Ecosystem, Package, Workspace};
 use super::{ChangedParts, RepoPath};
 use crate::register;
 use crate::test_tiers::CostTier;
-use crate::{features, foxhound_side, kennel, perf, screenshots, tlc};
+use crate::{features, foxhound_side, kennel, perf, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
 /// in `.github/workflows/pull-request.yml`. Jobs that are not written yet
@@ -125,17 +130,6 @@ pub(crate) struct Selection {
 /// The folder of every sink process (ADR 0087).
 const SINKS_FOLDER: &str = "crates/foxhound/sinks";
 
-/// Folders and segments of prompt-affecting paths (ADR 0065): skills, the
-/// protocol crate whose doc comments are the catalog's descriptions, prompts
-/// and request snapshots. A ticket that adds prompts or request snapshots
-/// keeps them in a folder named so.
-const PROMPT_FOLDERS: [&str; 2] = ["skills", CATALOG_CRATE];
-
-/// The crate whose types are the catalog, from which the docs' reference and
-/// samples are generated too.
-const CATALOG_CRATE: &str = "crates/goodfetch-protocol";
-const PROMPT_SEGMENTS: [&str; 2] = ["prompts", "request-snapshots"];
-
 /// Paths no test reads: the Quick suite, which always runs, checks them.
 pub(super) fn needs_no_tests(path: &RepoPath) -> bool {
     let top_level_markdown = !path.as_str().contains('/')
@@ -164,94 +158,6 @@ fn is_document(path: &RepoPath) -> bool {
         && Path::new(path.as_str())
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-}
-
-/// What the visual job reads besides its tests and the code they exercise:
-/// the runner configs that define the `visual` projects, the pinned
-/// Playwright image and the scripts that run it (ADR 0073).
-const VISUAL_INPUTS: [&str; 4] = [
-    "playwright.config.ts",
-    "vitest.config.ts",
-    "ci/visual",
-    "ci/vm/visual.sh",
-];
-
-/// Whether the path is a visual test, a Reference screenshot or one of the
-/// visual job's own inputs, which select the job whatever owns them, even
-/// when the change deletes them.
-fn is_visual_input(path: &RepoPath) -> bool {
-    let name = path.as_str().rsplit('/').next().unwrap_or_default();
-    is_visual_test(name)
-        || screenshots::is_reference_screenshot(Path::new(path.as_str()))
-        || VISUAL_INPUTS.iter().any(|input| path.is_in(input))
-}
-
-/// What only xtask's codegen tests (`xtask/tests/it/codegen.rs`) check, as
-/// `tests/` tests the Quick suite never runs. `xtask codegen` writes their
-/// fixture's committed outputs and SDK layers from xtask's own code and the
-/// protocol crate's, and the fixture holds some of the protocol crate's files
-/// as they are: the emitter and the xtask modules it renders through
-/// (Feature schemas and inventory, the licence allowlist, the refusal
-/// samples, the skew jobs, the Product version, the Products' folders), the
-/// protocol files the fixture copies, those whose items the emitter writes into the fixture (the
-/// Attached engine's name, the engine path variables, the format and refusal
-/// types), and the tests' own file and fixture. A change to one can leave the
-/// fixture's copy, its committed outputs or the SDK layer snapshots stale
-/// without a red Quick suite, as commit f6abad1cf did (issue 2892).
-const CODEGEN_TEST_INPUTS: [&str; 20] = [
-    "xtask/src/codegen.rs",
-    "xtask/src/codegen",
-    "xtask/src/features.rs",
-    "xtask/src/features",
-    "xtask/src/license_allowlist.rs",
-    "xtask/src/compat/jobs.rs",
-    "xtask/src/compat/refusals.rs",
-    "xtask/src/product_version.rs",
-    "xtask/src/products.rs",
-    "crates/goodfetch-protocol/src/catalog.rs",
-    "crates/goodfetch-protocol/src/catalog",
-    "crates/goodfetch-protocol/src/wire_name.rs",
-    "crates/goodfetch-protocol/src/secret_reference.rs",
-    "crates/goodfetch-protocol/src/cli.rs",
-    "crates/goodfetch-protocol/src/settings/deployment.rs",
-    "crates/goodfetch-protocol/src/formats.rs",
-    "crates/goodfetch-protocol/src/refusals.rs",
-    "xtask/tests/it/codegen.rs",
-    "xtask/tests/it/fixtures/codegen",
-    "xtask/tests/it/workspace.rs",
-];
-
-/// The file-name prefix of the codegen tests' insta snapshots.
-const CODEGEN_TEST_SNAPSHOTS: &str = "xtask/tests/it/snapshots/it__codegen__";
-
-/// Whether a change to the path can turn xtask's codegen tests red.
-fn is_codegen_test_input(path: &RepoPath) -> bool {
-    CODEGEN_TEST_INPUTS.iter().any(|input| path.is_in(input))
-        || path.as_str().starts_with(CODEGEN_TEST_SNAPSHOTS)
-}
-
-/// What TLC's job reads besides the models: the pinned tools, the
-/// trace-validation spec template and the command that fetches the tools
-/// and runs TLC. A change to one selects every model.
-const TLC_INPUTS: [&str; 4] = [
-    tlc::TOOLS_FILE,
-    tlc::TEMPLATE_FOLDER,
-    "xtask/src/tlc.rs",
-    "xtask/src/tlc",
-];
-
-/// Whether a change to the path reaches the model: a file of its folder, or
-/// of a module it traces.
-fn reaches_model(path: &RepoPath, model: &Model) -> bool {
-    path.is_in(model.folder.as_str()) || model.traces.iter().any(|trace| path.is_in(trace.as_str()))
-}
-
-fn is_prompt_affecting(path: &RepoPath) -> bool {
-    PROMPT_FOLDERS.iter().any(|folder| path.is_in(folder))
-        || path
-            .as_str()
-            .split('/')
-            .any(|segment| PROMPT_SEGMENTS.contains(&segment))
 }
 
 fn is_sink(krate: &Crate) -> bool {
@@ -309,27 +215,6 @@ pub(crate) fn strip_runner_prefix(member: &str) -> &str {
         }
     }
     member
-}
-
-fn is_typescript_file(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let ext = Path::new(file).extension();
-    file == "package.json"
-        || (file.starts_with("tsconfig") && ext.is_some_and(|e| e.eq_ignore_ascii_case("json")))
-        || path.contains("/__snapshots__/")
-        || ext.is_some_and(|e| {
-            ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs"]
-                .iter()
-                .any(|candidate| e.eq_ignore_ascii_case(candidate))
-        })
-}
-
-fn is_python_file(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let ext = Path::new(file).extension();
-    file == "pyproject.toml"
-        || file == "py.typed"
-        || ext.is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("pyi"))
 }
 
 /// All workspace members whose folder holds `path` most closely (`E5`, #4324).
@@ -618,130 +503,6 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         .any(|package| package.ecosystem == Ecosystem::TypeScript);
     changed.packages.extend(executable_packages);
     changed
-}
-
-/// Path triggers that activate the Vitest `browser` cost tier in `T2`
-/// (browser/component/Playwright/pin inputs, docs site, or browser-tier tests;
-/// spec `#4339` / N6).
-fn is_vitest_browser_trigger(path: &RepoPath) -> bool {
-    let raw = path.as_str();
-    raw == "playwright.config.ts"
-        || raw.starts_with("ci/chrome-for-testing")
-        || path.is_in("ci/visual")
-        || path.is_in("website")
-        || raw.ends_with(".test.tsx")
-        || raw.starts_with("test-support/typescript/src/vitest-browser")
-        || path.is_in("test-support/typescript/tests/fixtures/hover-reset")
-        || matches!(
-            raw,
-            "test-support/typescript/src/browser-state.ts"
-                | "test-support/typescript/src/clipped-text.ts"
-                | "test-support/typescript/src/cost-tags.ts"
-                | "test-support/typescript/src/cost-tags.test.ts"
-                | "test-support/typescript/src/docs-samples.ts"
-                | "test-support/typescript/src/fixtures.ts"
-                | "test-support/typescript/src/journey.ts"
-                | "test-support/typescript/src/playwright.ts"
-                | "test-support/typescript/src/screen-reader.ts"
-                | "test-support/typescript/src/test-env.ts"
-                | "test-support/typescript/src/text-spacing.ts"
-                | "test-support/typescript/src/visual-config.ts"
-                | "test-support/typescript/tests/browser-state-reset.test.ts"
-                | "test-support/typescript/tests/fixture-failures.test.ts"
-                | "test-support/typescript/tests/hover-reset.test.ts"
-                | "test-support/typescript/tests/repeatability.test.ts"
-                | "test-support/typescript/tests/trace.test.ts"
-                | "test-support/typescript/tests/visual-runs.test.ts"
-                | "test-support/typescript/tests/vitest-visual-runs.test.ts"
-                | "sdks/typescript/collie/tests/browser-setup.test.ts"
-                | "sdks/typescript/collie/tests/cookies-and-storage.test.ts"
-                | "sdks/typescript/collie/tests/docs-samples.test.ts"
-                | "sdks/typescript/collie/tests/events.test.ts"
-                | "sdks/typescript/collie/tests/page.test.ts"
-                | "sdks/typescript/collie/tests/product-and-provisioning-errors.test.ts"
-                | "sdks/typescript/collie/tests/proxy-and-credentials.test.ts"
-                | "sdks/typescript/collie/tests/response-recordings.test.ts"
-                | "sdks/typescript/collie/tests/test-engine.test.ts"
-                | "sdks/typescript/collie/tests/journeys/J-013.test.ts"
-                | "sdks/typescript/collie/tests/journeys/J-043.test.ts"
-                | "sdks/typescript/collie/tests/journeys/J-046.test.ts"
-                | "sdks/typescript/foxhound/tests/attempt-run.test.ts"
-                | "sdks/typescript/foxhound/tests/code-free.test.ts"
-                | "sdks/typescript/foxhound/tests/crawl.test.ts"
-                | "sdks/typescript/foxhound/tests/datasets.test.ts"
-                | "sdks/typescript/foxhound/tests/docs-samples.test.ts"
-                | "adapters/collie/ai-sdk/tests/ai-sdk.test.ts"
-                | "adapters/collie/ai-sdk/tests/journeys/J-060.test.ts"
-                | "adapters/collie/langchain/tests/langchain.test.ts"
-                | "adapters/collie/langchain/tests/journeys/J-060.test.ts"
-                | "adapters/collie/mastra/tests/mastra.test.ts"
-                | "adapters/collie/mastra/tests/journeys/J-060.test.ts"
-                | "integrations/collie/core/tests/integration.test.ts"
-                | "integrations/foxhound/core/tests/integration.test.ts"
-        )
-}
-
-/// Path triggers that activate the Vitest `container` cost tier in `T2`
-/// (container image pins, n8n/Activepieces harnesses, or container-tier tests;
-/// spec `#4339` / N6).
-fn is_vitest_container_trigger(path: &RepoPath) -> bool {
-    let raw = path.as_str();
-    path.is_in("ci/integrations")
-        || path.is_in("integrations")
-        || matches!(
-            raw,
-            "test-support/typescript/src/cost-tags.ts"
-                | "test-support/typescript/src/cost-tags.test.ts"
-                | "test-support/typescript/src/integrations.ts"
-                | "test-support/typescript/tests/integrations.test.ts"
-        )
-}
-
-/// Path triggers that activate the Vitest `registry` cost tier in `T2`
-/// (install harnesses, release-age exclusions, Verdaccio registry helpers,
-/// package manifests, or lockfile/packaging config; spec `#4339` / N6).
-fn is_vitest_registry_trigger(path: &RepoPath) -> bool {
-    let raw = path.as_str();
-    raw.ends_with(".install.test.ts")
-        || path.is_in("ci/release")
-        || matches!(
-            raw,
-            "test-support/typescript/src/cost-tags.ts"
-                | "test-support/typescript/src/cost-tags.test.ts"
-                | "test-support/typescript/src/install.ts"
-                | "docs/release-age-exclusions.toml"
-                | "package.json"
-                | "pnpm-lock.yaml"
-                | "pnpm-workspace.yaml"
-        )
-        || (path.is_in("sdks/typescript")
-            && (raw.ends_with("/package.json") || raw.contains("/tsdown.config.")))
-}
-
-fn select_vitest_t2_tiers(
-    vitest_packages: &BTreeSet<RepoPath>,
-    paths: &[RepoPath],
-    everything: bool,
-    ts_executable_closure: bool,
-) -> BTreeSet<CostTier> {
-    if vitest_packages.is_empty() {
-        return BTreeSet::new();
-    }
-    let mut tiers = BTreeSet::from([CostTier::Hermetic]);
-    if everything || ts_executable_closure {
-        tiers.extend(CostTier::VITEST_HEAVY_TIERS);
-        return tiers;
-    }
-    if paths.iter().any(is_vitest_browser_trigger) {
-        tiers.insert(CostTier::Browser);
-    }
-    if paths.iter().any(is_vitest_container_trigger) {
-        tiers.insert(CostTier::Container);
-    }
-    if paths.iter().any(is_vitest_registry_trigger) {
-        tiers.insert(CostTier::Registry);
-    }
-    tiers
 }
 
 /// The folders of the changed packages of one ecosystem and of their

@@ -346,12 +346,16 @@ pub(crate) fn gated_repository(extra: &[(&str, &str)]) -> (Workspace, tempfile::
     (workspace, folder, records)
 }
 
-/// The steps of the quick form the full gate covers: the Quick suite, xtask's
-/// codegen tests (covered by Pre-merge), and `counts-fast` (covered by `counts`).
+/// The steps of the quick and docs forms the full gate covers: the Quick
+/// suite, `t2-suite`, `smoke-journeys`, xtask's codegen tests and changed
+/// docs-samples (covered by Pre-merge), `counts-fast` (covered by `counts`),
+/// and `lint-documents` (covered by `lint`).
 fn covered_in_the_full_gate() -> BTreeSet<String> {
     BTreeSet::from([
         "codegen-tests".to_owned(),
         "counts-fast".to_owned(),
+        "docs-samples-changed".to_owned(),
+        "lint-documents".to_owned(),
         "quick".to_owned(),
         "smoke-journeys".to_owned(),
         "t2-suite".to_owned(),
@@ -539,8 +543,10 @@ fn add_xtask(workspace: &Workspace, records: &Path) {
     }
 }
 
-/// The steps of `plan` that run whatever a change reaches.
-const EVERY_RUN: [&str; 14] = [
+/// The steps of `plan` that run whatever a change reaches (including
+/// `docs-site-axe` in the full gate, which always bypasses cached
+/// accessibility verdicts).
+const EVERY_RUN: [&str; 15] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -555,6 +561,7 @@ const EVERY_RUN: [&str; 14] = [
     "proofs",
     "journeys-tasks",
     "features-tests",
+    "docs-site-axe",
 ];
 
 /// The members Vitest, Playwright and pytest test in the fixture: every run
@@ -1519,7 +1526,7 @@ const HOSTED_OWNED_FULL: [&str; 8] = [
 /// Linux runner and `ci/linux.sh` skips on the Linux gate host, and the
 /// steps no 4-vCPU hosted job finishes within ADR 0061's 30-minute cap
 /// (#3382), and the Simulation, built under a cfg of its own (issue 359).
-const RUN_BY_THE_FULL_GATE: [&str; 18] = [
+const RUN_BY_THE_FULL_GATE: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -1533,6 +1540,9 @@ const RUN_BY_THE_FULL_GATE: [&str; 18] = [
     "miri",
     "loom",
     "simulation",
+    "docs-site-build",
+    "docs-site-links",
+    "docs-site-axe",
     "windows",
     "feature-combinations",
     "semver-checks",

@@ -3793,6 +3793,25 @@ if [ "$1" = _gate-record ]; then
   by="$2"; head="$3"; step="$4"; status="$5"; shift 5
   exec "{xtask}" gate record --records "{records}" --key "{key}" --by "$by" --head "$head" --now "${{TEST_GATE_NOW:-1700000000}}" --step "$step" --status "$status" "$@"
 fi
+if [ "$1" = docs-site-build ]; then
+  mkdir -p target/docs-site/build
+  printf '<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>\n' >target/docs-site/build/sitemap.xml
+  printf '<html><body>ok</body></html>\n' >target/docs-site/build/index.html
+  exit 0
+fi
+if [ "$1" = docs-site-axe ]; then
+  mkdir -p target/junit
+  {{
+    printf '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">'
+    for theme in light dark; do
+      for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        printf '<testcase classname="website/tests/pages.spec.ts" name="in the %s theme › every page of next passes axe (shard %s/16)" time="0.1"><system-out>goodfetch-docs-axe-pass\t%s\t/</system-out></testcase>' "$theme" "$shard" "$theme"
+      done
+    done
+    printf '</testsuite></testsuites>\n'
+  }} >target/junit/playwright-docs-axe.xml
+  exit 0
+fi
 "#,
         xtask = env!("CARGO_BIN_EXE_xtask"),
         records = records.display(),
@@ -3845,7 +3864,7 @@ fn write_crate_dep_info(workspace: &Workspace) {
     }
 }
 
-fn verify_signed_t2(fx: &SignedLedgerFixture, head: &str) -> String {
+fn verify_signed_t2(fx: &SignedLedgerFixture, head: &str, now: &str) -> String {
     let out = fx.workspace.xtask(&[
         "gate",
         "verify",
@@ -3857,6 +3876,8 @@ fn verify_signed_t2(fx: &SignedLedgerFixture, head: &str) -> String {
         "t2",
         "--head",
         head,
+        "--now",
+        now,
     ]);
     assert_eq!(
         out.code, 0,
@@ -3904,7 +3925,7 @@ fn split_non_rust_dag_preserves_signed_ledger_plan_record_verify_and_incremental
             run1.calls
         );
     }
-    let _ = verify_signed_t2(&fx, &fx.head1);
+    let _ = verify_signed_t2(&fx, &fx.head1, "1700000000");
 
     // Commit a Rust change touching only `crate-a`, supply Cargo dep-info, and
     // verify incremental reuse across a changed core budget (24c -> 12c).
@@ -3964,7 +3985,7 @@ fn split_non_rust_dag_preserves_signed_ledger_plan_record_verify_and_incremental
         "expected crate-b and crate-c to be incrementally reused while crate-a reruns: {t2_members_line}"
     );
 
-    let verify2_out = verify_signed_t2(&fx, &head2);
+    let verify2_out = verify_signed_t2(&fx, &head2, "1700000060");
     assert!(
         verify2_out.contains(&format!("origin\t{}", fx.head1)),
         "expected verify on head2 to attest reuse from head1:\n{verify2_out}"

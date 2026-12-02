@@ -158,6 +158,7 @@ changed = ["blocks", "render"]
 names = ["blocks"]
 origin = []
 render = []
+verify = ["blocks", "render"]
 
 # Which of `budgets`'s own modules may import which.
 [submodules.budgets]

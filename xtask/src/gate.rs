@@ -68,6 +68,7 @@ mod attribution;
 mod circuit_breaker;
 mod compare;
 mod docs_axe;
+mod docs_axe_deps;
 mod duplicates;
 mod earlier;
 mod evidence;
@@ -312,11 +313,16 @@ pub(crate) enum DocsAxeCommand {
         /// `T3` full run active: always bypasses cached accessibility verdicts.
         #[arg(long)]
         t3_mode: bool,
+        /// Optional path to write the JSON array of missing/changed/expired
+        /// `next` sitemap paths for incremental Playwright execution (`N4`).
+        #[arg(long)]
+        write_missing_pages: Option<std::path::PathBuf>,
     },
-    /// Records a signed content-keyed accessibility pass into `docs-axe.tsv`
-    /// only when Playwright JUnit XML proves all 32 shards passed with zero
-    /// missing/failed/skipped shards, `--observe-t2`/waived is off, and no
-    /// docs-site accessibility test is quarantined.
+    /// Records signed whole-site and/or per-page accessibility passes into
+    /// `docs-axe.tsv` only when Playwright JUnit XML proves every targeted
+    /// page passed in both `light` and `dark` themes with zero failed/skipped
+    /// shards, `--observe-t2`/waived is off, and no docs-site accessibility
+    /// test is quarantined.
     Record {
         /// Shared gate records directory.
         #[arg(long)]
@@ -333,7 +339,8 @@ pub(crate) enum DocsAxeCommand {
         /// Now, in seconds since the Unix epoch.
         #[arg(long)]
         now: u64,
-        /// Playwright JUnit XML file(s) proving all 32 accessibility shards passed.
+        /// Playwright JUnit XML file(s) proving targeted pages passed in both
+        /// `light` and `dark` themes.
         #[arg(long)]
         junit: Vec<std::path::PathBuf>,
         /// Built docs-site output directory (defaults to `target/docs-site/build`).
@@ -342,12 +349,17 @@ pub(crate) enum DocsAxeCommand {
         /// Step environment variables (`NAME=value` lines) when `<head>.tsv` is absent.
         #[arg(long, default_value = "")]
         environment: String,
-        /// `--observe-t2` active: refuses recording a reusable green entry.
+        /// `--observe-t2` active: refuses recording reusable green entries.
         #[arg(long)]
         observe_t2: bool,
-        /// Waived failure status active: refuses recording a reusable green entry.
+        /// Waived failure status active: refuses recording reusable green entries.
         #[arg(long)]
         waived: bool,
+        /// Optional JSON array file of targeted sitemap paths audited in an
+        /// incremental run (`N4`); when omitted, requires all 32 shards and
+        /// every `next` page in both themes.
+        #[arg(long)]
+        pages_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -605,6 +617,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             observe_t2,
             waived,
             t3_mode,
+            write_missing_pages,
         } => {
             let policy = docs_axe::CachePolicy::from_flags(
                 form,
@@ -619,6 +632,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
                 key.as_deref(),
                 head.as_deref(),
                 build_dir.as_deref(),
+                write_missing_pages.as_deref(),
                 &env_vars,
                 now,
                 policy,
@@ -635,6 +649,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             environment: env_vars,
             observe_t2,
             waived,
+            pages_file,
         } => {
             let policy = docs_axe::CachePolicy::from_flags(
                 steps::Form::T2,
@@ -645,7 +660,12 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             );
             run_docs_axe_record(
                 environment,
-                (&records, key.as_deref(), build_dir.as_deref()),
+                (
+                    &records,
+                    key.as_deref(),
+                    build_dir.as_deref(),
+                    pages_file.as_deref(),
+                ),
                 (&head, by, now, &env_vars),
                 &junit,
                 policy,
@@ -666,7 +686,7 @@ fn resolve_docs_build_dir(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "CLI lookup unpacks records, key, head, build dir, env vars, timestamp, and policy"
+    reason = "CLI lookup unpacks records, key, head, build dir, missing pages path, env vars, timestamp, and policy"
 )]
 fn run_docs_axe_lookup(
     environment: &Environment,
@@ -674,6 +694,7 @@ fn run_docs_axe_lookup(
     key: Option<&Path>,
     head: Option<&str>,
     build_dir: Option<&Path>,
+    write_missing_pages: Option<&Path>,
     env_vars: &str,
     now: u64,
     policy: docs_axe::CachePolicy,
@@ -681,8 +702,6 @@ fn run_docs_axe_lookup(
     let root = environment.root.as_path();
     let records = environment.path(records);
     let build_dir = resolve_docs_build_dir(environment, build_dir);
-    let content_key = docs_axe::compute_content_key(root, &build_dir)?;
-    let seed = docs_axe::sweep_seed(&content_key)?;
     let key = resolve_key(environment, key, true)?;
     let host = if let Some(head) = head.filter(|head| *head != NO_HEAD) {
         runs::read(&records, head, &key)?.host
@@ -691,28 +710,33 @@ fn run_docs_axe_lookup(
         let variables = host::step_variables(env_vars, &worktree);
         host::host_fingerprint(root, &environment.cargo, &variables)
     };
-    match docs_axe::lookup_site_entry(&records, &key, &content_key, &host, now, policy)? {
-        docs_axe::LookupResult::Hit(entry) => {
-            output::line(&format!(
-                "content_key={content_key}\nseed={seed}\nhit=true\norigin={}\ntree={}\nat={}\nby={}\nreason=reused signed content-keyed accessibility pass",
-                entry.origin,
-                entry.tree,
-                entry.at,
-                entry.by.name()
-            ));
-        }
-        docs_axe::LookupResult::Miss { reason } => {
-            output::line(&format!(
-                "content_key={content_key}\nseed={seed}\nhit=false\nreason={reason}"
-            ));
-        }
+    let sweep = docs_axe::plan_page_sweep(root, &build_dir, &records, &key, &host, now, policy)?;
+    if let Some(target_path) = write_missing_pages {
+        docs_axe::write_pages_file(&environment.path(target_path), &sweep.missing)?;
+    }
+    let total_pages = sweep.page_keys.len();
+    let reused_pages = sweep.reused.len();
+    let missing_pages = sweep.missing.len();
+    if let Some((origin, tree, at, by, coverage_mode)) = sweep.full_hit_metadata() {
+        output::line(&format!(
+            "content_key={}\nseed={}\nhit=true\ncoverage_mode={coverage_mode}\ntotal_pages={total_pages}\nreused_pages={reused_pages}\nmissing_pages={missing_pages}\norigin={origin}\ntree={tree}\nat={at}\nby={}\nreason={}",
+            sweep.content_key,
+            sweep.seed,
+            by.name(),
+            sweep.reason
+        ));
+    } else {
+        output::line(&format!(
+            "content_key={}\nseed={}\nhit=false\ntotal_pages={total_pages}\nreused_pages={reused_pages}\nmissing_pages={missing_pages}\nreason={}",
+            sweep.content_key, sweep.seed, sweep.reason
+        ));
     }
     Ok(())
 }
 
 fn run_docs_axe_record(
     environment: &Environment,
-    (records, key, build_dir): (&Path, Option<&Path>, Option<&Path>),
+    (records, key, build_dir, pages_file): (&Path, Option<&Path>, Option<&Path>, Option<&Path>),
     (head, by, now, env_vars): (&str, Layer, u64, &str),
     junit: &[std::path::PathBuf],
     policy: docs_axe::CachePolicy,
@@ -723,8 +747,22 @@ fn run_docs_axe_record(
     policy.check_recordable()?;
     let resolved_junit: Vec<std::path::PathBuf> =
         junit.iter().map(|path| environment.path(path)).collect();
-    docs_axe::verify_junit_all_shards(&resolved_junit)?;
     let content_key = docs_axe::compute_content_key(root, &build_dir)?;
+    let page_keys = docs_axe::compute_page_keys(root, &build_dir)?;
+    let (target_ids, full_sweep) = if let Some(file) = pages_file {
+        let ids = docs_axe::read_pages_file(&environment.path(file))?;
+        for id in &ids {
+            anyhow::ensure!(
+                page_keys.contains_key(id),
+                "targeted docs-site axe page {id} is not present in built `next` sitemap"
+            );
+        }
+        let is_full = ids.len() == page_keys.len();
+        (ids, is_full)
+    } else {
+        (page_keys.keys().cloned().collect::<BTreeSet<_>>(), true)
+    };
+    docs_axe::verify_junit_pages(&resolved_junit, &target_ids, full_sweep)?;
     let key = resolve_key(environment, key, true)?;
     let head = git::commit(root, head)?;
     let tree = git::line(
@@ -738,16 +776,34 @@ fn run_docs_axe_record(
         let variables = host::step_variables(env_vars, &worktree);
         host::host_fingerprint(root, &environment.cargo, &variables)
     };
-    let entry = docs_axe::SiteEntry {
-        content_key: content_key.clone(),
-        host,
-        origin: head,
-        tree,
-        at: now,
-        by,
-    };
-    docs_axe::append_site_entry(&records, &entry, &key)?;
-    output::line(&format!("content_key={content_key}\nrecorded=true"));
+    let page_entries: Vec<docs_axe::PageEntry> = target_ids
+        .iter()
+        .map(|page_id| docs_axe::PageEntry {
+            page_id: page_id.clone(),
+            audit_key: page_keys[page_id].audit_key.clone(),
+            host: host.clone(),
+            origin: head.clone(),
+            tree: tree.clone(),
+            at: now,
+            by,
+        })
+        .collect();
+    docs_axe::append_page_entries(&records, &page_entries, &key)?;
+    if full_sweep {
+        let entry = docs_axe::SiteEntry {
+            content_key: content_key.clone(),
+            host,
+            origin: head,
+            tree,
+            at: now,
+            by,
+        };
+        docs_axe::append_site_entry(&records, &entry, &key)?;
+    }
+    output::line(&format!(
+        "content_key={content_key}\nrecorded_pages={}\nrecorded=true",
+        page_entries.len()
+    ));
     Ok(())
 }
 

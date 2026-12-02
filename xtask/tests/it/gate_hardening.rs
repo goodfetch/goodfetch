@@ -548,17 +548,25 @@ fn seed_docs_site_fixture(workspace: &Workspace) {
     workspace.write("playwright.config.ts", b"export default {};\n");
 }
 
-fn docs_axe_junit_xml(
+fn docs_axe_junit_xml_for_pages(
     omit: Option<(&str, usize)>,
     fail: Option<(&str, usize)>,
     skip: Option<(&str, usize)>,
+    light_pages: &[&str],
+    dark_pages: &[&str],
+    shard_count: usize,
 ) -> String {
     use std::fmt::Write as _;
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">"#,
     );
     for theme in ["light", "dark"] {
-        for shard in 1..=16 {
+        let pages = if theme == "light" {
+            light_pages
+        } else {
+            dark_pages
+        };
+        for shard in 1..=shard_count {
             if omit == Some((theme, shard)) {
                 continue;
             }
@@ -574,6 +582,15 @@ fn docs_axe_junit_xml(
                     xml,
                     r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.0"><skipped/></testcase>"#
                 );
+            } else if shard == 1 && !pages.is_empty() {
+                let mut out = String::new();
+                for page in pages {
+                    let _ = writeln!(out, "goodfetch-docs-axe-pass\t{theme}\t{page}");
+                }
+                let _ = write!(
+                    xml,
+                    r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.5"><system-out>{out}</system-out></testcase>"#
+                );
             } else {
                 let _ = write!(
                     xml,
@@ -584,6 +601,21 @@ fn docs_axe_junit_xml(
     }
     xml.push_str("</testsuite></testsuites>");
     xml
+}
+
+fn docs_axe_junit_xml(
+    omit: Option<(&str, usize)>,
+    fail: Option<(&str, usize)>,
+    skip: Option<(&str, usize)>,
+) -> String {
+    docs_axe_junit_xml_for_pages(
+        omit,
+        fail,
+        skip,
+        &["/collie/install"],
+        &["/collie/install"],
+        16,
+    )
 }
 
 fn docs_axe_lookup(
@@ -992,4 +1024,320 @@ fn docs_site_axe_verify_rejects_tamper_expiry_and_bypasses_full_t3_release() {
         0,
         "unsigned docs-axe.tsv must be rejected"
     );
+}
+
+fn write_multi_page_site(workspace: &Workspace, pages: &[(&str, &str)], shared_css: &str) {
+    use std::fmt::Write as _;
+    let mut sitemap = String::from(r#"<?xml version="1.0"?><urlset>"#);
+    for (sitemap_path, html) in pages {
+        let _ = write!(
+            sitemap,
+            "<url><loc>https://goodfetch.dev/docs/{sitemap_path}</loc></url>"
+        );
+        let rel = if sitemap_path.is_empty() {
+            "target/docs-site/build/index.html".to_owned()
+        } else {
+            format!("target/docs-site/build/{sitemap_path}.html")
+        };
+        workspace.write(&rel, html.as_bytes());
+    }
+    sitemap.push_str("</urlset>");
+    workspace.write("target/docs-site/build/sitemap.xml", sitemap.as_bytes());
+    workspace.write(
+        "target/docs-site/build/assets/css/styles.css",
+        shared_css.as_bytes(),
+    );
+    workspace.write(
+        "target/docs-site/build/assets/js/main.js",
+        b"console.log('hydrated');\n",
+    );
+}
+
+fn record_docs_axe_incremental(
+    workspace: &Workspace,
+    records: &Path,
+    head: &str,
+    now: &str,
+    content_key: &str,
+    junit: &Path,
+    pages_file: &Path,
+) -> Outcome {
+    workspace.xtask(&[
+        "gate",
+        "record",
+        "--by",
+        "merge",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+        "--now",
+        now,
+        "--step",
+        "docs-site-axe",
+        "--status",
+        "pass",
+        "--content-key",
+        content_key,
+        "--junit",
+        &junit.to_string_lossy(),
+        "--pages-file",
+        &pages_file.to_string_lossy(),
+    ])
+}
+
+fn page_html(title: &str) -> String {
+    format!(
+        r#"<html><head><link rel="stylesheet" href="/docs/assets/css/styles.css"><script src="/docs/assets/js/main.js"></script></head><body><h1>{title}</h1></body></html>"#
+    )
+}
+
+fn assert_zero_miss_reuse_and_css_invalidation(
+    workspace: &Workspace,
+    records: &Path,
+    first: &str,
+    second: &str,
+    four_pages: &[(&str, &str)],
+) {
+    workspace.write("docs/notes.md", b"# Notes\n");
+    commit_all(workspace, "Docs touch with zero built page diffs");
+    let (third, _) = plan_t2_without_docs_axe(workspace, records);
+    let lookup3 = docs_axe_lookup(workspace, records, &third, "1800000200", &["--form", "t2"]);
+    assert_eq!(lookup3.code, 0, "{}", lookup3.stderr);
+    assert_eq!(value(&lookup3, "hit"), "true", "{}", lookup3.stdout);
+    assert_eq!(value(&lookup3, "reused_pages"), "4");
+    assert_eq!(value(&lookup3, "missing_pages"), "0");
+
+    let rec3 = record_docs_axe_reused(
+        workspace,
+        records,
+        &third,
+        "1800000200",
+        &value(&lookup3, "content_key"),
+        &lookup3,
+    );
+    assert_eq!(rec3.code, 0, "{}", rec3.stderr);
+    let v3 = verify_at(workspace, records, &third, "t2", "1800000200");
+    assert_eq!(v3.code, 0, "{}", v3.stderr);
+    assert!(
+        v3.stdout.contains(&format!("origin\t{first}")),
+        "{}",
+        v3.stdout
+    );
+    assert!(
+        v3.stdout.contains(&format!("origin\t{second}")),
+        "{}",
+        v3.stdout
+    );
+
+    write_multi_page_site(workspace, four_pages, "body { color: #222; }\n");
+    let lookup_css = docs_axe_lookup(workspace, records, &third, "1800000300", &["--form", "t2"]);
+    assert_eq!(lookup_css.code, 0, "{}", lookup_css.stderr);
+    assert_eq!(value(&lookup_css, "hit"), "false");
+    assert_eq!(value(&lookup_css, "reused_pages"), "0");
+    assert_eq!(value(&lookup_css, "missing_pages"), "4");
+}
+
+/// N4 (`#4341`): editing or adding a subset of docs pages audits only those
+/// changed/added pages in both `light` and `dark` themes while unchanged pages
+/// reuse unexpired signed per-page ledger entries, zero missing pages skips
+/// Playwright while `verify` still proves full sitemap coverage, and shared
+/// CSS changes invalidate every affected page.
+#[test]
+fn docs_site_axe_per_page_incremental_sweep_and_full_sitemap_verify() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Add multi-page docs fixture");
+
+    let root_html = page_html("Home");
+    let install_v1 = page_html("Install v1");
+    let crawl_html = page_html("Crawl");
+    write_multi_page_site(
+        &workspace,
+        &[
+            ("", &root_html),
+            ("collie/install", &install_v1),
+            ("foxhound/crawl", &crawl_html),
+        ],
+        "body { color: #111; }\n",
+    );
+
+    let (first, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let lookup1 = docs_axe_lookup(&workspace, &records, &first, NOW, &["--form", "t2"]);
+    assert_eq!(value(&lookup1, "missing_pages"), "3");
+
+    let junit1 = records.join("full-1.xml");
+    let all3 = ["/", "/collie/install", "/foxhound/crawl"];
+    std::fs::write(
+        &junit1,
+        docs_axe_junit_xml_for_pages(None, None, None, &all3, &all3, 16),
+    )
+    .unwrap();
+    let rec1 = record_docs_axe_fresh(
+        &workspace,
+        &records,
+        &first,
+        NOW,
+        &value(&lookup1, "content_key"),
+        &junit1,
+    );
+    assert_eq!(rec1.code, 0, "{}", rec1.stderr);
+    assert_eq!(verify_at(&workspace, &records, &first, "t2", NOW).code, 0);
+
+    workspace.write("docs/install.md", b"# Install v2\n");
+    commit_all(&workspace, "Edit install page and add new page");
+    let install_v2 = page_html("Install v2");
+    let new_html = page_html("New page");
+    let four_pages = [
+        ("", root_html.as_str()),
+        ("collie/install", install_v2.as_str()),
+        ("collie/new", new_html.as_str()),
+        ("foxhound/crawl", crawl_html.as_str()),
+    ];
+    write_multi_page_site(&workspace, &four_pages, "body { color: #111; }\n");
+
+    let (second, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let missing_file2 = records.join("missing-2.json");
+    let lookup2 = docs_axe_lookup(
+        &workspace,
+        &records,
+        &second,
+        "1800000100",
+        &[
+            "--form",
+            "t2",
+            "--write-missing-pages",
+            &missing_file2.to_string_lossy(),
+        ],
+    );
+    assert_eq!(value(&lookup2, "reused_pages"), "2");
+    assert_eq!(value(&lookup2, "missing_pages"), "2");
+    let missing_list: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&missing_file2).unwrap()).unwrap();
+    assert_eq!(missing_list, vec!["collie/install", "collie/new"]);
+
+    let junit2 = records.join("inc-2.xml");
+    let two = ["/collie/install", "/collie/new"];
+    std::fs::write(
+        &junit2,
+        docs_axe_junit_xml_for_pages(None, None, None, &two, &two, 2),
+    )
+    .unwrap();
+    let rec2 = record_docs_axe_incremental(
+        &workspace,
+        &records,
+        &second,
+        "1800000100",
+        &value(&lookup2, "content_key"),
+        &junit2,
+        &missing_file2,
+    );
+    assert_eq!(rec2.code, 0, "{}", rec2.stderr);
+    let v2 = verify_at(&workspace, &records, &second, "t2", "1800000100");
+    assert_eq!(v2.code, 0, "{}", v2.stderr);
+    assert!(
+        v2.stdout.contains(&format!("origin\t{first}")),
+        "{}",
+        v2.stdout
+    );
+
+    assert_zero_miss_reuse_and_css_invalidation(&workspace, &records, &first, &second, &four_pages);
+}
+
+/// N4 (`#4341`): fail-closed checks reject a single-theme-only pass (light
+/// without dark or dark without light), a missing `next` page in `docs-axe.tsv`,
+/// an expired per-page entry, and a reused per-page entry in `Form::All` (`T3`).
+#[test]
+fn docs_site_axe_per_page_rejects_single_theme_missing_page_and_t3_reuse() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Add two-page docs fixture");
+    write_multi_page_site(
+        &workspace,
+        &[
+            ("collie/a", "<html><body><h1>A</h1></body></html>"),
+            ("collie/b", "<html><body><h1>B</h1></body></html>"),
+        ],
+        "body{}\n",
+    );
+
+    let (head, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let content_key = value(
+        &docs_axe_lookup(&workspace, &records, &head, NOW, &["--form", "t2"]),
+        "content_key",
+    );
+
+    for (label, light, dark) in [
+        ("light-only", &["/collie/a", "/collie/b"][..], &[][..]),
+        ("dark-only", &[][..], &["/collie/a", "/collie/b"][..]),
+        (
+            "partial-dark",
+            &["/collie/a", "/collie/b"][..],
+            &["/collie/a"][..],
+        ),
+    ] {
+        let xml_path = records.join(format!("{label}.xml"));
+        std::fs::write(
+            &xml_path,
+            docs_axe_junit_xml_for_pages(None, None, None, light, dark, 16),
+        )
+        .unwrap();
+        let rec = record_docs_axe_fresh(&workspace, &records, &head, NOW, &content_key, &xml_path);
+        assert_ne!(rec.code, 0, "{label} must be rejected");
+    }
+
+    let one_page_file = records.join("one-page.json");
+    std::fs::write(&one_page_file, r#"["collie/a"]"#).unwrap();
+    let one_page_xml = records.join("one-page.xml");
+    std::fs::write(
+        &one_page_xml,
+        docs_axe_junit_xml_for_pages(None, None, None, &["/collie/a"], &["/collie/a"], 1),
+    )
+    .unwrap();
+    let rec_partial = record_docs_axe_incremental(
+        &workspace,
+        &records,
+        &head,
+        NOW,
+        &content_key,
+        &one_page_xml,
+        &one_page_file,
+    );
+    assert_ne!(
+        rec_partial.code, 0,
+        "incomplete sitemap coverage must fail closed"
+    );
+    assert!(
+        rec_partial.stderr.contains("/collie/b"),
+        "{}",
+        rec_partial.stderr
+    );
+
+    let both_xml = records.join("both.xml");
+    let both = ["/collie/a", "/collie/b"];
+    std::fs::write(
+        &both_xml,
+        docs_axe_junit_xml_for_pages(None, None, None, &both, &both, 16),
+    )
+    .unwrap();
+    let rec_full = record_docs_axe_fresh(&workspace, &records, &head, NOW, &content_key, &both_xml);
+    assert_eq!(rec_full.code, 0, "{}", rec_full.stderr);
+
+    workspace.write("docs/noop.md", b"# Noop\n");
+    commit_all(&workspace, "Second commit for T3 check");
+    let (second, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let t3_lookup = docs_axe_lookup(
+        &workspace,
+        &records,
+        &second,
+        "1800000100",
+        &["--form", "all"],
+    );
+    assert_eq!(value(&t3_lookup, "hit"), "false");
+    assert_eq!(value(&t3_lookup, "reused_pages"), "0");
+    assert_eq!(value(&t3_lookup, "missing_pages"), "2");
 }

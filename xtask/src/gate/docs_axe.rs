@@ -1,34 +1,41 @@
 //! Content-keyed signed docs-site Playwright accessibility sweep ledger
-//! (ADR 0135, ADR 0073; spec `#4339` / `#4340`, owner decision `P9`).
+//! (ADR 0135, ADR 0073; spec `#4339` / `#4340` / `#4341`, owner decision `P9`).
 //!
 //! Splits the deterministic Docusaurus build out of Playwright setup into its
-//! own gate step (`docs-site-build`) and keys the 32-shard Playwright `axe`
-//! sweep (`docs-site-axe`) by a SHA-256 content key covering:
-//! 1. every file in the deterministic built docs-site tree
-//!    (`target/docs-site/build/`), and
-//! 2. every accessibility audit input (Playwright/Chromium/`axe-core`/
-//!    `@axe-core/playwright` versions, `AXE_TAGS`, active axe exception
-//!    definitions, and the docs-site accessibility test harness and helpers).
+//! own gate step (`docs-site-build`) and keys Playwright `axe` accessibility
+//! sweeps (`docs-site-axe`) at both whole-site (`site`) and per-page (`page`)
+//! granularity over `target/docs-site/build/` and all accessibility audit
+//! inputs (Playwright/Chromium/`axe-core`/`@axe-core/playwright` versions,
+//! `AXE_TAGS`, active axe exception definitions, and the docs-site
+//! accessibility test harness and helpers).
 //!
 //! Every entry in `docs-axe.tsv` is HMAC-SHA256 signed with the host's gate
 //! key, bound to the host fingerprint, and expires after [`MAX_AGE`]. Recording
-//! fails closed unless Playwright's JUnit XML positively proves all 32 shards
-//! (16 light + 16 dark) ran and passed with zero missing, failed, errored, or
-//! skipped shards, `--observe-t2`/waived mode is off, and no docs-site
-//! accessibility test is quarantined. Forced full gates (`GOODFETCH_GATE_FULL=1`),
-//! `T3` (`Form::All`), and Release-suite runs always bypass cached verdicts.
+//! fails closed unless Playwright's JUnit XML positively proves every targeted
+//! page passed `axe` in both `light` and `dark` themes (plus all 32 shards on
+//! full sweeps) with zero failed or skipped shards, `--observe-t2`/waived mode
+//! is off, and no docs-site accessibility test is quarantined. Forced full
+//! gates (`GOODFETCH_GATE_FULL=1`), `T3` (`Form::All`), and Release-suite runs
+//! always bypass cached verdicts.
+//!
+//! Size: single cohesive owner for the signed `docs-axe.tsv` ledger format,
+//! fail-closed cache policy, dual-theme JUnit proof verification, incremental
+//! sweep planning, and full-sitemap coverage verification (with HTML/CSS/JS
+//! asset digestion split out to `docs_axe_deps`).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
+use super::docs_axe_deps;
+pub(crate) use super::docs_axe_deps::{PageAuditKey, canonical_page_id, is_valid_page_id};
 use super::plan::{Layer, past_max_age};
 use super::runs::{Key, signed_line};
 use super::steps::Form;
@@ -61,6 +68,14 @@ const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-docs-axe-site-v1\n";
 
 /// Kind tag for whole-site accessibility entries in `docs-axe.tsv`.
 const SITE_KIND: &str = "site";
+
+/// Kind tag for per-page accessibility entries in `docs-axe.tsv` (`N4`, `#4341`).
+const PAGE_KIND: &str = "page";
+
+/// Structured stdout marker emitted by `website/tests/pages.spec.ts` into
+/// Playwright's JUnit `<system-out>` after each page passes `axe` in a theme:
+/// `goodfetch-docs-axe-pass\t<light|dark>\t<canonical_page_id>`.
+pub(crate) const PAGE_PASS_MARKER: &str = "goodfetch-docs-axe-pass";
 
 /// Workspace files that pin Playwright, Chromium, `axe-core`, and
 /// `@axe-core/playwright` versions, axe tags, or the docs-site accessibility
@@ -108,6 +123,61 @@ pub(crate) struct SiteEntry {
     pub(crate) tree: String,
     pub(crate) at: u64,
     pub(crate) by: Layer,
+}
+
+/// A single signed per-page accessibility pass (covering both `light` and
+/// `dark` themes) recorded in `docs-axe.tsv` (`N4`, `#4341`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageEntry {
+    pub(crate) page_id: String,
+    pub(crate) audit_key: String,
+    pub(crate) host: String,
+    pub(crate) origin: String,
+    pub(crate) tree: String,
+    pub(crate) at: u64,
+    pub(crate) by: Layer,
+}
+
+/// A signed entry in `docs-axe.tsv` (`site` whole-site or `page` per-page).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LedgerEntry {
+    Site(SiteEntry),
+    Page(PageEntry),
+}
+
+/// Planned per-page accessibility sweep over `build_dir/sitemap.xml` (`N4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageSweepPlan {
+    pub(crate) content_key: String,
+    pub(crate) seed: u32,
+    pub(crate) page_keys: BTreeMap<String, PageAuditKey>,
+    pub(crate) reused: BTreeMap<String, PageEntry>,
+    pub(crate) missing: Vec<PageAuditKey>,
+    pub(crate) site_hit: Option<SiteEntry>,
+    pub(crate) reason: String,
+}
+
+impl PageSweepPlan {
+    /// Whether every `next` page is covered by valid, unexpired, same-host
+    /// signed ledger entries and Playwright execution can be skipped.
+    pub(crate) fn is_full_hit(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// Returns `(origin, tree, at, by, coverage_mode)` when [`Self::is_full_hit`]
+    /// holds, using the oldest `at` among reused pages so the recorded verdict
+    /// expires no later than its oldest reused page entry.
+    pub(crate) fn full_hit_metadata(&self) -> Option<(&str, &str, u64, Layer, &'static str)> {
+        if !self.is_full_hit() {
+            return None;
+        }
+        if let Some(site) = &self.site_hit {
+            return Some((&site.origin, &site.tree, site.at, site.by, "site"));
+        }
+        let oldest = self.reused.values().min_by_key(|entry| entry.at)?;
+        let latest = self.reused.values().max_by_key(|entry| entry.at)?;
+        Some((&latest.origin, &latest.tree, oldest.at, latest.by, "pages"))
+    }
 }
 
 /// Whether the current run is a standard merge gate, forced full gate
@@ -220,13 +290,6 @@ impl CachePolicy {
     }
 }
 
-/// Result of querying the signed content-keyed docs-site accessibility ledger.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LookupResult {
-    Hit(SiteEntry),
-    Miss { reason: String },
-}
-
 /// Path to the shared signed docs-site accessibility ledger inside `records`.
 pub(crate) fn ledger_file(records: &Path) -> PathBuf {
     records.join(LEDGER_FILE)
@@ -283,6 +346,33 @@ pub(crate) fn compute_content_key(root: &Path, build_dir: &Path) -> Result<Strin
         digest.update(&bytes);
     }
 
+    hash_audit_config(root, &mut digest)?;
+
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+/// Computes the canonical SHA-256 digest of all accessibility audit inputs
+/// under `root` (Playwright/Chromium/`axe-core`/`@axe-core/playwright`
+/// versions, `AXE_TAGS`, active axe exceptions, and the accessibility test
+/// harness and helper modules).
+pub(crate) fn compute_audit_config_digest(root: &Path) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    digest.update(b"goodfetch-docs-axe-config-v1\n");
+    hash_audit_config(root, &mut digest)?;
+    Ok(digest.finalize().into())
+}
+
+/// Computes canonical per-page SHA-256 audit keys for every `next` page in
+/// `build_dir/sitemap.xml` (`N4`, `#4341`).
+pub(crate) fn compute_page_keys(
+    root: &Path,
+    build_dir: &Path,
+) -> Result<BTreeMap<String, PageAuditKey>> {
+    let config_digest = compute_audit_config_digest(root)?;
+    docs_axe_deps::compute_page_keys(root, build_dir, &config_digest)
+}
+
+fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
     // 2. Accessibility audit inputs (versions, AXE_TAGS, harness, helpers) and
     //    active axe exception files.
     for relative in AUDIT_INPUT_FILES.into_iter().chain(AXE_EXCEPTION_FILES) {
@@ -325,8 +415,7 @@ pub(crate) fn compute_content_key(root: &Path, build_dir: &Path) -> Result<Strin
             return Err(error).with_context(|| format!("reading {}", lockfile.display()));
         }
     }
-
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(())
 }
 
 fn collect_files(base: &Path, directory: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
@@ -425,25 +514,49 @@ pub(crate) fn has_quarantined_docs_axe(root: &Path) -> Result<bool> {
     }))
 }
 
-/// Positively proves from Playwright JUnit XML files that all 32 docs-site
-/// accessibility shards (16 light + 16 dark) executed and passed with zero
-/// missing, failed, errored, or skipped shards.
-pub(crate) fn verify_junit_all_shards(junit_paths: &[PathBuf]) -> Result<()> {
-    ensure!(
-        !junit_paths.is_empty(),
-        "docs-site accessibility recording requires Playwright JUnit XML proving all 32 shards passed"
-    );
+fn expected_shard_suffix(theme: &str, shard: usize) -> String {
+    format!("in the {theme} theme › every page of next passes axe (shard {shard}/{AXE_SHARDS})")
+}
 
-    let mut expected: BTreeSet<String> = BTreeSet::new();
+fn match_axe_shard_with_theme(test_id: &str) -> Option<(&'static str, &str)> {
+    let (file, rest) = test_id.split_once(" › ")?;
+    let normalized = file.replace('\\', "/");
+    if normalized != "website/tests/pages.spec.ts" && normalized != "pages.spec.ts" {
+        return None;
+    }
     for theme in THEMES {
-        for shard in 1..=AXE_SHARDS {
-            expected.insert(expected_shard_suffix(theme, shard));
+        let prefix = format!("in the {theme} theme › every page of next passes axe (shard ");
+        if rest.starts_with(&prefix) && rest.ends_with(&format!("/{AXE_SHARDS})")) {
+            return Some((theme, rest));
         }
     }
+    None
+}
+
+/// Positively proves from Playwright JUnit XML files that every page in
+/// `expected_page_ids` executed and passed `axe` in **both** `light` and `dark`
+/// themes, with zero failed/skipped shards and zero non-shard failures. When
+/// `require_all_32_shards` is true, also requires all 32 shards (16 light + 16
+/// dark) to be present and passing.
+pub(crate) fn verify_junit_pages(
+    junit_paths: &[PathBuf],
+    expected_page_ids: &BTreeSet<String>,
+    require_all_32_shards: bool,
+) -> Result<()> {
+    ensure!(
+        !junit_paths.is_empty(),
+        "docs-site accessibility recording requires Playwright JUnit XML proving audited pages passed in both light and dark themes"
+    );
+    ensure!(
+        !expected_page_ids.is_empty(),
+        "refusing to verify per-page accessibility JUnit XML with an empty target page set"
+    );
 
     let mut passed_shards: BTreeSet<String> = BTreeSet::new();
     let mut bad_shards: Vec<String> = Vec::new();
     let mut non_shard_failures: Vec<String> = Vec::new();
+    let mut passed_light: BTreeSet<String> = BTreeSet::new();
+    let mut passed_dark: BTreeSet<String> = BTreeSet::new();
 
     for path in junit_paths {
         let text = std::fs::read_to_string(path)
@@ -451,10 +564,24 @@ pub(crate) fn verify_junit_all_shards(junit_paths: &[PathBuf]) -> Result<()> {
         let cases = junit::test_cases("playwright", &text)
             .with_context(|| format!("parsing Playwright JUnit XML {}", path.display()))?;
         for case in cases {
-            if let Some(suffix) = match_axe_shard(&case.test) {
+            if let Some((shard_theme, suffix)) = match_axe_shard_with_theme(&case.test) {
                 match case.ending {
                     Ending::Passed => {
                         passed_shards.insert(suffix.to_owned());
+                        for line in case.output.lines() {
+                            let fields: Vec<&str> = line.trim().split('\t').collect();
+                            if let [marker, theme, page_id] = fields.as_slice()
+                                && *marker == PAGE_PASS_MARKER
+                                && *theme == shard_theme
+                                && is_valid_page_id(page_id)
+                            {
+                                if *theme == "light" {
+                                    passed_light.insert((*page_id).to_owned());
+                                } else if *theme == "dark" {
+                                    passed_dark.insert((*page_id).to_owned());
+                                }
+                            }
+                        }
                     }
                     Ending::Failed => {
                         bad_shards.push(format!("{suffix} (failed)"));
@@ -480,43 +607,52 @@ pub(crate) fn verify_junit_all_shards(junit_paths: &[PathBuf]) -> Result<()> {
         bad_shards.join(", ")
     );
 
-    let missing: Vec<&str> = expected
-        .difference(&passed_shards)
-        .map(String::as_str)
-        .collect();
+    if require_all_32_shards {
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for theme in THEMES {
+            for shard in 1..=AXE_SHARDS {
+                expected.insert(expected_shard_suffix(theme, shard));
+            }
+        }
+        let missing: Vec<&str> = expected
+            .difference(&passed_shards)
+            .map(String::as_str)
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "Playwright JUnit XML proved only {}/{} docs-site accessibility shards; missing: {}",
+            passed_shards.len(),
+            expected.len(),
+            missing.join(", ")
+        );
+    }
+
+    let mut missing_pages: Vec<String> = Vec::new();
+    for page_id in expected_page_ids {
+        let has_light = passed_light.contains(page_id);
+        let has_dark = passed_dark.contains(page_id);
+        match (has_light, has_dark) {
+            (true, true) => {}
+            (true, false) => missing_pages.push(format!("{page_id} (missing dark theme pass)")),
+            (false, true) => missing_pages.push(format!("{page_id} (missing light theme pass)")),
+            (false, false) => {
+                missing_pages.push(format!("{page_id} (missing light and dark theme passes)"));
+            }
+        }
+    }
     ensure!(
-        missing.is_empty(),
-        "Playwright JUnit XML proved only {}/{} docs-site accessibility shards; missing: {}",
-        passed_shards.len(),
-        expected.len(),
-        missing.join(", ")
+        missing_pages.is_empty(),
+        "Playwright JUnit XML lacked dual-theme (light + dark) proof for {} page(s): {}",
+        missing_pages.len(),
+        missing_pages.join(", ")
     );
     Ok(())
 }
 
-fn expected_shard_suffix(theme: &str, shard: usize) -> String {
-    format!("in the {theme} theme › every page of next passes axe (shard {shard}/{AXE_SHARDS})")
-}
-
-fn match_axe_shard(test_id: &str) -> Option<&str> {
-    let (file, rest) = test_id.split_once(" › ")?;
-    let normalized = file.replace('\\', "/");
-    if normalized != "website/tests/pages.spec.ts" && normalized != "pages.spec.ts" {
-        return None;
-    }
-    for theme in THEMES {
-        let prefix = format!("in the {theme} theme › every page of next passes axe (shard ");
-        if rest.starts_with(&prefix) && rest.ends_with(&format!("/{AXE_SHARDS})")) {
-            return Some(rest);
-        }
-    }
-    None
-}
-
-/// Parses `docs-axe.tsv`, requiring every non-empty line to carry a valid
-/// HMAC-SHA256 MAC under `key`. Any unsigned, tampered, foreign-signed, or
-/// malformed line fails closed.
-pub(crate) fn parse_ledger(text: &str, key: &Key) -> Result<Vec<SiteEntry>> {
+/// Parses every signed entry (`site` and `page`) in `docs-axe.tsv`, requiring
+/// every non-empty line to carry a valid HMAC-SHA256 MAC under `key`. Any
+/// unsigned, tampered, foreign-signed, or malformed line fails closed.
+pub(crate) fn parse_ledger_entries(text: &str, key: &Key) -> Result<Vec<LedgerEntry>> {
     let mut entries = Vec::new();
     for (number, signed) in text
         .lines()
@@ -550,14 +686,47 @@ pub(crate) fn parse_ledger(text: &str, key: &Key) -> Result<Vec<SiteEntry>> {
                         number + 1
                     )
                 })?;
-                entries.push(SiteEntry {
+                entries.push(LedgerEntry::Site(SiteEntry {
                     content_key: (*content_key).to_owned(),
                     host: (*host).to_owned(),
                     origin: (*origin).to_owned(),
                     tree: (*tree).to_owned(),
                     at,
                     by,
-                });
+                }));
+            }
+            [kind, page_id, audit_key, host, origin, tree, at, by] if *kind == PAGE_KIND => {
+                ensure!(
+                    is_valid_page_id(page_id),
+                    "line {} of {LEDGER_FILE} has an invalid page id {page_id:?}",
+                    number + 1
+                );
+                ensure!(
+                    is_valid_content_key(audit_key),
+                    "line {} of {LEDGER_FILE} has an invalid page audit key {audit_key:?}",
+                    number + 1
+                );
+                let at = at.parse().with_context(|| {
+                    format!(
+                        "line {} of {LEDGER_FILE} has invalid timestamp {at:?}",
+                        number + 1
+                    )
+                })?;
+                let by = Layer::from_name(by).with_context(|| {
+                    format!(
+                        "line {} of {LEDGER_FILE} names unknown layer {by:?}",
+                        number + 1
+                    )
+                })?;
+                entries.push(LedgerEntry::Page(PageEntry {
+                    page_id: (*page_id).to_owned(),
+                    audit_key: (*audit_key).to_owned(),
+                    host: (*host).to_owned(),
+                    origin: (*origin).to_owned(),
+                    tree: (*tree).to_owned(),
+                    at,
+                    by,
+                }));
             }
             _ => bail!(
                 "line {} of {LEDGER_FILE} has unrecognized format: {payload:?}",
@@ -568,7 +737,7 @@ pub(crate) fn parse_ledger(text: &str, key: &Key) -> Result<Vec<SiteEntry>> {
     Ok(entries)
 }
 
-/// Renders one signed line for `docs-axe.tsv`.
+/// Renders one signed `site` line for `docs-axe.tsv`.
 pub(crate) fn render_site_line(entry: &SiteEntry, key: &Key) -> String {
     let mut payload = String::new();
     let _ = write!(
@@ -584,17 +753,45 @@ pub(crate) fn render_site_line(entry: &SiteEntry, key: &Key) -> String {
     signed_line(LEDGER_DOMAIN, &payload, key)
 }
 
-/// Reads and verifies all entries from `records/docs-axe.tsv`. Returns an empty
-/// vector when the file does not exist yet; fails closed on any tamper or I/O
-/// error.
-pub(crate) fn read_ledger(records: &Path, key: &Key) -> Result<Vec<SiteEntry>> {
+/// Renders one signed `page` line for `docs-axe.tsv`.
+pub(crate) fn render_page_line(entry: &PageEntry, key: &Key) -> String {
+    let mut payload = String::new();
+    let _ = write!(
+        payload,
+        "{PAGE_KIND}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        entry.page_id,
+        entry.audit_key,
+        entry.host,
+        entry.origin,
+        entry.tree,
+        entry.at,
+        entry.by.name()
+    );
+    signed_line(LEDGER_DOMAIN, &payload, key)
+}
+
+/// Reads and verifies all (`site` and `page`) entries from
+/// `records/docs-axe.tsv`. Returns an empty vector when the file does not exist
+/// yet; fails closed on any tamper or I/O error.
+pub(crate) fn read_ledger_entries(records: &Path, key: &Key) -> Result<Vec<LedgerEntry>> {
     let path = ledger_file(records);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    parse_ledger(&text, key).with_context(|| format!("reading {}", path.display()))
+    parse_ledger_entries(&text, key).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Reads and verifies all whole-site entries from `records/docs-axe.tsv`.
+pub(crate) fn read_ledger(records: &Path, key: &Key) -> Result<Vec<SiteEntry>> {
+    Ok(read_ledger_entries(records, key)?
+        .into_iter()
+        .filter_map(|entry| match entry {
+            LedgerEntry::Site(site) => Some(site),
+            LedgerEntry::Page(_) => None,
+        })
+        .collect())
 }
 
 /// Appends one HMAC-SHA256 signed site entry to `records/docs-axe.tsv` after
@@ -607,59 +804,37 @@ pub(crate) fn append_site_entry(records: &Path, entry: &SiteEntry, key: &Key) ->
     );
     // Validate existing ledger before appending so a tampered ledger is never
     // silently extended.
-    let _ = read_ledger(records, key)?;
+    let _ = read_ledger_entries(records, key)?;
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
     let line = render_site_line(entry, key);
     output::append(&ledger_file(records), &line)
 }
 
-/// Looks up a valid, unexpired, same-host signed site accessibility entry for
-/// `content_key`, honoring [`CachePolicy`] fail-closed bypass rules.
-pub(crate) fn lookup_site_entry(
-    records: &Path,
-    key: &Key,
-    content_key: &str,
-    host: &str,
-    now: u64,
-    policy: CachePolicy,
-) -> Result<LookupResult> {
-    if let Some(reason) = policy.reuse_bypass_reason() {
-        return Ok(LookupResult::Miss {
-            reason: reason.to_owned(),
-        });
+/// Appends HMAC-SHA256 signed per-page entries to `records/docs-axe.tsv` after
+/// verifying the existing ledger (if any) is intact and validly signed.
+pub(crate) fn append_page_entries(records: &Path, entries: &[PageEntry], key: &Key) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
     }
-    let path = ledger_file(records);
-    if !path.exists() {
-        return Ok(LookupResult::Miss {
-            reason: "no signed docs-site accessibility ledger entry exists yet".to_owned(),
-        });
+    for entry in entries {
+        ensure!(
+            is_valid_page_id(&entry.page_id),
+            "refusing to write invalid docs-site page id: {:?}",
+            entry.page_id
+        );
+        ensure!(
+            is_valid_content_key(&entry.audit_key),
+            "refusing to write invalid docs-site page audit key: {:?}",
+            entry.audit_key
+        );
     }
-    let entries = read_ledger(records, key)?;
-    let mut saw_other_host = false;
-    let mut saw_expired = false;
-    for entry in entries.into_iter().rev() {
-        if entry.content_key != content_key {
-            continue;
-        }
-        if entry.host != host {
-            saw_other_host = true;
-            continue;
-        }
-        if past_max_age(now, entry.at) {
-            saw_expired = true;
-            continue;
-        }
-        return Ok(LookupResult::Hit(entry));
+    let _ = read_ledger_entries(records, key)?;
+    std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
+    let mut rendered = String::new();
+    for entry in entries {
+        rendered.push_str(&render_page_line(entry, key));
     }
-    let reason = if saw_expired {
-        "matching signed docs-site accessibility entry expired past MAX_AGE".to_owned()
-    } else if saw_other_host {
-        "matching signed docs-site accessibility entry belongs to another host fingerprint"
-            .to_owned()
-    } else {
-        "no signed docs-site accessibility entry matches this content key".to_owned()
-    };
-    Ok(LookupResult::Miss { reason })
+    output::append(&ledger_file(records), &rendered)
 }
 
 /// Verifies that `records/docs-axe.tsv` holds a valid, unexpired, same-host
@@ -697,6 +872,282 @@ pub(crate) fn verify_signed_entry(
         expected.host,
         expected.origin
     )
+}
+
+/// Verified full-sitemap coverage summary returned by
+/// [`verify_full_sitemap_coverage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SitemapCoverage {
+    /// Distinct origin commits whose signed ledger entries cover the built
+    /// `next` sitemap.
+    pub(crate) origins: BTreeSet<String>,
+    /// Oldest `at` timestamp among all covering entries (determines expiry).
+    pub(crate) oldest_at: u64,
+}
+
+/// Plans an incremental per-page accessibility sweep over `build_dir` against
+/// `records/docs-axe.tsv`, honoring [`CachePolicy`] bypass rules (`N4`, `#4341`).
+pub(crate) fn plan_page_sweep(
+    root: &Path,
+    build_dir: &Path,
+    records: &Path,
+    key: &Key,
+    host: &str,
+    now: u64,
+    policy: CachePolicy,
+) -> Result<PageSweepPlan> {
+    let content_key = compute_content_key(root, build_dir)?;
+    let seed = sweep_seed(&content_key)?;
+    let page_keys = compute_page_keys(root, build_dir)?;
+
+    if let Some(reason) = policy.reuse_bypass_reason() {
+        return Ok(PageSweepPlan {
+            content_key,
+            seed,
+            missing: page_keys.values().cloned().collect(),
+            page_keys,
+            reused: BTreeMap::new(),
+            site_hit: None,
+            reason: reason.to_owned(),
+        });
+    }
+
+    let entries = read_ledger_entries(records, key)?;
+    let mut site_hit: Option<SiteEntry> = None;
+    let mut valid_pages: BTreeMap<(&str, &str), PageEntry> = BTreeMap::new();
+    let mut saw_other_host = false;
+    let mut saw_expired = false;
+
+    for entry in entries.iter().rev() {
+        match entry {
+            LedgerEntry::Site(site) if site.content_key == content_key => {
+                if site.host != host {
+                    saw_other_host = true;
+                } else if past_max_age(now, site.at) {
+                    saw_expired = true;
+                } else if site_hit.is_none() {
+                    site_hit = Some(site.clone());
+                }
+            }
+            LedgerEntry::Page(page) => {
+                if let Some(expected) = page_keys.get(&page.page_id)
+                    && expected.audit_key == page.audit_key
+                {
+                    if page.host != host {
+                        saw_other_host = true;
+                    } else if past_max_age(now, page.at) {
+                        saw_expired = true;
+                    } else {
+                        valid_pages
+                            .entry((page.page_id.as_str(), page.audit_key.as_str()))
+                            .or_insert_with(|| page.clone());
+                    }
+                }
+            }
+            LedgerEntry::Site(_) => {}
+        }
+    }
+
+    let mut reused = BTreeMap::new();
+    let mut missing = Vec::new();
+    for (page_id, pk) in &page_keys {
+        if let Some(entry) = valid_pages.get(&(page_id.as_str(), pk.audit_key.as_str())) {
+            reused.insert(page_id.clone(), entry.clone());
+        } else if let Some(site) = &site_hit {
+            reused.insert(
+                page_id.clone(),
+                PageEntry {
+                    page_id: page_id.clone(),
+                    audit_key: pk.audit_key.clone(),
+                    host: site.host.clone(),
+                    origin: site.origin.clone(),
+                    tree: site.tree.clone(),
+                    at: site.at,
+                    by: site.by,
+                },
+            );
+        } else {
+            missing.push(pk.clone());
+        }
+    }
+
+    let reason = describe_sweep_outcome(
+        page_keys.len(),
+        reused.len(),
+        missing.len(),
+        site_hit.is_some(),
+        saw_expired,
+        saw_other_host,
+    );
+
+    Ok(PageSweepPlan {
+        content_key,
+        seed,
+        page_keys,
+        reused,
+        missing,
+        site_hit,
+        reason,
+    })
+}
+
+fn describe_sweep_outcome(
+    total: usize,
+    reused: usize,
+    missing: usize,
+    site_hit: bool,
+    saw_expired: bool,
+    saw_other_host: bool,
+) -> String {
+    if missing == 0 && site_hit {
+        "reused signed content-keyed accessibility pass".to_owned()
+    } else if missing == 0 {
+        format!("reused signed per-page accessibility passes for all {total} next page(s)")
+    } else if reused > 0 {
+        format!(
+            "{missing} of {total} next page(s) require fresh accessibility audit ({reused} reused)"
+        )
+    } else if saw_expired {
+        "matching signed docs-site accessibility entry expired past MAX_AGE".to_owned()
+    } else if saw_other_host {
+        "matching signed docs-site accessibility entry belongs to another host fingerprint"
+            .to_owned()
+    } else {
+        "no signed docs-site accessibility entry matches this built docs site".to_owned()
+    }
+}
+
+/// Verifies that every `next` page in `page_keys` is covered by a valid,
+/// unexpired, same-host HMAC-SHA256 signed ledger entry in `records/docs-axe.tsv`.
+/// When `require_origin_head` is `Some(head)` (e.g. `Form::All` / `T3`), every
+/// covering entry must originate on `head` itself rather than reusing an earlier
+/// commit.
+pub(crate) fn verify_full_sitemap_coverage(
+    records: &Path,
+    key: &Key,
+    page_keys: &BTreeMap<String, PageAuditKey>,
+    expected_site_key: &str,
+    host: &str,
+    now: u64,
+    require_origin_head: Option<&str>,
+) -> Result<SitemapCoverage> {
+    ensure!(
+        !page_keys.is_empty(),
+        "built docs sitemap lists zero `next` pages"
+    );
+    let path = ledger_file(records);
+    ensure!(
+        path.exists(),
+        "signed docs-site accessibility ledger {} is missing",
+        path.display()
+    );
+    let entries = read_ledger_entries(records, key)?;
+
+    let mut matching_site: Option<&SiteEntry> = None;
+    let mut matching_pages: BTreeMap<(&str, &str), &PageEntry> = BTreeMap::new();
+    let mut page_diag: BTreeMap<&str, &'static str> = BTreeMap::new();
+
+    for entry in entries.iter().rev() {
+        match entry {
+            LedgerEntry::Site(site) if site.content_key == expected_site_key => {
+                if site.host == host
+                    && !past_max_age(now, site.at)
+                    && require_origin_head.is_none_or(|head| site.origin == head)
+                    && matching_site.is_none()
+                {
+                    matching_site = Some(site);
+                }
+            }
+            LedgerEntry::Page(page) => {
+                if let Some(expected) = page_keys.get(&page.page_id)
+                    && expected.audit_key == page.audit_key
+                {
+                    if page.host != host {
+                        page_diag
+                            .entry(page.page_id.as_str())
+                            .or_insert("host fingerprint mismatch");
+                    } else if past_max_age(now, page.at) {
+                        page_diag
+                            .entry(page.page_id.as_str())
+                            .or_insert("expired past MAX_AGE");
+                    } else if require_origin_head.is_some_and(|head| page.origin != head) {
+                        page_diag
+                            .entry(page.page_id.as_str())
+                            .or_insert("reuses an earlier commit in a T3 full gate");
+                    } else {
+                        matching_pages
+                            .entry((page.page_id.as_str(), page.audit_key.as_str()))
+                            .or_insert(page);
+                    }
+                }
+            }
+            LedgerEntry::Site(_) => {}
+        }
+    }
+
+    let mut origins = BTreeSet::new();
+    let mut oldest_at = u64::MAX;
+    let mut uncovered = Vec::new();
+    for (page_id, pk) in page_keys {
+        if let Some(page) = matching_pages.get(&(page_id.as_str(), pk.audit_key.as_str())) {
+            origins.insert(page.origin.clone());
+            oldest_at = oldest_at.min(page.at);
+        } else if let Some(site) = matching_site {
+            origins.insert(site.origin.clone());
+            oldest_at = oldest_at.min(site.at);
+        } else {
+            let detail = page_diag
+                .get(page_id.as_str())
+                .copied()
+                .unwrap_or("missing signed per-page entry");
+            uncovered.push(format!("{page_id} ({detail})"));
+        }
+    }
+
+    ensure!(
+        uncovered.is_empty(),
+        "signed docs-site accessibility ledger {} does not cover {}/{} `next` page(s): {}",
+        path.display(),
+        uncovered.len(),
+        page_keys.len(),
+        uncovered.join(", ")
+    );
+    Ok(SitemapCoverage { origins, oldest_at })
+}
+
+/// Writes a JSON array of sitemap paths (for `GOODFETCH_DOCS_AXE_PAGES_FILE`).
+pub(crate) fn write_pages_file(path: &Path, pages: &[PageAuditKey]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let paths: Vec<&str> = pages
+        .iter()
+        .map(|page| page.sitemap_path.as_str())
+        .collect();
+    let json = serde_json::to_string_pretty(&paths)
+        .context("serializing target docs-site axe pages list")?;
+    std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Reads a JSON array of sitemap paths written for `GOODFETCH_DOCS_AXE_PAGES_FILE`
+/// and converts each entry to its canonical page identifier.
+pub(crate) fn read_pages_file(path: &Path) -> Result<BTreeSet<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading target docs-site axe pages file {}", path.display()))?;
+    let paths: Vec<String> = serde_json::from_str(&text)
+        .with_context(|| format!("parsing target docs-site axe pages file {}", path.display()))?;
+    let mut page_ids = BTreeSet::new();
+    for sitemap_path in paths {
+        let id = canonical_page_id(&sitemap_path);
+        ensure!(
+            is_valid_page_id(&id),
+            "invalid page path {sitemap_path:?} in {}",
+            path.display()
+        );
+        page_ids.insert(id);
+    }
+    Ok(page_ids)
 }
 
 #[cfg(test)]
@@ -796,11 +1247,18 @@ mod tests {
         skip_shard: Option<(&str, usize)>,
         fail_shard: Option<(&str, usize)>,
         omit_shard: Option<(&str, usize)>,
+        light_pages: &[&str],
+        dark_pages: &[&str],
     ) -> String {
         let mut xml = String::from(
             r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">"#,
         );
         for theme in THEMES {
+            let pages = if theme == "light" {
+                light_pages
+            } else {
+                dark_pages
+            };
             for shard in 1..=AXE_SHARDS {
                 if omit_shard == Some((theme, shard)) {
                     continue;
@@ -815,6 +1273,15 @@ mod tests {
                     let _ = write!(
                         xml,
                         r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="0.0"><skipped/></testcase>"#
+                    );
+                } else if shard == 1 && !pages.is_empty() {
+                    let mut out = String::new();
+                    for page in pages {
+                        let _ = writeln!(out, "{PAGE_PASS_MARKER}\t{theme}\t{page}");
+                    }
+                    let _ = write!(
+                        xml,
+                        r#"<testcase classname="website/tests/pages.spec.ts" name="{name}" time="1.0"><system-out>{out}</system-out></testcase>"#
                     );
                 } else {
                     let _ = write!(
@@ -918,29 +1385,96 @@ mod tests {
     }
 
     #[test]
-    fn junit_proof_accepts_32_passing_shards_and_rejects_missing_failed_or_skipped() {
+    fn junit_proof_accepts_dual_theme_passes_and_rejects_missing_single_theme_failed_or_skipped() {
         let dir = tempfile::tempdir().unwrap();
+        let expected: BTreeSet<String> = ["/collie/install".to_owned()].into_iter().collect();
+
         let all_pass = dir.path().join("pass.xml");
-        std::fs::write(&all_pass, junit_for_shards(None, None, None)).unwrap();
-        verify_junit_all_shards(&[all_pass]).unwrap();
+        std::fs::write(
+            &all_pass,
+            junit_for_shards(None, None, None, &["/collie/install"], &["/collie/install"]),
+        )
+        .unwrap();
+        verify_junit_pages(&[all_pass], &expected, true).unwrap();
+
+        let light_only = dir.path().join("light-only.xml");
+        std::fs::write(
+            &light_only,
+            junit_for_shards(None, None, None, &["/collie/install"], &[]),
+        )
+        .unwrap();
+        let err = verify_junit_pages(&[light_only], &expected, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing dark theme pass"), "unexpected: {err}");
+
+        let dark_only = dir.path().join("dark-only.xml");
+        std::fs::write(
+            &dark_only,
+            junit_for_shards(None, None, None, &[], &["/collie/install"]),
+        )
+        .unwrap();
+        let err = verify_junit_pages(&[dark_only], &expected, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing light theme pass"),
+            "unexpected: {err}"
+        );
 
         let missing = dir.path().join("missing.xml");
-        std::fs::write(&missing, junit_for_shards(None, None, Some(("dark", 16)))).unwrap();
-        let err = verify_junit_all_shards(&[missing]).unwrap_err().to_string();
+        std::fs::write(
+            &missing,
+            junit_for_shards(
+                None,
+                None,
+                Some(("dark", 16)),
+                &["/collie/install"],
+                &["/collie/install"],
+            ),
+        )
+        .unwrap();
+        let err = verify_junit_pages(&[missing], &expected, true)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("31/32"), "unexpected error: {err}");
         assert!(err.contains("shard 16/16"), "unexpected error: {err}");
 
         let failed = dir.path().join("failed.xml");
-        std::fs::write(&failed, junit_for_shards(None, Some(("light", 3)), None)).unwrap();
-        let err = verify_junit_all_shards(&[failed]).unwrap_err().to_string();
+        std::fs::write(
+            &failed,
+            junit_for_shards(
+                None,
+                Some(("light", 3)),
+                None,
+                &["/collie/install"],
+                &["/collie/install"],
+            ),
+        )
+        .unwrap();
+        let err = verify_junit_pages(&[failed], &expected, true)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("(shard 3/16) (failed)"),
             "unexpected error: {err}"
         );
 
         let skipped = dir.path().join("skipped.xml");
-        std::fs::write(&skipped, junit_for_shards(Some(("dark", 7)), None, None)).unwrap();
-        let err = verify_junit_all_shards(&[skipped]).unwrap_err().to_string();
+        std::fs::write(
+            &skipped,
+            junit_for_shards(
+                Some(("dark", 7)),
+                None,
+                None,
+                &["/collie/install"],
+                &["/collie/install"],
+            ),
+        )
+        .unwrap();
+        let err = verify_junit_pages(&[skipped], &expected, true)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("(shard 7/16) (skipped)"),
             "unexpected error: {err}"
@@ -966,109 +1500,199 @@ date = 2026-12-01
         assert!(has_quarantined_docs_axe(dir.path()).unwrap());
     }
 
-    #[test]
-    fn signed_ledger_reuses_valid_entry_and_rejects_tamper_foreign_host_and_expiry() {
-        let dir = tempfile::tempdir().unwrap();
-        let records = dir.path().join("records");
-        let key = test_key();
-        let content_key = "a".repeat(64);
-        let entry = SiteEntry {
-            content_key: content_key.clone(),
+    fn seed_page_ledger(
+        root: &Path,
+        build: &Path,
+        records: &Path,
+        key: &Key,
+    ) -> (String, BTreeMap<String, PageAuditKey>) {
+        let content_key = compute_content_key(root, build).unwrap();
+        let page_keys = compute_page_keys(root, build).unwrap();
+        let page_entry = PageEntry {
+            page_id: "/collie/install".to_owned(),
+            audit_key: page_keys["/collie/install"].audit_key.clone(),
             host: "host-a".to_owned(),
             origin: "1111111111111111111111111111111111111111".to_owned(),
             tree: "2222222222222222222222222222222222222222".to_owned(),
             at: NOW,
             by: Layer::Merge,
         };
-        append_site_entry(&records, &entry, &key).unwrap();
+        append_page_entries(records, std::slice::from_ref(&page_entry), key).unwrap();
+        (content_key, page_keys)
+    }
 
-        // Hit on same host within MAX_AGE.
-        let hit = lookup_site_entry(
+    #[test]
+    fn signed_per_page_ledger_reuses_valid_entry_and_rejects_foreign_host_and_expiry() {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
+        let key = test_key();
+        let (content_key, page_keys) = seed_page_ledger(root, &build, &records, &key);
+
+        let hit = plan_page_sweep(
+            root,
+            &build,
             &records,
             &key,
-            &content_key,
             "host-a",
             NOW + 60,
             default_t2_policy(),
         )
         .unwrap();
-        assert_eq!(hit, LookupResult::Hit(entry.clone()));
-        verify_signed_entry(&records, &key, &entry, NOW + 60).unwrap();
-
-        // Miss on different host fingerprint.
-        let other_host = lookup_site_entry(
+        assert!(hit.is_full_hit());
+        assert_eq!(hit.reused.len(), 1);
+        verify_full_sitemap_coverage(
             &records,
             &key,
+            &page_keys,
             &content_key,
+            "host-a",
+            NOW + 60,
+            None,
+        )
+        .unwrap();
+
+        let other_host = plan_page_sweep(
+            root,
+            &build,
+            &records,
+            &key,
             "host-b",
             NOW + 60,
             default_t2_policy(),
         )
         .unwrap();
-        assert!(matches!(other_host, LookupResult::Miss { .. }));
+        assert!(!other_host.is_full_hit());
+        assert!(
+            verify_full_sitemap_coverage(
+                &records,
+                &key,
+                &page_keys,
+                &content_key,
+                "host-b",
+                NOW + 60,
+                None
+            )
+            .is_err()
+        );
 
-        // Miss and verify rejection after MAX_AGE expiration.
-        let expired = lookup_site_entry(
+        let expired = plan_page_sweep(
+            root,
+            &build,
             &records,
             &key,
-            &content_key,
             "host-a",
             NOW + MAX_AGE + 1,
             default_t2_policy(),
         )
         .unwrap();
-        assert!(matches!(expired, LookupResult::Miss { .. }));
-        assert!(verify_signed_entry(&records, &key, &entry, NOW + MAX_AGE + 1).is_err());
-
-        // Foreign key rejects the ledger fail-closed.
+        assert!(!expired.is_full_hit());
         assert!(
-            lookup_site_entry(
+            verify_full_sitemap_coverage(
+                &records,
+                &key,
+                &page_keys,
+                &content_key,
+                "host-a",
+                NOW + MAX_AGE + 1,
+                None
+            )
+            .is_err()
+        );
+
+        assert!(
+            plan_page_sweep(
+                root,
+                &build,
                 &records,
                 &foreign_key(),
-                &content_key,
                 "host-a",
                 NOW + 60,
                 default_t2_policy()
             )
             .is_err()
         );
-        assert!(verify_signed_entry(&records, &foreign_key(), &entry, NOW + 60).is_err());
-
-        // Tampered ledger line fails closed.
-        let path = ledger_file(&records);
-        let tampered = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("host-a", "host-tampered");
-        std::fs::write(&path, tampered).unwrap();
         assert!(
-            lookup_site_entry(
+            verify_full_sitemap_coverage(
                 &records,
-                &key,
+                &foreign_key(),
+                &page_keys,
                 &content_key,
-                "host-tampered",
+                "host-a",
                 NOW + 60,
-                default_t2_policy()
+                None
             )
             .is_err()
         );
-        assert!(verify_signed_entry(&records, &key, &entry, NOW + 60).is_err());
     }
 
     #[test]
-    fn bypass_policies_always_skip_cached_accessibility_verdicts() {
-        let dir = tempfile::tempdir().unwrap();
-        let records = dir.path().join("records");
+    fn tampered_per_page_ledger_fails_closed() {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
         let key = test_key();
-        let content_key = "a".repeat(64);
-        let entry = SiteEntry {
-            content_key: content_key.clone(),
+        let content_key = compute_content_key(root, &build).unwrap();
+        let page_keys = compute_page_keys(root, &build).unwrap();
+        let page_entry = PageEntry {
+            page_id: "/collie/install".to_owned(),
+            audit_key: page_keys["/collie/install"].audit_key.clone(),
             host: "host-a".to_owned(),
             origin: "1111111111111111111111111111111111111111".to_owned(),
             tree: "2222222222222222222222222222222222222222".to_owned(),
             at: NOW,
             by: Layer::Merge,
         };
-        append_site_entry(&records, &entry, &key).unwrap();
+        append_page_entries(&records, std::slice::from_ref(&page_entry), &key).unwrap();
+
+        let path = ledger_file(&records);
+        let tampered = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("host-a", "host-tampered");
+        std::fs::write(&path, tampered).unwrap();
+        assert!(
+            plan_page_sweep(
+                root,
+                &build,
+                &records,
+                &key,
+                "host-tampered",
+                NOW + 60,
+                default_t2_policy()
+            )
+            .is_err()
+        );
+        assert!(
+            verify_full_sitemap_coverage(
+                &records,
+                &key,
+                &page_keys,
+                &content_key,
+                "host-a",
+                NOW + 60,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bypass_policies_always_skip_cached_accessibility_verdicts() {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
+        let key = test_key();
+        let page_keys = compute_page_keys(root, &build).unwrap();
+        let page_entry = PageEntry {
+            page_id: "/collie/install".to_owned(),
+            audit_key: page_keys["/collie/install"].audit_key.clone(),
+            host: "host-a".to_owned(),
+            origin: "1111111111111111111111111111111111111111".to_owned(),
+            tree: "2222222222222222222222222222222222222222".to_owned(),
+            at: NOW,
+            by: Layer::Merge,
+        };
+        append_page_entries(&records, std::slice::from_ref(&page_entry), &key).unwrap();
 
         for bypassed in [
             CachePolicy::from_flags(Form::T2, Layer::Merge, (true, false), (false, false), false),
@@ -1091,10 +1715,10 @@ date = 2026-12-01
             CachePolicy::from_flags(Form::T2, Layer::Merge, (false, false), (false, true), false),
             CachePolicy::from_flags(Form::T2, Layer::Merge, (false, false), (false, false), true),
         ] {
-            let res = lookup_site_entry(&records, &key, &content_key, "host-a", NOW + 60, bypassed)
+            let plan = plan_page_sweep(root, &build, &records, &key, "host-a", NOW + 60, bypassed)
                 .unwrap();
             assert!(
-                matches!(res, LookupResult::Miss { .. }),
+                !plan.is_full_hit() && plan.reused.is_empty(),
                 "policy {bypassed:?} must bypass cached accessibility verdict"
             );
         }

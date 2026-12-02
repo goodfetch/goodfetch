@@ -108,9 +108,10 @@ docs-site-build:
     cargo run --quiet --bin xtask -- docs-samples extract
     cargo run --quiet --bin xtask -- docs-samples check --language-check target/docs-site/language-check.json
 
-# Runs the 32 docs-site Playwright `axe` WCAG 2.2 AA accessibility shards
-# (16 light + 16 dark) over the prebuilt docs site with a content-key-derived
-# shuffle seed (`N3`, #4340; ADR 0135, ADR 0073).
+# Runs the docs-site Playwright `axe` WCAG 2.2 AA accessibility shards
+# (16 light + 16 dark, or the targeted incremental subset named in
+# `GOODFETCH_DOCS_AXE_PAGES_FILE`, `N4` #4341) over the prebuilt docs site
+# with a content-key-derived shuffle seed (`N3` #4340; ADR 0135, ADR 0073).
 docs-site-axe:
     #!/usr/bin/env bash
     set -euo pipefail

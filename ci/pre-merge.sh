@@ -872,20 +872,25 @@ red_elsewhere() {
   echo "Gate step $1: red ($why)"
   went_red "$1 ($why)" 1
 }
-# Runs the dedicated `docs-site-axe` gate step (`N3`, #4340; ADR 0135, ADR 0073):
-# computes the whole-site content key over the built docs site and audit inputs,
-# reuses a valid signed unexpired same-host pass when permitted (never under
-# `GOODFETCH_GATE_FULL=1`, `T3`, Release, `--observe-t2`, or quarantine), or
-# executes all 32 Playwright axe shards with the content-key-derived seed and
-# records a reusable signed pass only on positive 32-shard JUnit XML proof.
+# Runs the dedicated `docs-site-axe` gate step (`N3`/`N4`, #4340/#4341; ADR
+# 0135, ADR 0073): computes per-page and whole-site audit keys over the built
+# docs site and audit inputs, reuses unexpired same-host signed ledger entries
+# when permitted (never under `GOODFETCH_GATE_FULL=1`, `T3`, Release,
+# `--observe-t2`, or quarantine), skips Playwright when zero `next` pages miss,
+# runs Playwright incrementally on only changed/added/expired `next` pages when
+# a subset misses, or runs all 32 shards on a full sweep, recording reusable
+# signed entries only on dual-theme (`light` + `dark`) JUnit proof.
 run_docs_site_axe() {
   if [[ ! -f target/docs-site/build/sitemap.xml ]]; then
     gated docs-site-axe just docs-site-axe
     return 0
   fi
   local status=0 lookup_args=() lookup_out="" key="" seed="" hit="" reason="" origin="" tree="" at="" by="" variables=""
+  local total_pages=0 reused_pages=0 missing_pages=0 missing_file="target/docs-site/axe-missing-pages.json"
+  local use_incremental=0
   mark_test_step docs-site-axe
   clear_evidence docs-site-axe
+  rm -f "$missing_file"
   if [[ -n $planning && $planned != none ]]; then
     variables=$("$(dirname "${BASH_SOURCE[0]}")/gate-variables.sh")
     lookup_args=(
@@ -895,6 +900,7 @@ run_docs_site_axe() {
       --layer "$layer"
       --now "$(date +%s)"
       --environment "$variables"
+      --write-missing-pages "$missing_file"
     )
     [[ -z ${GOODFETCH_GATE_FULL:-} ]] || lookup_args+=(--full)
     [[ ${GOODFETCH_OBSERVE_T2:-0} != 1 ]] || lookup_args+=(--observe-t2)
@@ -909,12 +915,15 @@ run_docs_site_axe() {
     seed=$(output_value seed "$lookup_out")
     hit=$(output_value hit "$lookup_out")
     reason=$(output_value reason "$lookup_out")
+    total_pages=$(output_value total_pages "$lookup_out")
+    reused_pages=$(output_value reused_pages "$lookup_out")
+    missing_pages=$(output_value missing_pages "$lookup_out")
     if [[ $hit == true ]]; then
       origin=$(output_value origin "$lookup_out")
       tree=$(output_value tree "$lookup_out")
       at=$(output_value at "$lookup_out")
       by=$(output_value by "$lookup_out")
-      echo "Gate step docs-site-axe: reused signed content-keyed pass (${key:0:12}) from ${origin:0:10} ($reason)"
+      echo "Gate step docs-site-axe: reused signed accessibility passes (${reused_pages}/${total_pages} pages, ${key:0:12}) from ${origin:0:10} ($reason)"
       just _gate-record "$layer" "$planned" docs-site-axe pass \
         --content-key "$key" \
         --reused-origin "$origin" \
@@ -923,21 +932,32 @@ run_docs_site_axe() {
         --reused-by "$by"
       return 0
     fi
+    if [[ $missing_pages -gt 0 && $missing_pages -lt $total_pages && -f $missing_file ]]; then
+      use_incremental=1
+      echo "Gate step docs-site-axe: auditing ${missing_pages}/${total_pages} changed/added/expired next page(s) (${reused_pages} reused from signed ledger)"
+    fi
   else
     lookup_out=$(just _gate-docs-axe key)
     key=$(output_value content_key "$lookup_out")
     seed=$(output_value seed "$lookup_out")
   fi
-  timed docs-site-axe env GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEED="$seed" just docs-site-axe || status=$?
+  if [[ $use_incremental -eq 1 ]]; then
+    timed docs-site-axe env GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEED="$seed" GOODFETCH_DOCS_AXE_PAGES_FILE="$missing_file" just docs-site-axe || status=$?
+  else
+    timed docs-site-axe env GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEED="$seed" just docs-site-axe || status=$?
+  fi
   if [[ $form == t2 && $status -ne 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
     echo "note[observe-t2] gate step docs-site-axe exited $status during --observe-t2 ramp (non-blocking)" >&2
     status=0
   fi
   if [[ -n $planning && $planned != none ]]; then
     if [[ $status -eq 0 && ${GOODFETCH_OBSERVE_T2:-0} != 1 ]]; then
-      if ! just _gate-record "$layer" "$planned" docs-site-axe pass \
-        --content-key "$key" \
-        --junit target/junit/playwright-docs-axe.xml; then
+      local record_args=(
+        --content-key "$key"
+        --junit target/junit/playwright-docs-axe.xml
+      )
+      [[ $use_incremental -ne 1 ]] || record_args+=(--pages-file "$missing_file")
+      if ! just _gate-record "$layer" "$planned" docs-site-axe pass "${record_args[@]}"; then
         status=$?
       fi
     elif [[ $status -eq 0 ]]; then

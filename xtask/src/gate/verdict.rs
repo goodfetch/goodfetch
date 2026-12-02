@@ -215,8 +215,52 @@ fn check_docs_axe_outcome(
         return;
     }
     if let Some(content_key) = &outcome.content_key {
+        check_docs_axe_content_key(
+            problems,
+            origins,
+            (root, records, key, docs_build_dir),
+            (head, host, form, now),
+            (name, label),
+            outcome,
+            content_key,
+        );
+    } else {
+        check_outcome(
+            problems,
+            origins,
+            earlier,
+            (head, tree),
+            (name, label, checked_key),
+            outcome,
+        );
+    }
+}
+
+fn check_docs_axe_content_key(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    (root, records, key, docs_build_dir): (&Path, &Path, &Key, &Path),
+    (head, host, form, now): (&str, &str, Form, u64),
+    (name, label): (&str, &str),
+    outcome: &Outcome,
+    content_key: &str,
+) {
+    if !docs_axe::is_valid_content_key(content_key) {
+        problems.push(format!(
+            "{name}{label} content-keyed verdict rejected: invalid content key {content_key:?}"
+        ));
+        return;
+    }
+    if super::plan::past_max_age(now, outcome.at) {
+        problems.push(format!(
+            "{name}{label} content-keyed verdict from {} is expired (past MAX_AGE)",
+            short(&outcome.origin)
+        ));
+        return;
+    }
+    if !docs_build_dir.join("sitemap.xml").is_file() {
         let expected = SiteEntry {
-            content_key: content_key.clone(),
+            content_key: content_key.to_owned(),
             host: host.to_owned(),
             origin: outcome.origin.clone(),
             tree: outcome.tree.clone(),
@@ -229,35 +273,57 @@ fn check_docs_axe_outcome(
             ));
             return;
         }
-        if docs_build_dir.join("sitemap.xml").is_file() {
-            match docs_axe::compute_content_key(root, docs_build_dir) {
-                Ok(actual) if actual != *content_key => {
-                    problems.push(format!(
-                        "{name}{label} content key {content_key} does not match current built docs site {actual}"
-                    ));
-                    return;
-                }
-                Err(error) => {
-                    problems.push(format!(
-                        "{name}{label} failed computing built docs site content key: {error:#}"
-                    ));
-                    return;
-                }
-                Ok(_) => {}
-            }
-        }
         if outcome.origin != head {
             origins.insert(outcome.origin.clone());
         }
-    } else {
-        check_outcome(
-            problems,
-            origins,
-            earlier,
-            (head, tree),
-            (name, label, checked_key),
-            outcome,
-        );
+        return;
+    }
+    match docs_axe::compute_content_key(root, docs_build_dir) {
+        Ok(actual) if actual != content_key => {
+            problems.push(format!(
+                "{name}{label} content key {content_key} does not match current built docs site {actual}"
+            ));
+            return;
+        }
+        Err(error) => {
+            problems.push(format!(
+                "{name}{label} failed computing built docs site content key: {error:#}"
+            ));
+            return;
+        }
+        Ok(_) => {}
+    }
+    let page_keys = match docs_axe::compute_page_keys(root, docs_build_dir) {
+        Ok(keys) => keys,
+        Err(error) => {
+            problems.push(format!(
+                "{name}{label} failed computing per-page accessibility keys: {error:#}"
+            ));
+            return;
+        }
+    };
+    let require_origin_head = (form == Form::All).then_some(head);
+    match docs_axe::verify_full_sitemap_coverage(
+        records,
+        key,
+        &page_keys,
+        content_key,
+        host,
+        now,
+        require_origin_head,
+    ) {
+        Ok(coverage) => {
+            for origin in coverage.origins {
+                if origin != head {
+                    origins.insert(origin);
+                }
+            }
+        }
+        Err(error) => {
+            problems.push(format!(
+                "{name}{label} content-keyed verdict rejected: {error:#}"
+            ));
+        }
     }
 }
 

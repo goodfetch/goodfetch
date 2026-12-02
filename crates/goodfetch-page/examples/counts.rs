@@ -104,6 +104,15 @@ const SERVICE_WORKER: &str = "service_worker";
 /// (ADRs 0121 and 0140, #2375).
 const SERVICE_WORKERS_BLOCK: &str = "service_workers_block";
 
+/// A pool Session behind a scripted forward proxy with a `politeness.proxy.*`
+/// limit, 407 `Fetch.authRequired` challenge, and RFC 9209 `Proxy-Status`
+/// judgment (ADRs 0053, 0088, 0140, and 0142, #2376).
+const PROXIED: &str = "proxied";
+
+/// The same proxied pool Session with no `politeness.proxy.*` limit and no
+/// learned ceiling (#2376).
+const PROXIED_UNLIMITED: &str = "proxied_unlimited";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -211,6 +220,7 @@ fn cells() -> Vec<Cell> {
         service_worker_cell(),
     ];
     cells.extend(pool_cells());
+    cells.extend(proxied_cells());
     cells
 }
 
@@ -346,6 +356,38 @@ fn pool_cells() -> [Cell; 7] {
     ]
 }
 
+/// Proxied pool Session cells (ADRs 0053, 0088, 0140, and 0142, #2376): one
+/// with a `politeness.proxy.concurrency` limit and one unlimited with no
+/// learned ceiling.
+fn proxied_cells() -> [Cell; 2] {
+    const PROXIED_ZERO: &[Row] = &[
+        Row::CacheDigests,
+        Row::PageReleaseCommands,
+        Row::InterceptedSpawns,
+        Row::InterceptedFileOpens,
+        Row::InterceptedCompilations,
+        Row::PolitenessTransactions,
+    ];
+    [
+        Cell {
+            name: PROXIED,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: Value::Object(session::proxied(true)),
+            removes: &[],
+            counts_none_of: PROXIED_ZERO,
+        },
+        Cell {
+            name: PROXIED_UNLIMITED,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: Value::Object(session::proxied(false)),
+            removes: &[],
+            counts_none_of: PROXIED_ZERO,
+        },
+    ]
+}
+
 /// The plant of `bypass`: one raw unit of its work per command beside the
 /// counted function, in a Run trace of its own under `home`, created first
 /// through what counts.
@@ -405,6 +447,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     let armed = match cell.name {
         ROUTED => session::Armed::RouteAndListener,
         SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
+        PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
         _ => session::Armed::Nothing,
     };
     Counted {
@@ -529,6 +572,72 @@ fn service_worker_checked(cell: &Counted) {
     );
 }
 
+/// Fails unless `cell`'s proxy 407 auth challenges and proxy Permit Politeness
+/// work match ADR 0142's contract (#2376).
+fn proxied_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    let is_proxied = cell.name == PROXIED || cell.name == PROXIED_UNLIMITED;
+    if !is_proxied {
+        assert_eq!(
+            (session.proxy_auth_challenges, session.proxy_auth_answered),
+            (0, 0),
+            "the non-proxied cell {} observed proxy 407 auth activity",
+            cell.name
+        );
+        return;
+    }
+    assert_eq!(
+        (session.proxy_auth_challenges, session.proxy_auth_answered),
+        (session.navigations, session.navigations),
+        "the cell {} challenged {} and answered {} proxy 407s over {} navigations",
+        cell.name,
+        session.proxy_auth_challenges,
+        session.proxy_auth_answered,
+        session.navigations
+    );
+    if planted != Some(Row::PolitenessOpens.name()) {
+        assert_eq!(
+            (
+                session.proxy_permit_opens,
+                session.work.read(Row::PolitenessOpens),
+            ),
+            (0, 1),
+            "the cell {} opened Politeness {} times per permit ({} total)",
+            cell.name,
+            session.proxy_permit_opens,
+            session.work.read(Row::PolitenessOpens)
+        );
+    }
+    if planted != Some(Row::PolitenessDelegations.name()) {
+        assert_eq!(
+            session.work.read(Row::PolitenessDelegations),
+            1,
+            "the cell {} took {} proxy Delegations (expected 1)",
+            cell.name,
+            session.work.read(Row::PolitenessDelegations)
+        );
+    }
+    if planted != Some(Row::PolitenessDelegationTransactions.name()) {
+        assert_eq!(
+            session.work.read(Row::PolitenessDelegationTransactions),
+            1,
+            "the cell {} ran {} proxy Delegation transactions (expected 1)",
+            cell.name,
+            session.work.read(Row::PolitenessDelegationTransactions)
+        );
+    }
+    if planted != Some(Row::InterceptedAnswers.name()) {
+        assert_eq!(
+            session.work.read(Row::InterceptedAnswers),
+            session.paused,
+            "the cell {} counted {} C5.answers over {} pauses",
+            cell.name,
+            session.work.read(Row::InterceptedAnswers),
+            session.paused
+        );
+    }
+}
+
 /// Fails unless `cell`'s browser paused requests, answered stand-ins when
 /// Filter lists are on (and none when all lists are off), fulfilled its routed
 /// requests through `route.handle` / `route.fulfill` only in the
@@ -537,6 +646,7 @@ fn service_worker_checked(cell: &Counted) {
 /// `identified` cell.
 fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
     service_worker_checked(cell);
+    proxied_checked(cell, planted);
     let session = &cell.session;
     if cell.name == CLEAN_POOL || cell.name == SERVICE_WORKERS_BLOCK {
         assert!(

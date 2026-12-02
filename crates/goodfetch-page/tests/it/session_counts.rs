@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 use session::{
     Armed, Browsers, Counted, READ_ROWS, RUN, Viewer, counted, counting, identified, page_check,
+    proxied, two_proxied_runs_on_one_engine,
 };
 
 fn run(planted: Option<Row>) -> Counted {
@@ -1663,5 +1664,178 @@ fn a_blocked_service_worker_costs_zero_fetch_messages_and_a_plant_fails_it() {
     assert_eq!(
         planted.work.read(Row::InterceptedFetchMessages),
         planted.commands
+    );
+}
+
+/// On the proxied pool cell (`Armed::Proxied`, `proxy.server` + credentials +
+/// `politeness.proxy.concurrency`), every document hop takes a proxy Permit
+/// through Politeness, answers its 407 `Fetch.authRequired` through the
+/// interception pipeline's one handler, judges each document response's
+/// `Proxy-Status` header in place without adding a task, file, or CDP command,
+/// and holds `C5.spawns`, `C5.file_opens`, `E6.transactions`, and per-permit
+/// `E6.opens` to zero (ADRs 0053, 0088, 0140, and 0142, #2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+#[test]
+fn a_proxied_session_answers_407_and_holds_interception_and_proxy_permits_to_their_rows() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let Counted {
+        navigations,
+        requests,
+        paused,
+        refused,
+        blocks_found,
+        proxy_auth_challenges,
+        proxy_auth_answered,
+        proxy_permit_opens,
+        work,
+        ..
+    } = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        proxied(true),
+        None,
+    );
+
+    assert_eq!(navigations, 6);
+    assert_eq!((proxy_auth_challenges, proxy_auth_answered), (6, 6));
+    // Pool Sessions enforce egress via `EgressRelay`, so CDP `Fetch.failRequest`
+    // refuses the 5 Filter-list-blocked scripts across the 5 lists-on navigations.
+    assert_eq!((requests, paused, refused, blocks_found), (36, 48, 5, 1));
+    assert_eq!(proxy_permit_opens, 0);
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedAnswers,
+            Row::InterceptedEntries,
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, paused, refused, 0, 1, 1, 1]
+    );
+}
+
+/// A proxied pool Session with no `politeness.proxy.*` limit and no learned
+/// ceiling counts no Politeness work per hop beyond ADR 0142's contract (0
+/// `E6.transactions`, 0 per-permit `E6.opens`, 1 Delegation), and under
+/// `politeness.sharing: "run"` opens no Politeness file and uses at most 1
+/// in-memory message per proxy Permit (#2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.sharing
+#[test]
+fn a_proxied_session_with_no_proxy_limit_or_run_sharing_keeps_politeness_within_contract() {
+    let unlimited_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unlimited = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        unlimited_home.path(),
+        Metrics::none(),
+        proxied(false),
+        None,
+    );
+    assert_eq!(
+        (
+            unlimited.proxy_auth_challenges,
+            unlimited.proxy_auth_answered,
+            unlimited.proxy_permit_opens,
+        ),
+        (6, 6, 0)
+    );
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+        ]
+        .map(|row| unlimited.work.read(row)),
+        [0, 0, 0, 1, 1, 1]
+    );
+
+    let private_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let mut private_settings = proxied(false);
+    private_settings.insert("politeness".to_owned(), json!({ "sharing": "run" }));
+    let private = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        private_home.path(),
+        Metrics::none(),
+        private_settings,
+        None,
+    );
+    // Under `politeness.sharing: "run"`, each proxy Permit does 0 file opens,
+    // 0 SQLite transactions, and 2 in-memory actor round trips (1 take + 1
+    // give_back).
+    assert_eq!(
+        [
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+            Row::PolitenessReadRoundTrips,
+        ]
+        .map(|row| private.work.read(row)),
+        [0, 0, 0, 0, 2 * private.navigations]
+    );
+}
+
+/// Two proxied Runs on one engine sharing the same proxy key share the
+/// engine's one Delegation in memory with zero `E6.transactions` and a single
+/// `E6.opens` (ADR 0142, #2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+#[test]
+fn two_proxied_runs_on_one_engine_share_one_delegation_with_zero_transactions() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let (auth_answered, transactions, opens, delegations) =
+        two_proxied_runs_on_one_engine(home.path(), Metrics::none());
+
+    assert_eq!(auth_answered, 4);
+    assert_eq!((transactions, opens, delegations), (0, 1, 1));
+}
+
+/// On the proxied pool cell (`Armed::Proxied`), planting one extra unit of
+/// `C5.spawns`, `C5.file_opens`, `C5.answers`, `E6.transactions`, or
+/// `E6.opens` per command adds one per command over the unplanted baseline
+/// (#2376).
+#[rstest]
+#[case::spawns(Row::InterceptedSpawns)]
+#[case::file_opens(Row::InterceptedFileOpens)]
+#[case::answers(Row::InterceptedAnswers)]
+#[case::politeness_transactions(Row::PolitenessTransactions)]
+#[case::politeness_opens(Row::PolitenessOpens)]
+fn a_planted_unit_on_the_proxied_cell_adds_one_a_command(#[case] row: Row) {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        proxied(true),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), row));
+    let planted = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        proxied(true),
+        plant,
+    );
+
+    assert_eq!(planted.proxy_auth_answered, unplanted.proxy_auth_answered);
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands,
+        "{}",
+        row.name()
     );
 }

@@ -835,8 +835,12 @@ test suite *packages:
           tool_args=(--tool collie --tool proving_ground --tool test_env --tool scripted_engine --tool scripted_plugin)
         fi
       fi
-      {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
-      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+        export GOODFETCH_TEST_TOOLS
+      else
+        {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
+        export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      fi
       if [[ -n "${GOODFETCH_TEST_ENGINE:-}" ]]; then
         echo "Engine: $GOODFETCH_TEST_ENGINE, for both Products"
       fi
@@ -888,7 +892,11 @@ test suite *packages:
     # a local host lacks, come from ci/nextest-skips.sh, as for ci/mutants.sh
     # and ci/asan.sh.
     skip_nextest=() skip_vitest=() skip_playwright=() skip_pytest=()
-    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    if [[ -n "${GOODFETCH_TEST_QUARANTINE_FILE:-}" && -s "$GOODFETCH_TEST_QUARANTINE_FILE" ]]; then
+      exclusions=$(cat "$GOODFETCH_TEST_QUARANTINE_FILE")
+    else
+      exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    fi
     for runner in vitest playwright pytest; do
       arguments=$(jq -r --arg runner "$runner" '.[$runner][]' <<< "$exclusions")
       while IFS= read -r argument; do
@@ -969,7 +977,7 @@ test suite *packages:
         # `tests/it/` modules that own committed snapshots), unreferenced
         # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ "{{ suite }}" == t2 ]]; then
+        if [[ "{{ suite }}" == t2 || "${GOODFETCH_TEST_DEFER_UNREFERENCED:-0}" == 1 ]]; then
           unreferenced=ignore
         elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
@@ -1002,106 +1010,36 @@ test suite *packages:
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
           used_insta=true
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-            --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
-          # nextest runs no doctests; cargo-insta's own doctest pass would take
-          # nextest's profile flag, which `cargo test` refuses. `cargo test
-          # --doc` also refuses a selection with no library target ("no
-          # library targets found"), such as a binary-only crate alone, so it
-          # gets only the selected packages that have one, and none skips it.
-          doc_packages=("${packages[@]}")
+          use_unified_workspace=false
+          unified_names=()
           if [[ "${packages[0]}" == -p ]]; then
-            libraries=$(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
-            doc_packages=()
-            for ((i = 1; i < ${#packages[@]}; i += 2)); do
-              if grep -qxF -- "${packages[i]}" <<< "$libraries"; then doc_packages+=(-p "${packages[i]}"); fi
-            done
+            if [[ "${GOODFETCH_TEST_UNIFIED_WORKSPACE:-0}" == 1 || $(( ${#packages[@]} / 2 )) -gt 8 ]]; then
+              use_unified_workspace=true
+              for ((i = 1; i < ${#packages[@]}; i += 2)); do unified_names+=("${packages[i]}"); done
+            fi
           fi
-          if [[ ${#doc_packages[@]} -gt 0 ]]; then
-            # Start a local Proving ground and Browser cache via `goodfetch-test-env`
-            # so Rust doctests from `docs/` compile with `GOODFETCH_DOCS_ORIGIN` and
-            # run with isolated `GOODFETCH_HOME`/`GOODFETCH_BROWSERS_PATH` while
-            # `ci/doctest-run.sh` strips non-allowlisted `GOODFETCH_*` vars at runtime
-            # (ADRs 0034, 0059, 0068).
-            doc_env_pid=""
-            doc_env_fifo=""
-            doc_env_out=""
-            doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
-            cleanup_doc_env() {
-              if [[ -n "$doc_env_pid" ]]; then
-                exec 9>&- 2>/dev/null || true
-                wait "$doc_env_pid" 2>/dev/null || true
-                doc_env_pid=""
-              fi
-              rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
-              doc_env_fifo=""
-              doc_env_out=""
-            }
-            trap cleanup_doc_env EXIT
-            doc_cmd_env=()
-            if [[ -f "target/docs-samples/manifest.json" ]]; then
-              doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+          if $use_unified_workspace; then
+            GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+              NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced "$unreferenced" \
+              --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+          else
+            NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
+              --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+          fi
+          if [[ "${GOODFETCH_TEST_SKIP_DOCTESTS:-0}" != 1 ]]; then
+            doc_args=()
+            if [[ "${packages[0]}" == -p ]]; then
+              for ((i = 1; i < ${#packages[@]}; i += 2)); do doc_args+=("${packages[i]}"); done
             fi
-            if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
-              test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
-              if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
-                doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
-                mkfifo "$doc_env_fifo"
-                doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
-                "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
-                doc_env_pid=$!
-                exec 9>"$doc_env_fifo"
-                for _ in $(seq 1 300); do
-                  if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
-                  sleep 0.1
-                done
-                pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
-                if [[ -n "$pg_addr" ]]; then
-                  pg_port="${pg_addr##*:}"
-                  doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
-                fi
-                while IFS= read -r kv; do
-                  [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
-                done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
-              fi
-            fi
-            host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
-            runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
-            runner_var="${runner_var//-/_}"
-            doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
             doc_status=0
-            set +e
-            env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
-            doc_status=${PIPESTATUS[0]}
-            set -e
-            if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
-              counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
-              mkdir -p "$counts_dir"
-              for prod in collie foxhound; do
-                if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
-                  cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
-                  if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
-                    printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s,\n  "run_id": "%s"\n}\n' \
-                      "$prod" "$cnt" "$GOODFETCH_DOCS_SAMPLES_RUN_ID" \
-                      > "${counts_dir}/rustdoc-${prod}.json"
-                  else
-                    printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
-                      > "${counts_dir}/rustdoc-${prod}.json"
-                  fi
-                fi
-              done
-            fi
-            cleanup_doc_env
-            trap - EXIT
+            {{ just_executable() }} _test-doctests ${doc_args[@]+"${doc_args[@]}"} || doc_status=$?
             if [[ $doc_status -ne 0 ]]; then
               mkdir -p target
               echo "doctests:$doc_status" >> target/non-junit-failure.txt
               runner_failed doctests "$doc_status"
             fi
-          else
-            echo "Doctests: no selected package has a library target"
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
@@ -2460,6 +2398,148 @@ rosetta-trial:
 [positional-arguments]
 _test-tools *arguments:
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
+
+# Prints the quarantine exclusions JSON once so chunked T2/pre-merge runs
+# hoist the lookup before chunk 1 (Spec #4301 / #4307).
+_quarantine-exclude:
+    cargo run --quiet --bin xtask -- quarantine exclude
+
+# Runs Rust doctests over the selected library crates (or `--workspace` when
+# none are named), with the local Proving ground and docs-samples count
+# reporting. Hoisted once after all Rust chunks in chunked T2/pre-merge runs
+# (Spec #4301 / #4307).
+[positional-arguments]
+_test-doctests *packages:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    doc_packages=()
+    if [[ $# -eq 0 ]]; then
+      doc_packages=(--workspace)
+    else
+      libraries=$(cargo metadata --no-deps --format-version 1 \
+        | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
+      for pkg in "$@"; do
+        if grep -qxF -- "$pkg" <<< "$libraries"; then doc_packages+=(-p "$pkg"); fi
+      done
+    fi
+    if [[ ${#doc_packages[@]} -eq 0 ]]; then
+      echo "Doctests: no selected package has a library target"
+      exit 0
+    fi
+    doc_env_pid=""
+    doc_env_fifo=""
+    doc_env_out=""
+    doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
+    cleanup_doc_env() {
+      if [[ -n "$doc_env_pid" ]]; then
+        exec 9>&- 2>/dev/null || true
+        wait "$doc_env_pid" 2>/dev/null || true
+        doc_env_pid=""
+      fi
+      rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
+      doc_env_fifo=""
+      doc_env_out=""
+    }
+    trap cleanup_doc_env EXIT
+    doc_cmd_env=()
+    if [[ -f "target/docs-samples/manifest.json" ]]; then
+      doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+    fi
+    if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+      test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+      if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+        doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+        mkfifo "$doc_env_fifo"
+        doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+        "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+        doc_env_pid=$!
+        exec 9>"$doc_env_fifo"
+        for _ in $(seq 1 300); do
+          if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
+          sleep 0.1
+        done
+        pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+        if [[ -n "$pg_addr" ]]; then
+          pg_port="${pg_addr##*:}"
+          doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
+        fi
+        while IFS= read -r kv; do
+          [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
+        done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
+      fi
+    fi
+    host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+    runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
+    runner_var="${runner_var//-/_}"
+    doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+    doc_status=0
+    set +e
+    env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+    doc_status=${PIPESTATUS[0]}
+    set -e
+    if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+      counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+      mkdir -p "$counts_dir"
+      for prod in collie foxhound; do
+        if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
+          cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
+          if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
+            printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s,\n  "run_id": "%s"\n}\n' \
+              "$prod" "$cnt" "$GOODFETCH_DOCS_SAMPLES_RUN_ID" \
+              > "${counts_dir}/rustdoc-${prod}.json"
+          else
+            printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
+              > "${counts_dir}/rustdoc-${prod}.json"
+          fi
+        fi
+      done
+    fi
+    cleanup_doc_env
+    trap - EXIT
+    exit "$doc_status"
+
+# Judges unreferenced insta snapshots once across all Rust chunks of a
+# chunked `pre-merge` run (Spec #4301 / #4307).
+[positional-arguments]
+_test-unreferenced-snapshots quarantine_file references_dir *packages:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    quarantine_file=$1
+    references_dir=$2
+    shift 2
+    ref_files=()
+    for f in "$references_dir"/*.txt; do
+      [[ -f "$f" ]] && ref_files+=("$f")
+    done
+    [[ ${#ref_files[@]} -gt 0 ]] || exit 0
+    referenced=$(sort -u "${ref_files[@]}")
+    warn_only=false
+    if [[ -s "$quarantine_file" ]] && jq -e '(.nextest // []) | length > 0' "$quarantine_file" >/dev/null 2>&1; then
+      warn_only=true
+    fi
+    meta=$(cargo metadata --no-deps --format-version 1)
+    missing=()
+    for pkg in "$@"; do
+      manifest_dir=$(jq -r --arg name "$pkg" '.packages[] | select(.name == $name) | .manifest_path' <<< "$meta")
+      manifest_dir=${manifest_dir%/Cargo.toml}
+      [[ -n "$manifest_dir" && -d "$manifest_dir" ]] || continue
+      while IFS= read -r snap; do
+        [[ -n "$snap" ]] || continue
+        if ! grep -qxF -- "$snap" <<< "$referenced"; then
+          missing+=("$snap")
+        fi
+      done < <(find "$manifest_dir" -type f -name '*.snap' | sort)
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+      for snap in "${missing[@]}"; do
+        echo "insta: unreferenced snapshot: $snap" >&2
+      done
+      if $warn_only; then
+        echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test" >&2
+        exit 0
+      fi
+      exit 1
+    fi
 
 # Removes the exercise records and the nextest JUnit file of an earlier
 # Pre-merge, T2 or Release run, which `just features-audit` would read.

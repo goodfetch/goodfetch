@@ -2859,3 +2859,191 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         run.calls
     );
 }
+
+#[test]
+fn chunked_suite_hoists_tools_quarantine_and_runs_doctests_and_unreferenced_once() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("pre-merge", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    let tools_pos = run.calls.iter().position(|c| c == "_test-tools");
+    let quarantine_pos = run.calls.iter().position(|c| c == "_quarantine-exclude");
+    let chunk1_pos = run
+        .calls
+        .iter()
+        .position(|c| c == "test pre-merge crate-a crate-b");
+    let chunk2_pos = run.calls.iter().position(|c| c == "test pre-merge crate-c");
+    let doctests_pos = run
+        .calls
+        .iter()
+        .position(|c| c == "_test-doctests crate-a crate-b crate-c");
+    let unref_pos = run.calls.iter().position(|c| {
+        c.starts_with("_test-unreferenced-snapshots ") && c.ends_with(" crate-a crate-b crate-c")
+    });
+
+    assert_eq!(
+        run.calls
+            .iter()
+            .filter(|c| c.as_str() == "_test-tools")
+            .count(),
+        1,
+        "_test-tools must run exactly once: {:?}",
+        run.calls
+    );
+    assert_eq!(
+        run.calls
+            .iter()
+            .filter(|c| c.as_str() == "_quarantine-exclude")
+            .count(),
+        1,
+        "_quarantine-exclude must run exactly once: {:?}",
+        run.calls
+    );
+    assert!(
+        tools_pos < chunk1_pos && quarantine_pos < chunk1_pos,
+        "hoisted setup must precede chunk 1: {:?}",
+        run.calls
+    );
+    assert!(
+        chunk2_pos < doctests_pos && doctests_pos < unref_pos,
+        "doctests and unreferenced snapshot judgment must run once after all chunks: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn chunked_suite_fails_closed_on_planted_doctest_failure() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+    std::fs::write(
+        stand_in.join("statuses"),
+        "_test-doctests crate-a crate-b crate-c=101\n",
+    )
+    .unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(101),
+        "planted doctest failure must turn the gate red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|g| g == "_gate-record merge planned t2-suite fail"),
+        "planted doctest failure must record t2-suite fail with no partial green JUnit: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn chunked_suite_compile_error_marks_every_planned_crate_red() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-green crate-compile-err crate-unrun";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let chunk_just = stand_in.join("just");
+    let base_script = std::fs::read_to_string(&chunk_just).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" != --shuffled-all ]; then
+  member="$3"
+  mkdir -p target/nextest/t2
+  case "$member" in
+    crate-green)
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0"><testsuite name="crate-green::it" tests="1" failures="0"><testcase classname="crate-green::it" name="ok"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
+      exit 0
+      ;;
+    crate-compile-err)
+      exit 101
+      ;;
+  esac
+fi
+"#;
+    let patched = base_script.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}\nif [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&chunk_just, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_eq!(run.code, Some(101), "{}", run.stderr);
+    assert!(
+        !run.calls.iter().any(|c| c == "test t2 crate-unrun"),
+        "compile error must halt remaining chunks: {:?}",
+        run.calls
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|g| g == "_gate-record merge planned t2-suite fail"),
+        "compile error must fail closed with zero --junit evidence so every planned crate is marked red: {:?}",
+        run.gate
+    );
+}

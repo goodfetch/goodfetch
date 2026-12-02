@@ -439,7 +439,7 @@ record() {
     pre-merge | t2-suite)
       local junit_file=target/nextest/ci/junit.xml
       [[ $1 != t2-suite ]] || junit_file=target/nextest/t2/junit.xml
-      if [[ ${suite_audit_failed:-0} -eq 0 ]]; then
+      if [[ ${suite_audit_failed:-0} -eq 0 && ${suite_compile_failed:-0} -eq 0 ]]; then
         if [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
           if [[ $halted == --halted || ${suite_nextest_status:-0} -eq 100 ]]; then
             for file in target/t2-junit/*.xml; do
@@ -714,10 +714,34 @@ pre_merge_suite_chunked() {
   pre_merge_chunked=1
   suite_nextest_status=0
   suite_audit_failed=0
-  rm -rf target/t2-junit target/non-junit-failure.txt target/docs-samples-counts
-  mkdir -p target/t2-junit target/docs-samples-counts
+  suite_compile_failed=0
+  rm -rf target/t2-junit target/t2-references target/t2-quarantine.json target/non-junit-failure.txt target/docs-samples-counts
+  mkdir -p target/t2-junit target/t2-references target/docs-samples-counts
   local docs_run_id docs_counts_dir="$PWD/target/docs-samples-counts"
+  local quarantine_file="$PWD/target/t2-quarantine.json"
+  local tools_manifest="$PWD/target/test-tools.json"
   docs_run_id="gate-$(date -u +%Y%m%dT%H%M%SZ)-$$-${step_name}"
+  # Hoist test-tool builds and quarantine exclusions once before chunk 1 (Spec #4301 / #4307).
+  local tools_status=0
+  if [[ -n ${GOODFETCH_TEST_ENGINE:-} ]]; then
+    timed "$step_name" just _test-tools --engine "$GOODFETCH_TEST_ENGINE" || tools_status=$?
+  else
+    timed "$step_name" just _test-tools || tools_status=$?
+  fi
+  if [[ $tools_status -ne 0 ]]; then
+    suite_compile_failed=1
+    overall=$tools_status
+    halted="--halted"
+  fi
+  if [[ -z $halted ]]; then
+    local quarantine_status=0
+    timed "$step_name" just _quarantine-exclude >"$quarantine_file" || quarantine_status=$?
+    if [[ $quarantine_status -ne 0 ]]; then
+      suite_compile_failed=1
+      overall=$quarantine_status
+      halted="--halted"
+    fi
+  fi
   for ((idx = 0; idx < ${#rust_crates[@]}; idx += chunk_size)); do
     [[ -z $halted ]] || continue
     local chunk=("${rust_crates[@]:idx:chunk_size}")
@@ -725,15 +749,34 @@ pre_merge_suite_chunked() {
     chunk_status=0
     chunk_log="target/t2-logs/${step_name}-chunk-${chunk_num}.log"
     rm -f "$junit_file" target/non-junit-failure.txt
+    local chunk_env=(
+      GOODFETCH_TEST_UNIFIED_WORKSPACE=1
+      GOODFETCH_TEST_TOOLS="$tools_manifest"
+      GOODFETCH_TEST_TOOLS_PREPARED=1
+      GOODFETCH_TEST_QUARANTINE_FILE="$quarantine_file"
+      GOODFETCH_TEST_SKIP_DOCTESTS=1
+      GOODFETCH_TEST_DEFER_UNREFERENCED=1
+      GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1
+      GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir"
+      GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id"
+    )
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      chunk_env+=(GOODFETCH_TEST_KEEP_GOING=1)
     else
-      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      chunk_env+=(INSTA_SNAPSHOT_REFERENCES_FILE="$PWD/target/t2-references/chunk-${chunk_num}.txt")
     fi
+    timed "$step_name" run_logged "$chunk_log" env "${chunk_env[@]}" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
     if [[ -f $junit_file ]]; then
       cp "$junit_file" "target/t2-junit/chunk-${chunk_num}.xml"
     fi
-    if [[ $step_name == t2-suite ]]; then
+    # A Rust compile error or runner crash (non-zero non-100 without JUnit, or
+    # a recorded `nextest-crash:` in target/non-junit-failure.txt) must fail
+    # closed and mark every planned crate red so no crate is recorded green.
+    local chunk_compile_error=0
+    if [[ -s target/non-junit-failure.txt ]] || { [[ $chunk_status -ne 0 && $chunk_status -ne 100 && ! -f $junit_file ]]; }; then
+      chunk_compile_error=1
+    fi
+    if [[ $step_name == t2-suite && $chunk_compile_error -eq 0 ]]; then
       if evaluate_t2_ratchet "$step_name" "$chunk_status" "target/t2-junit/chunk-${chunk_num}.xml"; then
         chunk_status=0
       fi
@@ -745,21 +788,59 @@ pre_merge_suite_chunked() {
       elif [[ $chunk_status -ne 100 ]]; then
         suite_nextest_status=$chunk_status
       fi
-      if ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
+      if [[ $chunk_compile_error -eq 1 ]]; then
+        suite_compile_failed=1
+        halted="--halted"
+      elif ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
         halted="--halted"
       fi
     fi
   done
+  # Run doctests once over all planned Rust crates after all Rust chunks finish (Spec #4301 / #4307).
+  if [[ -z $halted && $overall -eq 0 && ${#rust_crates[@]} -gt 0 ]]; then
+    local doc_status=0 doc_log="target/t2-logs/${step_name}-doctests.log"
+    timed "$step_name" run_logged "$doc_log" env \
+      GOODFETCH_TEST_TOOLS="$tools_manifest" \
+      GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" \
+      GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" \
+      just _test-doctests "${rust_crates[@]}" || doc_status=$?
+    if [[ $doc_status -ne 0 ]]; then
+      mkdir -p target
+      echo "doctests:$doc_status" >>target/non-junit-failure.txt
+      suite_compile_failed=1
+      overall=$doc_status
+    fi
+  fi
+  # Judge unreferenced insta snapshots once after all Rust chunks finish for `pre-merge` (Spec #4301 / #4307).
+  if [[ $step_name == pre-merge && -z $halted && $overall -eq 0 && ${#rust_crates[@]} -gt 0 ]]; then
+    local unref_status=0
+    timed "$step_name" just _test-unreferenced-snapshots "$quarantine_file" target/t2-references "${rust_crates[@]}" || unref_status=$?
+    if [[ $unref_status -ne 0 ]]; then
+      mkdir -p target
+      echo "unreferenced-snapshots:$unref_status" >>target/non-junit-failure.txt
+      suite_compile_failed=1
+      overall=$unref_status
+    fi
+  fi
   if [[ -z $halted ]]; then
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
     rm -rf target/junit/*.xml target/non-junit-failure.txt
+    local non_rust_env=(
+      GOODFETCH_TEST_TOOLS="$tools_manifest"
+      GOODFETCH_TEST_TOOLS_PREPARED=1
+      GOODFETCH_TEST_QUARANTINE_FILE="$quarantine_file"
+      GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1
+      GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir"
+      GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id"
+    )
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      non_rust_env+=(GOODFETCH_TEST_KEEP_GOING=1)
+      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi
     else
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status

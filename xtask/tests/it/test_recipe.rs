@@ -485,3 +485,75 @@ fn direct_nextest_exit_one_still_records_nextest_crash() {
         run.output
     );
 }
+
+#[test]
+fn unified_workspace_chunk_uses_workspace_filterset_and_honors_hoisted_setup() {
+    let tools = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tools.path(), "{}\n").unwrap();
+    let quarantine = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        quarantine.path(),
+        r#"{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}"#,
+    )
+    .unwrap();
+
+    let run = test_recipe_with(
+        "pre-merge",
+        &["crate-a", "crate-b"],
+        &[
+            ("GOODFETCH_TEST_UNIFIED_WORKSPACE", "1"),
+            ("GOODFETCH_TEST_TOOLS", tools.path().to_str().unwrap()),
+            ("GOODFETCH_TEST_TOOLS_PREPARED", "1"),
+            (
+                "GOODFETCH_TEST_QUARANTINE_FILE",
+                quarantine.path().to_str().unwrap(),
+            ),
+            ("GOODFETCH_TEST_SKIP_DOCTESTS", "1"),
+            ("GOODFETCH_TEST_DEFER_UNREFERENCED", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert!(
+        !run.builds_the_tools(),
+        "prepared test tools must not be rebuilt per chunk: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.contains("quarantine exclude")),
+        "prepared quarantine exclusions must not be re-queried per chunk: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|c| c.starts_with("test ") && c.contains("--doc")),
+        "doctests must be skipped inside chunk invocations: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls.iter().any(|c| {
+            c.starts_with("insta test --workspace ") && c.contains("--unreferenced ignore")
+        }),
+        "chunked run must invoke cargo insta test --workspace with --unreferenced ignore: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn standalone_small_subset_retains_package_scoped_invocation() {
+    let run = test_recipe_with(
+        "t2",
+        &["crate-a", "crate-b"],
+        &[("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.starts_with("insta test -p crate-a -p crate-b ")),
+        "standalone <=8 crate run must retain package-scoped -p invocation: {:?}",
+        run.calls
+    );
+}

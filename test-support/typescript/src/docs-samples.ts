@@ -304,7 +304,7 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
   const label = product === "collie" ? "Collie" : "Foxhound";
   const pkgName = product === "collie" ? "@goodfetch/collie" : "@goodfetch/foxhound";
 
-  describe(`${label} TypeScript docs samples`, () => {
+  describe(`${label} TypeScript docs samples`, { tags: ["browser"] }, () => {
     test.override("provingGroundSeed", 1);
     test.override("withBrowser", true);
 

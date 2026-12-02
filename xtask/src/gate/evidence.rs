@@ -361,7 +361,7 @@ fn try_listed_since(
     let mut reached = BTreeMap::new();
     for runner in [Runner::Vitest, Runner::Playwright] {
         let output = listing::output(runner, &canonical, cargo, None, None, Some(origin))?;
-        for Listed { test, location } in listing::parse(runner, &canonical, &output)? {
+        for Listed { test, location, .. } in listing::parse(runner, &canonical, &output)? {
             let member = match &location {
                 Location::File(Some(file)) => {
                     members.owner(file).unwrap_or_else(|| UNOWNED.to_owned())

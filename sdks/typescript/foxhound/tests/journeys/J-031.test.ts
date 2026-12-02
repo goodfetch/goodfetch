@@ -72,6 +72,7 @@ test(
   "J-031@sdk-typescript",
   {
     tags: [
+      "hermetic",
       "J-031",
       "sdk-typescript",
       "story:4-117",

@@ -252,7 +252,7 @@ const COVERS = [
   "block-cause:rate_limit",
 ] as const;
 
-describe("A Collie Connection on the Scripted engine", () => {
+describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "reads every detail each failure's code declares",
     {

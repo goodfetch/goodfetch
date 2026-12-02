@@ -243,6 +243,7 @@ describe(
   "A Collie Connection on the Scripted engine as a Collie engine",
   {
     tags: [
+      "hermetic",
       "story:11-10",
       "story:11-13",
       "story:11-189",
@@ -391,7 +392,7 @@ async function firstPageFailure(
 describe(
   "A Collie Connection's first page on an empty Browser cache, on the real engine",
   {
-    tags: ["story:11-13", "story:11-294", "setting:browser.mirror"],
+    tags: ["browser", "story:11-13", "story:11-294", "setting:browser.mirror"],
   },
   () => {
     test.override("provingGroundSeed", FIRST_USE_SEED);

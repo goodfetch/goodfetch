@@ -27,7 +27,7 @@ function fastSiteSettings(provingGround: {
   };
 }
 
-describe("Seeds of a running crawl (Attached engine)", () => {
+describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1494);
   test.override("withBrowser", false);

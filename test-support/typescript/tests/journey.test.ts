@@ -99,7 +99,7 @@ const test = base.extend<JourneyRunFixtures>({
   },
 });
 
-describe("startJourneyRun", () => {
+describe("startJourneyRun", { tags: ["hermetic"] }, () => {
   test("writes a proved document the reader accepts when every step passes and the oracle verifies", async ({
     startRun,
     processes,
@@ -304,7 +304,7 @@ describe("startJourneyRun", () => {
   });
 });
 
-describe("journey", () => {
+describe("journey", { tags: ["hermetic"] }, () => {
   test("refuses a test not named <id>@<surface> and tagged with both", async ({
     processes,
     toolManifest,

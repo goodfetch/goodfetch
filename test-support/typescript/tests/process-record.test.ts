@@ -6,7 +6,7 @@ import { ProcessRecord, test } from "@goodfetch/test-support";
 const STAYS_ALIVE = ["-e", "setInterval(() => {}, 1000)"];
 const EXITS = ["-e", "process.exitCode = 0"];
 
-describe("ProcessRecord", () => {
+describe("ProcessRecord", { tags: ["hermetic"] }, () => {
   test("closes once every recorded process has ended", async () => {
     const processes = new ProcessRecord();
     const exited = processes.spawn(process.execPath, EXITS, { env: process.env });

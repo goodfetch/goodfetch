@@ -128,7 +128,7 @@ async function playPageReachesSession(
   );
 }
 
-describe("A Collie Run's Sessions", () => {
+describe("A Collie Run's Sessions", { tags: ["hermetic"] }, () => {
   test(
     "open from their source, keep their own pages, and close with them",
     { tags: ["client_case/sessions-open-from-their-source", "attached", "story:11-92"] },

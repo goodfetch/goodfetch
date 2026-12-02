@@ -21,6 +21,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { TestSupportError } from "./errors.ts";
+import { requireCostTag } from "./cost-tags.ts";
 
 /** One pinned OCI container image from `ci/integrations/images.toml`. */
 export interface PinnedImage {
@@ -427,6 +428,7 @@ async function forceRemoveContainer(engine: ContainerEngine, nameOrId: string): 
 
 /** Imports and executes one n8n workflow offline inside the pinned n8n image (`--network=none`). */
 export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWorkflowResult> {
+  requireCostTag("container", "runN8nWorkflow");
   const engine = requireEngine(options.engine);
   const image = options.image ?? readIntegrationImages().n8n.reference;
   requireLocalImage(engine, image);
@@ -747,6 +749,7 @@ async function runActivepiecesCodeStep(
 export async function startActivepieces(
   options: ActivepiecesStartOptions = {},
 ): Promise<StartedActivepieces> {
+  requireCostTag("container", "startActivepieces");
   const engine = requireEngine(options.engine);
   const image = options.image ?? readIntegrationImages().activepieces.reference;
   requireLocalImage(engine, image);

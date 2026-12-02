@@ -96,6 +96,15 @@ const featureTags = readFeatureIds(import.meta.dirname).map((name) => ({ name })
 // from Vitest's listing.
 const caseList = join(import.meta.dirname, "conformance", "clients", "cases.toml");
 const caseTags = clientCaseTags(readClientCases(caseList));
+// Every non-unit Vitest test carries exactly one cost tag (`hermetic`,
+// `browser`, `container`, or `registry`), checked at lint time by
+// `xtask test-tiers` and enforced at runtime by test-support helpers (spec #4339 / N6).
+const costTags = [
+  { name: "hermetic" },
+  { name: "browser" },
+  { name: "container" },
+  { name: "registry" },
+];
 
 // `just coverage` (ADR 0072; TESTING.md, Code coverage) names the folder its
 // reports go to: Vitest's `v8` provider then measures every project, in Node
@@ -132,7 +141,7 @@ const config: ViteUserConfig = defineConfig({
     },
     detectAsyncLeaks: process.env["GOODFETCH_DETECT_ASYNC_LEAKS"] === "1",
     passWithNoTests: true,
-    tags: [...journeyTags, ...surfaceTags, ...featureTags, ...caseTags],
+    tags: [...journeyTags, ...surfaceTags, ...featureTags, ...caseTags, ...costTags],
     strictTags: true,
     // Attachments, a failed browser test's screenshot among them, go beside
     // the JUnit files, never into the source tree.

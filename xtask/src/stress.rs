@@ -241,7 +241,7 @@ fn owed_count(
     tier: StressTier,
     deferred_heavy: &mut usize,
 ) -> Option<u32> {
-    let exit_tier = quarantine::exit_tier(runner, &listed.test, test_file);
+    let exit_tier = quarantine::exit_tier_with_tags(runner, &listed.test, test_file, &listed.tags);
     let heavy = exit_tier.is_heavy();
     let unquarantined_runs = exit_tier.runs();
     let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {

@@ -9,6 +9,7 @@ use std::path::Path;
 use super::workspace::{Crate, Ecosystem, Model, Package, Workspace, is_visual_test};
 use super::{ChangedParts, RepoPath};
 use crate::register;
+use crate::test_tiers::CostTier;
 use crate::{features, foxhound_side, kennel, perf, screenshots, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
@@ -90,6 +91,11 @@ pub(crate) struct Selection {
     /// alone change, for runs that select crates by name (`cargo -p`).
     crates: BTreeSet<String>,
     vitest_packages: BTreeSet<RepoPath>,
+    /// Vitest cost tiers selected for `T2` (`hermetic` always when any
+    /// TypeScript package is selected, plus `browser`, `container`, and/or
+    /// `registry` when path triggers or Rust executable build-closure changes
+    /// reach them; spec `#4339` / N6).
+    vitest_t2_tiers: BTreeSet<CostTier>,
     pytest_packages: BTreeSet<RepoPath>,
     /// The Sinks whose suites run: every Sink until the merge queue exists
     /// (ADR 0032), whenever the Pre-merge suite runs.
@@ -351,6 +357,11 @@ struct Changed<'a> {
     /// target.
     tested: BTreeSet<String>,
     packages: Vec<&'a Package>,
+    /// Whether an unowned workspace-wide input forced everything to change.
+    everything: bool,
+    /// Whether any changed Rust crate entered the executable build closure
+    /// (`built_from` + `package.runs`) of a TypeScript package.
+    ts_executable_closure: bool,
 }
 
 /// A path no member owns, such as a lockfile, a tool's settings or a
@@ -388,6 +399,8 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         crates: BTreeSet::new(),
         tested: BTreeSet::new(),
         packages: Vec::new(),
+        everything: false,
+        ts_executable_closure: false,
     };
     let mut everything = false;
     for path in paths {
@@ -425,6 +438,7 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         }
     }
     if everything {
+        changed.everything = true;
         change_everything(workspace, products, &mut changed);
     }
     // A crate's executable changes with it and with what its build depends
@@ -461,13 +475,132 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
             .filter(|krate| runs_a_built_executable(&krate.runs))
             .map(|krate| krate.name.clone()),
     );
-    changed.packages.extend(
-        workspace
-            .packages
-            .iter()
-            .filter(|package| runs_a_built_executable(&package.runs)),
-    );
+    let executable_packages: Vec<&Package> = workspace
+        .packages
+        .iter()
+        .filter(|package| runs_a_built_executable(&package.runs))
+        .collect();
+    changed.ts_executable_closure = executable_packages
+        .iter()
+        .any(|package| package.ecosystem == Ecosystem::TypeScript);
+    changed.packages.extend(executable_packages);
     changed
+}
+
+/// Path triggers that activate the Vitest `browser` cost tier in `T2`
+/// (browser/component/Playwright/pin inputs, docs site, or browser-tier tests;
+/// spec `#4339` / N6).
+fn is_vitest_browser_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    raw == "playwright.config.ts"
+        || raw.starts_with("ci/chrome-for-testing")
+        || path.is_in("ci/visual")
+        || path.is_in("website")
+        || raw.ends_with(".test.tsx")
+        || raw.starts_with("test-support/typescript/src/vitest-browser")
+        || matches!(
+            raw,
+            "test-support/typescript/src/browser-state.ts"
+                | "test-support/typescript/src/clipped-text.ts"
+                | "test-support/typescript/src/docs-samples.ts"
+                | "test-support/typescript/src/fixtures.ts"
+                | "test-support/typescript/src/playwright.ts"
+                | "test-support/typescript/src/screen-reader.ts"
+                | "test-support/typescript/src/test-env.ts"
+                | "test-support/typescript/src/text-spacing.ts"
+                | "test-support/typescript/src/visual-config.ts"
+                | "test-support/typescript/tests/browser-state-reset.test.ts"
+                | "test-support/typescript/tests/fixture-failures.test.ts"
+                | "test-support/typescript/tests/hover-reset.test.ts"
+                | "test-support/typescript/tests/repeatability.test.ts"
+                | "test-support/typescript/tests/trace.test.ts"
+                | "test-support/typescript/tests/visual-runs.test.ts"
+                | "test-support/typescript/tests/vitest-visual-runs.test.ts"
+                | "sdks/typescript/collie/tests/browser-setup.test.ts"
+                | "sdks/typescript/collie/tests/cookies-and-storage.test.ts"
+                | "sdks/typescript/collie/tests/docs-samples.test.ts"
+                | "sdks/typescript/collie/tests/events.test.ts"
+                | "sdks/typescript/collie/tests/page.test.ts"
+                | "sdks/typescript/collie/tests/product-and-provisioning-errors.test.ts"
+                | "sdks/typescript/collie/tests/proxy-and-credentials.test.ts"
+                | "sdks/typescript/collie/tests/response-recordings.test.ts"
+                | "sdks/typescript/collie/tests/test-engine.test.ts"
+                | "sdks/typescript/collie/tests/journeys/J-013.test.ts"
+                | "sdks/typescript/collie/tests/journeys/J-043.test.ts"
+                | "sdks/typescript/collie/tests/journeys/J-046.test.ts"
+                | "sdks/typescript/foxhound/tests/attempt-run.test.ts"
+                | "sdks/typescript/foxhound/tests/code-free.test.ts"
+                | "sdks/typescript/foxhound/tests/crawl.test.ts"
+                | "sdks/typescript/foxhound/tests/datasets.test.ts"
+                | "sdks/typescript/foxhound/tests/docs-samples.test.ts"
+                | "adapters/collie/ai-sdk/tests/ai-sdk.test.ts"
+                | "adapters/collie/ai-sdk/tests/journeys/J-060.test.ts"
+                | "adapters/collie/langchain/tests/langchain.test.ts"
+                | "adapters/collie/langchain/tests/journeys/J-060.test.ts"
+                | "adapters/collie/mastra/tests/mastra.test.ts"
+                | "adapters/collie/mastra/tests/journeys/J-060.test.ts"
+                | "integrations/collie/core/tests/integration.test.ts"
+                | "integrations/foxhound/core/tests/integration.test.ts"
+        )
+}
+
+/// Path triggers that activate the Vitest `container` cost tier in `T2`
+/// (container image pins, n8n/Activepieces harnesses, or container-tier tests;
+/// spec `#4339` / N6).
+fn is_vitest_container_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("ci/integrations")
+        || path.is_in("integrations")
+        || matches!(
+            raw,
+            "test-support/typescript/src/integrations.ts"
+                | "test-support/typescript/tests/integrations.test.ts"
+        )
+}
+
+/// Path triggers that activate the Vitest `registry` cost tier in `T2`
+/// (install harnesses, release-age exclusions, Verdaccio registry helpers,
+/// package manifests, or lockfile/packaging config; spec `#4339` / N6).
+fn is_vitest_registry_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    raw.ends_with(".install.test.ts")
+        || path.is_in("ci/release")
+        || matches!(
+            raw,
+            "test-support/typescript/src/install.ts"
+                | "docs/release-age-exclusions.toml"
+                | "package.json"
+                | "pnpm-lock.yaml"
+                | "pnpm-workspace.yaml"
+        )
+        || (path.is_in("sdks/typescript")
+            && (raw.ends_with("/package.json") || raw.contains("/tsdown.config.")))
+}
+
+fn select_vitest_t2_tiers(
+    vitest_packages: &BTreeSet<RepoPath>,
+    paths: &[RepoPath],
+    everything: bool,
+    ts_executable_closure: bool,
+) -> BTreeSet<CostTier> {
+    if vitest_packages.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut tiers = BTreeSet::from([CostTier::Hermetic]);
+    if everything || ts_executable_closure {
+        tiers.extend(CostTier::VITEST_HEAVY_TIERS);
+        return tiers;
+    }
+    if paths.iter().any(is_vitest_browser_trigger) {
+        tiers.insert(CostTier::Browser);
+    }
+    if paths.iter().any(is_vitest_container_trigger) {
+        tiers.insert(CostTier::Container);
+    }
+    if paths.iter().any(is_vitest_registry_trigger) {
+        tiers.insert(CostTier::Registry);
+    }
+    tiers
 }
 
 /// The folders of the changed packages of one ecosystem and of their
@@ -535,6 +668,8 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         crates: changed_crates,
         tested,
         packages: changed_packages,
+        everything,
+        ts_executable_closure,
     } = changed(workspace, paths, products);
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
@@ -554,6 +689,8 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         })
         .collect();
     let vitest_packages = package_folders(workspace, &changed_packages, Ecosystem::TypeScript);
+    let vitest_t2_tiers =
+        select_vitest_t2_tiers(&vitest_packages, paths, everything, ts_executable_closure);
     let pytest_packages = package_folders(workspace, &changed_packages, Ecosystem::Python);
     // A visual test exercises its own package and the packages it depends on.
     let reaches_a_visual_test = workspace.visual_tests.iter().any(|test| {
@@ -574,32 +711,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     if !sinks.is_empty() {
         jobs.insert(Job::Sinks);
     }
-    // A changed ceiling is checked at once, on the crates it reads.
-    let ceilinged: BTreeSet<&str> = if paths.iter().any(|path| path.as_str() == perf::BUDGET_FILE) {
-        perf::ceilinged_crates()
-    } else {
-        BTreeSet::new()
-    };
-    // A newly pinned reference build is compared at once, on every benchmark.
-    let reference_moved = paths
-        .iter()
-        .any(|path| path.as_str() == perf::REFERENCE_FILE);
-    let bench_targets: BTreeSet<String> = built
-        .iter()
-        .copied()
-        .chain(
-            members
-                .iter()
-                .copied()
-                .filter(|krate| reference_moved || ceilinged.contains(krate.name.as_str())),
-        )
-        .flat_map(|krate| {
-            krate
-                .benches
-                .iter()
-                .map(|bench| format!("{}/{bench}", krate.name))
-        })
-        .collect();
+    let bench_targets = select_bench_targets(&members, &built, paths);
     // `xtask counts`, in the perf job, holds the counted rows to the
     // register's limits, so a changed register is counted at once; a
     // change to another part of TESTING.md is not one to the register.
@@ -628,6 +740,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         jobs,
         crates: names(&reached),
         vitest_packages,
+        vitest_t2_tiers,
         pytest_packages,
         sinks,
         touched_sinks: names(reached.iter().filter(|krate| is_sink(krate))),
@@ -636,6 +749,39 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         documents_only: !paths.is_empty() && paths.iter().all(is_document),
         codegen_tests: paths.iter().any(is_codegen_test_input),
     }
+}
+
+fn select_bench_targets(
+    members: &[&Crate],
+    built: &[&Crate],
+    paths: &[RepoPath],
+) -> BTreeSet<String> {
+    // A changed ceiling is checked at once, on the crates it reads.
+    let ceilinged: BTreeSet<&str> = if paths.iter().any(|path| path.as_str() == perf::BUDGET_FILE) {
+        perf::ceilinged_crates()
+    } else {
+        BTreeSet::new()
+    };
+    // A newly pinned reference build is compared at once, on every benchmark.
+    let reference_moved = paths
+        .iter()
+        .any(|path| path.as_str() == perf::REFERENCE_FILE);
+    built
+        .iter()
+        .copied()
+        .chain(
+            members
+                .iter()
+                .copied()
+                .filter(|krate| reference_moved || ceilinged.contains(krate.name.as_str())),
+        )
+        .flat_map(|krate| {
+            krate
+                .benches
+                .iter()
+                .map(|bench| format!("{}/{bench}", krate.name))
+        })
+        .collect()
 }
 
 fn select_formal_jobs(
@@ -725,6 +871,12 @@ impl Selection {
     pub(crate) fn is_read_by_a_test(&self) -> bool {
         !self.jobs.iter().all(|job| *job == Job::Docs)
     }
+    /// Native Vitest `--tags-filter` expression for `T2` execution (`None` when
+    /// no TypeScript package is selected or every heavy tier is triggered).
+    pub(crate) fn vitest_t2_tags_filter(&self) -> Option<String> {
+        let tiers: Vec<CostTier> = self.vitest_t2_tiers.iter().copied().collect();
+        CostTier::vitest_tags_filter(&tiers)
+    }
 }
 
 impl fmt::Display for Selection {
@@ -740,6 +892,16 @@ impl fmt::Display for Selection {
             formatter,
             "vitest-packages={}",
             joined(self.vitest_packages.iter().map(RepoPath::as_str))
+        )?;
+        writeln!(
+            formatter,
+            "vitest-t2-tiers={}",
+            joined(self.vitest_t2_tiers.iter().map(|tier| tier.name()))
+        )?;
+        writeln!(
+            formatter,
+            "vitest-t2-tags-filter={}",
+            self.vitest_t2_tags_filter().unwrap_or_default()
         )?;
         writeln!(
             formatter,

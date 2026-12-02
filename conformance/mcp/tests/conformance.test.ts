@@ -53,7 +53,7 @@ function buildFixtureServerIfMissing(colliePath: string): string {
   return sibling;
 }
 
-describe("MCP conformance runner (#414)", () => {
+describe("MCP conformance runner (#414)", { tags: ["hermetic"] }, () => {
   test("rejects unknown MCP revision with exit code 2", async () => {
     const res = await runNodeScript(["1999-01-01"]);
     expect(res.code).toBe(2);

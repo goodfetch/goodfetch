@@ -227,7 +227,7 @@ export function smokeTests(options: SmokeTestOptions): void {
       test.override({ product, withDaemon: mode === "daemon" });
       for (const script of local) {
         for (const runtime of runtimes) {
-          const tags = [...script.cases.map((id) => `${CLIENT_CASE_TAG}${id}`), mode];
+          const tags = [...script.cases.map((id) => `${CLIENT_CASE_TAG}${id}`), mode, "hermetic"];
           const name = `${script.name} on ${runtime.id}`;
           if (mode === "daemon") {
             test(name, { tags }, async ({ task, processes, env, daemon, clientCase }) => {
@@ -259,7 +259,7 @@ export function smokeTests(options: SmokeTestOptions): void {
     test.override({ product, withDaemon: false });
     for (const { script, remote } of remotes) {
       for (const runtime of runtimes) {
-        const tags = [...script.cases.map((id) => `${CLIENT_CASE_TAG}${id}`), "daemon"];
+        const tags = [...script.cases.map((id) => `${CLIENT_CASE_TAG}${id}`), "daemon", "hermetic"];
         test(
           `${script.name} on ${runtime.id}`,
           { tags },

@@ -15,7 +15,7 @@ function fake(behaviour: string): Program {
   return { command: process.execPath, args: [FAKE_TEST_ENV, behaviour] };
 }
 
-describe("testEnv", () => {
+describe("testEnv", { tags: ["hermetic"] }, () => {
   test("describes the test's folder, home and cleared environment", ({ testEnv }) => {
     expect(existsSync(testEnv.folder)).toBe(true);
     expect(testEnv.home).toBe(join(testEnv.folder, "home"));
@@ -76,7 +76,7 @@ function meeting(): Meeting {
 // once times out rather than pass. Each pair of runs meets anew, so a
 // repeated run (`just repeat`) compares only its own pair: neither test's
 // next run starts before the other has joined their meeting.
-describe.concurrent("testEnv of two tests running at once", () => {
+describe.concurrent("testEnv of two tests running at once", { tags: ["hermetic"] }, () => {
   let current = meeting();
 
   for (const name of ["first", "second"]) {
@@ -96,7 +96,7 @@ describe.concurrent("testEnv of two tests running at once", () => {
   }
 });
 
-describe("startTestEnv", () => {
+describe("startTestEnv", { tags: ["hermetic"] }, () => {
   test("gives two setups started at once different folders and homes", async ({
     processes,
     toolManifest,

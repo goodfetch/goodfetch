@@ -4,6 +4,10 @@
 // file, and they run shuffled (ADR 0064). Browser state needs no reset here:
 // `browserState` undoes itself when its test ends.
 import { beforeEach } from "vitest";
+import { requireCostTag } from "./cost-tags.ts";
 import { hoverReset } from "./vitest-browser.ts";
 
-beforeEach(hoverReset);
+beforeEach(async (context) => {
+  requireCostTag("browser", "Vitest Browser Mode", context.task);
+  await hoverReset();
+});

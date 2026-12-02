@@ -32,84 +32,88 @@ const ZERO_TIMEOUT = {
   fix: expect.stringContaining("`timeout: null`"),
 };
 
-describe("A start's options on the Scripted engine as the Attached engine", () => {
-  test(
-    "sends every option and a null timeout, refuses a zero timeout, and gives up a start its signal aborts with $/cancel",
-    {
-      tags: [
-        "client_case/start-takes-every-option",
-        "attached",
-        "story:11-50",
-        "story:11-132",
-        "operation:run.start",
-      ],
-    },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/start-takes-every-option.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-      const resumed = await collie.start({
-        runId: "nightly",
-        settings: { timeout: { wait: 5_000 } },
-        timeout: 3_600_000,
-        plan: "plans/nightly.json",
-        recording: { mode: "replay", path: "recordings/nightly.warc" },
-        acceptPluginChange: ["shop-prices"],
-      });
-      await resumed.close();
-      const ended = await collie.start({ runId: "done", timeout: null });
-      await ended.close();
-      const zero = await failure(collie.start({ runId: "never", timeout: 0 }));
+describe(
+  "A start's options on the Scripted engine as the Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "sends every option and a null timeout, refuses a zero timeout, and gives up a start its signal aborts with $/cancel",
+      {
+        tags: [
+          "client_case/start-takes-every-option",
+          "attached",
+          "story:11-50",
+          "story:11-132",
+          "operation:run.start",
+        ],
+      },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/start-takes-every-option.json");
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
+        const resumed = await collie.start({
+          runId: "nightly",
+          settings: { timeout: { wait: 5_000 } },
+          timeout: 3_600_000,
+          plan: "plans/nightly.json",
+          recording: { mode: "replay", path: "recordings/nightly.warc" },
+          acceptPluginChange: ["shop-prices"],
+        });
+        await resumed.close();
+        const ended = await collie.start({ runId: "done", timeout: null });
+        await ended.close();
+        const zero = await failure(collie.start({ runId: "never", timeout: 0 }));
 
-      const giveUp = new AbortController();
-      const givenUp = new Error("the program gave the start up");
-      const slow = failure(collie.start({ runId: "slow", signal: giveUp.signal }));
-      await vi.waitFor(
-        () => {
-          expect(
-            scriptedEngineClientMethods(testEnv.home).filter((read) => read === "run.start"),
-          ).toHaveLength(3);
-        },
-        { timeout: READ_DEADLINE_MS, interval: 10 },
-      );
-      giveUp.abort(givenUp);
-      const cancelled = await slow;
-      await collie.close();
+        const giveUp = new AbortController();
+        const givenUp = new Error("the program gave the start up");
+        const slow = failure(collie.start({ runId: "slow", signal: giveUp.signal }));
+        await vi.waitFor(
+          () => {
+            expect(
+              scriptedEngineClientMethods(testEnv.home).filter((read) => read === "run.start"),
+            ).toHaveLength(3);
+          },
+          { timeout: READ_DEADLINE_MS, interval: 10 },
+        );
+        giveUp.abort(givenUp);
+        const cancelled = await slow;
+        await collie.close();
 
-      await clientCase.check("each start answers its Run as the engine started it", () =>
-        expect([resumed.startedAs(), ended.startedAs()]).toEqual(["resumed", "ended"]),
-      );
-      await clientCase.check(
-        "a zero timeout is setting_invalid from the argument, naming the null form",
-        () => {
-          expect(zero).toBeInstanceOf(SettingInvalidError);
-          expect(zero).toMatchObject(ZERO_TIMEOUT);
-        },
-      );
-      await clientCase.check(
-        "a start its signal aborts rejects with the signal's reason after one $/cancel",
-        () => {
-          expect(cancelled).toBe(givenUp);
-          expect(scriptedEngineClientMethods(testEnv.home)).toEqual([
-            "hello",
-            "run.start",
-            "run.abort",
-            "run.start",
-            "run.start",
-            "$/cancel",
-          ]);
-        },
-      );
-      await clientCase.check(
-        "the only warning is the ended start's: the engine's call_cancelled answer adds none",
-        () => expect(warned).toEqual([expect.stringContaining("the Run `done` ended")]),
-      );
-    },
-  );
-});
+        await clientCase.check("each start answers its Run as the engine started it", () =>
+          expect([resumed.startedAs(), ended.startedAs()]).toEqual(["resumed", "ended"]),
+        );
+        await clientCase.check(
+          "a zero timeout is setting_invalid from the argument, naming the null form",
+          () => {
+            expect(zero).toBeInstanceOf(SettingInvalidError);
+            expect(zero).toMatchObject(ZERO_TIMEOUT);
+          },
+        );
+        await clientCase.check(
+          "a start its signal aborts rejects with the signal's reason after one $/cancel",
+          () => {
+            expect(cancelled).toBe(givenUp);
+            expect(scriptedEngineClientMethods(testEnv.home)).toEqual([
+              "hello",
+              "run.start",
+              "run.abort",
+              "run.start",
+              "run.start",
+              "$/cancel",
+            ]);
+          },
+        );
+        await clientCase.check(
+          "the only warning is the ended start's: the engine's call_cancelled answer adds none",
+          () => expect(warned).toEqual([expect.stringContaining("the Run `done` ended")]),
+        );
+      },
+    );
+  },
+);
 
-describe("A start's options on the Daemon of the same commit", () => {
+describe("A start's options on the Daemon of the same commit", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test(

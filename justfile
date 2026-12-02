@@ -1122,7 +1122,11 @@ test suite *packages:
           runner_failed nextest "$nextest"
         fi
         if $vitest_runs; then
-          pnpm exec vitest run "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} \
+          vitest_tier=()
+          if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 && -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
+            vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
+          fi
+          pnpm exec vitest run "${vitest_order[@]}" ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} \
             || runner_failed Vitest $?
         fi
         if $playwright_runs; then
@@ -1472,6 +1476,7 @@ test-affected suite *change:
     source ci/output-value.sh
     crates=$(output_value crates "$selection")
     vitest=$(output_value vitest-packages "$selection")
+    vitest_t2_filter=$(output_value vitest-t2-tags-filter "$selection")
     pytest=$(output_value pytest-packages "$selection")
     read -ra packages <<< "$crates $vitest $pytest"
     if [[ ${#packages[@]} -eq 0 ]]; then
@@ -1480,7 +1485,11 @@ test-affected suite *change:
       [[ "{{ suite }}" == quick ]] || {{ just_executable() }} _clear-exercise-records
       exit 0
     fi
-    {{ just_executable() }} test {{ suite }} "${packages[@]}"
+    if [[ "{{ suite }}" == t2 && -n "$vitest_t2_filter" ]]; then
+      GOODFETCH_VITEST_T2_TAGS_FILTER="$vitest_t2_filter" {{ just_executable() }} test {{ suite }} "${packages[@]}"
+    else
+      {{ just_executable() }} test {{ suite }} "${packages[@]}"
+    fi
 
 # xtask's codegen tests (xtask/tests/it/codegen.rs) when the change reaches
 # what only they check (`xtask affected`'s `codegen-tests=true`, from

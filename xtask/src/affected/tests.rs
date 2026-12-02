@@ -826,6 +826,8 @@ fn shared_crate_change_selects_both_products_tests() {
     jobs=["pre-merge","sinks","perf","visual","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier
     vitest-packages=test-support/typescript widgets
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -861,6 +863,8 @@ fn a_change_to_a_crates_tests_folder_reaches_its_tests_alone() {
     jobs=["pre-merge","sinks"]
     crates=goodfetch-collie
     vitest-packages=
+    vitest-t2-tiers=
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -1164,6 +1168,8 @@ fn foxhound_side_change_outside_any_package_selects_all_of_foxhounds_tests() {
     jobs=["pre-merge","sinks","perf","docs"]
     crates=goodfetch-conformance goodfetch-foxhound goodfetch-frontier goodfetch-sink-kafka goodfetch-sink-s3 goodfetch-sink-shared
     vitest-packages=sdks/typescript/foxhound
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=sdks/python/foxhound
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=goodfetch-sink-kafka goodfetch-sink-s3
@@ -1182,6 +1188,8 @@ fn workspace_input_change_selects_everything() {
     jobs=["pre-merge","sinks","perf","visual","docs","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier goodfetch-protocol goodfetch-proving-ground goodfetch-sink-kafka goodfetch-sink-s3 goodfetch-sink-shared goodfetch-test-support xtask
     vitest-packages=sdks/typescript/collie sdks/typescript/collie-client sdks/typescript/foxhound test-support/typescript widgets widgets/extra
+    vitest-t2-tiers=hermetic browser container registry
+    vitest-t2-tags-filter=
     pytest-packages=sdks/python/collie sdks/python/collie-client sdks/python/foxhound test-support/python
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=goodfetch-sink-kafka goodfetch-sink-s3
@@ -1255,6 +1263,55 @@ fn t2_affected_selection_covers_each_surface(
             .split_whitespace()
             .any(|m| m == expected_member),
         "expected `{expected_member}` in `{key}`:\n{selection}"
+    );
+}
+
+#[rstest]
+#[case::ts_sdk_source_runs_unit_and_hermetic_only(
+    &["sdks/typescript/collie/src/index.ts"],
+    "hermetic",
+    "!browser && !container && !registry"
+)]
+#[case::browser_component_test_triggers_browser_tier(
+    &["widgets/src/button.test.tsx"],
+    "hermetic browser",
+    "!container && !registry"
+)]
+#[case::container_harness_triggers_container_tier(
+    &["test-support/typescript/src/integrations.ts"],
+    "hermetic container",
+    "!browser && !registry"
+)]
+#[case::install_harness_triggers_registry_tier(
+    &["sdks/typescript/collie/tests/install.install.test.ts"],
+    "hermetic registry",
+    "!browser && !container"
+)]
+#[case::package_manifest_triggers_registry_tier(
+    &["sdks/typescript/collie/package.json"],
+    "hermetic registry",
+    "!browser && !container"
+)]
+#[case::rust_executable_build_closure_triggers_all_heavy_vitest_tiers(
+    &["crates/goodfetch-engine/src/lib.rs"],
+    "hermetic browser container registry",
+    ""
+)]
+fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
+    #[case] paths: &[&str],
+    #[case] expected_tiers: &str,
+    #[case] expected_filter: &str,
+) {
+    let selection = select_paths(paths);
+    assert_eq!(
+        value(&selection, "vitest-t2-tiers"),
+        expected_tiers,
+        "{selection}"
+    );
+    assert_eq!(
+        value(&selection, "vitest-t2-tags-filter"),
+        expected_filter,
+        "{selection}"
     );
 }
 

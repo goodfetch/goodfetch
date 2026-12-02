@@ -225,7 +225,7 @@ fi
 records=""
 if [[ -n $planning ]]; then
   narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_VITEST_T2_TAGS_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
@@ -382,6 +382,11 @@ if [[ -n $planning ]]; then
       echo "The T2 gate (no-new-red ratchet mode, --observe-t2 observation window; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     else
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
+    fi
+    t2_merge_base=$(git merge-base origin/main HEAD 2>/dev/null || true)
+    if [[ -n $t2_merge_base ]]; then
+      t2_selection=$(cargo run --quiet --bin xtask -- affected --base "$t2_merge_base" --head HEAD 2>/dev/null || true)
+      vitest_t2_filter=$(output_value vitest-t2-tags-filter "$t2_selection" 2>/dev/null || true)
     fi
   fi
   plan=$(just _gate-plan "$form" "$layer")
@@ -654,7 +659,7 @@ suite_and_audit() {
   suite_nextest_status=0
   suite_audit_failed=0
   if [[ $suite_step == t2-suite ]]; then
-    GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
+    GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just "${suite[@]}" || status=$?
   else
     just "${suite[@]}" || status=$?
   fi
@@ -752,7 +757,7 @@ pre_merge_suite_chunked() {
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi

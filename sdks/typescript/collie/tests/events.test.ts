@@ -7,7 +7,7 @@ import { Collie } from "@goodfetch/collie";
 import { failure, test } from "@goodfetch/test-support";
 import { describe, expect, vi } from "vitest";
 
-describe("a page's listeners on an Attached engine", () => {
+describe("a page's listeners on an Attached engine", { tags: ["browser"] }, () => {
   test.override("withBrowser", true);
 
   test(

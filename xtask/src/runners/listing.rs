@@ -28,10 +28,17 @@ pub(crate) fn tests(
         .collect())
 }
 
+/// Shared Node script that lists Vitest tests with project and tag metadata
+/// via Vitest's programmatic `collect()` API (ADR 0063; spec `#4339` / N6).
+pub(crate) const VITEST_LISTING_SCRIPT: &str = include_str!("../journeys/vitest-listing.mjs");
+
 /// One listed test and where it is defined.
 pub(crate) struct Listed {
     pub(crate) test: TestId,
     pub(crate) location: Location,
+    /// Declarative tags carried by the test (populated for Vitest; empty for
+    /// runners whose listings carry no tag list).
+    pub(crate) tags: Vec<String>,
 }
 
 /// Where a listed test is defined.
@@ -74,17 +81,15 @@ pub(crate) fn output(
             run(command.current_dir(root), "cargo nextest list", &[0])?
         }
         Runner::Vitest => {
-            let program = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
-            let mut command = Command::new(program);
-            // Collected by loading each file, as a run collects it: read
-            // statically, a `test.for` or `test.each` test is one test under
-            // its unformatted title (`reads %s`), not one per case under the
-            // name it runs as.
-            command.args(["list", "--json", "--staticParse=false"]);
+            let _installed = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
+            let mut command = Command::new("node");
+            command
+                .args(["--input-type=module", "--eval", VITEST_LISTING_SCRIPT, "-"])
+                .current_dir(root);
             if let Some(commit) = changed_since {
                 command.arg(format!("--changed={commit}"));
             }
-            run(command.current_dir(root), "vitest list", &[0])?
+            run(&mut command, "vitest list", &[0])?
         }
         Runner::Playwright => {
             let program = installed(root, "node_modules/.bin/playwright", "pnpm install")?;
@@ -170,6 +175,7 @@ fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
                     kind: kind.clone(),
                     name: binary_name.clone(),
                 },
+                tags: Vec::new(),
             })
         })
         .collect())
@@ -179,6 +185,8 @@ fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
 struct VitestTest {
     name: String,
     file: PathBuf,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 fn vitest(root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
@@ -190,6 +198,7 @@ fn vitest(root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
         .map(|test| Listed {
             test: TestId(test.name),
             location: Location::File(relative(&root, &test.file)),
+            tags: test.tags,
         })
         .collect())
 }
@@ -246,6 +255,7 @@ fn collect_playwright(
         tests.push(Listed {
             test: TestId(format!("{title} › {}", spec.title)),
             location: Location::File(file.cloned()),
+            tags: Vec::new(),
         });
     }
     for child in &suite.suites {
@@ -263,6 +273,7 @@ fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
             Listed {
                 test: TestId(id.to_owned()),
                 location: Location::File(id.split_once("::").map(|(file, _)| file.to_owned())),
+                tags: Vec::new(),
             }
         })
         .collect())

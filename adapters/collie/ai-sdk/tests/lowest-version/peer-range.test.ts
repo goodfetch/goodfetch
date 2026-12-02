@@ -60,7 +60,7 @@ function extractLastToolOutput(
   return undefined;
 }
 
-describe("@goodfetch/collie-ai-sdk peer range cells", () => {
+describe("@goodfetch/collie-ai-sdk peer range cells", { tags: ["hermetic"] }, () => {
   test(
     "drives a multi-step generateText tool loop against pinned lowest peer (ai@7.0.0)",
     { tags: ["adapter:ai-sdk", "story:11-244"] },

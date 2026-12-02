@@ -10,7 +10,7 @@ import { describe, expect } from "vitest";
 
 import { served } from "./served.ts";
 
-describe("a relative enqueue on an Attached engine", () => {
+describe("a relative enqueue on an Attached engine", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 863);
 

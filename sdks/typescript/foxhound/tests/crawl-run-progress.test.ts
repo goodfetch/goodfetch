@@ -9,7 +9,7 @@ import { describe, expect, expectTypeOf, test } from "vitest";
 import type { CrawlRunProgress, WaitGroup } from "../src/generated/types.ts";
 import { foxhoundWire } from "../src/generated/wire.ts";
 
-describe("a crawl's progress", () => {
+describe("a crawl's progress", { tags: ["hermetic"] }, () => {
   test("reads into the crawl's progress type, a newer wait reason kept", () => {
     const sent = {
       run_id: "books",

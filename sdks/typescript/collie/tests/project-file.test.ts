@@ -33,7 +33,7 @@ async function writeProject(folder: string, text: string): Promise<string> {
   return file;
 }
 
-describe("The project file Collie.connect() reads", () => {
+describe("The project file Collie.connect() reads", { tags: ["hermetic"] }, () => {
   test(
     "reaches the engine on config.explain and run.start, and engine() reports it",
     {

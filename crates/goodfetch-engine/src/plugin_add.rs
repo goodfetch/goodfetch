@@ -44,6 +44,7 @@ use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
 use goodfetch_protocol::plugin::lockfile::{LOCKFILE_NAME, LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
+use goodfetch_saved_file::{os_code, reason_of};
 use serde_json::{Map, Value, json};
 
 use crate::browser_cache::{BrowserCache, CacheLocation, VerifyMode};
@@ -60,7 +61,6 @@ use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict, R
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::run::settings_error;
-use crate::run_files::{os_code, reason_of};
 use crate::settings::{Layers, Opening, Policy, Resolved, Values, resolve, rewrite};
 use crate::settings_editor::{self, Change, SettingsEditor};
 use crate::tasks::BlockingThreads;

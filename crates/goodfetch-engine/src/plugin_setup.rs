@@ -28,11 +28,11 @@ use goodfetch_protocol::plugin::index::{ProvenanceAttestation, SignerIdentity};
 use goodfetch_protocol::plugin::setup::{
     PLUGIN_SETUP, PluginSetupComponent, PluginSetupParams, PluginSetupResult,
 };
+use goodfetch_saved_file::{os_code, reason_of};
 
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict};
-use crate::run_files::{os_code, reason_of};
 
 /// Default installation path of the root-owned, non-setuid `goodfetch-sandbox`
 /// helper on Linux.

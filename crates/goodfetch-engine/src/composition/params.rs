@@ -151,7 +151,7 @@ impl<'a> Params<'a> {
 
     /// Whether dispatch takes them: `invalid_params` for a `_meta` it
     /// refuses, before the call's guard is asked and its handler called.
-    pub(crate) fn taken(self) -> Result<(), CallError> {
+    pub(super) fn taken(self) -> Result<(), CallError> {
         self.0.check()
     }
 

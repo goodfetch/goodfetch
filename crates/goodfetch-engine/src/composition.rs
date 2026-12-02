@@ -1093,7 +1093,7 @@ impl Contribution {
     }
 
     /// Who contributes it.
-    pub fn name(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.name
     }
 }

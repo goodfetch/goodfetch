@@ -194,7 +194,7 @@ async function plainHttpIsRefused(host: string, port: number): Promise<boolean> 
 
 test(
   "J-125@sdk-typescript",
-  { tags: ["J-125", "sdk-typescript"] },
+  { tags: ["hermetic", "J-125", "sdk-typescript"] },
   journey(async (run) => {
     let daemon: RecordedProcess | undefined;
     let host = "";

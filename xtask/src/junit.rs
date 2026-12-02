@@ -11,6 +11,8 @@
 //! summary shows. A file that is not well-formed XML, or holds no test
 //! suite, is an error, never an empty file.
 
+pub(crate) mod manifest;
+
 use anyhow::{Context as _, Result, bail};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -27,6 +29,10 @@ pub(crate) enum Ending {
 
 pub(crate) struct TestCase {
     pub(crate) test: String,
+    /// Enclosing `<testsuite name="...">` attribute (used for runner-specific member attribution).
+    pub(crate) suite: String,
+    /// `<testcase classname="...">` attribute (used for Vitest/Playwright/pytest file attribution).
+    pub(crate) classname: String,
     pub(crate) ending: Ending,
     /// Its `<failure>` and `<error>` elements: one per failed run of a test
     /// Vitest repeated.
@@ -37,6 +43,9 @@ pub(crate) struct TestCase {
     /// The text of its `<system-out>` and `<system-err>` elements, where a
     /// test prints its seed.
     pub(crate) output: String,
+    /// The text of its `<system-out>` elements alone (excluding `<system-err>`),
+    /// used when structured pass markers must come from stdout only.
+    pub(crate) stdout: String,
 }
 
 /// A `<failure>` or an `<error>` element.
@@ -106,7 +115,8 @@ pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
 #[derive(Clone, Copy)]
 enum Capture {
     FirstFailure,
-    Output,
+    Stdout,
+    Stderr,
 }
 
 /// Every test case of `text`, in document order.
@@ -233,7 +243,8 @@ fn child(case: &mut TestCase, element: &BytesStart<'_>) -> Result<Option<Capture
             }
             None
         }
-        b"system-out" | b"system-err" => Some(Capture::Output),
+        b"system-out" => Some(Capture::Stdout),
+        b"system-err" => Some(Capture::Stderr),
         _ => None,
     })
 }
@@ -246,7 +257,11 @@ fn append(case: Option<&mut TestCase>, capture: Option<Capture>, text: &str) {
                 failure.text.push_str(text);
             }
         }
-        Some(Capture::Output) => case.output.push_str(text),
+        Some(Capture::Stdout) => {
+            case.output.push_str(text);
+            case.stdout.push_str(text);
+        }
+        Some(Capture::Stderr) => case.output.push_str(text),
         None => {}
     }
 }
@@ -282,18 +297,33 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     };
     Ok(TestCase {
         test,
+        suite: suite.to_owned(),
+        classname: class,
         ending: Ending::Passed,
         failures: 0,
         duration_seconds,
         first_failure: None,
         output: String::new(),
+        stdout: String::new(),
     })
+}
+
+/// Strips the `@<group>` suffix `pytest-xdist` (`--dist=loadgroup`) appends to
+/// JUnit `<testcase name="...">` outside `[...]` parametrization brackets so
+/// JUnit test IDs match `pytest --collect-only` node IDs.
+fn strip_pytest_xdist_group(name: &str) -> &str {
+    let search_start = name.rfind(']').map_or(0, |idx| idx + 1);
+    match name[search_start..].rfind('@') {
+        Some(rel) => &name[..search_start + rel],
+        None => name,
+    }
 }
 
 /// pytest's node ID from its JUnit class name: `tests.test_page` gives
 /// `tests/test_page.py::<name>`, and a last part in `CamelCase` is a class,
 /// so `tests.test_page.TestTitle` gives `tests/test_page.py::TestTitle::<name>`.
 fn pytest_node_id(class: &str, name: &str) -> String {
+    let clean_name = strip_pytest_xdist_group(name);
     let mut parts: Vec<&str> = class.split('.').collect();
     let mut classes = Vec::new();
     while parts.len() > 1
@@ -309,7 +339,7 @@ fn pytest_node_id(class: &str, name: &str) -> String {
         id.push_str("::");
         id.push_str(class);
     }
-    format!("{id}::{name}")
+    format!("{id}::{clean_name}")
 }
 
 fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
@@ -343,6 +373,21 @@ mod tests {
         "tests.test_page.TestTitle.TestEmpty",
         "test_shown",
         "tests/test_page.py::TestTitle::TestEmpty::test_shown"
+    )]
+    #[case::xdist_group_suffix(
+        "tests.test_docs",
+        "test_static@docs-samples-foxhound",
+        "tests/test_docs.py::test_static"
+    )]
+    #[case::xdist_group_after_params(
+        "tests.test_docs",
+        "test_sample[docs/a.md:7]@docs-samples-collie",
+        "tests/test_docs.py::test_sample[docs/a.md:7]"
+    )]
+    #[case::at_inside_params_preserved(
+        "tests.test_urls",
+        "test_refuses[wss://user:pass@127.0.0.1:7878]",
+        "tests/test_urls.py::test_refuses[wss://user:pass@127.0.0.1:7878]"
     )]
     fn pytest_class_name_gives_its_node_id(
         #[case] class: &str,

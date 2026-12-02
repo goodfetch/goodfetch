@@ -13,6 +13,10 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 workspace=$PWD
+target_root="${CARGO_TARGET_DIR:-$workspace/target}"
+
+# shellcheck source=ci/target-stamp.sh
+source "$here/target-stamp.sh"
 
 locked=()
 if [[ -f "$workspace/Cargo.lock" ]]; then
@@ -23,14 +27,18 @@ status=0
 failed=()
 
 run_subcheck() {
-  local name=$1 phase=$2 t0 rc=0 elapsed
+  local name=$1 phase=$2 t0 t1 rc=0 elapsed
   shift 2
   t0=$(date -u +%s)
   echo "== cross-compile[$name]: $*"
   "$@" || rc=$?
-  elapsed=$(($(date -u +%s) - t0))
+  t1=$(date -u +%s)
+  elapsed=$((t1 - t0))
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'phase\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    printf 'phase\t%s\t%s\t%s\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" "$t0" "$t1" "$name" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    if [[ ($name == linux-musl && ${use_musl_zig:-0} -eq 1) || ($name == windows && ${use_win_container:-0} -eq 1) ]]; then
+      printf 'cargo_build\tcheck:%s\t%s\t%s\t%s\t%s\n' "$name" "$elapsed" "$rc" "$t0" "$t1" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    fi
   fi
   if [[ $rc -ne 0 ]]; then
     failed+=("$name")
@@ -58,10 +66,18 @@ if [[ -z "${GOODFETCH_CROSS_COMPILE_DIRECT:-}" && -x "$here/musl/cargo" && -f "$
   fi
 fi
 
+rustc_vv=$(rustc -vV 2>/dev/null | tr '\n' '|' || true)
 if [[ $use_musl_zig -eq 1 ]]; then
+  zig_bin_ver=$("${musl_toolchain}/zig/zig" version 2>/dev/null || true)
+  zigbuild_bin_ver=$("${musl_toolchain}/bin/cargo-zigbuild" --version 2>/dev/null || true)
+  musl_stamp=$(printf 'mode=zig\ntarget=%s\nzig_pin=%s\nzig_sha_x86_64=%s\nzig_sha_aarch64=%s\nzig_bin=%s\nzigbuild_pin=%s\nzigbuild_bin=%s\nrustc=%s' \
+    "$musl_target" "${ZIG_VERSION:-}" "${ZIG_SHA256_X86_64:-}" "${ZIG_SHA256_AARCH64:-}" "$zig_bin_ver" "${CARGO_ZIGBUILD_VERSION:-}" "$zigbuild_bin_ver" "$rustc_vv")
+  target_stamp_ensure "$target_root/$musl_target" "$musl_stamp"
   run_subcheck linux-musl compile "$here/musl/cargo" check "${locked[@]}" \
     --target "$musl_target" --workspace --all-targets
 else
+  musl_stamp=$(printf 'mode=direct\ntarget=%s\nrustc=%s' "$musl_target" "$rustc_vv")
+  target_stamp_ensure "$target_root/$musl_target" "$musl_stamp"
   run_subcheck linux-musl compile cargo check "${locked[@]}" \
     --target "$musl_target" --workspace --all-targets
 fi
@@ -83,9 +99,28 @@ if [[ -z "${GOODFETCH_CROSS_COMPILE_DIRECT:-}" && "$(uname -s)" == Linux && -f "
 fi
 
 if [[ $use_win_container -eq 1 ]]; then
-  win_build="${CARGO_TARGET_DIR:-$workspace/target}/windows-check"
+  win_build="$target_root/windows-check"
   win_cache="${GOODFETCH_XWIN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/goodfetch/xwin}"
   win_cache_real=$(readlink -f "$win_cache" 2>/dev/null || echo "$win_cache")
+  win_image_digest=$("$engine" image inspect --format '{{.Id}}' "$win_image" 2>/dev/null \
+    || "$engine" image inspect --format '{{.Id}}' "localhost/$win_image" 2>/dev/null \
+    || echo "$win_image")
+  win_sdk_stamp=$(
+    # shellcheck source=ci/windows/xwin-env.sh
+    source "$here/windows/xwin-env.sh"
+    printf 'xwin=%s|%s|%s\n' "${XWIN_VERSION:-}" "${XWIN_CRT_VERSION:-}" "${XWIN_SDK_VERSION:-}"
+    if [[ -d "$win_cache_real" ]]; then
+      find "$win_cache_real" -maxdepth 3 -type f \
+        \( -name 'DONE' -o -name '*.cmake' -o -name '*.json' -o -name '*.stamp' -o -name '*manifest*' -o -name 'VERSION*' \) 2>/dev/null \
+        | LC_ALL=C sort \
+        | while IFS= read -r f; do
+            printf '%s:%s\n' "${f#"$win_cache_real"/}" "$(shasum -a 256 "$f" | awk '{print $1}')"
+          done
+    fi
+  )
+  win_stamp=$(printf 'mode=container\ntarget=%s\nimage=%s\ndigest=%s\n%s' \
+    "$win_target" "$win_image" "$win_image_digest" "$win_sdk_stamp")
+  target_stamp_ensure "$win_build" "$win_stamp"
   mkdir -p "$win_build" "$win_cache_real"
   win_mounts=(
     --volume "$workspace:$workspace"

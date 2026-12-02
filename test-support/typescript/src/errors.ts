@@ -144,7 +144,9 @@ export type TestSupportErrorCode =
   /** A scripted adapter tool loop exceeded its maximum turn count without finishing (ADR 0070). */
   | "adapter_loop_limit"
   /** A Daemon HTTP JSON-RPC call in an Integration Journey failed (ADR 0070). */
-  | "integration_rpc_failed";
+  | "integration_rpc_failed"
+  /** A Vitest test called a container, registry, or browser test-support helper without declaring the matching cost tag (spec #4339 / N6). */
+  | "cost_tag_missing";
 
 /** An error of test support, matched on its `code`. */
 export class TestSupportError extends Error {

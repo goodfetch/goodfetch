@@ -26,6 +26,8 @@ const config: ViteUserConfig = defineConfig({
   test: {
     include: ["hover.test.ts"],
     retry: 0,
+    tags: [{ name: "browser" }],
+    strictTags: true,
     sequence: { shuffle: { tests: true } },
     setupFiles: process.env["GOODFETCH_FIXTURE_HOVER_RESET"] === "on" ? [setup] : [],
     reporters: [runOrder],

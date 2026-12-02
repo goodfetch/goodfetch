@@ -17,7 +17,6 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
-import multiprocessing
 import os
 import sys
 import time
@@ -203,6 +202,10 @@ def prepare_workers(
 
 async def spawn_workers(plan: WorkerPlan, target: WorkerTarget) -> WorkerPool:
     """Starts `plan.count - 1` spawned workers and connects them to `target`."""
+    # Deferred so importing `goodfetch_foxhound` does not pull `multiprocessing`
+    # (and its `__mp_main__` module alias) into `sys.modules` when `workers=1`.
+    import multiprocessing
+
     ctx = multiprocessing.get_context("spawn")
     processes: list[SpawnProcess] = []
     pipes: list[MpConnection] = []

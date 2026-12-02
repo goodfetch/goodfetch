@@ -53,7 +53,7 @@ function values(page: unknown): object[] {
   );
 }
 
-describe("a code-free crawl on an Attached engine", () => {
+describe("a code-free crawl on an Attached engine", { tags: ["browser"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1467);
   test.override("withBrowser", true);

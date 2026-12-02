@@ -28,7 +28,7 @@ const CHECK_FOLLOW =
 
 test(
   "J-081@adapter-langchain",
-  { tags: ["J-081", "adapter-langchain", "story:11-1138"] },
+  { tags: ["hermetic", "J-081", "adapter-langchain", "story:11-1138"] },
   journey(async (run) => {
     const provingGround = run.provingGround;
     if (provingGround === undefined) {

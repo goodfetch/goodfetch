@@ -250,13 +250,21 @@ if ((drift)); then
   # containment check.
   drift_steps=()
   while IFS= read -r line; do
-    [[ $line =~ ^(cargo\ run\ --quiet\ --bin\ xtask\ --\ .+)\ \ \#\ (xtask-[a-z-]+),\ after\ xtask$ ]] || continue
-    case ${BASH_REMATCH[2]} in
+    if [[ $line =~ ^xtask\ --\ (.+)\ \ \#\ (xtask-[a-z-]+)(,\ after\ .+)?$ ]]; then
+      step_cmd="cargo run --quiet --bin xtask -- ${BASH_REMATCH[1]}"
+      step_name=${BASH_REMATCH[2]}
+    elif [[ $line =~ ^(cargo\ run\ --quiet\ --bin\ xtask\ --\ .+)\ \ \#\ (xtask-[a-z-]+)(,\ after\ .+)?$ ]]; then
+      step_cmd=${BASH_REMATCH[1]}
+      step_name=${BASH_REMATCH[2]}
+    else
+      continue
+    fi
+    case $step_name in
       xtask-modules) ;;
-      *) drift_steps+=("${BASH_REMATCH[1]}") ;;
+      *) drift_steps+=("$step_cmd") ;;
     esac
   done < <(GOODFETCH_STEPS_LIST=1 just lint-drift </dev/null
-    GOODFETCH_STEPS_LIST=1 just lint </dev/null | grep -F '# xtask-containment,')
+    GOODFETCH_STEPS_LIST=1 just lint </dev/null | grep -E '# xtask-containment(,|$)')
   # The SDK steps read the TypeScript packages through `node_modules` and the
   # Python one through `.venv`, which a new worktree has neither of: the
   # locked installs first, as `just batch-check` does. xtask builds once, as

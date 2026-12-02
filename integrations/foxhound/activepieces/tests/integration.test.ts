@@ -277,7 +277,6 @@ describe.skipIf(process.platform !== "linux")(
       product: "foxhound",
       withDaemon: true,
       withHttpListener: true,
-      withBrowser: true,
       provingGroundSeed: 1467,
     });
 
@@ -292,6 +291,7 @@ describe.skipIf(process.platform !== "linux")(
       "loads compiled dist/ piece, executes actions (start-crawl, get-records, export-dataset included) + real Daemon webhook delivery + scripted-engine errors, and exercises Activepieces container when available",
       {
         tags: [
+          "container",
           "story:11-1139",
           "story:11-1140",
           "story:11-1145",
@@ -690,7 +690,7 @@ describe.skipIf(process.platform !== "linux")(
 
     test(
       "fails with not_in_product before any action on the compiled piece",
-      { tags: ["story:11-1145", "error:not_in_product"] },
+      { tags: ["hermetic", "story:11-1145", "error:not_in_product"] },
       async ({ daemon }) => {
         if (daemon.http === undefined || daemon.http_token === undefined) {
           throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");

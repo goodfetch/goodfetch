@@ -63,7 +63,7 @@ async function crawlFailingOnce(
   return { attempts: program.attemptsMade(), records };
 }
 
-describe("a program's crawls on an Attached engine", () => {
+describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1467);
   test.override("withBrowser", true);

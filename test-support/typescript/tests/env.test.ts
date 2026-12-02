@@ -15,7 +15,7 @@ function executable(product: "collie" | "foxhound"): string {
   return tools[product] ?? "";
 }
 
-describe("env", () => {
+describe("env", { tags: ["hermetic"] }, () => {
   test("points Collie's engine-path variable at Collie's executable by default", ({
     env,
     testEnv,
@@ -26,7 +26,7 @@ describe("env", () => {
   });
 });
 
-describe("env for a test that needs Foxhound", () => {
+describe("env for a test that needs Foxhound", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
 
   test("points Foxhound's engine-path variable at Foxhound's executable", ({ env, testEnv }) => {

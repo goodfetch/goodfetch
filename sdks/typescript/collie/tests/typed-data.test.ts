@@ -38,7 +38,7 @@ const handWrittenBook = {
   required: ["title", "year"],
 } as const satisfies JSONSchema;
 
-describe("Typed data on the Scripted engine as the Attached engine", () => {
+describe("Typed data on the Scripted engine as the Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "round-trips a value typed by Zod, ArkType, Valibot and a hand-written JSON Schema through the Key-value store",
     { tags: ["client_case/typed-value-round-trip", "attached", "story:11-66", "story:11-69"] },

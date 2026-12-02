@@ -50,7 +50,7 @@ function siteSettings(provingGround: {
   };
 }
 
-describe("Dataset Exports on an Attached engine", () => {
+describe("Dataset Exports on an Attached engine", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1488);
   test.override("withBrowser", false);

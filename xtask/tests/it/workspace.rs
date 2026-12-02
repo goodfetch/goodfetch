@@ -124,6 +124,9 @@ pub(crate) fn finding(kind: &str, subject: &str) -> Finding {
 #[cfg(unix)]
 pub(crate) fn write_executable(path: &Path, contents: &str) {
     use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     std::fs::write(path, contents).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -514,6 +517,35 @@ impl Workspace {
         let mut command = Command::new(program);
         command.current_dir(self.path()).env_clear().envs(toolchain);
         command
+    }
+
+    /// Copies the repository's root `justfile` and `ci/just/*.just` domain
+    /// files as real files into this fixture workspace and symlinks all other
+    /// `ci/*` entries to the repository's `ci/` so literal `import` directives
+    /// and `git worktree` checkouts (such as `journeys --tag v1`) resolve
+    /// cleanly without sharing a mutable directory symlink.
+    #[cfg(unix)]
+    pub(crate) fn copy_justfile_and_ci(&self) {
+        let repository = repo_root();
+        std::fs::copy(repository.join("justfile"), self.path().join("justfile")).unwrap();
+        let ci_dst = self.path().join("ci");
+        let just_dst = ci_dst.join("just");
+        std::fs::create_dir_all(&just_dst).unwrap();
+        for entry in std::fs::read_dir(repository.join("ci")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "just" {
+                for just_entry in std::fs::read_dir(entry.path()).unwrap() {
+                    let just_entry = just_entry.unwrap();
+                    if just_entry.file_type().unwrap().is_file() {
+                        std::fs::copy(just_entry.path(), just_dst.join(just_entry.file_name()))
+                            .unwrap();
+                    }
+                }
+            } else {
+                std::os::unix::fs::symlink(entry.path(), ci_dst.join(name)).unwrap();
+            }
+        }
     }
 
     /// `just`, run in the workspace on the repository's justfile, with the

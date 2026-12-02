@@ -170,7 +170,7 @@ function repeated(warnings: readonly Heard[]): Heard[] {
   );
 }
 
-describe("a Collie Connection on an Attached engine", () => {
+describe("a Collie Connection on an Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "starts a Run, finishes it and answers its Run report",
     { tags: ["story:11-2"] },
@@ -310,415 +310,432 @@ describe("a Collie Connection on an Attached engine", () => {
   );
 });
 
-describe("a Collie Connection on the Scripted engine as its Attached engine", () => {
-  test(
-    "reports the engine it reached, of either Product",
-    { tags: ["client_case/collie-accepted-by-foxhound", "attached"] },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "connect/accepted-by-foxhound.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-
-      const engine = collie.engine();
-      await collie.close();
-
-      await clientCase.check("the engine names its Product and Product version", () =>
-        expect(engine).toEqual({
-          kind: "attached",
-          product: "foxhound",
-          version: "0.0.0",
-          protocolVersion: "0.1",
-          projectFile: null,
-          home: testEnv.home,
-          enginePath: env["GOODFETCH_COLLIE_ENGINE_PATH"],
-          url: null,
-          fallback: null,
-        }),
-      );
-      await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
-
-  test(
-    "closes a Run still running by aborting it, and refuses every later call with closed",
-    { tags: ["client_case/closed-after-close", "attached", "error:closed"] },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/closed-while-running.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-      const run = await collie.start({ runId: "nightly", tags: ["shop"] });
-
-      await run.close();
-      await run.close();
-      await collie.close();
-      await collie.close();
-
-      await clientCase.check("the Run's finish fails with closed", async () =>
-        expect(await failure(run.finish())).toMatchObject({ code: "closed", group: "program" }),
-      );
-      await clientCase.check("a start fails with closed", async () =>
-        expect(await failure(collie.start())).toMatchObject({ code: "closed", group: "program" }),
-      );
-      await clientCase.check("the close aborted the Run once, so its engine wrote no failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
-
-  test(
-    "sends a call's timeout in its three states",
-    {
-      tags: ["client_case/call-timeout-three-states", "attached", "story:11-40", "story:11-42"],
-    },
-    async ({ testEnv, clientCase }) => {
-      // The script expects each Run's `run.finish` with no `timeout`, with
-      // null and with 2 ms (ADR 0080).
-      const env = scriptedEngineEnv(testEnv, "collie", "run/call-timeout-three-states.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-
-      const omitted = await (await collie.start()).finish();
-      const none = await (await collie.start()).finish({ timeout: null });
-      const given = await (await collie.start()).finish({ timeout: 2 });
-      await collie.close();
-
-      await clientCase.check("each state of the timeout reached the engine as sent", () =>
-        expect([omitted, none, given].map(({ lifecycle }) => lifecycle)).toEqual([
-          "finished",
-          "finished",
-          "finished",
-        ]),
-      );
-      await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
-
-  test.for([
-    { name: "0", timeout: 0 },
-    { name: "a negative", timeout: -1 },
-    { name: "an infinite", timeout: Number.POSITIVE_INFINITY },
-  ])(
-    "refuses a call's timeout of $name before sending it",
-    {
-      tags: [
-        "client_case/call-timeout-three-states",
-        "attached",
-        "story:11-40",
-        "story:11-42",
-        "error:setting_invalid",
-      ],
-    },
-    async ({ timeout }, { testEnv, clientCase }) => {
-      // The script's one `run.finish` has no `timeout`: the refused one sends nothing.
-      const env = scriptedEngineEnv(testEnv, "collie", "run/started-and-finished.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-
-      const run = await collie.start();
-      const refused = await failure(run.finish({ timeout }));
-      await run.finish();
-      await collie.close();
-
-      await clientCase.check(
-        "a timeout of 0 or less, or not finite, is refused before it is sent, naming its setting and the null form",
-        () =>
-          expect(refused).toMatchObject({
-            code: "setting_invalid",
-            fix: expect.stringContaining("`timeout: null`"),
-            limit: { key: "timeout.run", value: timeout, layer: "run", origin: "argument" },
-          }),
-      );
-      await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
-
-  test(
-    "fails a connect whose hello is unanswered past its timeout, and waits with none",
-    {
-      tags: [
-        "client_case/connect-timeout-three-states",
-        "attached",
-        "story:11-41",
-        "story:11-42",
-        "setting:timeout.connect",
-        "error:deadline_exceeded",
-      ],
-    },
-    async ({ testEnv, clientCase }) => {
-      const { logger, warned } = recordingLogger();
-      // The first engine never answers `hello`; the second, whose script
-      // replaces the first's in the home once the first has ended, answers it.
-      const silent = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const late = await failure(Collie.connect({ env: silent, logger, timeout: 200 }));
-      const answering = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const none = await Collie.connect({ env: answering, logger, timeout: null });
-      await none.close();
-
-      await clientCase.check(
-        "a hello unanswered past the connect's own timeout fails it, naming timeout.connect given as an argument",
-        () =>
-          expect(late).toMatchObject({
-            code: "deadline_exceeded",
-            limit: { key: "timeout.connect", value: 200, layer: "run", origin: "argument" },
-            details: { waited_for: "hello" },
-          }),
-      );
-      await clientCase.check("both scripts played to their end, so no engine wrote a failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
-
-  test.for([
-    { name: "0", timeout: 0 },
-    { name: "a negative", timeout: -1 },
-    { name: "an infinite", timeout: Number.POSITIVE_INFINITY },
-  ])(
-    "refuses a connect timeout of $name before the engine starts",
-    {
-      tags: [
-        "client_case/connect-timeout-three-states",
-        "attached",
-        "story:11-42",
-        "setting:timeout.connect",
-        "error:setting_invalid",
-      ],
-    },
-    async ({ timeout }, { testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
-
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const refused = await failure(Collie.connect({ env, timeout }));
-
-      await clientCase.check(
-        "a connect timeout of 0 or less, or not finite, is refused, naming timeout.connect and the null form",
-        () =>
-          expect(refused).toMatchObject({
-            code: "setting_invalid",
-            fix: expect.stringContaining("`timeout: null`"),
-            limit: { key: "timeout.connect", value: timeout, layer: "run", origin: "argument" },
-          }),
-      );
-    },
-  );
-
-  test(
-    "runs beside another Connection in the same process",
-    { tags: ["client_case/two-connections-at-once", "attached"] },
-    async ({ testEnv, clientCase }) => {
-      const { logger, warned } = recordingLogger();
-      // The second Connection alone sets a Limit: its own engine expects the
-      // `usage.set`, and the first's would fail on it.
-      const [first, second] = await Promise.all([
+describe(
+  "a Collie Connection on the Scripted engine as its Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "reports the engine it reached, of either Product",
+      { tags: ["client_case/collie-accepted-by-foxhound", "attached"] },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "connect/accepted-by-foxhound.json");
+        const { logger, warned } = recordingLogger();
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        Collie.connect({
-          env: scriptedEngineEnv(
-            testEnv,
-            "collie",
-            "run/started-and-finished.json",
-            join(testEnv.folder, "first"),
-          ),
-          logger,
-        }),
+        const collie = await Collie.connect({ env, logger });
+
+        const engine = collie.engine();
+        await collie.close();
+
+        await clientCase.check("the engine names its Product and Product version", () =>
+          expect(engine).toEqual({
+            kind: "attached",
+            product: "foxhound",
+            version: "0.0.0",
+            protocolVersion: "0.1",
+            projectFile: null,
+            home: testEnv.home,
+            enginePath: env["GOODFETCH_COLLIE_ENGINE_PATH"],
+            url: null,
+            fallback: null,
+          }),
+        );
+        await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
+          expect(warned).toEqual([]),
+        );
+      },
+    );
+
+    test(
+      "closes a Run still running by aborting it, and refuses every later call with closed",
+      { tags: ["client_case/closed-after-close", "attached", "error:closed"] },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/closed-while-running.json");
+        const { logger, warned } = recordingLogger();
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        Collie.connect({
-          env: scriptedEngineEnv(
-            testEnv,
-            "collie",
-            "run/started-and-finished-under-a-limit.json",
-            join(testEnv.folder, "second"),
-          ),
-          logger,
-          limits: { modelCalls: 5 },
-        }),
-      ]);
+        const collie = await Collie.connect({ env, logger });
+        const run = await collie.start({ runId: "nightly", tags: ["shop"] });
 
-      const traced = await Promise.all([startAndFinish(first), startAndFinish(second)]);
+        await run.close();
+        await run.close();
+        await collie.close();
+        await collie.close();
 
-      await clientCase.check("each Connection's Run finished", () =>
-        expect(traced.map(({ report }) => report.lifecycle)).toEqual(["finished", "finished"]),
-      );
-      await clientCase.check(
-        "each engine got its own Connection's settings, the Limit the second's alone, and played its script to its end",
-        () => expect(warned).toEqual([]),
-      );
-    },
-  );
+        await clientCase.check("the Run's finish fails with closed", async () =>
+          expect(await failure(run.finish())).toMatchObject({ code: "closed", group: "program" }),
+        );
+        await clientCase.check("a start fails with closed", async () =>
+          expect(await failure(collie.start())).toMatchObject({ code: "closed", group: "program" }),
+        );
+        await clientCase.check(
+          "the close aborted the Run once, so its engine wrote no failure",
+          () => expect(warned).toEqual([]),
+        );
+      },
+    );
 
-  test(
-    "connects again after a close",
-    { tags: ["client_case/connect-after-close", "attached"] },
-    async ({ testEnv, clientCase }) => {
-      const { logger, warned } = recordingLogger();
-      const firstEnv = scriptedEngineEnv(
-        testEnv,
-        "collie",
-        "connect/accepted-by-foxhound.json",
-        join(testEnv.folder, "first"),
-      );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      await (await Collie.connect({ env: firstEnv, logger })).close();
+    test(
+      "sends a call's timeout in its three states",
+      {
+        tags: ["client_case/call-timeout-three-states", "attached", "story:11-40", "story:11-42"],
+      },
+      async ({ testEnv, clientCase }) => {
+        // The script expects each Run's `run.finish` with no `timeout`, with
+        // null and with 2 ms (ADR 0080).
+        const env = scriptedEngineEnv(testEnv, "collie", "run/call-timeout-three-states.json");
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
 
-      const secondEnv = scriptedEngineEnv(
-        testEnv,
-        "collie",
-        "run/started-and-finished.json",
-        join(testEnv.folder, "second"),
-      );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const traced = await startAndFinish(await Collie.connect({ env: secondEnv, logger }));
+        const omitted = await (await collie.start()).finish();
+        const none = await (await collie.start()).finish({ timeout: null });
+        const given = await (await collie.start()).finish({ timeout: 2 });
+        await collie.close();
 
-      await clientCase.check("the second Connection's Run finished", () =>
-        expect(traced.report.lifecycle).toBe("finished"),
-      );
-      await clientCase.check("both scripts played to their end, so no engine wrote a failure", () =>
-        expect(warned).toEqual([]),
-      );
-    },
-  );
+        await clientCase.check("each state of the timeout reached the engine as sent", () =>
+          expect([omitted, none, given].map(({ lifecycle }) => lifecycle)).toEqual([
+            "finished",
+            "finished",
+            "finished",
+          ]),
+        );
+        await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
+          expect(warned).toEqual([]),
+        );
+      },
+    );
 
-  test(
-    "fails the call in flight with the engine's exit code and crash output when the engine exits mid-call",
-    { tags: ["client_case/engine-exited-carries-its-evidence", "attached", "error:engine_exited"] },
-    async ({ testEnv, processes, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "connect/exit-during-a-call.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-      const error = await failure(collie.start());
-      await collie.close();
-      // The same crash in a program of its own, whose stdout and stderr
-      // hold only what the SDK writes there.
-      const program = processes.spawn(
-        process.execPath,
-        ["--no-warnings", join(import.meta.dirname, "fixtures", "crashed.ts")],
-        { env },
-      );
-      const stdout: Buffer[] = [];
-      const stderr: Buffer[] = [];
-      program.child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
-      program.child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
-      program.child.stdin.end();
-      const exit = await program.exit;
+    test.for([
+      { name: "0", timeout: 0 },
+      { name: "a negative", timeout: -1 },
+      { name: "an infinite", timeout: Number.POSITIVE_INFINITY },
+    ])(
+      "refuses a call's timeout of $name before sending it",
+      {
+        tags: [
+          "client_case/call-timeout-three-states",
+          "attached",
+          "story:11-40",
+          "story:11-42",
+          "error:setting_invalid",
+        ],
+      },
+      async ({ timeout }, { testEnv, clientCase }) => {
+        // The script's one `run.finish` has no `timeout`: the refused one sends nothing.
+        const env = scriptedEngineEnv(testEnv, "collie", "run/started-and-finished.json");
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
 
-      await clientCase.check(
-        "the call in flight fails with engine_exited, unavailable and not retryable",
-        () =>
-          expect(error).toMatchObject({
-            code: "engine_exited",
-            group: "unavailable",
-            retryable: false,
+        const run = await collie.start();
+        const refused = await failure(run.finish({ timeout }));
+        await run.finish();
+        await collie.close();
+
+        await clientCase.check(
+          "a timeout of 0 or less, or not finite, is refused before it is sent, naming its setting and the null form",
+          () =>
+            expect(refused).toMatchObject({
+              code: "setting_invalid",
+              fix: expect.stringContaining("`timeout: null`"),
+              limit: { key: "timeout.run", value: timeout, layer: "run", origin: "argument" },
+            }),
+        );
+        await clientCase.check("the script played to its end, so its engine wrote no failure", () =>
+          expect(warned).toEqual([]),
+        );
+      },
+    );
+
+    test(
+      "fails a connect whose hello is unanswered past its timeout, and waits with none",
+      {
+        tags: [
+          "client_case/connect-timeout-three-states",
+          "attached",
+          "story:11-41",
+          "story:11-42",
+          "setting:timeout.connect",
+          "error:deadline_exceeded",
+        ],
+      },
+      async ({ testEnv, clientCase }) => {
+        const { logger, warned } = recordingLogger();
+        // The first engine never answers `hello`; the second, whose script
+        // replaces the first's in the home once the first has ended, answers it.
+        const silent = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const late = await failure(Collie.connect({ env: silent, logger, timeout: 200 }));
+        const answering = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const none = await Collie.connect({ env: answering, logger, timeout: null });
+        await none.close();
+
+        await clientCase.check(
+          "a hello unanswered past the connect's own timeout fails it, naming timeout.connect given as an argument",
+          () =>
+            expect(late).toMatchObject({
+              code: "deadline_exceeded",
+              limit: { key: "timeout.connect", value: 200, layer: "run", origin: "argument" },
+              details: { waited_for: "hello" },
+            }),
+        );
+        await clientCase.check(
+          "both scripts played to their end, so no engine wrote a failure",
+          () => expect(warned).toEqual([]),
+        );
+      },
+    );
+
+    test.for([
+      { name: "0", timeout: 0 },
+      { name: "a negative", timeout: -1 },
+      { name: "an infinite", timeout: Number.POSITIVE_INFINITY },
+    ])(
+      "refuses a connect timeout of $name before the engine starts",
+      {
+        tags: [
+          "client_case/connect-timeout-three-states",
+          "attached",
+          "story:11-42",
+          "setting:timeout.connect",
+          "error:setting_invalid",
+        ],
+      },
+      async ({ timeout }, { testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
+
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const refused = await failure(Collie.connect({ env, timeout }));
+
+        await clientCase.check(
+          "a connect timeout of 0 or less, or not finite, is refused, naming timeout.connect and the null form",
+          () =>
+            expect(refused).toMatchObject({
+              code: "setting_invalid",
+              fix: expect.stringContaining("`timeout: null`"),
+              limit: { key: "timeout.connect", value: timeout, layer: "run", origin: "argument" },
+            }),
+        );
+      },
+    );
+
+    test(
+      "runs beside another Connection in the same process",
+      { tags: ["client_case/two-connections-at-once", "attached"] },
+      async ({ testEnv, clientCase }) => {
+        const { logger, warned } = recordingLogger();
+        // The second Connection alone sets a Limit: its own engine expects the
+        // `usage.set`, and the first's would fail on it.
+        const [first, second] = await Promise.all([
+          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+          Collie.connect({
+            env: scriptedEngineEnv(
+              testEnv,
+              "collie",
+              "run/started-and-finished.json",
+              join(testEnv.folder, "first"),
+            ),
+            logger,
           }),
-      );
-      await clientCase.check("its details carry the exit code and no signal", () =>
-        expect(error).toMatchObject({ details: { exit_code: 101, signal: null } }),
-      );
-      await clientCase.check(
-        "its stderr tail is the output's last 64 KiB, cut where a character starts",
-        () =>
-          expect(error).toMatchObject({
-            details: { stderr_tail: `${"é".repeat(367)}\n${`${CRASH_LINE}\n`.repeat(32)}` },
+          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+          Collie.connect({
+            env: scriptedEngineEnv(
+              testEnv,
+              "collie",
+              "run/started-and-finished-under-a-limit.json",
+              join(testEnv.folder, "second"),
+            ),
+            logger,
+            limits: { modelCalls: 5 },
           }),
-      );
-      await clientCase.check("each line of its stderr reached the host's logger at warning", () =>
-        expect(warned).toEqual(Array.from({ length: 40 }, () => CRASH_LINE)),
-      );
-      await clientCase.check("the SDK wrote nothing to its own stdout or stderr", () =>
-        expect({
-          exit,
-          stdout: Buffer.concat(stdout).toString(),
-          stderr: Buffer.concat(stderr).toString(),
-        }).toEqual({ exit: { code: 0, signal: null }, stdout: "", stderr: "" }),
-      );
-    },
-  );
+        ]);
 
-  test(
-    "stops the engine once it writes a line that is not JSON-RPC, failing the call in flight",
-    { tags: ["error:engine_output_invalid"] },
-    async ({ testEnv }) => {
-      const env = scriptedEngineEnv(
-        testEnv,
-        "collie",
-        "attached-engine/garbage-during-a-start.json",
-      );
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
+        const traced = await Promise.all([startAndFinish(first), startAndFinish(second)]);
 
-      const error = await failure(collie.start());
-      await collie.close();
+        await clientCase.check("each Connection's Run finished", () =>
+          expect(traced.map(({ report }) => report.lifecycle)).toEqual(["finished", "finished"]),
+        );
+        await clientCase.check(
+          "each engine got its own Connection's settings, the Limit the second's alone, and played its script to its end",
+          () => expect(warned).toEqual([]),
+        );
+      },
+    );
 
-      expect(error).toMatchObject({
-        code: "engine_output_invalid",
-        group: "internal",
-        details: { line: "INFO engine started" },
-      });
-      // An engine left running would fail its play on stderr when the close ends its input.
-      expect(warned).toEqual([]);
-    },
-  );
-});
+    test(
+      "connects again after a close",
+      { tags: ["client_case/connect-after-close", "attached"] },
+      async ({ testEnv, clientCase }) => {
+        const { logger, warned } = recordingLogger();
+        const firstEnv = scriptedEngineEnv(
+          testEnv,
+          "collie",
+          "connect/accepted-by-foxhound.json",
+          join(testEnv.folder, "first"),
+        );
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        await (await Collie.connect({ env: firstEnv, logger })).close();
 
-describe("an Attached engine that exits before its hello is answered", () => {
-  test(
-    "fails connect() with engine_exited, keeping the last 64 KiB of its stderr and logging it",
-    { tags: ["error:engine_exited"] },
-    async () => {
-      const { logger, warned } = recordingLogger();
+        const secondEnv = scriptedEngineEnv(
+          testEnv,
+          "collie",
+          "run/started-and-finished.json",
+          join(testEnv.folder, "second"),
+        );
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const traced = await startAndFinish(await Collie.connect({ env: secondEnv, logger }));
+
+        await clientCase.check("the second Connection's Run finished", () =>
+          expect(traced.report.lifecycle).toBe("finished"),
+        );
+        await clientCase.check(
+          "both scripts played to their end, so no engine wrote a failure",
+          () => expect(warned).toEqual([]),
+        );
+      },
+    );
+
+    test(
+      "fails the call in flight with the engine's exit code and crash output when the engine exits mid-call",
+      {
+        tags: ["client_case/engine-exited-carries-its-evidence", "attached", "error:engine_exited"],
+      },
+      async ({ testEnv, processes, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "connect/exit-during-a-call.json");
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
+        const error = await failure(collie.start());
+        await collie.close();
+        // The same crash in a program of its own, whose stdout and stderr
+        // hold only what the SDK writes there.
+        const program = processes.spawn(
+          process.execPath,
+          ["--no-warnings", join(import.meta.dirname, "fixtures", "crashed.ts")],
+          { env },
+        );
+        const stdout: Buffer[] = [];
+        const stderr: Buffer[] = [];
+        program.child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
+        program.child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
+        program.child.stdin.end();
+        const exit = await program.exit;
+
+        await clientCase.check(
+          "the call in flight fails with engine_exited, unavailable and not retryable",
+          () =>
+            expect(error).toMatchObject({
+              code: "engine_exited",
+              group: "unavailable",
+              retryable: false,
+            }),
+        );
+        await clientCase.check("its details carry the exit code and no signal", () =>
+          expect(error).toMatchObject({ details: { exit_code: 101, signal: null } }),
+        );
+        await clientCase.check(
+          "its stderr tail is the output's last 64 KiB, cut where a character starts",
+          () =>
+            expect(error).toMatchObject({
+              details: { stderr_tail: `${"é".repeat(367)}\n${`${CRASH_LINE}\n`.repeat(32)}` },
+            }),
+        );
+        await clientCase.check("each line of its stderr reached the host's logger at warning", () =>
+          expect(warned).toEqual(Array.from({ length: 40 }, () => CRASH_LINE)),
+        );
+        await clientCase.check("the SDK wrote nothing to its own stdout or stderr", () =>
+          expect({
+            exit,
+            stdout: Buffer.concat(stdout).toString(),
+            stderr: Buffer.concat(stderr).toString(),
+          }).toEqual({ exit: { code: 0, signal: null }, stdout: "", stderr: "" }),
+        );
+      },
+    );
+
+    test(
+      "stops the engine once it writes a line that is not JSON-RPC, failing the call in flight",
+      { tags: ["error:engine_output_invalid"] },
+      async ({ testEnv }) => {
+        const env = scriptedEngineEnv(
+          testEnv,
+          "collie",
+          "attached-engine/garbage-during-a-start.json",
+        );
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
+
+        const error = await failure(collie.start());
+        await collie.close();
+
+        expect(error).toMatchObject({
+          code: "engine_output_invalid",
+          group: "internal",
+          details: { line: "INFO engine started" },
+        });
+        // An engine left running would fail its play on stderr when the close ends its input.
+        expect(warned).toEqual([]);
+      },
+    );
+  },
+);
+
+describe(
+  "an Attached engine that exits before its hello is answered",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "fails connect() with engine_exited, keeping the last 64 KiB of its stderr and logging it",
+      { tags: ["error:engine_exited"] },
+      async () => {
+        const { logger, warned } = recordingLogger();
+        const env = {
+          GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "noisy-engine.ts"),
+          PATH: dirname(process.execPath),
+        };
+
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const error = await failure(Collie.connect({ env, logger }));
+
+        expect(error).toMatchObject({
+          code: "engine_exited",
+          details: { exit_code: 3, signal: null, stderr_tail: "é".repeat(32_768) },
+        });
+        expect(warned).toEqual(["é".repeat(40_000)]);
+      },
+    );
+  },
+);
+
+describe(
+  "connect() aborted while its Attached engine has not answered hello",
+  { tags: ["hermetic"] },
+  () => {
+    test("fails with the signal's reason and leaves no engine process", async ({ testEnv }) => {
+      const pidFile = join(testEnv.folder, "silent-engine.pid");
       const env = {
-        GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "noisy-engine.ts"),
+        GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "silent-engine.ts"),
         PATH: dirname(process.execPath),
+        SILENT_ENGINE_PID_FILE: pidFile,
       };
+      const aborting = new AbortController();
+      const reason = new Error("the program gave up");
 
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const error = await failure(Collie.connect({ env, logger }));
+      const connecting = failure(Collie.connect({ env, signal: aborting.signal }));
+      await expect.poll(() => existsSync(pidFile)).toBe(true);
+      aborting.abort(reason);
+      const error = await connecting;
 
-      expect(error).toMatchObject({
-        code: "engine_exited",
-        details: { exit_code: 3, signal: null, stderr_tail: "é".repeat(32_768) },
-      });
-      expect(warned).toEqual(["é".repeat(40_000)]);
-    },
-  );
-});
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      expect(error).toBe(reason);
+      expect(isRunning(pid)).toBe(false);
+    });
+  },
+);
 
-describe("connect() aborted while its Attached engine has not answered hello", () => {
-  test("fails with the signal's reason and leaves no engine process", async ({ testEnv }) => {
-    const pidFile = join(testEnv.folder, "silent-engine.pid");
-    const env = {
-      GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "silent-engine.ts"),
-      PATH: dirname(process.execPath),
-      SILENT_ENGINE_PID_FILE: pidFile,
-    };
-    const aborting = new AbortController();
-    const reason = new Error("the program gave up");
-
-    // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-    const connecting = failure(Collie.connect({ env, signal: aborting.signal }));
-    await expect.poll(() => existsSync(pidFile)).toBe(true);
-    aborting.abort(reason);
-    const error = await connecting;
-
-    const pid = Number(readFileSync(pidFile, "utf8"));
-    expect(error).toBe(reason);
-    expect(isRunning(pid)).toBe(false);
-  });
-});
-
-describe("the goodfetch-collie bin", () => {
+describe("the goodfetch-collie bin", { tags: ["hermetic"] }, () => {
   test(
     "runs Collie's executable with its arguments and exit code",
     { tags: ["story:11-2"] },
@@ -821,7 +838,7 @@ async function runBin(
   };
 }
 
-describe("a worker_threads worker", () => {
+describe("a worker_threads worker", { tags: ["hermetic"] }, () => {
   test(
     "opens its own Connection to an Attached engine",
     { tags: ["story:11-53"] },

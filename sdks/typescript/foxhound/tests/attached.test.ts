@@ -18,7 +18,7 @@ import { describe, expect } from "vitest";
 import { processHandlers } from "./process-handlers.ts";
 import { startAndFinish } from "./programs/tracer.ts";
 
-describe("Foxhound.connect() on an Attached engine", () => {
+describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "has finished hello with the engine Foxhound's variable names, whatever Collie's names, and installs no handler",
     { tags: ["story:11-1002", "story:11-1007"] },

@@ -1484,3 +1484,47 @@ fn ensure_fetch_retries_after_cdp_error_and_drains_deferred_frames() {
         tokio::join!(engine, connection);
     });
 }
+
+/// Regression for #4313 (`E8a`): a `waits=true` interception task spawned via
+/// [`super::Answering::take`] must exit immediately when its page's `TaskOwner`
+/// is cancelled, rather than deadlocking `PageOwner::serve`'s `owner.stop()`
+/// while the browser stays open until `Pool::stop()`.
+#[test]
+fn spawned_answer_stops_when_page_owner_is_cancelled() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let page_tasks = live.run.identity.owner().child();
+        let page_identity = live.run.identity.starting_on(&page_tasks);
+        let mut answering = super::Answering {
+            answers: futures_util::stream::FuturesUnordered::new(),
+            run: page_identity,
+        };
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        answering.take(true, async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx
+            .await
+            .expect("spawned interception answer must start running");
+
+        let stopped = tokio::select! {
+            biased;
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                page_tasks.stop(),
+            ) => result.is_ok(),
+            () = &mut engine => panic!("the engine ended before the test"),
+        };
+        assert!(
+            stopped,
+            "spawned interception answer must exit when its TaskOwner is cancelled"
+        );
+
+        drop((answering, live));
+        engine.await;
+    });
+}

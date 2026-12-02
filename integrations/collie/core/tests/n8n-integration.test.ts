@@ -327,7 +327,7 @@ async function startScriptedHttpEngine(options: {
 describe.skipIf(process.platform !== "linux")(
   "@goodfetch/n8n-nodes-collie against real Collie Daemon, Scripted engine, and pinned n8n image",
   () => {
-    test.override({ withDaemon: true, withHttpListener: true, withBrowser: true });
+    test.override({ withDaemon: true, withHttpListener: true });
 
     beforeAll(() => {
       execFileSync("pnpm", ["run", "build"], {
@@ -340,6 +340,7 @@ describe.skipIf(process.platform !== "linux")(
       "executes actions, receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
       {
         tags: [
+          "container",
           "story:11-249",
           "integration:n8n/start-recipe",
           "integration:n8n/start-catalog-run",

@@ -15,59 +15,67 @@ import { served } from "./served.ts";
 /** The `links` family's host. */
 const host = "links.test";
 
-describe("enqueueLinks with a Payload function on an Attached engine", () => {
-  test.override("product", "foxhound");
-  test.override("provingGroundSeed", 863);
+describe(
+  "enqueueLinks with a Payload function on an Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test.override("product", "foxhound");
+    test.override("provingGroundSeed", 863);
 
-  test(
-    "gives each link the Payload its function answers, and leaves out a link it answers null for",
-    { tags: ["story:11-1021", "operation:crawl_request.enqueue_links"] },
-    async ({ env, provingGround }) => {
-      const url = (path: string): string => provingGroundUrl(provingGround, host, path);
-      const crawl = new Crawl();
-      const index = crawl.label("index");
-      const page = crawl.label("page", {
-        payload: z.object({ from: z.string().optional(), isbn: z.string().optional() }),
-      });
-      const read: MatchedLink[] = [];
-      let answered: EnqueuedLinks | undefined;
-      crawl.handle(index, async (context) => {
-        answered = await context.enqueueLinks(context.page.locator("ul.links a"), page, (link) => {
-          read.push(link);
-          const isbn = link.attributes["data-isbn"];
-          if (isbn !== undefined) return { isbn };
-          return link.href === "2" ? null : { from: link.text };
+    test(
+      "gives each link the Payload its function answers, and leaves out a link it answers null for",
+      { tags: ["story:11-1021", "operation:crawl_request.enqueue_links"] },
+      async ({ env, provingGround }) => {
+        const url = (path: string): string => provingGroundUrl(provingGround, host, path);
+        const crawl = new Crawl();
+        const index = crawl.label("index");
+        const page = crawl.label("page", {
+          payload: z.object({ from: z.string().optional(), isbn: z.string().optional() }),
         });
-      });
-      crawl.handle(page, () => {});
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const foxhound = await Foxhound.connect({ env, settings: served(provingGround) });
+        const read: MatchedLink[] = [];
+        let answered: EnqueuedLinks | undefined;
+        crawl.handle(index, async (context) => {
+          answered = await context.enqueueLinks(
+            context.page.locator("ul.links a"),
+            page,
+            (link) => {
+              read.push(link);
+              const isbn = link.attributes["data-isbn"];
+              if (isbn !== undefined) return { isbn };
+              return link.href === "2" ? null : { from: link.text };
+            },
+          );
+        });
+        crawl.handle(page, () => {});
+        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const foxhound = await Foxhound.connect({ env, settings: served(provingGround) });
 
-      const run = await foxhound.startCrawl(crawl, { seeds: [seed(url("/answers/"), index)] });
-      const report = await run.finish();
-      await foxhound.close();
+        const run = await foxhound.startCrawl(crawl, { seeds: [seed(url("/answers/"), index)] });
+        const report = await run.finish();
+        await foxhound.close();
 
-      expect(report.lifecycle).toBe("finished");
-      expect(read.map(({ text }) => text)).toEqual([
-        "One",
-        "One again",
-        "No link",
-        "Mail",
-        "Elsewhere",
-        "Broken",
-        "Two",
-        "Three",
-      ]);
-      expect(answered?.links).toEqual([
-        { kind: "added", id: "2", url: url("/answers/1") },
-        { kind: "not_added", reason: "duplicate", url: "/answers/1#top" },
-        { kind: "no_link" },
-        { kind: "not_added", reason: "unsupported_scheme", url: "mailto:shop@links.test" },
-        { kind: "not_added", reason: "out_of_scope", url: "http://elsewhere.test/" },
-        { kind: "not_added", reason: "invalid_url", url: "http://[::1/" },
-        { kind: "skipped_by_payload", url: "2" },
-        { kind: "added", id: "3", url: url("/answers/3") },
-      ]);
-    },
-  );
-});
+        expect(report.lifecycle).toBe("finished");
+        expect(read.map(({ text }) => text)).toEqual([
+          "One",
+          "One again",
+          "No link",
+          "Mail",
+          "Elsewhere",
+          "Broken",
+          "Two",
+          "Three",
+        ]);
+        expect(answered?.links).toEqual([
+          { kind: "added", id: "2", url: url("/answers/1") },
+          { kind: "not_added", reason: "duplicate", url: "/answers/1#top" },
+          { kind: "no_link" },
+          { kind: "not_added", reason: "unsupported_scheme", url: "mailto:shop@links.test" },
+          { kind: "not_added", reason: "out_of_scope", url: "http://elsewhere.test/" },
+          { kind: "not_added", reason: "invalid_url", url: "http://[::1/" },
+          { kind: "skipped_by_payload", url: "2" },
+          { kind: "added", id: "3", url: url("/answers/3") },
+        ]);
+      },
+    );
+  },
+);

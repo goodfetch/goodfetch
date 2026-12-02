@@ -79,7 +79,7 @@ class ScriptedToolChatModel extends FakeStreamingChatModel {
   }
 }
 
-describe("@goodfetch/foxhound-langchain converted tools", () => {
+describe("@goodfetch/foxhound-langchain converted tools", { tags: ["hermetic"] }, () => {
   it(
     "snapshots converted LangChain tools per profile with no kept-off operations",
     { tags: ["adapter:langchain", "story:11-1137"] },
@@ -127,117 +127,121 @@ describe("@goodfetch/foxhound-langchain converted tools", () => {
   );
 });
 
-describe("@goodfetch/foxhound-langchain against a real Attached Foxhound engine", () => {
-  test.override("provingGroundSeed", 1522);
-  test.override("product", "foxhound");
+describe(
+  "@goodfetch/foxhound-langchain against a real Attached Foxhound engine",
+  { tags: ["hermetic"] },
+  () => {
+    test.override("provingGroundSeed", 1522);
+    test.override("product", "foxhound");
 
-  test(
-    "agent scripts an Effect, a read, and a failing call through LangChain.js createAgent",
-    { tags: ["adapter:langchain", "story:11-1137"] },
-    async ({ env, provingGround }) => {
-      const host = "shop.test";
-      const seedUrl = provingGroundUrl(provingGround, host, "/1");
-      const ip = provingGround.resolve[host];
-      expect(ip).toBeDefined();
+    test(
+      "agent scripts an Effect, a read, and a failing call through LangChain.js createAgent",
+      { tags: ["adapter:langchain", "story:11-1137"] },
+      async ({ env, provingGround }) => {
+        const host = "shop.test";
+        const seedUrl = provingGroundUrl(provingGround, host, "/1");
+        const ip = provingGround.resolve[host];
+        expect(ip).toBeDefined();
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK's own factory.
-      await using foxhound = await Foxhound.connect({ env });
-      const tools = foxhoundTools(foxhound, { profile: "crawl" });
+        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK's own factory.
+        await using foxhound = await Foxhound.connect({ env });
+        const tools = foxhoundTools(foxhound, { profile: "crawl" });
 
-      let runId = "";
-      let step = 0;
-      let observedRecordCount = 0;
-      let observedErrorPayload: Record<string, unknown> | undefined;
+        let runId = "";
+        let step = 0;
+        let observedRecordCount = 0;
+        let observedErrorPayload: Record<string, unknown> | undefined;
 
-      const model = new ScriptedToolChatModel((messages) => {
-        step += 1;
-        const payload = parseLastToolPayload(messages);
-        if (step === 1) {
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              {
-                id: "lc1",
-                name: "crawl_start",
-                args: {
-                  run_id: "langchain-ts-crawl-1522",
-                  seeds: [{ url: seedUrl, label: "page" }],
-                  extraction: {
-                    formats: { markdown: true },
-                    follow: "none",
+        const model = new ScriptedToolChatModel((messages) => {
+          step += 1;
+          const payload = parseLastToolPayload(messages);
+          if (step === 1) {
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                {
+                  id: "lc1",
+                  name: "crawl_start",
+                  args: {
+                    run_id: "langchain-ts-crawl-1522",
+                    seeds: [{ url: seedUrl, label: "page" }],
+                    extraction: {
+                      formats: { markdown: true },
+                      follow: "none",
+                    },
+                    settings: {
+                      fetch: { tier: "http" },
+                      network: { resolve: { [host]: [ip] } },
+                      egress: { private_ranges: [host] },
+                      site_preferences: { respect_robots_txt: false },
+                    },
                   },
-                  settings: {
-                    fetch: { tier: "http" },
-                    network: { resolve: { [host]: [ip] } },
-                    egress: { private_ranges: [host] },
-                    site_preferences: { respect_robots_txt: false },
-                  },
+                  type: "tool_call",
                 },
-                type: "tool_call",
-              },
-            ],
-          });
-        }
-        if (step === 2) {
-          const res = payload?.["result"];
-          runId = isRecord(res) && typeof res["run_id"] === "string" ? res["run_id"] : "";
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              { id: "lc2", name: "run_finish", args: { run_id: runId }, type: "tool_call" },
-            ],
-          });
-        }
-        if (step === 3) {
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              {
-                id: "lc3",
-                name: "run_records",
-                args: { run_id: runId, dataset: "pages" },
-                type: "tool_call",
-              },
-            ],
-          });
-        }
-        if (step === 4) {
-          const res = payload?.["result"];
-          observedRecordCount =
-            isRecord(res) && Array.isArray(res["records"]) ? res["records"].length : 0;
-          // Scripted failing call: unknown dataset triggers `dataset_unknown`.
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              {
-                id: "lc4",
-                name: "run_records",
-                args: { run_id: runId, dataset: "nonexistent_dataset" },
-                type: "tool_call",
-              },
-            ],
-          });
-        }
-        observedErrorPayload = payload;
-        return new AIMessage({ content: `langchain-read-${observedRecordCount}` });
-      });
+              ],
+            });
+          }
+          if (step === 2) {
+            const res = payload?.["result"];
+            runId = isRecord(res) && typeof res["run_id"] === "string" ? res["run_id"] : "";
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                { id: "lc2", name: "run_finish", args: { run_id: runId }, type: "tool_call" },
+              ],
+            });
+          }
+          if (step === 3) {
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                {
+                  id: "lc3",
+                  name: "run_records",
+                  args: { run_id: runId, dataset: "pages" },
+                  type: "tool_call",
+                },
+              ],
+            });
+          }
+          if (step === 4) {
+            const res = payload?.["result"];
+            observedRecordCount =
+              isRecord(res) && Array.isArray(res["records"]) ? res["records"].length : 0;
+            // Scripted failing call: unknown dataset triggers `dataset_unknown`.
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                {
+                  id: "lc4",
+                  name: "run_records",
+                  args: { run_id: runId, dataset: "nonexistent_dataset" },
+                  type: "tool_call",
+                },
+              ],
+            });
+          }
+          observedErrorPayload = payload;
+          return new AIMessage({ content: `langchain-read-${observedRecordCount}` });
+        });
 
-      const agent = createAgent({ model, tools });
-      const outcome = await agent.invoke({
-        messages: [new HumanMessage("Crawl the page, read Records, and handle an error.")],
-      });
+        const agent = createAgent({ model, tools });
+        const outcome = await agent.invoke({
+          messages: [new HumanMessage("Crawl the page, read Records, and handle an error.")],
+        });
 
-      const lastMessage = outcome.messages[outcome.messages.length - 1];
-      expect(lastMessage?.content).toBe("langchain-read-1");
-      expect(observedRecordCount).toBe(1);
-      expect(observedErrorPayload).toMatchObject({
-        ok: false,
-        error: {
-          code: "dataset_unknown",
-          group: expect.any(String),
-          message: expect.any(String),
-        },
-      });
-    },
-  );
-});
+        const lastMessage = outcome.messages[outcome.messages.length - 1];
+        expect(lastMessage?.content).toBe("langchain-read-1");
+        expect(observedRecordCount).toBe(1);
+        expect(observedErrorPayload).toMatchObject({
+          ok: false,
+          error: {
+            code: "dataset_unknown",
+            group: expect.any(String),
+            message: expect.any(String),
+          },
+        });
+      },
+    );
+  },
+);

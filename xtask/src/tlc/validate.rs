@@ -17,7 +17,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result, bail};
 
 use super::models::{self, Model};
-use super::run::Outcome;
+use super::run::{Outcome, TlcRuntimeLimits};
 use super::tools;
 use crate::check::Finding;
 use crate::output;
@@ -149,7 +149,9 @@ fn validate(
     let state_folder = root.join("target/tlc").join(&model.name).join("trace");
     let mut library = std::ffi::OsString::from("-DTLA-Library=");
     library.push(root.join(models::TEMPLATE_FOLDER));
+    let limits = TlcRuntimeLimits::from_env();
     let ran = Command::new("java")
+        .arg(limits.xmx_arg())
         .arg("-XX:+UseParallelGC")
         .arg(library)
         .arg("-cp")
@@ -157,7 +159,7 @@ fn validate(
         .args([
             "tlc2.TLC",
             "-workers",
-            "auto",
+            &limits.workers_arg(),
             "-noGenerateSpecTE",
             "-cleanup",
             "-config",

@@ -14,7 +14,12 @@ use crate::composition::{Answered, Guard};
 /// lets the handler answer.
 #[must_use]
 pub fn kept_by_the_daemon() -> Guard {
-    Arc::new(|operation, params, _read, context| {
+    Arc::new(|operation, params, read, context| {
+        // Reject malformed params in-process rather than starting the Daemon
+        // and mutating GOODFETCH_HOME for an invalid call.
+        if !read.is_valid() {
+            return None;
+        }
         let daemon = Arc::clone(context.engine().daemon()?);
         let read = params.read::<Value>();
         let tasks = Arc::clone(context.engine().owner());

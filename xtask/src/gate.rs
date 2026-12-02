@@ -65,18 +65,25 @@
 )]
 
 mod attribution;
+mod budget;
 mod circuit_breaker;
 mod compare;
+mod dag;
+mod dag_exec;
+mod docs_axe;
+mod docs_axe_deps;
 mod duplicates;
 mod earlier;
 mod evidence;
 mod host;
+mod inventory;
 mod lint;
 mod plan;
 mod quick_runs;
 mod record;
 mod release;
 mod runs;
+mod shadow;
 mod shards;
 mod steps;
 pub(crate) mod t3;
@@ -103,12 +110,7 @@ use steps::Step;
 /// The branch whose merge base with the head is the change's base.
 const BASE_BRANCH: &str = "origin/main";
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Status {
-    Pass,
-    Fail,
-}
-
+pub(crate) use plan::Status;
 pub(crate) use runs::earned_passes;
 
 /// `xtask gate`'s commands.
@@ -120,6 +122,9 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         form: steps::Form,
     },
+    /// Executes a gate form through the resource-token step DAG scheduler
+    /// (`S3`, spec `#4312` / `#4331`).
+    Run(dag_exec::RunArguments),
 
     /// Prints which steps this run reruns, over which members, and which it
     /// reuses from an earlier run on an ancestor head, and writes the plan
@@ -128,6 +133,9 @@ pub(crate) enum Command {
     /// Appends a step's result to the record of the run on HEAD, for the
     /// units the plan ran; nothing without a plan for HEAD (`record`).
     Record(record::Arguments),
+    /// Appends the signed run-closed marker to the record of the run on HEAD
+    /// when a gate run concludes cleanly (`R3`, owner decision `P19`, ADR 0135).
+    Close(record::CloseArguments),
     /// Checks a gate run's verdict before `just merge` merges it: every unit
     /// of every required step of `form` holds a signed green result, either
     /// run on `head`'s own tree or reused from an earlier signed run on an
@@ -145,6 +153,27 @@ pub(crate) enum Command {
         /// The gate form whose required steps must all hold (`all`, `quick`, `batch`).
         #[arg(long, value_enum, default_value = "all")]
         form: steps::Form,
+        /// Optional Unix timestamp for age-limit verification (defaults to current wall clock).
+        #[arg(long)]
+        now: Option<u64>,
+        /// Optional built docs-site directory for content-key verification
+        /// (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        docs_build_dir: Option<std::path::PathBuf>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
+        /// Allow a non-reusable `docs-site-axe` observation failure during a
+        /// `--observe-t2` T2 ramp (`GOODFETCH_OBSERVE_T2=1`).
+        #[arg(long)]
+        observe_t2: bool,
+        /// Accept `waived` units solely for waivable `T2` JUnit steps
+        /// (`t2-suite`, `smoke-journeys`) and non-reusable `docs-site-axe`
+        /// observation outcomes recorded on `head` itself during an explicit
+        /// `--observe-t2` merge (`E7`, ADR 0135 `P1`/`P2`).
+        #[arg(long)]
+        allow_observe_t2_waived: bool,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -170,6 +199,10 @@ pub(crate) enum Command {
         /// it holds has been checked. With none, every run `full` holds counts.
         #[arg(long)]
         since: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(full, host_tag)`
+        /// ledger slot instead of relying on `<full>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Fails, naming both layers, on each unit a run ran, not reused, on a
     /// tree where an earlier run had recorded it green (`duplicates`).
@@ -196,25 +229,7 @@ pub(crate) enum Command {
     },
     /// Computes the host's dynamic gate resource budget and verifies the
     /// shared `quiet share` host lock (`#4152`, `#4201`) is not held.
-    HostCheck {
-        /// Optional path to the shared `quiet share` lock file; defaults to
-        /// `<git-common-dir>/goodfetch-bench-host.lock`.
-        #[arg(long)]
-        quiet_share_lock: Option<std::path::PathBuf>,
-        /// Skip probing the shared `quiet share` lock when the parent launcher
-        /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
-        #[arg(long)]
-        lock_held: bool,
-        /// Optional core budget override (`GOODFETCH_GATE_CORES`).
-        #[arg(long)]
-        cores: Option<usize>,
-        /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
-        #[arg(long)]
-        cpus: Option<String>,
-        /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
-        #[arg(long)]
-        memory_high_gib: Option<u64>,
-    },
+    HostCheck(HostCheckArguments),
     /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
     /// >= 3 independent failing packages, or an infrastructure fault.
@@ -227,6 +242,9 @@ pub(crate) enum Command {
         /// JUnit XML files or directories containing `.xml` files.
         #[arg(long = "junit")]
         junit: Vec<std::path::PathBuf>,
+        /// Immutable per-invocation evidence directory containing `manifest.json` (`E1`).
+        #[arg(long = "evidence-dir")]
+        evidence_dirs: Vec<std::path::PathBuf>,
         /// Observation-window ramp toggle (3-5 merges): report new failures
         /// without blocking the merge.
         #[arg(long)]
@@ -238,16 +256,218 @@ pub(crate) enum Command {
         exit_status: i32,
         /// Whether a non-JUnit sub-step (such as doctests or a compile/crash
         /// exit) failed alongside JUnit-producing runners; always fails closed
-        /// unless `--observe-t2` is set.
+        /// even under `--observe-t2`.
         #[arg(long)]
         non_test_failure: bool,
+        /// Whether the active expected-vs-observed test inventory guard (`E6`)
+        /// failed; always classifies as a non-JUnit/inventory failure and fails
+        /// closed in both strict `T2` and `--observe-t2`.
+        #[arg(long)]
+        inventory_fault: bool,
     },
+    /// Validates that a test-producing invocation's immutable evidence folder
+    /// contains a valid structured `manifest.json` (`E1`, #4320).
+    ValidateEvidence {
+        /// Path to the invocation's immutable evidence directory.
+        #[arg(long)]
+        dir: std::path::PathBuf,
+    },
+    /// Enforces expected runner test listings against observed JUnit inventory
+    /// per `(runner, member)` (`E6`, #4308): fails closed on unexpected
+    /// zero-test units, missing/unmatched test IDs, or unreadable manifests/listings.
+    Inventory(inventory::Arguments),
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
     T3 {
         #[command(subcommand)]
         command: t3::Command,
     },
+    /// Content-keyed signed docs-site Playwright accessibility sweep ledger
+    /// (`N3`, spec `#4339` / `#4340`, owner decision `P9`).
+    DocsAxe {
+        #[command(subcommand)]
+        command: DocsAxeCommand,
+    },
+}
+
+/// Subcommands of `xtask gate docs-axe`.
+#[derive(clap::Subcommand)]
+pub(crate) enum DocsAxeCommand {
+    /// Computes the whole-site content key and content-key-derived sweep seed.
+    Key {
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+    },
+    /// Looks up a valid, unexpired, same-host signed accessibility sweep pass
+    /// for the current built docs site and audit inputs.
+    Lookup {
+        /// Shared gate records directory.
+        #[arg(long)]
+        records: std::path::PathBuf,
+        /// Host gate key; defaults to the host's key outside every worktree.
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Planned head whose `<head>.tsv` carries the host fingerprint.
+        #[arg(long)]
+        head: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
+        /// Gate form (`t2`, `all`, `quick`, `batch`, `docs`).
+        #[arg(long, value_enum, default_value = "t2")]
+        form: steps::Form,
+        /// Layer executing the check (`merge`, `release`, ...).
+        #[arg(long, value_enum, default_value = "merge")]
+        layer: Layer,
+        /// Now, in seconds since the Unix epoch.
+        #[arg(long)]
+        now: u64,
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+        /// Step environment variables (`NAME=value` lines) when `--head` is omitted.
+        #[arg(long, default_value = "")]
+        environment: String,
+        /// Forced full gate (`GOODFETCH_GATE_FULL=1`): always bypasses cache.
+        #[arg(long)]
+        full: bool,
+        /// `--observe-t2` active: never reuses cached accessibility verdicts.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Waived failure status active: never reuses cached accessibility verdicts.
+        #[arg(long)]
+        waived: bool,
+        /// `T3` full run active: always bypasses cached accessibility verdicts.
+        #[arg(long)]
+        t3_mode: bool,
+        /// Optional path to write the JSON array of missing/changed/expired
+        /// `next` sitemap paths for incremental Playwright execution (`N4`).
+        #[arg(long)]
+        write_missing_pages: Option<std::path::PathBuf>,
+    },
+    /// Records signed whole-site and/or per-page accessibility passes into
+    /// `docs-axe.tsv` only when Playwright JUnit XML proves every targeted
+    /// page passed in both `light` and `dark` themes with zero failed/skipped
+    /// shards, `--observe-t2`/waived is off, and no docs-site accessibility
+    /// test is quarantined.
+    Record {
+        /// Shared gate records directory.
+        #[arg(long)]
+        records: std::path::PathBuf,
+        /// Host gate key; defaults to the host's key outside every worktree.
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Commit head that passed.
+        #[arg(long)]
+        head: String,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
+        /// Layer that ran the sweep.
+        #[arg(long, value_enum, default_value = "merge")]
+        by: Layer,
+        /// Now, in seconds since the Unix epoch.
+        #[arg(long)]
+        now: u64,
+        /// Playwright JUnit XML file(s) proving targeted pages passed in both
+        /// `light` and `dark` themes.
+        #[arg(long)]
+        junit: Vec<std::path::PathBuf>,
+        /// Built docs-site output directory (defaults to `target/docs-site/build`).
+        #[arg(long)]
+        build_dir: Option<std::path::PathBuf>,
+        /// Step environment variables (`NAME=value` lines) when `<head>.tsv` is absent.
+        #[arg(long, default_value = "")]
+        environment: String,
+        /// `--observe-t2` active: refuses recording reusable green entries.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Waived failure status active: refuses recording reusable green entries.
+        #[arg(long)]
+        waived: bool,
+        /// Optional JSON array file of targeted sitemap paths audited in an
+        /// incremental run (`N4`); when omitted, requires all 32 shards and
+        /// every `next` page in both themes.
+        #[arg(long)]
+        pages_file: Option<std::path::PathBuf>,
+    },
+}
+
+/// Returns the gate's allocated CPU budget for parallel sub-runners such as
+/// `xtask lint` (`#4335`).
+pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
+    let capacity = budget::detect_host_capacity_with_paths(None, None);
+    budget::compute_budget_for_profile(
+        &capacity,
+        budget::BudgetProfile::Standard,
+        budget::BudgetOverrides {
+            cores: cores_override,
+            ..budget::BudgetOverrides::default()
+        },
+    )
+    .allocated_cpus
+}
+
+/// What `xtask gate host-check` takes.
+#[derive(clap::Args)]
+pub(crate) struct HostCheckArguments {
+    /// Optional path to the shared `quiet share` lock file; defaults to
+    /// `<git-common-dir>/goodfetch-bench-host.lock`.
+    #[arg(long)]
+    quiet_share_lock: Option<std::path::PathBuf>,
+    /// Skip probing the shared `quiet share` lock when the parent launcher
+    /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
+    #[arg(long)]
+    lock_held: bool,
+    /// Gate budget profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`).
+    #[arg(long, value_enum, default_value = "standard")]
+    profile: budget::BudgetProfile,
+    /// Optional core budget override (`GOODFETCH_GATE_CORES`).
+    #[arg(long)]
+    cores: Option<usize>,
+    /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
+    #[arg(long)]
+    cpus: Option<String>,
+    /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
+    #[arg(long, alias = "memory-high-gb")]
+    memory_high_gib: Option<u64>,
+    /// Portable host reserve fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    reserve_pct: Option<u64>,
+    /// Portable elastic floor fraction in percent (`1..=100`, default `38`).
+    #[arg(long)]
+    floor_pct: Option<u64>,
+    /// Portable elastic ceiling fraction in percent (`1..=100`, default `88`).
+    #[arg(long)]
+    ceiling_pct: Option<u64>,
+    /// Portable per-co-tenant-slot demand fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    co_tenant_slot_pct: Option<u64>,
+    /// Optional observed active co-tenant implementer slot count override.
+    #[arg(long)]
+    co_tenant_slots: Option<usize>,
+    /// Optional explicit measured co-tenant CPU demand in cores.
+    #[arg(long)]
+    co_tenant_cores: Option<usize>,
+    /// Optional slot coordination directory to inspect for active co-tenant
+    /// slots (`<dir>/slots/slot-*/owner`).
+    #[arg(long)]
+    slot_run_dir: Option<std::path::PathBuf>,
+    /// Print a human-readable, secret-free diagnostic breakdown of host
+    /// capacity, isolation, budget, tracked build environment variables,
+    /// resolved linker / `mold` version, fingerprint inputs/exclusions,
+    /// and shared `quiet share` lock status (`H1`, spec #4334, #4338).
+    #[arg(long)]
+    explain: bool,
+    /// Internal test seam: override Linux cgroup v2 mount root.
+    #[arg(long, hide = true)]
+    cgroup_root: Option<std::path::PathBuf>,
+    /// Internal test seam: override `/proc/self/cgroup` path.
+    #[arg(long, hide = true)]
+    proc_cgroup: Option<std::path::PathBuf>,
 }
 
 /// What `xtask gate plan` takes.
@@ -343,16 +563,32 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
             output::line(steps::render_for_version(form, &version).trim_end());
         }
+        Command::Run(arguments) => return dag_exec::run(&arguments, root),
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
+        Command::Close(arguments) => record::close(&arguments, environment)?,
         Command::Verify {
             records,
             key,
             head,
             form,
+            now,
+            docs_build_dir,
+            host_tag,
+            observe_t2,
+            allow_observe_t2_waived,
         } => {
-            let key = resolve_key(environment, key.as_deref(), false)?;
-            return verdict::verify(environment, &environment.path(&records), &key, &head, form);
+            return run_verify(
+                environment,
+                &records,
+                key.as_deref(),
+                &head,
+                form,
+                now,
+                docs_build_dir.as_deref(),
+                host_tag.as_deref(),
+                allow_observe_t2_waived || observe_t2,
+            );
         }
         Command::Compare {
             records,
@@ -360,11 +596,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             full,
             since,
+            host_tag,
         } => {
             let records = environment.path(&records);
             let runs = runs.map_or_else(|| records.clone(), |runs| environment.path(&runs));
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return compare::compare(root, &records, &runs, &key, &full, since.as_deref());
+            let (s, h) = (since.as_deref(), host_tag.as_deref());
+            return compare::compare(root, &records, &runs, &key, &full, s, h);
         }
         Command::Duplicates {
             records,
@@ -377,58 +615,312 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Shards(arguments) => return shards::run(&arguments, environment),
         Command::Quick { command } => return quick_runs::run(command, environment),
-        Command::HostCheck {
-            quiet_share_lock,
-            lock_held,
-            cores,
-            cpus,
-            memory_high_gib,
-        } => {
-            if !lock_held {
-                let lock_path = if let Some(path) = quiet_share_lock {
-                    environment.path(&path)
-                } else {
-                    let common = git::line(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-                };
-                host::check_quiet_share_lock(&lock_path)?;
-            }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
-            );
-            output::line(&host::render_budget(&budget));
-        }
+        Command::HostCheck(arguments) => run_host_check(root, environment, arguments)?,
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
         Command::EvaluateRatchet {
             junit,
+            evidence_dirs,
             observe_t2,
             exit_status,
             non_test_failure,
+            inventory_fault,
         } => {
-            let paths: Vec<std::path::PathBuf> =
-                junit.iter().map(|path| environment.path(path)).collect();
-            return verdict::evaluate_ratchet(
-                root,
-                &paths,
+            return run_evaluate_ratchet(
+                environment,
+                &junit,
+                &evidence_dirs,
                 observe_t2,
                 exit_status,
                 non_test_failure,
+                inventory_fault,
             );
         }
+        Command::ValidateEvidence { dir } => {
+            crate::junit::manifest::validate_dir(&environment.path(&dir))?;
+        }
+        Command::Inventory(arguments) => {
+            return Ok(inventory::run(&arguments, environment));
+        }
         Command::T3 { command } => return t3::run(command, environment),
+        Command::DocsAxe { command } => run_docs_axe(command, environment)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch forwards verify flags to verdict::verify"
+)]
+fn run_verify(
+    environment: &Environment,
+    records: &Path,
+    key: Option<&Path>,
+    head: &str,
+    form: steps::Form,
+    now: Option<u64>,
+    docs_build_dir: Option<&Path>,
+    host_tag: Option<&str>,
+    allow_observe_t2_waived: bool,
+) -> Result<ExitCode> {
+    let key = resolve_key(environment, key, false)?;
+    let now = now.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(u64::MAX, |since| since.as_secs())
+    });
+    let build_dir = docs_build_dir.map_or_else(
+        || environment.root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(path),
+    );
+    verdict::verify(
+        environment,
+        &environment.path(records),
+        &key,
+        head,
+        form,
+        now,
+        &build_dir,
+        host_tag,
+        allow_observe_t2_waived,
+    )
+}
+
+fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()> {
+    match command {
+        DocsAxeCommand::Key { build_dir } => {
+            let build_dir = resolve_docs_build_dir(environment, build_dir.as_deref());
+            let content_key = docs_axe::compute_content_key(&environment.root, &build_dir)?;
+            let seed = docs_axe::sweep_seed(&content_key)?;
+            output::line(&format!("content_key={content_key}\nseed={seed}"));
+            Ok(())
+        }
+        DocsAxeCommand::Lookup {
+            records,
+            key,
+            head,
+            host_tag,
+            form,
+            layer,
+            now,
+            build_dir,
+            environment: env_vars,
+            full,
+            observe_t2,
+            waived,
+            t3_mode,
+            write_missing_pages,
+        } => {
+            let policy = docs_axe::CachePolicy::from_flags(
+                form,
+                layer,
+                (full, t3_mode),
+                (observe_t2, waived),
+                docs_axe::has_quarantined_docs_axe(&environment.root)?,
+            );
+            run_docs_axe_lookup(
+                environment,
+                &records,
+                key.as_deref(),
+                head.as_deref(),
+                host_tag.as_deref(),
+                build_dir.as_deref(),
+                write_missing_pages.as_deref(),
+                &env_vars,
+                now,
+                policy,
+            )
+        }
+        DocsAxeCommand::Record {
+            records,
+            key,
+            head,
+            host_tag,
+            by,
+            now,
+            junit,
+            build_dir,
+            environment: env_vars,
+            observe_t2,
+            waived,
+            pages_file,
+        } => {
+            let policy = docs_axe::CachePolicy::from_flags(
+                steps::Form::T2,
+                by,
+                (false, false),
+                (observe_t2, waived),
+                docs_axe::has_quarantined_docs_axe(&environment.root)?,
+            );
+            run_docs_axe_record(
+                environment,
+                (
+                    &records,
+                    key.as_deref(),
+                    build_dir.as_deref(),
+                    pages_file.as_deref(),
+                ),
+                (&head, host_tag.as_deref(), by, now, &env_vars),
+                &junit,
+                policy,
+            )
+        }
+    }
+}
+
+fn resolve_docs_build_dir(
+    environment: &Environment,
+    build_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    build_dir.map_or_else(
+        || environment.root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(path),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI lookup unpacks records, key, head, host tag, build dir, missing pages path, env vars, timestamp, and policy"
+)]
+fn run_docs_axe_lookup(
+    environment: &Environment,
+    records: &Path,
+    key: Option<&Path>,
+    head: Option<&str>,
+    host_tag: Option<&str>,
+    build_dir: Option<&Path>,
+    write_missing_pages: Option<&Path>,
+    env_vars: &str,
+    now: u64,
+    policy: docs_axe::CachePolicy,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(records);
+    let build_dir = resolve_docs_build_dir(environment, build_dir);
+    let key = resolve_key(environment, key, true)?;
+    let host = if let Some(head) = head.filter(|head| *head != NO_HEAD) {
+        let id = runs::resolve_key(&records, head, host_tag)?;
+        runs::read_keyed(&records, &id, &key)?.host
+    } else {
+        let worktree = host::worktree(root)?;
+        let variables = host::step_variables(env_vars, &worktree);
+        host::host_fingerprint(root, &environment.cargo, &variables)
+    };
+    let sweep = docs_axe::plan_page_sweep(root, &build_dir, &records, &key, &host, now, policy)?;
+    if let Some(target_path) = write_missing_pages {
+        docs_axe::write_pages_file(&environment.path(target_path), &sweep.missing)?;
+    }
+    let total_pages = sweep.page_keys.len();
+    let reused_pages = sweep.reused.len();
+    let missing_pages = sweep.missing.len();
+    if let Some((origin, tree, at, by, coverage_mode)) = sweep.full_hit_metadata() {
+        output::line(&format!(
+            "content_key={}\nseed={}\nhit=true\ncoverage_mode={coverage_mode}\ntotal_pages={total_pages}\nreused_pages={reused_pages}\nmissing_pages={missing_pages}\norigin={origin}\ntree={tree}\nat={at}\nby={}\nreason={}",
+            sweep.content_key,
+            sweep.seed,
+            by.name(),
+            sweep.reason
+        ));
+    } else {
+        output::line(&format!(
+            "content_key={}\nseed={}\nhit=false\ntotal_pages={total_pages}\nreused_pages={reused_pages}\nmissing_pages={missing_pages}\nreason={}",
+            sweep.content_key, sweep.seed, sweep.reason
+        ));
+    }
+    Ok(())
+}
+
+fn run_docs_axe_record(
+    environment: &Environment,
+    (records, key, build_dir, pages_file): (&Path, Option<&Path>, Option<&Path>, Option<&Path>),
+    (head, host_tag, by, now, env_vars): (&str, Option<&str>, Layer, u64, &str),
+    junit: &[std::path::PathBuf],
+    policy: docs_axe::CachePolicy,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(records);
+    let build_dir = resolve_docs_build_dir(environment, build_dir);
+    policy.check_recordable()?;
+    let resolved_junit: Vec<std::path::PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let resolved_pages = pages_file.map(|file| environment.path(file));
+    let key = resolve_key(environment, key, true)?;
+    let head = git::commit(root, head)?;
+    let tree = git::line(
+        root,
+        &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+    )?;
+    let host = if let Ok(id) = runs::resolve_key(&records, &head, host_tag)
+        && let Ok(run) = runs::read_keyed(&records, &id, &key)
+    {
+        run.host
+    } else {
+        let worktree = host::worktree(root)?;
+        let variables = host::step_variables(env_vars, &worktree);
+        host::host_fingerprint(root, &environment.cargo, &variables)
+    };
+    let sweep = docs_axe::record_sweep(&docs_axe::SweepRecordInput {
+        root,
+        records: &records,
+        build_dir: &build_dir,
+        key: &key,
+        host: &host,
+        origin: &head,
+        tree: &tree,
+        at: now,
+        by,
+        expected_content_key: None,
+        pages_file: resolved_pages.as_deref(),
+        junit: &resolved_junit,
+    })?;
+    output::line(&format!(
+        "content_key={}\nrecorded_pages={}\nrecorded=true",
+        sweep.content_key, sweep.recorded_pages
+    ));
+    Ok(())
+}
+
+fn run_evaluate_ratchet(
+    environment: &Environment,
+    junit: &[std::path::PathBuf],
+    evidence_dirs: &[std::path::PathBuf],
+    observe_t2: bool,
+    exit_status: i32,
+    non_test_failure: bool,
+    inventory_fault: bool,
+) -> Result<ExitCode> {
+    let paths: Vec<std::path::PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let mut runner_runs = Vec::new();
+    let mut has_non_test_failure = non_test_failure;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            has_non_test_failure = true;
+        }
+        for runner in &manifest.runners {
+            let junit_files = runner
+                .junit_paths
+                .iter()
+                .map(|rel| resolved_dir.join(rel))
+                .collect();
+            runner_runs.push(verdict::RunnerRun {
+                runner: runner.runner.clone(),
+                exit_status: runner.exit_status,
+                junit_files,
+            });
+        }
+    }
+    verdict::evaluate_ratchet(
+        environment.root.as_path(),
+        &runner_runs,
+        &paths,
+        observe_t2,
+        exit_status,
+        has_non_test_failure,
+        inventory_fault,
+    )
 }
 
 /// Collects `.xml` files from explicit file or directory paths (recursively),
@@ -467,25 +959,97 @@ pub(super) fn collect_xml_files(inputs: &[std::path::PathBuf]) -> Result<Vec<std
     Ok(files)
 }
 
+fn run_host_check(
+    root: &Path,
+    environment: &Environment,
+    arguments: HostCheckArguments,
+) -> Result<()> {
+    let defaults = budget::ElasticPolicy::default();
+    let elastic = budget::ElasticPolicy {
+        reserve: arguments.reserve_pct.unwrap_or(defaults.reserve),
+        floor: arguments.floor_pct.unwrap_or(defaults.floor),
+        ceiling: arguments.ceiling_pct.unwrap_or(defaults.ceiling),
+        co_tenant_slot: arguments
+            .co_tenant_slot_pct
+            .unwrap_or(defaults.co_tenant_slot),
+    };
+    let resolved_slot_dir = arguments
+        .slot_run_dir
+        .as_deref()
+        .map(|path| environment.path(path))
+        .or_else(|| budget::resolve_slot_run_dir(root, None));
+    let active_slots = arguments.co_tenant_slots.unwrap_or_else(|| {
+        resolved_slot_dir
+            .as_deref()
+            .map_or(0, budget::detect_co_tenant_slots)
+    });
+    let overrides = budget::BudgetOverrides {
+        cores: arguments.cores,
+        cpus_spec: arguments.cpus,
+        memory_high_gib: arguments.memory_high_gib,
+        elastic,
+        co_tenant: budget::CoTenantDemand {
+            active_slots,
+            explicit_cores: arguments.co_tenant_cores,
+        },
+    };
+    overrides.validate()?;
+    let lock_path = if let Some(path) = arguments.quiet_share_lock {
+        environment.path(&path)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+    };
+    let capacity = budget::detect_host_capacity_with_paths(
+        arguments.cgroup_root.as_deref(),
+        arguments.proc_cgroup.as_deref(),
+    );
+    let budget = budget::compute_budget_for_profile(&capacity, arguments.profile, overrides);
+    if arguments.explain {
+        let lock_status = host::probe_quiet_share_lock(&lock_path, arguments.lock_held);
+        let mold_version = host::probe_mold_version(root);
+        output::line(&host::render_host_explain(
+            &capacity,
+            &budget,
+            &environment.tracked_build_env,
+            mold_version.as_deref(),
+            &lock_status,
+        ));
+    } else {
+        if !arguments.lock_held {
+            host::check_quiet_share_lock(&lock_path)?;
+        }
+        output::line(&budget::render_budget(&budget));
+    }
+    Ok(())
+}
+
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let root = environment.root.as_path();
     let records = environment.path(&options.records);
     let records = records.as_path();
     let head = git::commit(root, "HEAD")?;
-    let plan_file = runs::plan_file(records, &head);
+    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let image = host::ci_image(root, &tree).unwrap_or_default();
+    let host_details = plan_host(environment, options, &image)?;
+    let host = host_details.fingerprint.clone();
+    let record_key = runs::RecordKey::for_host(&head, &host);
+    let plan_file = runs::plan_file_for(records, &record_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
         return plan_dirty(&plan_file, options.form);
     }
 
     let base = plan_base(root, options.layer, &head)?;
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let image = host::ci_image(root, &tree).unwrap_or_default();
-    let host = plan_host(environment, options, &image)?;
     let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
     let release_differs = release::differing(options.layer, root, &members_read, &shuffled)?;
+    let docs_selected = change_selects_docs(root, &members_read, &base, &head)?;
     let lint = lint_reads(environment, options);
     let lint_holds = || lint.hold();
     let gated = Head {
@@ -503,6 +1067,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
             repository: &options.head_repository,
         },
         release_differs: &release_differs,
+        change_selects_docs: docs_selected,
     };
     let key = resolve_key(environment, options.key.as_deref(), true)?;
     let hosted = hosted_records_for_plan(environment, options, &head)?;
@@ -515,7 +1080,6 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         options.full,
         options.assume_green.as_deref(),
     )?;
-    let previous = earlier.record.as_ref();
     let target = plan_target_dir(environment, options)?;
     let reader = Reader {
         root,
@@ -524,42 +1088,171 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         head: &head,
         target: &target,
     };
-    // The Release suite reads a result of its own tree alone, whose change
-    // since its head is none; the other heads may not even be fetched.
     let of_tree = (options.layer == Layer::Release).then_some(tree.as_str());
-    let (touched, beyond) =
-        reader.touched_by_origin(previous.into_iter().chain(&hosted), of_tree)?;
+    let touched_result =
+        reader.touched_by_origin(earlier.reachable_runs().chain(&hosted), of_tree)?;
     let planned = plan::plan(
         &gated,
         &plan::Earlier {
-            previous,
+            previous: &earlier.chain,
             no_previous: &earlier.why_none,
             hosted: &hosted,
         },
-        &touched,
+        &touched_result.touched,
     );
-    let previous_head = previous.map(|record| record.head.as_str());
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    let machine = render(
-        previous_head,
-        perf_base.last_green_perf(),
-        &head,
+    let run_meta = PlanRecordMeta::new(root, head, base, tree, options);
+    emit_and_write_plan(
+        records,
+        &run_meta,
+        &host_details,
+        &earlier,
+        &hosted,
         &members,
         &unowned,
         &planned,
+        &perf_base,
+        &touched_result.beyond,
+        options.dry_run,
+        &key,
+    )?;
+    if !options.dry_run {
+        write_shadow_plan(
+            (root, &environment.cargo, &target, &members_read),
+            records,
+            &record_key,
+            &run_meta,
+            &host_details,
+            (&members, &shuffled, &unowned),
+            touched_result.rust_inputs,
+        );
+    }
+    Ok(())
+}
+
+impl PlanRecordMeta {
+    fn new(root: &Path, head: String, base: String, tree: String, options: &PlanArguments) -> Self {
+        let product_version = crate::product_version::read(root)
+            .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+        Self {
+            head,
+            base,
+            tree,
+            now: options.now,
+            layer: options.layer,
+            form: options.form,
+            product_version,
+        }
+    }
+}
+
+fn write_shadow_plan(
+    (root, cargo, target, workspace): (&Path, &OsStr, &Path, &WorkspaceMembers),
+    records: &Path,
+    record_key: &runs::RecordKey,
+    meta: &PlanRecordMeta,
+    host_details: &host::HostFingerprint,
+    (members, shuffled, unowned): (&BTreeSet<String>, &BTreeSet<String>, &[String]),
+    cached_rust: Option<RustInputs>,
+) {
+    let rust_inputs = cached_rust.or_else(|| {
+        target
+            .is_dir()
+            .then(|| evidence::rust_inputs(root, cargo, target, workspace).ok())
+            .flatten()
+    });
+    shadow::write_plan_keys_best_effort(
+        records,
+        record_key,
+        &shadow::PlanShadowContext {
+            root,
+            head: &meta.head,
+            tree: &meta.tree,
+            base: &meta.base,
+            form: meta.form,
+            layer: meta.layer,
+            host_fingerprint: &host_details.fingerprint,
+            host_inputs: &host_details.inputs,
+            workspace,
+            members,
+            shuffled,
+            unowned,
+            rust_inputs: rust_inputs.as_ref(),
+        },
     );
+}
+
+/// Metadata identifying the planned run for emitting `not-run` ledger rows.
+struct PlanRecordMeta {
+    head: String,
+    base: String,
+    tree: String,
+    now: u64,
+    layer: Layer,
+    form: steps::Form,
+    product_version: String,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out plan output rendering and persistence"
+)]
+fn emit_and_write_plan(
+    records: &Path,
+    meta: &PlanRecordMeta,
+    host_details: &host::HostFingerprint,
+    earlier: &Previous,
+    hosted: &[GateRun],
+    members: &BTreeSet<String>,
+    unowned: &[String],
+    planned: &[Planned],
+    perf_base: &PerfBase,
+    beyond: &[String],
+    dry_run: bool,
+    key: &runs::Key,
+) -> Result<()> {
+    let previous_head = earlier.nearest_record().map(|record| record.head.as_str());
+    let record_key = runs::RecordKey::for_host(&meta.head, &host_details.fingerprint);
+    let mut machine = render(
+        previous_head,
+        perf_base.last_green_perf(),
+        &meta.head,
+        members,
+        unowned,
+        planned,
+    );
+    if let Some(tag) = &record_key.host_tag {
+        let _ = writeln!(machine, "host.tag={tag}");
+    }
+    let _ = writeln!(machine, "earned.file={}.earned", record_key.stem());
     output::error(&plan_log(
-        records, &earlier, &hosted, &planned, &perf_base, &beyond,
+        records,
+        host_details,
+        earlier,
+        hosted,
+        planned,
+        perf_base,
+        beyond,
     ));
     output::line(machine.trim_end());
-    if options.dry_run {
+    if dry_run {
         return Ok(());
     }
+    let prior = read_same_head_prior(records, &record_key, key);
+    let carried_run = carried(
+        meta,
+        members,
+        host_details.fingerprint.clone(),
+        planned,
+        &prior,
+    );
     write(
         records,
-        &carried(head, base, host, &planned),
+        &record_key,
+        &carried_run,
+        &host_details.inputs,
         &machine,
-        &key,
+        key,
     )
 }
 
@@ -600,46 +1293,183 @@ fn plan_target_dir(
 /// on the layer `release` the head itself, since the Release suite tests a
 /// commit of `main` on its own, with no change to compare and no
 /// `origin/main` in its checkout.
-fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
+pub(super) fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
     if layer == Layer::Release {
         return Ok(head.to_owned());
     }
-    let base = git::line(root, &["merge-base", BASE_BRANCH, "HEAD"])?;
+    let base = git::line(root, &["merge-base", BASE_BRANCH, head])?;
     Ok(git::commit(root, &base)?)
 }
 
-/// The fingerprint the plan's records carry: the hosted one on the hosted
-/// layer, else the gate host's.
-fn plan_host(environment: &Environment, options: &PlanArguments, image: &str) -> Result<String> {
+/// Whether the change from `base` to `head` selects `Job::Docs` (`N5`, spec
+/// `#4339` / `#4344`): determines whether `Form::Docs` and `Form::Quick` run
+/// docs-site build, offline links, incremental `N4` axe, and changed
+/// `docs-samples`, or take the non-site Markdown fast path.
+pub(super) fn change_selects_docs(
+    root: &Path,
+    members: &WorkspaceMembers,
+    base: &str,
+    head: &str,
+) -> Result<bool> {
+    if base == head {
+        return Ok(false);
+    }
+    let range = Range::Commits {
+        base: base.to_owned(),
+        head: head.to_owned(),
+    };
+    let paths = affected::changed_paths(root, &range)?;
+    Ok(members.select(&paths).selects(Job::Docs))
+}
+
+/// The fingerprint the plan's records carry and its per-input digest table:
+/// the hosted one on the hosted layer, else the gate host's (`M3`, #4319).
+fn plan_host(
+    environment: &Environment,
+    options: &PlanArguments,
+    image: &str,
+) -> Result<host::HostFingerprint> {
     let worktree = host::worktree(&environment.root)?;
     let variables = host::step_variables(&options.environment, &worktree);
     Ok(if options.layer == Layer::Hosted {
-        plan::hosted_fingerprint(
+        let fingerprint = plan::hosted_fingerprint(
             image,
             &options.head_repository,
             &options.runner_image,
             &host::variables_digest(&variables),
+        );
+        host::hosted_fingerprint_details(
+            fingerprint,
+            image,
+            &options.head_repository,
+            &options.runner_image,
+            &variables,
         )
     } else {
-        host::host_fingerprint(&environment.root, &environment.cargo, &variables)
+        host::host_fingerprint_details(&environment.root, &environment.cargo, &variables)
     })
 }
 
-/// The run the plan writes: the units it carries from earlier runs and the
-/// evidence they earned.
-fn carried(head: String, base: String, host: String, planned: &[Planned]) -> GateRun {
+enum SameHeadPrior {
+    None,
+    Unreadable,
+    Existing(GateRun),
+}
+
+fn read_same_head_prior(
+    records: &Path,
+    record_key: &runs::RecordKey,
+    key: &runs::Key,
+) -> SameHeadPrior {
+    if !runs::file_for(records, record_key).exists() {
+        return SameHeadPrior::None;
+    }
+    match runs::read_keyed(records, record_key, key) {
+        Ok(run) => SameHeadPrior::Existing(run),
+        Err(_) => SameHeadPrior::Unreadable,
+    }
+}
+
+fn omitted_unit_outcome(prior: &SameHeadPrior, key: &str, not_run: &Outcome) -> Option<Outcome> {
+    match prior {
+        SameHeadPrior::None => Some(not_run.clone()),
+        SameHeadPrior::Unreadable => None,
+        SameHeadPrior::Existing(prev) => match prev.units.get(key) {
+            Some(o) => match o.status {
+                Status::Fail | Status::Waived => Some(o.clone()),
+                Status::Pass | Status::NotRun => prev.closed.then(|| not_run.clone()),
+            },
+            None => None,
+        },
+    }
+}
+
+/// The initial run the plan writes: the units it carries from earlier runs,
+/// explicit `not-run` rows for units intentionally omitted by this form or
+/// plan (`R3`, owner decision `P19`), and the evidence they earned. The run
+/// starts unclosed (`closed: false`) until `xtask gate close` appends the
+/// signed run-closed marker at normal conclusion.
+fn carried(
+    meta: &PlanRecordMeta,
+    members: &BTreeSet<String>,
+    host: String,
+    planned: &[Planned],
+    prior: &SameHeadPrior,
+) -> GateRun {
+    let mut units: BTreeMap<String, Outcome> = planned
+        .iter()
+        .flat_map(|planned| planned.carried.clone())
+        .collect();
+    let not_run = Outcome {
+        status: Status::NotRun,
+        origin: meta.head.clone(),
+        tree: meta.tree.clone(),
+        at: meta.now,
+        by: meta.layer,
+        earned_on: None,
+        content_key: None,
+    };
+    for Planned { step, action, .. } in planned {
+        let runs_in_form = steps::runs_in_version(*step, meta.form, &meta.product_version);
+        let omitted_by_action = matches!(
+            action,
+            Action::Covered { .. } | Action::Left { .. } | Action::NotReached { .. }
+        );
+        if step.per_member() {
+            for member in members {
+                let key = unit(*step, Some(member));
+                if units.contains_key(&key) {
+                    continue;
+                }
+                let omitted_member = (!runs_in_form && !matches!(action, Action::Red { .. }))
+                    || omitted_by_action
+                    || matches!(action, Action::Part { members: to_run, .. } if !to_run.contains(member));
+                if omitted_member && let Some(outcome) = omitted_unit_outcome(prior, &key, &not_run)
+                {
+                    units.insert(key, outcome);
+                }
+            }
+        } else {
+            let key = unit(*step, None);
+            if !units.contains_key(&key)
+                && ((!runs_in_form && !matches!(action, Action::Red { .. })) || omitted_by_action)
+                && let Some(outcome) = omitted_unit_outcome(prior, &key, &not_run)
+            {
+                units.insert(key, outcome);
+            }
+        }
+    }
     GateRun {
-        head,
-        base,
+        head: meta.head.clone(),
+        base: meta.base.clone(),
         host,
-        units: planned
-            .iter()
-            .flat_map(|planned| planned.carried.clone())
-            .collect(),
+        units,
         earned: planned
             .iter()
             .flat_map(|planned| planned.earned.clone())
             .collect(),
+        closed: false,
+    }
+}
+
+/// Formats the differing input key explanation between a prior host
+/// fingerprint and the current host's digest table, degrading gracefully when
+/// the prior record lacks a stored digest table (`M3`, #4319).
+fn describe_host_diff(
+    records: &Path,
+    other_host: &str,
+    current_inputs: &[host::FingerprintInput],
+) -> String {
+    match runs::read_host_inputs(records, other_host) {
+        Some(other_inputs) => {
+            let differing = host::diff_inputs(&other_inputs, current_inputs);
+            if differing.is_empty() {
+                " Differing host inputs: (none; digest table order/format changed).".to_owned()
+            } else {
+                format!(" Differing host inputs: {}.", differing.join(", "))
+            }
+        }
+        None => String::new(),
     }
 }
 
@@ -648,6 +1478,7 @@ fn carried(head: String, base: String, host: String, planned: &[Planned]) -> Gat
 /// reaches beyond `xtask affected`'s selection.
 fn plan_log(
     records: &Path,
+    current_host: &host::HostFingerprint,
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
@@ -663,18 +1494,62 @@ fn plan_log(
             run.host
         );
     }
-    for (other, layers) in &previous.other_hosts {
+    for other in &previous.other_hosts {
+        let diff = describe_host_diff(records, &other.host, &current_host.inputs);
         let _ = writeln!(
             log,
-            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            runs::file(records, other).display(),
-            layer_names(layers)
+            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.{diff}",
+            runs::file_for(records, &other.key).display(),
+            layer_names(&other.layers)
         );
     }
-    let record = previous
-        .record
-        .as_ref()
-        .map(|record| (record.head.as_str(), runs::file(records, &record.head)));
+    if let Some(prev) = previous.nearest_record()
+        && prev.host != current_host.fingerprint
+    {
+        let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
+        let prev_path = previous.nearest_key.as_ref().map_or_else(
+            || runs::file_for(records, &runs::RecordKey::for_host(&prev.head, &prev.host)),
+            |rk| runs::file_for(records, rk),
+        );
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135): the nearest record {} has another host fingerprint.{diff}",
+            prev_path.display(),
+        );
+    }
+    if previous.chain.len() > 1 {
+        let chain_summary: Vec<String> = previous
+            .chain
+            .iter()
+            .map(|entry| match entry {
+                plan::LocalAncestor::Record(run) => format!(
+                    "{} ({})",
+                    short(&run.head),
+                    if run.closed { "closed" } else { "unclosed" }
+                ),
+                plan::LocalAncestor::Unreadable { head, .. } => {
+                    format!("{} (unreadable)", short(head))
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135, P19): per-unit ancestor chain (nearest to oldest): {}.",
+            chain_summary.join(" -> ")
+        );
+    }
+    let record = previous.nearest_record().map(|record| {
+        let path = previous.nearest_key.as_ref().map_or_else(
+            || {
+                runs::file_for(
+                    records,
+                    &runs::RecordKey::for_host(&record.head, &record.host),
+                )
+            },
+            |rk| runs::file_for(records, rk),
+        );
+        (record.head.as_str(), path)
+    });
     log.push_str(&describe(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
@@ -729,15 +1604,26 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     Ok(())
 }
 
-/// Writes the run's signed record, its carried results and earned passes, and its plan.
-fn write(records: &Path, carried: &GateRun, plan: &str, key: &runs::Key) -> Result<()> {
+/// Writes the run's signed record keyed by `(head, host_tag)` (`E3`, #4322),
+/// its carried results and earned passes, its host fingerprint digest table
+/// (`M3`), its plan, and the active slot pointer for `head`.
+fn write(
+    records: &Path,
+    record_key: &runs::RecordKey,
+    carried: &GateRun,
+    host_inputs: &[host::FingerprintInput],
+    plan: &str,
+    key: &runs::Key,
+) -> Result<()> {
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
-    let record_file = runs::file(records, &carried.head);
-    std::fs::write(&record_file, runs::render(carried, key))
+    let record_file = runs::file_for(records, record_key);
+    std::fs::write(&record_file, runs::render_keyed(record_key, carried, key))
         .with_context(|| format!("writing {}", record_file.display()))?;
-    runs::write_earned(records, &carried.head, &carried.earned)?;
-    let plan_file = runs::plan_file(records, &carried.head);
-    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))
+    runs::write_host_inputs(records, &carried.host, host_inputs)?;
+    runs::write_earned_for(records, record_key, &carried.earned)?;
+    let plan_file = runs::plan_file_for(records, record_key);
+    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))?;
+    runs::write_active(records, record_key)
 }
 
 /// Every member of the head's workspaces, with [`UNOWNED`] when some test
@@ -771,6 +1657,14 @@ struct Reader<'a> {
     target: &'a Path,
 }
 
+/// Output of [`Reader::touched_by_origin`], carrying any lazily-loaded Rust
+/// dep-info forward for shadow key computation.
+struct TouchedByOrigin {
+    touched: BTreeMap<String, Touched>,
+    beyond: Vec<String>,
+    rust_inputs: Option<RustInputs>,
+}
+
 impl Reader<'_> {
     /// What the change since each head a green result of `previous` ran on
     /// reaches, by that head, and the log's lines for the members the
@@ -779,14 +1673,14 @@ impl Reader<'_> {
         &self,
         runs: impl IntoIterator<Item = &'r GateRun>,
         of_tree: Option<&str>,
-    ) -> Result<(BTreeMap<String, Touched>, Vec<String>)> {
+    ) -> Result<TouchedByOrigin> {
         let origins: BTreeSet<&String> = runs
             .into_iter()
             .flat_map(|run| {
                 run.units
                     .values()
                     .filter(|outcome| {
-                        outcome.green && of_tree.is_none_or(|tree| outcome.tree == tree)
+                        outcome.status.is_pass() && of_tree.is_none_or(|tree| outcome.tree == tree)
                     })
                     .map(|outcome| &outcome.origin)
                     .chain(
@@ -807,7 +1701,11 @@ impl Reader<'_> {
             }));
             touched.insert(origin.clone(), since);
         }
-        Ok((touched, beyond))
+        Ok(TouchedByOrigin {
+            touched,
+            beyond,
+            rust_inputs: rust,
+        })
     }
 
     /// What the change from `origin` to the head reaches: `xtask
@@ -934,12 +1832,13 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         &["rev-parse", "--verify", &format!("{assumed}^{{tree}}")],
     )?;
     let outcome = Outcome {
-        green: true,
+        status: Status::Pass,
         origin: assumed.to_owned(),
         tree,
         at: head.now,
         by: Layer::Merge,
         earned_on: None,
+        content_key: None,
     };
     let mut units = BTreeMap::new();
     for step in Step::ALL {
@@ -957,6 +1856,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         host: head.host.to_owned(),
         units,
         earned: BTreeMap::new(),
+        closed: true,
     })
 }
 
@@ -1031,6 +1931,7 @@ fn render(
             Action::Covered { by } => ("covered", "-".to_owned(), plan::covered_why(*by)),
             Action::Left { owner, by } => ("left", "-".to_owned(), plan::left_why(*owner, *by)),
             Action::Red { why } => ("red", "-".to_owned(), why.clone()),
+            Action::NotReached { why } => ("not-reached", "-".to_owned(), why.clone()),
         };
         if step.counts_passes() {
             let kept = earned.keys().cloned().collect();
@@ -1092,16 +1993,13 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
                 carried.len(),
                 origins(carried)
             ),
-            Action::Reuse { .. } => format!(
-                "reused, green on {} (carried by the run on {})",
-                origins(carried),
-                previous.map_or("-", |(previous, _)| short(previous))
-            ),
+            Action::Reuse { .. } => format!("reused, green on {}", origins(carried)),
             Action::Covered { by } => format!("not run: {}", plan::covered_why(*by)),
             Action::Left { owner, by } => format!("not run: {}", plan::left_why(*owner, *by)),
             Action::Red { why } => {
                 format!("red, not run again here: {why}, so the gate is red (ADR 0064)")
             }
+            Action::NotReached { why } => format!("not run: {why}"),
         };
         let _ = writeln!(text, "  {}: {line}", step.name());
         for (member, passes) in earned {

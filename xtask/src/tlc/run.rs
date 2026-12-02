@@ -122,6 +122,57 @@ pub(super) fn run(arguments: &Arguments, root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
+/// Reserved-prefix grant environment variables consumed by TLC (`S2`, `#4329`).
+pub(super) const TLC_WORKERS_ENV: &str = "GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS";
+pub(super) const TLC_HEAP_MB_ENV: &str = "GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB";
+
+/// Bounded local JVM heap default (MiB) when `xtask tlc` runs outside a gate.
+const LOCAL_DEFAULT_TLC_HEAP_MB: u64 = 2048;
+
+/// Explicit CPU worker and JVM heap limits passed to `java` / `tlc2.TLC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TlcRuntimeLimits {
+    pub(super) workers: usize,
+    pub(super) heap_mb: u64,
+}
+
+impl TlcRuntimeLimits {
+    /// Resolves TLC limits from `GOODFETCH_GATE_RUNTIME_GRANT_TLC_*`, falling
+    /// back to bounded local defaults when invoked directly outside a gate.
+    pub(super) fn from_env() -> Self {
+        let available = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        Self::resolve(
+            std::env::var(TLC_WORKERS_ENV).ok().as_deref(),
+            std::env::var(TLC_HEAP_MB_ENV).ok().as_deref(),
+            available,
+        )
+    }
+
+    pub(super) fn resolve(
+        workers_grant: Option<&str>,
+        heap_mb_grant: Option<&str>,
+        available_cpus: usize,
+    ) -> Self {
+        let workers = workers_grant
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&count| count >= 1)
+            .unwrap_or_else(|| (available_cpus / 2).clamp(1, 4));
+        let heap_mb = heap_mb_grant
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 256)
+            .unwrap_or(LOCAL_DEFAULT_TLC_HEAP_MB);
+        Self { workers, heap_mb }
+    }
+
+    pub(super) fn xmx_arg(self) -> String {
+        format!("-Xmx{}m", self.heap_mb)
+    }
+
+    pub(super) fn workers_arg(self) -> String {
+        self.workers.to_string()
+    }
+}
+
 fn check(
     model: &Model,
     config: &str,
@@ -134,14 +185,16 @@ fn check(
         bail!("{} has no {config}.cfg", model.folder);
     }
     let state_folder = root.join("target/tlc").join(&model.name).join(config);
+    let limits = TlcRuntimeLimits::from_env();
     let status = Command::new("java")
+        .arg(limits.xmx_arg())
         .arg("-XX:+UseParallelGC")
         .arg("-cp")
         .arg(class_path)
         .args([
             "tlc2.TLC",
             "-workers",
-            "auto",
+            &limits.workers_arg(),
             "-noGenerateSpecTE",
             "-cleanup",
         ])
@@ -156,4 +209,33 @@ fn check(
     Ok(status
         .code()
         .map_or(Outcome::Failed, Outcome::from_exit_status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TlcRuntimeLimits;
+
+    #[test]
+    fn tlc_limits_honor_reserved_grants_and_preserve_bounded_local_defaults() {
+        let granted = TlcRuntimeLimits::resolve(Some("10"), Some("11520"), 32);
+        assert_eq!(granted.workers, 10);
+        assert_eq!(granted.heap_mb, 11_520);
+        assert_eq!(granted.xmx_arg(), "-Xmx11520m");
+        assert_eq!(granted.workers_arg(), "10");
+
+        let local_big = TlcRuntimeLimits::resolve(None, None, 32);
+        assert_eq!(local_big.workers, 4);
+        assert_eq!(local_big.heap_mb, 2048);
+
+        let local_small = TlcRuntimeLimits::resolve(None, None, 4);
+        assert_eq!(local_small.workers, 2);
+        assert_eq!(local_small.heap_mb, 2048);
+
+        let local_one = TlcRuntimeLimits::resolve(None, None, 1);
+        assert_eq!(local_one.workers, 1);
+
+        let invalid = TlcRuntimeLimits::resolve(Some("0"), Some("100"), 16);
+        assert_eq!(invalid.workers, 4);
+        assert_eq!(invalid.heap_mb, 2048);
+    }
 }

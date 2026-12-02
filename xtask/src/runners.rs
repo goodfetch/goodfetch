@@ -217,15 +217,51 @@ fn chunk_patterns(
 }
 
 /// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier deferred
-/// to asynchronous `T3` stress and `50x` `T3` quarantine exit (#4205, #4214).
+/// `registry`, E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier
+/// deferred to asynchronous `T3` stress and `50x` `T3` quarantine exit
+/// (#4205, #4214; spec `#4339` / N6).
+#[cfg(test)]
 pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
+    is_heavy_test_with_tags(runner, test, test_file, &[])
+}
+
+/// Classifies whether a test belongs to the heavy tier using declarative tags
+/// when available (Vitest `hermetic`, `browser`, `container`, `registry` cost
+/// tags; spec `#4339` / N6), falling back to path/name rules otherwise.
+pub(crate) fn is_heavy_test_with_tags(
+    runner: Runner,
+    test: &TestId,
+    test_file: Option<&str>,
+    tags: &[String],
+) -> bool {
     match runner {
         Runner::Playwright => true,
         Runner::Nextest => is_heavy_nextest(test) || test_file.is_some_and(is_heavy_path),
-        Runner::Vitest => test_file.is_some_and(is_heavy_vitest_path),
+        Runner::Vitest => {
+            if let Some(heavy) = is_heavy_vitest_tags(tags) {
+                heavy
+            } else {
+                test_file.is_some_and(is_heavy_vitest_path)
+            }
+        }
         Runner::Pytest => test_file.is_some_and(is_heavy_path),
     }
+}
+
+/// Evaluates Vitest declarative cost tags: `browser`, `container`, and
+/// `registry` classify as heavy (`Some(true)`); `hermetic` classifies as
+/// lightweight (`Some(false)`); tests without a cost tag return `None`.
+pub(crate) fn is_heavy_vitest_tags(tags: &[String]) -> Option<bool> {
+    if tags
+        .iter()
+        .any(|tag| matches!(tag.as_str(), "browser" | "container" | "registry"))
+    {
+        return Some(true);
+    }
+    if tags.iter().any(|tag| tag == "hermetic") {
+        return Some(false);
+    }
+    None
 }
 
 fn is_heavy_nextest(test: &TestId) -> bool {
@@ -339,8 +375,8 @@ fn is_heavy_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Runner, TestId, is_heavy_test, playwright_pattern, playwright_patterns_within,
-        vitest_exclude_pattern, vitest_pattern, vitest_patterns_within,
+        Runner, TestId, is_heavy_test, is_heavy_test_with_tags, playwright_pattern,
+        playwright_patterns_within, vitest_exclude_pattern, vitest_pattern, vitest_patterns_within,
     };
 
     #[test]
@@ -446,5 +482,33 @@ mod tests {
             ),
             "Vitest `/tests/` rule must not classify Python unit tests as heavy"
         );
+    }
+
+    #[test]
+    fn vitest_cost_tags_override_path_heuristics() {
+        let id = TestId::parse(Runner::Vitest, "suite > case").unwrap();
+        let integration_path = Some("sdks/typescript/collie/tests/attached.test.ts");
+
+        assert!(
+            !is_heavy_test_with_tags(
+                Runner::Vitest,
+                &id,
+                integration_path,
+                &["hermetic".to_owned(), "attached".to_owned()],
+            ),
+            "hermetic Vitest integration tests must classify as lightweight"
+        );
+
+        for heavy_tag in ["browser", "container", "registry"] {
+            assert!(
+                is_heavy_test_with_tags(
+                    Runner::Vitest,
+                    &id,
+                    integration_path,
+                    &[heavy_tag.to_owned()],
+                ),
+                "`{heavy_tag}` Vitest tests must classify as heavy"
+            );
+        }
     }
 }

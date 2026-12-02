@@ -68,7 +68,7 @@ _steps_record() {
 }
 
 step() {
-  local needs=() need name command log status started elapsed
+  local needs=() need name command log status started ended elapsed
   if [[ -n $_steps_queue ]]; then
     _steps_lane="$_steps_lane$(printf '%q ' step "$@")"$'\n'
     return 0
@@ -107,9 +107,10 @@ step() {
   status=0
   started=$(date -u +%s)
   GOODFETCH_STEP=$name bash -euo pipefail -c "$command" 2>&1 | tee "$log" || status=$?
-  elapsed=$(($(date -u +%s) - started))
+  ended=$(date -u +%s)
+  elapsed=$((ended - started))
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'substep\t%s\t%s\t%s\n' "$name" "$elapsed" "$status" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    printf 'substep\t%s\t%s\t%s\t%s\t%s\n' "$name" "$elapsed" "$status" "$started" "$ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
   fi
   if [[ $status -eq 0 ]]; then
     _steps_record passed "$name" "$log"

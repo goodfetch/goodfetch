@@ -288,6 +288,8 @@ case "$part" in
     while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
     vitest_order=()
     while IFS= read -r argument; do vitest_order+=("$argument"); done < <(ci/order-arguments.sh vitest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed)"
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
     for entry in ${GOODFETCH_NODE_LINES:?host-tools sets GOODFETCH_NODE_LINES}; do

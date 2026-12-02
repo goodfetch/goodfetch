@@ -73,7 +73,7 @@ function beyondTheSite(observations: ProvingGroundObservations, site: string): u
 
 test(
   "J-043@sdk-typescript",
-  { tags: ["J-043", "sdk-typescript"] },
+  { tags: ["browser", "J-043", "sdk-typescript"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;

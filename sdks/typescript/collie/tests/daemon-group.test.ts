@@ -40,7 +40,7 @@ async function patchCorpusScript(
   return pathToFileURL(path).href;
 }
 
-describe("Daemon groups from the client (ADR 0055)", () => {
+describe("Daemon groups from the client (ADR 0055)", { tags: ["hermetic"] }, () => {
   test(
     "follows run_moved once, pins groupMember, and surfaces lead_unreachable",
     { tags: ["client_case/daemon-group-client", "daemon", ...COVERS] },

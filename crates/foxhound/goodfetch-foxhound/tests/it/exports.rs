@@ -539,6 +539,7 @@ fn an_export_answered_before_the_engine_is_killed_stays_in_the_tests_exercise_re
             vec![
                 json!("hello"),
                 json!("crawl.start"),
+                json!("crawl_request.push"),
                 json!("run.finish"),
                 json!("run.export")
             ]

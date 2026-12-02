@@ -26,6 +26,7 @@ mod budgets;
 mod ceiling;
 mod check;
 mod child_cargo;
+mod child_cargo_guard;
 mod chromium;
 mod clients;
 mod codegen;
@@ -51,6 +52,7 @@ mod foxhound_module;
 mod foxhound_side;
 mod gate;
 mod gate_key;
+mod gate_narrowed;
 mod git;
 mod github;
 mod image_pins;
@@ -60,10 +62,12 @@ mod journeys;
 mod judged_commits;
 mod junit;
 mod junit_summary;
+mod justfile;
 mod kennel;
 mod known_failures;
 mod lazyfs;
 mod license_allowlist;
+mod lint;
 mod live_checks;
 mod load_proofs;
 mod markdown;
@@ -247,6 +251,9 @@ enum Command {
         #[arg(long)]
         records: Option<std::path::PathBuf>,
     },
+    /// Fails on raw `Command::new` Cargo spawns in test suites or `xtask/src/`
+    /// outside the sanctioned `child_cargo` launcher modules (spec #4301 / #4305).
+    ChildCargo,
     /// Fails on a dependency against the workspace's enforced directions.
     DependencyDirection,
     /// Fast 5x isolated replay of a single failing test under locked zero-retry
@@ -350,6 +357,9 @@ enum Command {
         #[command(subcommand)]
         command: mcp::Command,
     },
+    /// Declarative parallel lint runner across all lint profiles (`all`,
+    /// `documents`, `drift`, `types`, `fmt`; spec #4334, #4335).
+    Lint(lint::Arguments),
     /// Fails when `uv.lock` holds a mocking library such as pytest-mock (ADR 0062).
     MockingLockfile,
     /// Checks the model manifest, `test-support/fixtures/models.toml`, for
@@ -832,6 +842,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::BrowserReleases(arguments) => browser_releases::run(&arguments, environment),
         Command::Budgets(arguments) => budgets::run(&arguments, environment),
         Command::Chromium { command } => chromium::run(&command, environment),
+        Command::ChildCargo => Ok(check::report(&child_cargo_guard::check(root)?)),
         Command::Clients { command } => clients::run(&command, environment),
         Command::Codegen(arguments) if arguments.folders => {
             for folder in codegen::owned_folders() {
@@ -884,6 +895,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
+        Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),
         Command::Mcp { command } => mcp::run(&command, environment),
         Command::MockingLockfile => Ok(check::report(&mocking_lockfile::check(root)?)),

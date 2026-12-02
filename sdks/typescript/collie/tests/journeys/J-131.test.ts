@@ -57,7 +57,7 @@ function collectFiles(root: string): string[] {
 
 test(
   "J-131@sdk-typescript",
-  { tags: ["J-131", "sdk-typescript", "story:11-93"] },
+  { tags: ["hermetic", "J-131", "sdk-typescript", "story:11-93"] },
   journey(async (run) => {
     const provingGround = run.provingGround;
     if (provingGround === undefined) {

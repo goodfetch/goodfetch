@@ -34,7 +34,7 @@ function sees(number: number, found: unknown[]): unknown {
   };
 }
 
-describe("a handler's `ctx.run` on an Attached engine", () => {
+describe("a handler's `ctx.run` on an Attached engine", { tags: ["browser"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1486);
   test.override("withBrowser", true);

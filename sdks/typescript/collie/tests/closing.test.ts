@@ -48,7 +48,7 @@ function layoutOf(error: GoodfetchError): {
   };
 }
 
-describe("closing a Collie Connection's values", () => {
+describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
   test(
     "closes each value's children with it, and refuses every later call on them with closed",
     { tags: ["client_case/children-close-with-their-parent", "attached", "error:closed"] },
@@ -388,7 +388,7 @@ describe("closing a Collie Connection's values", () => {
   );
 });
 
-describe("Closing a Connection to a Daemon", () => {
+describe("Closing a Connection to a Daemon", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test(

@@ -460,7 +460,7 @@ mod kept_response_surface {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
-    use super::super::context::Attempt;
+    use super::super::context::Delivered;
     use super::super::{CrawlContext, CrawlId};
     use crate::blocking;
     use crate::sync::Mutex;
@@ -658,14 +658,14 @@ mod kept_response_surface {
             "tier": "discovered_api",
         }))
         .unwrap();
-        let attempt = Arc::new(Attempt::new(
+        let delivered = Delivered::new(
             connection,
             &run,
             handle_params,
             CrawlId::next(),
             Arc::from(["page".to_owned()]),
-        ));
-        (CrawlContext::new(attempt, Value::Null), recorded, peer)
+        );
+        (delivered.into_json_context(), recorded, peer)
     }
 
     #[tokio::test]

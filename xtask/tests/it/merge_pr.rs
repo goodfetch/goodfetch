@@ -2901,3 +2901,64 @@ fn merge_gate_emits_telemetry_v2_with_full_offset_attribution_and_archives_v1() 
         report.stdout
     );
 }
+
+/// Telemetry v2 (`M2`, #4317): `ci/merge-pr.sh` records step-boundary cgroup
+/// v2 counters into the JSONL record when present and explicit `null` when
+/// absent, and `xtask budgets --timings` reads both records cleanly.
+#[test]
+fn merge_gate_emits_populated_and_null_step_cgroup_counters() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings-cg.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let cg_json = r#"{"before":{"cpu":{"usage_usec":100,"user_usec":80,"system_usec":20,"nr_throttled":0,"throttled_usec":0},"cpu_pressure":{"some_total_usec":1,"full_total_usec":0},"memory_pressure":{"some_total_usec":2,"full_total_usec":1},"io_pressure":{"some_total_usec":3,"full_total_usec":1},"memory_current_bytes":4096,"memory_peak_bytes":8192},"after":{"cpu":{"usage_usec":500,"user_usec":400,"system_usec":100,"nr_throttled":1,"throttled_usec":10},"cpu_pressure":{"some_total_usec":5,"full_total_usec":2},"memory_pressure":{"some_total_usec":6,"full_total_usec":3},"io_pressure":{"some_total_usec":9,"full_total_usec":4},"memory_current_bytes":8192,"memory_peak_bytes":16384},"cpu_usage_delta_usec":400,"cpu_user_delta_usec":320,"cpu_system_delta_usec":80,"cpu_throttled_delta_usec":10,"cpu_pressure_some_delta_usec":4,"cpu_pressure_full_delta_usec":2,"memory_pressure_some_delta_usec":4,"memory_pressure_full_delta_usec":2,"io_pressure_some_delta_usec":6,"io_pressure_full_delta_usec":3,"memory_peak_bytes":16384}"#;
+
+    std::fs::write(
+        stand_in.join("timing-events"),
+        format!(
+            "step\tlint\t12\t0\t1800000000\t1800000012\t{cg_json}\n\
+             step\tdco\t1\t0\t1800000012\t1800000013\tnull\n\
+             step\tnotices\t1\t0\t1800000013\t1800000014\n"
+        ),
+    )
+    .unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+
+    let raw = std::fs::read_to_string(&timings_path).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    let steps = rec["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{rec}");
+    assert_eq!(steps[0]["name"], "lint");
+    assert_eq!(steps[0]["cgroup"]["cpu_usage_delta_usec"], 400);
+    assert_eq!(steps[0]["cgroup"]["memory_peak_bytes"], 16_384);
+    assert_eq!(steps[1]["name"], "dco");
+    assert!(
+        steps[1].as_object().unwrap().contains_key("cgroup") && steps[1]["cgroup"].is_null(),
+        "expected explicit null cgroup on dco: {}",
+        steps[1]
+    );
+    assert_eq!(steps[2]["name"], "notices");
+    assert!(
+        steps[2].as_object().unwrap().contains_key("cgroup") && steps[2]["cgroup"].is_null(),
+        "expected explicit null cgroup on notices: {}",
+        steps[2]
+    );
+
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings-cg.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains("(1 runs, 0 failed)"),
+        "{}",
+        report.stdout
+    );
+}

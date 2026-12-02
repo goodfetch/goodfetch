@@ -28,8 +28,87 @@ pub(crate) enum GateExecutionMode {
     Full,
 }
 
-/// Duration, exit status, and optional request-relative offsets of one gate
-/// step inside a merge run.
+/// Pressure stall indicator (`some` and optional `full` cumulative stall
+/// totals in microseconds) read from a cgroup v2 `*.pressure` file (`M2`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CgroupPressure {
+    #[serde(default)]
+    pub(crate) some_total_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) full_total_usec: Option<u64>,
+}
+
+/// CPU counters read from cgroup v2 `cpu.stat` (`M2`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CgroupCpuStat {
+    #[serde(default)]
+    pub(crate) usage_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) user_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) system_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) nr_throttled: Option<u64>,
+    #[serde(default)]
+    pub(crate) throttled_usec: Option<u64>,
+}
+
+/// One point-in-time cgroup v2 counter snapshot captured at a step boundary
+/// (`M2`, #4317). Strictly observational; never read by verdicts or reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CgroupSnapshot {
+    #[serde(default)]
+    pub(crate) cpu: Option<CgroupCpuStat>,
+    #[serde(default)]
+    pub(crate) cpu_pressure: Option<CgroupPressure>,
+    #[serde(default)]
+    pub(crate) memory_pressure: Option<CgroupPressure>,
+    #[serde(default)]
+    pub(crate) io_pressure: Option<CgroupPressure>,
+    #[serde(default)]
+    pub(crate) memory_current_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) memory_peak_bytes: Option<u64>,
+}
+
+/// Step-boundary cgroup v2 resource counters: before/after snapshots plus
+/// monotonic deltas across the step (`M2`, #4317). Strictly observational.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepCgroupCounters {
+    #[serde(default)]
+    pub(crate) before: Option<CgroupSnapshot>,
+    #[serde(default)]
+    pub(crate) after: Option<CgroupSnapshot>,
+    #[serde(default)]
+    pub(crate) cpu_usage_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) cpu_user_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) cpu_system_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) cpu_throttled_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) cpu_pressure_some_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) cpu_pressure_full_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) memory_pressure_some_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) memory_pressure_full_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) io_pressure_some_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) io_pressure_full_delta_usec: Option<u64>,
+    #[serde(default)]
+    pub(crate) memory_peak_bytes: Option<u64>,
+}
+
+/// Duration, exit status, and optional request-relative offsets and cgroup v2
+/// counters of one gate step inside a merge run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StepTiming {
@@ -40,6 +119,8 @@ pub(crate) struct StepTiming {
     pub(crate) start_offset_seconds: Option<u64>,
     #[serde(default)]
     pub(crate) end_offset_seconds: Option<u64>,
+    #[serde(default)]
+    pub(crate) cgroup: Option<StepCgroupCounters>,
 }
 
 /// One additive sub-step, phase, lead-in, tail, or Cargo build timing event
@@ -430,6 +511,7 @@ mod tests {
                         exit_status: 0,
                         start_offset_seconds: None,
                         end_offset_seconds: None,
+                        cgroup: None,
                     },
                     StepTiming {
                         name: "lint".to_owned(),
@@ -437,6 +519,7 @@ mod tests {
                         exit_status: 0,
                         start_offset_seconds: None,
                         end_offset_seconds: None,
+                        cgroup: None,
                     },
                 ],
             ),
@@ -454,6 +537,7 @@ mod tests {
                         exit_status: 0,
                         start_offset_seconds: None,
                         end_offset_seconds: None,
+                        cgroup: None,
                     },
                     StepTiming {
                         name: "lint".to_owned(),
@@ -461,6 +545,7 @@ mod tests {
                         exit_status: 1,
                         start_offset_seconds: None,
                         end_offset_seconds: None,
+                        cgroup: None,
                     },
                 ],
             ),
@@ -531,5 +616,44 @@ mod tests {
         assert_eq!(records[1].attributed_verdict_seconds(), 100);
         // Passing the `.v1.jsonl` archive directly does not double-read it.
         assert_eq!(read_records_with_archive(&archive).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reads_v2_records_with_populated_and_null_cgroup_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("gate-timings.jsonl");
+        std::fs::write(
+            &active,
+            concat!(
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T00:10:00Z","pr":4317,"head":"ccc","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":2,"compile_seconds":10,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":20,"steps":[{"name":"lint","duration_seconds":12,"exit_status":0,"start_offset_seconds":3,"end_offset_seconds":15,"cgroup":{"before":{"cpu":{"usage_usec":1000,"user_usec":800,"system_usec":200,"nr_throttled":0,"throttled_usec":0},"cpu_pressure":{"some_total_usec":10,"full_total_usec":2},"memory_pressure":{"some_total_usec":20,"full_total_usec":5},"io_pressure":{"some_total_usec":30,"full_total_usec":8},"memory_current_bytes":1048576,"memory_peak_bytes":2097152},"after":{"cpu":{"usage_usec":4500,"user_usec":3500,"system_usec":1000,"nr_throttled":1,"throttled_usec":150},"cpu_pressure":{"some_total_usec":25,"full_total_usec":6},"memory_pressure":{"some_total_usec":45,"full_total_usec":15},"io_pressure":{"some_total_usec":80,"full_total_usec":18},"memory_current_bytes":3145728,"memory_peak_bytes":4194304},"cpu_usage_delta_usec":3500,"cpu_user_delta_usec":2700,"cpu_system_delta_usec":800,"cpu_throttled_delta_usec":150,"cpu_pressure_some_delta_usec":15,"cpu_pressure_full_delta_usec":4,"memory_pressure_some_delta_usec":25,"memory_pressure_full_delta_usec":10,"io_pressure_some_delta_usec":50,"io_pressure_full_delta_usec":10,"memory_peak_bytes":4194304}},{"name":"dco","duration_seconds":1,"exit_status":0,"start_offset_seconds":15,"end_offset_seconds":16,"cgroup":null}],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let records = read_records(&active).unwrap();
+        assert_eq!(records.len(), 1);
+        let lint = &records[0].steps[0];
+        let cg = lint.cgroup.as_ref().expect("populated cgroup counters");
+        assert_eq!(cg.cpu_usage_delta_usec, Some(3500));
+        assert_eq!(cg.cpu_user_delta_usec, Some(2700));
+        assert_eq!(cg.cpu_system_delta_usec, Some(800));
+        assert_eq!(cg.cpu_throttled_delta_usec, Some(150));
+        assert_eq!(cg.cpu_pressure_some_delta_usec, Some(15));
+        assert_eq!(cg.cpu_pressure_full_delta_usec, Some(4));
+        assert_eq!(cg.memory_pressure_some_delta_usec, Some(25));
+        assert_eq!(cg.memory_pressure_full_delta_usec, Some(10));
+        assert_eq!(cg.io_pressure_some_delta_usec, Some(50));
+        assert_eq!(cg.io_pressure_full_delta_usec, Some(10));
+        assert_eq!(cg.memory_peak_bytes, Some(4_194_304));
+        assert_eq!(
+            cg.before.as_ref().unwrap().memory_current_bytes,
+            Some(1_048_576)
+        );
+        assert_eq!(
+            cg.after.as_ref().unwrap().memory_current_bytes,
+            Some(3_145_728)
+        );
+        assert_eq!(records[0].steps[1].cgroup, None);
     }
 }

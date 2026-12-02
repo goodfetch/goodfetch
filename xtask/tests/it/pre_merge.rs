@@ -2859,3 +2859,137 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         run.calls
     );
 }
+
+fn write_cgroup_v2_fixture(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("cpu.stat"),
+        "usage_usec 10000\nuser_usec 7000\nsystem_usec 3000\nnr_throttled 1\nthrottled_usec 50\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cpu.pressure"),
+        "some avg10=0.10 avg60=0.20 avg300=0.30 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=20\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("memory.pressure"),
+        "some avg10=0.05 avg60=0.05 avg300=0.05 total=200\nfull avg10=0.01 avg60=0.01 avg300=0.01 total=40\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("io.pressure"),
+        "some avg10=0.02 avg60=0.02 avg300=0.02 total=300\nfull avg10=0.01 avg60=0.01 avg300=0.01 total=60\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("memory.current"), "10485760\n").unwrap();
+    std::fs::write(dir.join("memory.peak"), "20971520\n").unwrap();
+}
+
+#[test]
+fn step_boundary_cgroup_v2_sampling_emits_structured_counters_and_degrades_to_null_when_absent() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let cgroup_dir = workspace.path().join("cgroup-fixture");
+    write_cgroup_v2_fixture(&cgroup_dir);
+
+    // Mutate the fixture cgroup counters during `dco` so before != after.
+    let just_path = stand_in.join("just");
+    let just_orig = std::fs::read_to_string(&just_path).unwrap();
+    let mutate = format!(
+        "if [ \"$1\" = dco ] && [ -d \"{cg}\" ]; then\n\
+           printf 'usage_usec 16500\\nuser_usec 11500\\nsystem_usec 5000\\nnr_throttled 2\\nthrottled_usec 175\\n' >\"{cg}/cpu.stat\"\n\
+           printf 'some avg10=0.20 avg60=0.20 avg300=0.30 total=145\\nfull avg10=0.05 avg60=0.00 avg300=0.00 total=32\\n' >\"{cg}/cpu.pressure\"\n\
+           printf 'some avg10=0.10 avg60=0.05 avg300=0.05 total=260\\nfull avg10=0.02 avg60=0.01 avg300=0.01 total=55\\n' >\"{cg}/memory.pressure\"\n\
+           printf 'some avg10=0.04 avg60=0.02 avg300=0.02 total=390\\nfull avg10=0.02 avg60=0.01 avg300=0.01 total=85\\n' >\"{cg}/io.pressure\"\n\
+           printf '15728640\\n' >\"{cg}/memory.current\"\n\
+           printf '31457280\\n' >\"{cg}/memory.peak\"\n\
+         fi\n",
+        cg = cgroup_dir.display(),
+    );
+    let patched = just_orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{mutate}"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let timing_with_cg = workspace.path().join("timings-cg.tsv");
+    let run_cg = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            (
+                "GOODFETCH_GATE_TIMING_FILE",
+                timing_with_cg.to_str().unwrap(),
+            ),
+            ("GOODFETCH_GATE_CGROUP_DIR", cgroup_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(run_cg.code, Some(0), "{}{}", run_cg.stdout, run_cg.stderr);
+
+    let events = std::fs::read_to_string(&timing_with_cg).unwrap();
+    let dco_line = events
+        .lines()
+        .find(|line| line.starts_with("step\tdco\t"))
+        .unwrap_or_else(|| panic!("missing dco step line in:\n{events}"));
+    let cols: Vec<&str> = dco_line.splitn(7, '\t').collect();
+    assert_eq!(cols.len(), 7, "expected 7th cgroup column: {dco_line}");
+    let cg: serde_json::Value = serde_json::from_str(cols[6])
+        .unwrap_or_else(|e| panic!("invalid cgroup JSON in `{}`: {e}", cols[6]));
+    assert_eq!(cg["cpu_usage_delta_usec"], 6500);
+    assert_eq!(cg["cpu_user_delta_usec"], 4500);
+    assert_eq!(cg["cpu_system_delta_usec"], 2000);
+    assert_eq!(cg["cpu_throttled_delta_usec"], 125);
+    assert_eq!(cg["cpu_pressure_some_delta_usec"], 45);
+    assert_eq!(cg["cpu_pressure_full_delta_usec"], 12);
+    assert_eq!(cg["memory_pressure_some_delta_usec"], 60);
+    assert_eq!(cg["memory_pressure_full_delta_usec"], 15);
+    assert_eq!(cg["io_pressure_some_delta_usec"], 90);
+    assert_eq!(cg["io_pressure_full_delta_usec"], 25);
+    assert_eq!(cg["memory_peak_bytes"], 31_457_280);
+    assert_eq!(cg["before"]["memory_current_bytes"], 10_485_760);
+    assert_eq!(cg["after"]["memory_current_bytes"], 15_728_640);
+
+    // Absent cgroup directory degrades cleanly to `null` with zero warning noise.
+    let missing_cg = workspace.path().join("no-such-cgroup");
+    let timing_absent = workspace.path().join("timings-absent.tsv");
+    let run_absent = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            (
+                "GOODFETCH_GATE_TIMING_FILE",
+                timing_absent.to_str().unwrap(),
+            ),
+            ("GOODFETCH_GATE_CGROUP_DIR", missing_cg.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run_absent.code,
+        Some(0),
+        "{}{}",
+        run_absent.stdout,
+        run_absent.stderr
+    );
+    assert!(
+        !run_absent.stderr.to_lowercase().contains("cgroup"),
+        "absent cgroup must not emit warning noise: {}",
+        run_absent.stderr
+    );
+    let absent_events = std::fs::read_to_string(&timing_absent).unwrap();
+    let absent_dco = absent_events
+        .lines()
+        .find(|line| line.starts_with("step\tdco\t"))
+        .unwrap_or_else(|| panic!("missing dco step line in:\n{absent_events}"));
+    let absent_cols: Vec<&str> = absent_dco.splitn(7, '\t').collect();
+    assert_eq!(
+        absent_cols.len(),
+        7,
+        "expected 7th null column: {absent_dco}"
+    );
+    assert_eq!(absent_cols[6], "null");
+}

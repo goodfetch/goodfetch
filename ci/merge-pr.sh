@@ -270,9 +270,10 @@ record_gate_timing() {
         next unless defined $rc && $dur =~ /^\d+$/ && $rc =~ /^-?\d+$/;
         if ($kind eq "step") {
           my $off = offset_fields($t0, $t1, $req_start);
+          my $cg = (defined $extra && $extra =~ /^\{.*\}$/) ? $extra : "null";
           push @steps, sprintf(
-            qq{{"name":%s,"duration_seconds":%d,"exit_status":%d%s}},
-            jstr($name), $dur, $rc, $off
+            qq{{"name":%s,"duration_seconds":%d,"exit_status":%d%s,"cgroup":%s}},
+            jstr($name), $dur, $rc, $off, $cg
           );
           if ($name =~ /^(?:msrv|fuzz-check|sdk-features)$/) {
             $compile += $dur;

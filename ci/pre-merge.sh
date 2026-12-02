@@ -89,18 +89,25 @@
 set -euo pipefail
 
 # Runs a step's command between the lines that say when it started and
-# ended, in UTC, and returns its exit status.
+# ended, in UTC, and returns its exit status. When telemetry is active, also
+# samples observational Linux cgroup v2 counters at step entry and exit (`M2`).
 timed() {
-  local step=$1 status=0 started ended elapsed
+  local step=$1 status=0 started ended elapsed cg_dir="" cg_before="" cg_after="" cg_json="null"
   shift
   started=$(date -u +%s)
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    cg_dir=$(gate_resolve_cgroup_dir)
+    cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  fi
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   "$@" || status=$?
   ended=$(date -u +%s)
   elapsed=$((ended - started))
   echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'step\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$started" "$ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+    cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+    printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$started" "$ended" "$cg_json" >>"$GOODFETCH_GATE_TIMING_FILE" || true
   fi
   return "$status"
 }

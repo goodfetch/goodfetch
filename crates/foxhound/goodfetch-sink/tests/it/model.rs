@@ -230,7 +230,6 @@ fn commit_batch(run_file: &Connection, log: &Log, first: u64, values: &[Value]) 
 /// The digests of every value the log shows written.
 fn written(log: &Log) -> Vec<ValueDigest> {
     log.borrow()
-        .records()
         .iter()
         .filter_map(|record| match &record.operation {
             Operation::Write { digest, .. } => Some(digest.clone()),

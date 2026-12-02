@@ -64,9 +64,11 @@ use crate::runs::{
 };
 use crate::sandbox_probe::{self, SandboxProbe};
 use crate::secrets::{self, Carried, DriverSlot, Keychain, ProviderFactory, Secrets};
-use crate::settings::{HostDefaults, HostSearch, Settings, SettingsFiles, get_or_default};
+use crate::settings::{
+    HostDefaults, HostSearch, Resolved, Settings, SettingsFiles, get_or_default,
+};
 use crate::signed_set::TrustRoot;
-use crate::tasks::{BlockingPolicy, OwnerKind, TaskOwner};
+use crate::tasks::{BlockingPolicy, BlockingThreads, OwnerKind, TaskOwner};
 use crate::transition::{
     self,
     engine::{EngineEvent, EngineState},
@@ -323,9 +325,17 @@ impl Engine {
         self
     }
 
-    /// The slot its Secret references' driver fills once it built it.
-    pub fn driver_slot(&self) -> &DriverSlot {
-        &self.driver_slot
+    /// An OTLP collector configured from `settings`, presenting any client
+    /// certificate configured for its host once this engine fills its secret
+    /// driver slot (issue 1648).
+    pub fn otlp_collector(
+        &self,
+        settings: &Resolved,
+        clock: Clock,
+        blocking: BlockingThreads,
+    ) -> crate::otlp::Collector {
+        crate::otlp::Collector::of(settings, clock, blocking)
+            .with_client_certificates(settings, self.driver_slot.clone())
     }
 
     /// The same, its event stream's buffers sized by `options`.

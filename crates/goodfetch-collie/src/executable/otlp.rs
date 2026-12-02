@@ -33,15 +33,21 @@ impl ToCollector {
     /// for the collector's host once the engine filled `keys` with its
     /// driver, which reads the certificate's key (issue 1648).
     pub(super) fn new(settings: &Resolved, clock: Clock, keys: &DriverSlot) -> Self {
-        Self {
-            collector: Collector::of(
+        Self::from_collector(
+            Collector::of(
                 settings,
                 clock,
                 TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
             )
             .with_client_certificates(settings, keys.clone()),
             clock,
-        }
+        )
+    }
+
+    /// A client wrapping an already-configured [`Collector`] (such as one built
+    /// by `Engine::otlp_collector`).
+    pub(super) fn from_collector(collector: Collector, clock: Clock) -> Self {
+        Self { collector, clock }
     }
 }
 

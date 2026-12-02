@@ -45,6 +45,10 @@ const GENERATED: &str = "crates/protocol/generated";
 /// recognizes (under `crates/protocol/src/`).
 const CODEGEN_INPUT: &str = "crates/protocol/src/types.rs";
 
+/// A second codegen input path under `crates/protocol/src/` so a clean merge
+/// can touch codegen inputs on both sides without a textual conflict.
+const CODEGEN_INPUT_MAIN: &str = "crates/protocol/src/events.rs";
+
 /// The file in [`GENERATED`] the `just` stand-in's `just codegen` writes,
 /// with `written again`, when the stand-in folder holds `codegen-writes`.
 const WRITTEN: &str = "output.json";
@@ -1813,13 +1817,9 @@ fn a_head_without_its_bases_tip_is_gated_and_merged_with_it() {
     );
 }
 
-/// On a clean merge with the base's tip where neither side touched an input of
-/// `xtask codegen`, the gate skips `just codegen` and logs why, noting that
-/// `xtask codegen --check` in `gate lint` still enforces the invariant
-/// (ADR 0135's note of 2026-11-29).
-#[test]
-fn a_clean_merge_without_codegen_inputs_skips_codegen() {
-    let (workspace, head, tip) = pull_request_behind_main("main.txt", b"on main\n");
+fn assert_clean_merge_skips_codegen(pr_file: Option<&str>, main_file: &str, expected_log: &str) {
+    let (workspace, head, tip) =
+        pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
 
@@ -1841,17 +1841,56 @@ fn a_clean_merge_without_codegen_inputs_skips_codegen() {
         "{:?}",
         run.calls
     );
-    assert!(
-        run.stdout
-            .contains("Neither side of the merge touched an input of `xtask codegen`: skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)"),
-        "{}",
-        run.stdout
+    assert!(run.stdout.contains(expected_log), "{}", run.stdout);
+}
+
+/// On a clean merge with the base's tip where neither side touched an input of
+/// `xtask codegen`, the gate skips `just codegen` and logs why, noting that
+/// `xtask codegen --check` in `gate lint` still enforces the invariant
+/// (ADR 0135's notes of 2026-11-29 and 2026-12-01, P5).
+#[test]
+fn a_clean_merge_without_codegen_inputs_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        None,
+        "main.txt",
+        "Neither side of the merge touched an input of `xtask codegen`: skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
     );
 }
 
-fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &str) {
+/// On a clean merge with the base's tip where only the pull request side
+/// touched an input of `xtask codegen`, the gate skips `just codegen` and logs
+/// why, noting that `xtask codegen --check` in `gate lint` still enforces the
+/// invariant (ADR 0135's note of 2026-12-01, P5).
+#[test]
+fn a_clean_merge_where_only_pr_touches_a_codegen_input_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        Some(CODEGEN_INPUT),
+        "main.txt",
+        "Only the pull request side of the merge touched an input of `xtask codegen` (main did not): skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
+    );
+}
+
+/// On a clean merge with the base's tip where only `main`'s side touched an
+/// input of `xtask codegen`, the gate skips `just codegen` and logs why, noting
+/// that `xtask codegen --check` in `gate lint` still enforces the invariant
+/// (ADR 0135's note of 2026-12-01, P5).
+#[test]
+fn a_clean_merge_where_only_base_touches_a_codegen_input_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        None,
+        CODEGEN_INPUT,
+        "Only main's side of the merge touched an input of `xtask codegen` (the pull request did not): skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
+    );
+}
+
+/// When both the pull request side and `main`'s side of a clean merge with the
+/// base's tip touched an input of `xtask codegen`, the gate runs `just codegen`
+/// on the merge before pushing and gating it (ADR 0135's notes of 2026-11-26
+/// and 2026-12-01, P5).
+#[test]
+fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
     let (workspace, head, tip) =
-        pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
+        pull_request_behind_main_with_files(Some(CODEGEN_INPUT), CODEGEN_INPUT_MAIN, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
 
@@ -1873,22 +1912,6 @@ fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &s
         "written again\n"
     );
     assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
-}
-
-/// When the pull request side of a clean merge with the base's tip touched an
-/// input of `xtask codegen`, the gate runs `just codegen` on the merge before
-/// pushing and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
-#[test]
-fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
-    assert_merge_with_bases_tip_runs_codegen(Some(CODEGEN_INPUT), "main.txt");
-}
-
-/// When `main`'s side of a clean merge with the base's tip touched an input of
-/// `xtask codegen`, the gate runs `just codegen` on the merge before pushing
-/// and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
-#[test]
-fn a_merge_where_main_touches_a_codegen_input_holds_what_codegen_writes_on_it() {
-    assert_merge_with_bases_tip_runs_codegen(None, CODEGEN_INPUT);
 }
 
 /// If `xtask codegen --matching-inputs` fails on a clean merge, the gate errs
@@ -2016,7 +2039,8 @@ fn a_merge_on_which_codegen_fails_or_rewrites_the_lock_is_refused_before_any_ste
     #[case] marker: &str,
     #[case] what: &str,
 ) {
-    let (workspace, head, _) = pull_request_behind_main(CODEGEN_INPUT, b"on main\n");
+    let (workspace, head, _) =
+        pull_request_behind_main_with_files(Some(CODEGEN_INPUT), CODEGEN_INPUT_MAIN, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join(marker), "").unwrap();
 

@@ -5,8 +5,8 @@
 # request's head, which it first makes the merge of that head and the base's
 # tip when the head lacks it (ADR 0135's amendment of 2026-11-17), with what
 # `just codegen` writes on that merge when a conflict only in codegen's
-# folders was settled or either side touched a codegen input (its notes of
-# 2026-11-26 and 2026-11-29), it runs one gate and merges only when it passes.
+# folders was settled or both sides touched a codegen input (its notes of
+# 2026-11-26 and 2026-12-01, P5), it runs one gate and merges only when it passes.
 # Which gate (ADR 0135's notes of 2026-11-26 and 2026-11-30, D2):
 #   - `just pre-merge all`, the full gate, which starts with `just quick
 #     all`'s lint and runs the Quick suite's tests in its Pre-merge suite,
@@ -670,17 +670,17 @@ gate_check_free_disk "$worktree/target" "The gate's target/"
 # pull request's branch so the pull request's head is the commit the gate
 # tests and merges. Before the push, `just codegen` writes again on the merge
 # what `xtask codegen` writes whenever the merge settled a conflict in
-# codegen's folders or either side of the merge touched an input of
-# `xtask codegen` (ADR 0135's notes of 2026-11-26 and 2026-11-29); a clean
-# merge whose two sides touched no codegen input skips `just codegen`
-# (`xtask codegen --check` in `gate lint` still enforces the invariant), and
-# any uncertainty runs it. A merge whose regeneration fails, or that settled a
-# path its own codegen does not own, is refused. The push only moves the branch
-# forward: one that moved since it was read refuses it. The pre-push hook's
-# checks are the gate's own first steps, so the push skips them.
+# codegen's folders or both sides of the merge touched an input of
+# `xtask codegen` (ADR 0135's notes of 2026-11-26 and 2026-12-01, P5); a clean
+# merge where neither side or only one side touched a codegen input skips
+# `just codegen` (`xtask codegen --check` in `gate lint` still enforces the
+# invariant), and any uncertainty runs it. A merge whose regeneration fails, or
+# that settled a path its own codegen does not own, is refused. The push only
+# moves the branch forward: one that moved since it was read refuses it. The
+# pre-push hook's checks are the gate's own first steps, so the push skips them.
 merge_the_bases_tip() {
-  local merge signed folders outside tree regenerated="" run_codegen=1 codegen_reason=""
-  local merge_base changed_pr changed_main changed_both matching
+  local merge signed folders outside tree regenerated="" run_codegen=1 codegen_reason="" skip_reason=""
+  local merge_base changed_pr changed_main matching_pr="" matching_main="" detect_ok
   signed="Signed-off-by: $(git config user.name) <$(git config user.email)>"
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
     -m "Merge branch '$base' into $branch" -m "$signed")
@@ -700,18 +700,31 @@ merge_the_bases_tip() {
   else
     if merge_base=$(git merge-base "$head" "origin/$base") &&
       changed_pr=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..$head") &&
-      changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base") &&
-      changed_both=$(printf '%s\n%s\n' "$changed_pr" "$changed_main" | sed '/^$/d' | sort -u); then
-      if [[ -z $changed_both ]]; then
-        run_codegen=""
-      elif matching=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_both"); then
-        if [[ -z $matching ]]; then
-          run_codegen=""
-        else
-          codegen_reason="matched"
+      changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base"); then
+      detect_ok=1
+      if [[ -n $changed_pr ]]; then
+        if ! matching_pr=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_pr"); then
+          detect_ok=""
         fi
-      else
+      fi
+      if [[ -n $detect_ok && -n $changed_main ]]; then
+        if ! matching_main=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_main"); then
+          detect_ok=""
+        fi
+      fi
+      if [[ -z $detect_ok ]]; then
         codegen_reason="fallback"
+      elif [[ -n $matching_pr && -n $matching_main ]]; then
+        codegen_reason="matched"
+      else
+        run_codegen=""
+        if [[ -n $matching_pr ]]; then
+          skip_reason="pr-only"
+        elif [[ -n $matching_main ]]; then
+          skip_reason="base-only"
+        else
+          skip_reason="neither"
+        fi
       fi
     else
       codegen_reason="fallback"
@@ -748,14 +761,24 @@ merge_the_bases_tip() {
   if [[ -n $regenerated ]]; then
     echo "The merge holds what \`just codegen\` wrote again on it"
   elif [[ -z $run_codegen ]]; then
-    echo "Neither side of the merge touched an input of \`xtask codegen\`: skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+    case $skip_reason in
+      pr-only)
+        echo "Only the pull request side of the merge touched an input of \`xtask codegen\` ($base did not): skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+        ;;
+      base-only)
+        echo "Only $base's side of the merge touched an input of \`xtask codegen\` (the pull request did not): skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+        ;;
+      *)
+        echo "Neither side of the merge touched an input of \`xtask codegen\`: skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+        ;;
+    esac
   else
     case $codegen_reason in
       settled)
         echo "Ran \`just codegen\` after settling a conflict in codegen's folders; no files changed"
         ;;
       matched)
-        echo "Ran \`just codegen\` because the merge touched an input of \`xtask codegen\`; no files changed"
+        echo "Ran \`just codegen\` because both sides of the merge touched an input of \`xtask codegen\`; no files changed"
         ;;
       *)
         echo "Ran \`just codegen\` after codegen-input detection failed; no files changed"

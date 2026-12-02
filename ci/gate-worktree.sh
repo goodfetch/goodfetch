@@ -146,14 +146,15 @@ gate_worktree_unlock() {
 
 # Resets the worktree to `commit` and nothing else: tracked files as
 # committed, every other file removed but the build caches (`target/`, the
-# Python environment and the npm packages, which `just fetch` brings to the
-# head's lockfiles, without Vite's pre-bundled dependencies), and no step's
-# output from an earlier gate in `target/`.
+# root and competitor Python virtual environments `.venv/`, and the root and
+# competitor npm package directories `node_modules/`, which `just fetch` brings
+# to the head's lockfiles, without Vite's pre-bundled dependencies), and no
+# step's output from an earlier gate in `target/`.
 gate_worktree_checkout() {
   local commit=$1 entry
   if [[ -e "$worktree/.git" ]]; then
     git -C "$worktree" checkout --quiet --force --detach "$commit"
-    git -C "$worktree" clean -ffdxq -e /target/ -e /.venv/ -e node_modules/
+    git -C "$worktree" clean -ffdxq -e /target/ -e .venv/ -e node_modules/
   else
     git worktree add --quiet --lock --detach "$worktree" "$commit"
   fi
@@ -177,7 +178,7 @@ gate_worktree_checkout() {
   # by the lockfile and the config alone, so a head that imports a package the last gate's head
   # did not would have Vite bundle it mid-run and reload, which fails every
   # browser test file at import ("Vitest failed to find the current suite").
-  find "$worktree" \( -path "$worktree/target" -o -path "$worktree/.venv" -o -name .pnpm \) -prune -o \
+  find "$worktree" \( -path "$worktree/target" -o -name .venv -o -name .pnpm \) -prune -o \
     -type f -path '*/node_modules/*/deps/_metadata.json' -print |
     while IFS= read -r entry; do rm -rf "${entry%/_metadata.json}"; done
   if [[ -n "$(git -C "$worktree" status --porcelain)" || $(git -C "$worktree" rev-parse HEAD) != "$(git rev-parse "$commit^{commit}")" ]]; then

@@ -118,3 +118,85 @@ fn a_lock_whose_owner_died_is_taken_without_a_manual_step(#[case] owner: Option<
         String::from_utf8(output.stdout).unwrap()
     );
 }
+
+/// Consecutive `gate_worktree_checkout` calls preserve root and competitor
+/// Python virtual environments (`.venv/`) and Node package directories
+/// (`node_modules/`), while still clearing Vite pre-bundled `deps/` caches and
+/// removing unrelated untracked files (ADR 0135's note of 2026-12-01, P5).
+#[test]
+fn checkout_preserves_competitor_environments_while_cleaning_unrelated_untracked_files() {
+    let workspace = repository();
+    workspace.write(".gitignore", b"target/\n.venv/\nnode_modules/\n");
+    workspace.write("tracked.txt", b"first\n");
+    workspace.git(&["add", ".gitignore", "tracked.txt"]);
+    workspace.git(&["commit", "--quiet", "-m", "First commit"]);
+    let first = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    workspace.write("tracked.txt", b"second\n");
+    workspace.git(&["add", "tracked.txt"]);
+    workspace.git(&["commit", "--quiet", "-m", "Second commit"]);
+    let second = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let checkout = |commit: &str| {
+        let run = format!(
+            "source '{}'; gate_worktree_checkout '{commit}'",
+            script().display()
+        );
+        let output = workspace
+            .command("bash")
+            .args(["-c", &run])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    checkout(&first);
+    let worktree = workspace.path().join(".claude/worktrees/merge-gate");
+    let write_in_worktree = |rel: &str| {
+        let path = worktree.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"marker\n").unwrap();
+    };
+    let preserved = [
+        ".venv/root-marker",
+        "node_modules/root-marker",
+        "goodfetch-bench/competitors/crawlee-py/.venv/py-marker",
+        "goodfetch-bench/competitors/scrapy/.venv/scrapy-marker",
+        "goodfetch-bench/competitors/crawlee-js/node_modules/js-marker",
+    ];
+    for rel in preserved {
+        write_in_worktree(rel);
+    }
+    let removed = [
+        "goodfetch-bench/competitors/crawlee-js/node_modules/.vite/deps/_metadata.json",
+        "unrelated-untracked.txt",
+        "goodfetch-bench/competitors/scrapy/unrelated.tmp",
+    ];
+    for rel in removed {
+        write_in_worktree(rel);
+    }
+
+    checkout(&second);
+
+    for rel in preserved {
+        assert!(
+            worktree.join(rel).exists(),
+            "expected preserved environment file to survive checkout cleanup: {rel}"
+        );
+    }
+    for rel in removed {
+        assert!(
+            !worktree.join(rel).exists(),
+            "expected untracked or Vite metadata file to be removed by checkout cleanup: {rel}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+        "second\n"
+    );
+}

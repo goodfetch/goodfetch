@@ -219,6 +219,7 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "ci-test",
         "msrv",
         "x86_64-unknown-linux-musl",
+        "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
         "docs-samples",

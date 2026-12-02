@@ -15,7 +15,7 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::SettingScope;
 use goodfetch_protocol::run::{
     CATALOG_RUN_START, CatalogRunStartParams, CatalogTarget, RECIPE_START, RecipeStartParams,
-    Recording, RunId, RunLimit, RunStarted, Tags,
+    Recording, RunId, RunLimit, Tags,
 };
 
 use crate::connection::{ClientConnection, Core};
@@ -156,57 +156,52 @@ impl IntoFuture for HandlerlessStart {
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
         Box::pin(async move {
             let (settings, timeout) = checked?;
-            let core = self.core;
-            let (recording, recording_bytes) =
-                crate::run::prepare_recording(&core, self.recording).await?;
-            let record_path = crate::run::daemon_record_path(&core, recording.as_ref());
-            let project = core.project().cloned();
             let detached = self.detached;
             match self.target {
-                Target::Recipe(recipe) => crate::run::start_on_core(
-                    core,
-                    RECIPE_START.name,
-                    RecipeStartParams {
-                        recipe,
-                        run_id: self.run_id,
-                        tags: self.tags,
-                        settings,
-                        project,
-                        limits: self.limits,
-                        recording,
-                        recording_bytes,
-                        timeout,
+                Target::Recipe(recipe) => {
+                    crate::run::start_recorded(
+                        self.core,
+                        RECIPE_START.name,
+                        self.recording,
                         detached,
-                        group_member: self.group_member,
-                    },
-                    detached,
-                    record_path,
-                    |started: RunStarted| (started, ()),
-                )
-                .await
-                .map(|(run, ())| run),
-                Target::Catalog(target) => crate::run::start_on_core(
-                    core,
-                    CATALOG_RUN_START.name,
-                    CatalogRunStartParams {
-                        target,
-                        run_id: self.run_id,
-                        tags: self.tags,
-                        settings,
-                        project,
-                        limits: self.limits,
-                        recording,
-                        recording_bytes,
-                        timeout,
+                        |recording, recording_bytes, project| RecipeStartParams {
+                            recipe,
+                            run_id: self.run_id,
+                            tags: self.tags,
+                            settings,
+                            project,
+                            limits: self.limits,
+                            recording,
+                            recording_bytes,
+                            timeout,
+                            detached,
+                            group_member: self.group_member,
+                        },
+                    )
+                    .await
+                }
+                Target::Catalog(target) => {
+                    crate::run::start_recorded(
+                        self.core,
+                        CATALOG_RUN_START.name,
+                        self.recording,
                         detached,
-                        group_member: self.group_member,
-                    },
-                    detached,
-                    record_path,
-                    |started: RunStarted| (started, ()),
-                )
-                .await
-                .map(|(run, ())| run),
+                        |recording, recording_bytes, project| CatalogRunStartParams {
+                            target,
+                            run_id: self.run_id,
+                            tags: self.tags,
+                            settings,
+                            project,
+                            limits: self.limits,
+                            recording,
+                            recording_bytes,
+                            timeout,
+                            detached,
+                            group_member: self.group_member,
+                        },
+                    )
+                    .await
+                }
             }
         })
     }

@@ -1561,3 +1561,96 @@ fn zeng_triad_regression_fixtures_close_all_four_readers_blind_spots(
         "expected wide={expected_wide} for changed={changed}:\n{selection}"
     );
 }
+
+#[test]
+fn dual_manifest_adapter_folders_preserve_per_runner_identity_for_python_ts_and_shared_edits() {
+    use Ecosystem::{Python, TypeScript};
+
+    let mut workspace = fixture();
+    for (ts_name, py_name, folder) in [
+        (
+            "@goodfetch/collie-langchain",
+            "goodfetch-collie-langchain",
+            "adapters/collie/langchain",
+        ),
+        (
+            "@goodfetch/foxhound-langchain",
+            "goodfetch-foxhound-langchain",
+            "adapters/foxhound/langchain",
+        ),
+    ] {
+        workspace
+            .packages
+            .push(package(TypeScript, ts_name, folder, &[]));
+        workspace
+            .packages
+            .push(package(Python, py_name, folder, &[]));
+    }
+
+    // Planted break: Python-only edit in a dual-manifest folder selects only `pytest:<folder>`.
+    let py_sel = select(
+        &workspace,
+        &[RepoPath::new(
+            "adapters/collie/langchain/src/goodfetch_collie_langchain/tools.py",
+        )],
+        &ChangedParts::default(),
+    );
+    assert_eq!(
+        py_sel.members(),
+        names(&["pytest:adapters/collie/langchain"]),
+        "{py_sel}"
+    );
+    assert_eq!(
+        py_sel.runner_members(),
+        BTreeSet::from([("pytest", "adapters/collie/langchain".to_owned())]),
+        "{py_sel}"
+    );
+
+    // TypeScript-only edit in a dual-manifest folder selects only `ts:<folder>`.
+    let ts_sel = select(
+        &workspace,
+        &[RepoPath::new("adapters/foxhound/langchain/src/index.ts")],
+        &ChangedParts::default(),
+    );
+    assert_eq!(
+        ts_sel.members(),
+        names(&["ts:adapters/foxhound/langchain"]),
+        "{ts_sel}"
+    );
+    assert_eq!(
+        ts_sel.runner_members(),
+        BTreeSet::from([("vitest", "adapters/foxhound/langchain".to_owned())]),
+        "{ts_sel}"
+    );
+
+    // Shared file (README.md) in a dual-manifest folder selects both ecosystems.
+    let both_sel = select(
+        &workspace,
+        &[RepoPath::new("adapters/collie/langchain/README.md")],
+        &ChangedParts::default(),
+    );
+    assert_eq!(
+        both_sel.members(),
+        names(&[
+            "ts:adapters/collie/langchain",
+            "pytest:adapters/collie/langchain"
+        ])
+    );
+
+    // WorkspaceMembers emits prefixed identities for dual-manifest folders and resolves folders back.
+    let members = WorkspaceMembers { workspace };
+    let all: BTreeSet<String> = members.all().map(|(name, _)| name).collect();
+    assert!(all.contains("ts:adapters/collie/langchain"));
+    assert!(all.contains("pytest:adapters/collie/langchain"));
+    assert!(!all.contains("adapters/collie/langchain"));
+    assert_eq!(
+        members
+            .folder("pytest:adapters/collie/langchain")
+            .as_deref(),
+        Some("adapters/collie/langchain")
+    );
+    assert_eq!(
+        members.folder("ts:adapters/foxhound/langchain").as_deref(),
+        Some("adapters/foxhound/langchain")
+    );
+}

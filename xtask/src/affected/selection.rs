@@ -109,6 +109,11 @@ pub(crate) struct Selection {
     /// (`is_codegen_test_input`), which `just quick` and the quick gate then
     /// run beside the Quick suite (`just codegen-tests`).
     codegen_tests: bool,
+    /// Workspace folders that host both a TypeScript (`package.json`) and a
+    /// Python (`pyproject.toml`) package (`E5`, #4324): members in these
+    /// folders are emitted with explicit `ts:` / `pytest:` runner prefixes so
+    /// neither language drops or masks the other.
+    dual_manifest_folders: BTreeSet<RepoPath>,
 }
 
 /// The folder of every sink process (ADR 0087).
@@ -254,7 +259,78 @@ enum Owner<'a> {
     Package(&'a Package),
 }
 
-fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
+/// Folders in `workspace` that host both a TypeScript and a Python package
+/// (`E5`, #4324).
+pub(super) fn dual_manifest_folders(workspace: &Workspace) -> BTreeSet<RepoPath> {
+    let ts: BTreeSet<&RepoPath> = workspace
+        .packages
+        .iter()
+        .filter(|pkg| pkg.ecosystem == Ecosystem::TypeScript)
+        .map(|pkg| &pkg.folder)
+        .collect();
+    workspace
+        .packages
+        .iter()
+        .filter(|pkg| pkg.ecosystem == Ecosystem::Python && ts.contains(&pkg.folder))
+        .map(|pkg| pkg.folder.clone())
+        .collect()
+}
+
+/// Formats a package member identifier, prefixing dual-manifest folders with
+/// `ts:` or `pytest:` so `(runner, member)` identity survives through gate
+/// planning into `just test` (`E5`, #4324).
+pub(super) fn package_member_id(
+    folder: &RepoPath,
+    ecosystem: Ecosystem,
+    dual: &BTreeSet<RepoPath>,
+) -> String {
+    if dual.contains(folder) {
+        match ecosystem {
+            Ecosystem::TypeScript => format!("ts:{}", folder.as_str()),
+            Ecosystem::Python => format!("pytest:{}", folder.as_str()),
+        }
+    } else {
+        folder.as_str().to_owned()
+    }
+}
+
+/// Strips an optional runner prefix (`nextest:`, `ts:`, `vitest:`,
+/// `playwright:`, `pytest:`) from a member identifier.
+pub(crate) fn strip_runner_prefix(member: &str) -> &str {
+    for prefix in ["nextest:", "ts:", "vitest:", "playwright:", "pytest:"] {
+        if let Some(rest) = member.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    member
+}
+
+fn is_typescript_file(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let ext = Path::new(file).extension();
+    file == "package.json"
+        || (file.starts_with("tsconfig") && ext.is_some_and(|e| e.eq_ignore_ascii_case("json")))
+        || path.contains("/__snapshots__/")
+        || ext.is_some_and(|e| {
+            ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs"]
+                .iter()
+                .any(|candidate| e.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn is_python_file(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let ext = Path::new(file).extension();
+    file == "pyproject.toml"
+        || file == "py.typed"
+        || ext.is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("pyi"))
+}
+
+/// All workspace members whose folder holds `path` most closely (`E5`, #4324).
+/// In dual-manifest folders hosting both TypeScript and Python packages,
+/// language-specific edits return only the matching ecosystem while shared
+/// files return both.
+fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
     let crates = workspace
         .crates
         .iter()
@@ -263,11 +339,47 @@ fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
         .packages
         .iter()
         .map(|package| (package.folder.as_str(), Owner::Package(package)));
-    crates
+    let matching: Vec<(&str, Owner<'a>)> = crates
         .chain(packages)
         .filter(|(folder, _)| path.is_in(folder))
-        .max_by_key(|(folder, _)| folder.len())
+        .collect();
+    let Some(max_len) = matching.iter().map(|(folder, _)| folder.len()).max() else {
+        return Vec::new();
+    };
+    let deepest: Vec<Owner<'a>> = matching
+        .into_iter()
+        .filter(|(folder, _)| folder.len() == max_len)
         .map(|(_, owner)| owner)
+        .collect();
+    if deepest.len() <= 1 {
+        return deepest;
+    }
+    let has_ts = deepest
+        .iter()
+        .any(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::TypeScript));
+    let has_py = deepest
+        .iter()
+        .any(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::Python));
+    if has_ts && has_py {
+        let raw = path.as_str();
+        if is_python_file(raw) {
+            return deepest
+                .into_iter()
+                .filter(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::Python))
+                .collect();
+        }
+        if is_typescript_file(raw) {
+            return deepest
+                .into_iter()
+                .filter(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::TypeScript))
+                .collect();
+        }
+    }
+    deepest
+}
+
+fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
+    owners(workspace, path).into_iter().next()
 }
 
 /// The name of a crate's integration tests' folder, which Cargo builds into
@@ -296,11 +408,13 @@ pub(super) fn tests_owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Opti
 }
 
 /// The name of the member that owns `path`, as the selection lists it: a
-/// crate's name, a package's folder.
+/// crate's name, a single-manifest package's folder, or `ts:<folder>` /
+/// `pytest:<folder>` for a dual-manifest folder.
 pub(crate) fn owner_name(workspace: &Workspace, path: &RepoPath) -> Option<String> {
+    let dual = dual_manifest_folders(workspace);
     owner(workspace, path).map(|owner| match owner {
         Owner::Crate(krate) => krate.name.clone(),
-        Owner::Package(package) => package.folder.as_str().to_owned(),
+        Owner::Package(package) => package_member_id(&package.folder, package.ecosystem, &dual),
     })
 }
 
@@ -406,22 +520,30 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         if path.is_in(kennel::FOLDER) {
             changed.jobs.insert(Job::Kennel);
         }
-        match owner(workspace, path) {
-            Some(Owner::Crate(krate)) if in_tests_folder(krate, path) => {
-                changed.tested.insert(krate.name.clone());
-            }
-            Some(Owner::Crate(krate)) => {
-                changed.crates.insert(krate.name.clone());
-            }
-            Some(Owner::Package(package)) => changed.packages.push(package),
+        let path_owners = owners(workspace, path);
+        if path_owners.is_empty() {
             // The models are checked by TLC alone, the Kennel by its job,
             // and `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone.
-            None if needs_no_tests(path)
+            if !(needs_no_tests(path)
                 || path.is_in(tlc::MODELS_FOLDER)
                 || path.is_in(kennel::FOLDER)
                 || path.as_str() == "ci/miri.toml"
-                || path.as_str() == "ci/loom.toml" => {}
-            None => everything = true,
+                || path.as_str() == "ci/loom.toml")
+            {
+                everything = true;
+            }
+        } else {
+            for owned in path_owners {
+                match owned {
+                    Owner::Crate(krate) if in_tests_folder(krate, path) => {
+                        changed.tested.insert(krate.name.clone());
+                    }
+                    Owner::Crate(krate) => {
+                        changed.crates.insert(krate.name.clone());
+                    }
+                    Owner::Package(package) => changed.packages.push(package),
+                }
+            }
         }
     }
     if everything {
@@ -557,7 +679,9 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     let pytest_packages = package_folders(workspace, &changed_packages, Ecosystem::Python);
     // A visual test exercises its own package and the packages it depends on.
     let reaches_a_visual_test = workspace.visual_tests.iter().any(|test| {
-        matches!(owner(workspace, test), Some(Owner::Package(package)) if vitest_packages.contains(&package.folder))
+        owners(workspace, test).into_iter().any(|owned| {
+            matches!(owned, Owner::Package(package) if vitest_packages.contains(&package.folder))
+        })
     });
     if reaches_a_visual_test || paths.iter().any(is_visual_input) {
         jobs.insert(Job::Visual);
@@ -624,6 +748,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     }
     select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
+    let dual_manifest_folders = dual_manifest_folders(workspace);
     Selection {
         jobs,
         crates: names(&reached),
@@ -635,6 +760,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         models,
         documents_only: !paths.is_empty() && paths.iter().all(is_document),
         codegen_tests: paths.iter().any(is_codegen_test_input),
+        dual_manifest_folders,
     }
 }
 
@@ -685,16 +811,41 @@ impl Selection {
     }
 
     /// Every member whose tests the selection runs, as `just test` takes
-    /// them: the crates by name, the pnpm and uv packages by folder.
+    /// them: crates by name, single-manifest packages by folder, and
+    /// dual-manifest packages with explicit `ts:` / `pytest:` runner prefixes
+    /// (`E5`, #4324).
     pub(crate) fn members(&self) -> BTreeSet<String> {
         self.crates
             .iter()
             .cloned()
+            .chain(self.vitest_packages.iter().map(|folder| {
+                package_member_id(folder, Ecosystem::TypeScript, &self.dual_manifest_folders)
+            }))
+            .chain(self.pytest_packages.iter().map(|folder| {
+                package_member_id(folder, Ecosystem::Python, &self.dual_manifest_folders)
+            }))
+            .collect()
+    }
+
+    /// Explicit `(runner, member)` identity pairs for every selected member
+    /// (`E5`, #4324; also consumed by `E6` shadow inventory).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by E6 shadow inventory in next commit")
+    )]
+    pub(crate) fn runner_members(&self) -> BTreeSet<(&'static str, String)> {
+        self.crates
+            .iter()
+            .map(|krate| ("nextest", krate.clone()))
             .chain(
                 self.vitest_packages
                     .iter()
-                    .chain(&self.pytest_packages)
-                    .map(|folder| folder.as_str().to_owned()),
+                    .map(|folder| ("vitest", folder.as_str().to_owned())),
+            )
+            .chain(
+                self.pytest_packages
+                    .iter()
+                    .map(|folder| ("pytest", folder.as_str().to_owned())),
             )
             .collect()
     }

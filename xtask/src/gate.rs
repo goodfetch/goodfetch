@@ -453,8 +453,8 @@ fn run_evaluate_ratchet(
     exit_status: i32,
     non_test_failure: bool,
 ) -> Result<ExitCode> {
-    let mut paths: Vec<std::path::PathBuf> =
-        junit.iter().map(|path| environment.path(path)).collect();
+    let paths: Vec<std::path::PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let mut runner_runs = Vec::new();
     let mut has_non_test_failure = non_test_failure;
     for dir in evidence_dirs {
         let resolved_dir = environment.path(dir);
@@ -462,13 +462,22 @@ fn run_evaluate_ratchet(
         if !manifest.non_test_failures.is_empty() {
             has_non_test_failure = true;
         }
-        paths.extend(crate::junit::manifest::resolved_junit_paths(
-            &resolved_dir,
-            &manifest,
-        )?);
+        for runner in &manifest.runners {
+            let junit_files = runner
+                .junit_paths
+                .iter()
+                .map(|rel| resolved_dir.join(rel))
+                .collect();
+            runner_runs.push(verdict::RunnerRun {
+                runner: runner.runner.clone(),
+                exit_status: runner.exit_status,
+                junit_files,
+            });
+        }
     }
     verdict::evaluate_ratchet(
         environment.root.as_path(),
+        &runner_runs,
         &paths,
         observe_t2,
         exit_status,

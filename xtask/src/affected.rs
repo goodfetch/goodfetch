@@ -163,35 +163,41 @@ impl WorkspaceMembers {
             .any(|test| self.owner(test.as_str()).as_deref() == Some(member))
     }
 
-    /// Every member's name and kind.
+    /// Every member's name and kind. Dual-manifest folders carry explicit
+    /// `ts:` and `pytest:` prefixes so neither language masks the other (`E5`).
     pub(crate) fn all(&self) -> impl Iterator<Item = (String, Kind)> + '_ {
+        let dual = selection::dual_manifest_folders(&self.workspace);
         let crates = self
             .workspace
             .crates
             .iter()
             .map(|krate| (krate.name.clone(), Kind::Crate));
-        let packages = self.workspace.packages.iter().map(|package| {
+        let packages = self.workspace.packages.iter().map(move |package| {
             let kind = match package.ecosystem {
                 Ecosystem::TypeScript => Kind::TypeScript,
                 Ecosystem::Python => Kind::Python,
             };
-            (package.folder.as_str().to_owned(), kind)
+            (
+                selection::package_member_id(&package.folder, package.ecosystem, &dual),
+                kind,
+            )
         });
         crates.chain(packages)
     }
 
     /// The folder of the member named `name`, as a repository path.
     pub(crate) fn folder(&self, name: &str) -> Option<String> {
+        let bare = selection::strip_runner_prefix(name);
         self.workspace
             .crates
             .iter()
-            .find(|krate| krate.name == name)
+            .find(|krate| krate.name == bare)
             .map(|krate| krate.folder.as_str().to_owned())
             .or_else(|| {
                 self.workspace
                     .packages
                     .iter()
-                    .find(|package| package.folder.as_str() == name)
+                    .find(|package| package.folder.as_str() == bare)
                     .map(|package| package.folder.as_str().to_owned())
             })
     }

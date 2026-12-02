@@ -741,13 +741,39 @@ test suite *packages:
     # is the full run's; the crates given narrow nextest alone.
     # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
     # pytest once after chunked Rust crate batches finish.
+    # Explicit `(runner, member)` prefixes (`nextest:`, `ts:`, `vitest:`,
+    # `playwright:`, `pytest:`, `E5` #4324) preserve runner identity for
+    # dual-manifest folders (such as `adapters/{collie,foxhound}/langchain`);
+    # bare dual-manifest folders run both TypeScript and Python instead of
+    # dropping Python behind `package.json`.
     shuffled_all=false
     non_rust_only=false
+    playwright_folders=()
+    vitest_only_folders=()
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
       elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
-      elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
-      elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
+      elif [[ "$package" == nextest:* ]]; then packages+=(-p "${package#nextest:}")
+      elif [[ "$package" == ts:* ]]; then
+        folder="${package#ts:}"
+        vitest+=("$folder/")
+        playwright_folders+=("$folder/")
+      elif [[ "$package" == vitest:* ]]; then
+        folder="${package#vitest:}"
+        vitest_only_folders+=("$folder/")
+      elif [[ "$package" == playwright:* ]]; then
+        target="${package#playwright:}"
+        if [[ -d "$target" ]]; then playwright_folders+=("$target/"); else playwright_files+=("$target"); fi
+      elif [[ "$package" == pytest:* ]]; then
+        pytest+=("${package#pytest:}")
+      elif [[ -d "$package" && ( -f "$package/package.json" || -f "$package/pyproject.toml" ) ]]; then
+        if [[ -f "$package/package.json" ]]; then
+          vitest+=("$package/")
+          playwright_folders+=("$package/")
+        fi
+        if [[ -f "$package/pyproject.toml" ]]; then
+          pytest+=("$package")
+        fi
       # A test file that no package owns, as the incremental gate passes
       # them (ADR 0135), runs in its own runner only.
       elif [[ -f "$package" && "$package" == *.spec.ts ]]; then playwright_files+=("$package")
@@ -758,24 +784,24 @@ test suite *packages:
     rust=true typescript=true python=true vitest_given=true playwright_given=true
     if [[ -n "{{ packages }}" ]]; then
       [[ ${#packages[@]} -gt 0 ]] || rust=false
-      [[ ${#vitest[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
-      [[ ${#vitest[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
+      [[ ${#vitest[@]} -gt 0 || ${#vitest_only_folders[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
+      [[ ${#playwright_folders[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
       $vitest_given || $playwright_given || typescript=false
       [[ ${#pytest[@]} -gt 0 ]] || python=false
     else
       packages=(--workspace)
     fi
     if $shuffled_all; then
-      vitest=() pytest=() vitest_files=() playwright_files=()
+      vitest=() pytest=() vitest_files=() playwright_files=() playwright_folders=() vitest_only_folders=()
       typescript=true python=true vitest_given=true playwright_given=true
     fi
     if $non_rust_only; then
       rust=false
     fi
-    # Vitest takes the package folders and its own files; Playwright the
-    # folders and its own files.
-    vitest_folders=(${vitest[@]+"${vitest[@]}"})
-    vitest+=(${vitest_files[@]+"${vitest_files[@]}"})
+    # Vitest takes the package folders and its own files; Playwright its
+    # folders and files.
+    vitest_folders=(${playwright_folders[@]+"${playwright_folders[@]}"})
+    vitest+=(${vitest_only_folders[@]+"${vitest_only_folders[@]}"} ${vitest_files[@]+"${vitest_files[@]}"})
     # Every runner's tests read the canonical suite (`quick`, `pre-merge`, or
     # `release`) from GOODFETCH_TEST_SUITE — operational tier `t2` maps to the
     # `pre-merge` canonical suite (ADR 0061 and TESTING.md) while selecting
@@ -1062,6 +1088,8 @@ test suite *packages:
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        insta_status=0
+        nextest_raw=""
         used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
@@ -1074,9 +1102,22 @@ test suite *packages:
         elif $rust; then
           [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           used_insta=true
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
+          nextest_exit_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-nextest-exit.XXXXXX")
+          rm -f "$nextest_exit_file"
+          INSTA_CARGO_NEXTEST_BIN="$PWD/ci/insta-nextest-wrapper.sh" \
+            GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+            NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
             --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+          if [[ -s "$nextest_exit_file" ]]; then
+            nextest_raw=$(tr -d '[:space:]' <"$nextest_exit_file")
+          fi
+          rm -f "$nextest_exit_file"
+          if [[ -n "$nextest_raw" ]]; then
+            nextest=$nextest_raw
+          else
+            nextest=$insta_status
+          fi
           evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
           # nextest runs no doctests; cargo-insta's own doctest pass would take
           # nextest's profile flag, which `cargo test` refuses. `cargo test
@@ -1172,33 +1213,51 @@ test suite *packages:
             echo "Doctests: no selected package has a library target"
           fi
         fi
-        if [[ $nextest -ne 0 ]]; then
-          # Direct `cargo nextest run` exits 100 on test failures and another
-          # code on build/runner crashes. `cargo insta test --test-runner nextest`
-          # collapses any non-zero nextest exit (including 100) and its own
-          # post-run snapshot checks into exit 1; only treat exit 1 from
-          # `cargo insta` as a JUnit-reported test failure when this run's
-          # fresh JUnit file recorded at least one `<failure>` or `<error>`
-          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
-          # snapshot rejections after a green test run still fail closed as
-          # `nextest-crash:1`).
+        if [[ $nextest -ne 0 || $insta_status -ne 0 ]]; then
+          # Separate `cargo-insta` snapshot failures (pending `*.snap.new`
+          # mismatches and `--unreferenced reject` rejections) from
+          # `cargo-nextest`'s true exit status (`100` for test failures vs
+          # non-100 for compile/runner crashes, `E5` #4324).
           nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          pending_snaps=$(find . -maxdepth 8 -path './target' -prune -o -path './node_modules' -prune -o -path './.git' -prune -o -name '*.snap.new' -print 2>/dev/null | head -n 1 || true)
+          if $used_insta && [[ -n "$pending_snaps" ]]; then
+            mkdir -p target
+            echo "insta-snapshot:${insta_status:-1}" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-snapshot:${insta_status:-1}")
+            evidence_capture_runner insta "${insta_status:-1}" ""
+          elif $used_insta && [[ -n "$nextest_raw" && $nextest_raw -eq 0 && $insta_status -ne 0 ]]; then
+            mkdir -p target
+            echo "insta-unreferenced:$insta_status" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-unreferenced:$insta_status")
+            evidence_capture_runner insta "$insta_status" ""
+          fi
           junit_recorded_failure=false
-          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+          if $used_insta && [[ -z "$nextest_raw" && $nextest -eq 1 && -f "$nextest_junit" ]] \
             && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
             junit_recorded_failure=true
           fi
-          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
+          if [[ $nextest -ne 0 && $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
             evidence_non_test+=("nextest-crash:$nextest")
           fi
+          rust_exit=$nextest
+          [[ $rust_exit -ne 0 ]] || rust_exit=$insta_status
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
+            if [[ $nextest -eq 0 && $insta_status -ne 0 ]]; then
+              echo "cargo-insta snapshot check failed with status $insta_status; Vitest, Playwright and pytest do not run after it" >&2
+              evidence_write_manifest "$insta_status"
+              exit "$insta_status"
+            fi
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
             evidence_write_manifest 100
             exit 100
           fi
-          runner_failed nextest "$nextest"
+          if [[ $nextest -ne 0 ]]; then
+            runner_failed nextest "$nextest"
+          else
+            runner_failed insta "$insta_status"
+          fi
         fi
         if $vitest_runs; then
           [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml

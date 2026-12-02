@@ -339,28 +339,45 @@ pub(crate) fn evaluate_no_new_red(
     verdict
 }
 
-/// CLI entry point for `xtask gate evaluate-ratchet` (`#4212`): reads JUnit
-/// XML files (or directories of `.xml` files), judges them against
-/// `ci/known-failures.toml`, emits ratchet cleanup reminders and known-failure
-/// notes, and exits 0 when no new failures occur (or when `--observe-t2` is set).
-///
-/// Fails closed when `exit_status != 0` and no JUnit test failure accounts for
-/// the non-zero exit (for example, a build error or runner crash before JUnit
-/// was written), unless `--observe-t2` is active.
-pub(super) fn evaluate_ratchet(
-    root: &Path,
-    junit_paths: &[PathBuf],
-    observe_t2: bool,
-    exit_status: i32,
-    non_test_failure: bool,
-) -> Result<ExitCode> {
-    let known = known_failures::read(root)?;
-    let xml_files = super::collect_xml_files(junit_paths)?;
+/// Expected test-failure exit code for each JUnit-producing runner (`E5`,
+/// #4324). Any other non-zero exit status is a compile error, runner crash,
+/// signal kill, or snapshot/tooling rejection and fails closed in strict
+/// ratchet mode even when another runner hit a known failure.
+pub(crate) fn expected_test_failure_exit_code(runner: &str) -> Option<i32> {
+    match runner {
+        "nextest" => Some(100),
+        "vitest" | "playwright" | "pytest" => Some(1),
+        _ => None,
+    }
+}
+
+/// One runner's execution outcome and JUnit XML files from an immutable
+/// evidence manifest (`E1`/`E5`, #4324).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunnerRun {
+    pub(crate) runner: String,
+    pub(crate) exit_status: i32,
+    pub(crate) junit_files: Vec<PathBuf>,
+}
+
+/// One unaccounted per-runner exit or crash detected during strict ratchet
+/// evaluation (`E5`, #4324).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnaccountedRunnerFailure {
+    pub(crate) runner: String,
+    pub(crate) exit_status: i32,
+    pub(crate) reason: String,
+}
+
+fn parse_junit_outcomes(
+    xml_files: &[PathBuf],
+    forced_runner: Option<&str>,
+) -> Result<Vec<ObservedOutcome>> {
     let mut outcomes = Vec::new();
-    for file in &xml_files {
+    for file in xml_files {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("reading JUnit XML {}", file.display()))?;
-        let runner = junit::infer_runner(file);
+        let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
         for case in junit::test_cases(runner, &text)
             .with_context(|| format!("parsing JUnit XML {}", file.display()))?
         {
@@ -379,7 +396,94 @@ pub(super) fn evaluate_ratchet(
             }
         }
     }
-    let verdict = evaluate_no_new_red(&outcomes, &known);
+    Ok(outcomes)
+}
+
+/// Evaluates per-runner execution records so every non-zero runner exit must
+/// match that runner's own test-failure exit code and be backed by at least
+/// one JUnit failure from that exact runner (`E5`, #4324).
+pub(crate) fn evaluate_runner_runs(
+    runner_runs: &[RunnerRun],
+    extra_junit_paths: &[PathBuf],
+    known: &[KnownFailure],
+) -> Result<(RatchetVerdict, Vec<UnaccountedRunnerFailure>)> {
+    let mut all_outcomes = Vec::new();
+    let mut unaccounted = Vec::new();
+    let mut seen_files = BTreeSet::new();
+
+    for run in runner_runs {
+        let mut runner_files = Vec::new();
+        for path in &run.junit_files {
+            if seen_files.insert(path.clone()) {
+                runner_files.push(path.clone());
+            }
+        }
+        let outcomes = parse_junit_outcomes(&runner_files, Some(run.runner.as_str()))?;
+        let runner_failures = outcomes.iter().filter(|o| !o.passed).count();
+        all_outcomes.extend(outcomes);
+
+        if run.exit_status != 0 {
+            match expected_test_failure_exit_code(&run.runner) {
+                Some(expected) if run.exit_status == expected => {
+                    if runner_failures == 0 {
+                        unaccounted.push(UnaccountedRunnerFailure {
+                            runner: run.runner.clone(),
+                            exit_status: run.exit_status,
+                            reason: format!(
+                                "runner `{}` exited {} with zero JUnit failures",
+                                run.runner, run.exit_status
+                            ),
+                        });
+                    }
+                }
+                Some(expected) => {
+                    unaccounted.push(UnaccountedRunnerFailure {
+                        runner: run.runner.clone(),
+                        exit_status: run.exit_status,
+                        reason: format!(
+                            "runner `{}` exited {} (expected test-failure exit {expected}); compile/runner crash fails closed",
+                            run.runner, run.exit_status
+                        ),
+                    });
+                }
+                None => {
+                    unaccounted.push(UnaccountedRunnerFailure {
+                        runner: run.runner.clone(),
+                        exit_status: run.exit_status,
+                        reason: format!(
+                            "non-JUnit runner `{}` exited {}",
+                            run.runner, run.exit_status
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let extra_xml = super::collect_xml_files(extra_junit_paths)?;
+    let remaining_extra: Vec<PathBuf> = extra_xml
+        .into_iter()
+        .filter(|path| seen_files.insert(path.clone()))
+        .collect();
+    all_outcomes.extend(parse_junit_outcomes(&remaining_extra, None)?);
+
+    let verdict = evaluate_no_new_red(&all_outcomes, known);
+    Ok((verdict, unaccounted))
+}
+
+/// CLI entry point for `xtask gate evaluate-ratchet` (`#4212`, `E5` #4324):
+/// judges per-runner execution records (from immutable evidence manifests) and
+/// any explicit JUnit paths against `ci/known-failures.toml`.
+pub(super) fn evaluate_ratchet(
+    root: &Path,
+    runner_runs: &[RunnerRun],
+    junit_paths: &[PathBuf],
+    observe_t2: bool,
+    exit_status: i32,
+    non_test_failure: bool,
+) -> Result<ExitCode> {
+    let known = known_failures::read(root)?;
+    let (verdict, runner_unaccounted) = evaluate_runner_runs(runner_runs, junit_paths, &known)?;
     for entry in &verdict.newly_passing {
         output::line(&format!(
             "note[ratchet-cleanup] {} {}: listed in {} ({}) but now passes — remove it from the ratchet",
@@ -410,11 +514,28 @@ pub(super) fn evaluate_ratchet(
             ));
         }
     }
-    let unaccounted_exit = non_test_failure
+    for failure in &runner_unaccounted {
+        if observe_t2 {
+            output::line(&format!(
+                "note[observe-t2] {} (exit {}): {}; non-blocking during --observe-t2 ramp",
+                failure.runner, failure.exit_status, failure.reason
+            ));
+        } else {
+            output::error(&format!(
+                "error[unaccounted-runner-failure] {}; blocks T2 merge",
+                failure.reason
+            ));
+        }
+    }
+    let any_runner_nonzero = runner_runs.iter().any(|r| r.exit_status != 0);
+    let unaccounted_step_exit = non_test_failure
         || (exit_status != 0
-            && verdict.known_failures_hit.is_empty()
-            && verdict.new_failures.is_empty());
-    if unaccounted_exit {
+            && if runner_runs.is_empty() {
+                verdict.known_failures_hit.is_empty() && verdict.new_failures.is_empty()
+            } else {
+                !any_runner_nonzero
+            });
+    if unaccounted_step_exit {
         if observe_t2 {
             output::line(&format!(
                 "note[observe-t2] step exited {exit_status} with unaccounted non-JUnit failure; non-blocking during --observe-t2 ramp"
@@ -426,7 +547,8 @@ pub(super) fn evaluate_ratchet(
             ));
         }
     }
-    if verdict.blocks_merge(observe_t2) || (unaccounted_exit && !observe_t2) {
+    let has_unaccounted = unaccounted_step_exit || !runner_unaccounted.is_empty();
+    if verdict.blocks_merge(observe_t2) || (has_unaccounted && !observe_t2) {
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
@@ -517,5 +639,90 @@ reason = "Captured in D9 baseline."
             "sdks/typescript/collie/src/client.test.ts > reconnect"
         );
         assert!(!verdict.blocks_merge(false));
+    }
+
+    #[test]
+    fn strict_per_runner_accounting_fails_when_second_runner_crashes_beside_known_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let nextest_xml = dir.path().join("nextest.xml");
+        std::fs::write(
+            &nextest_xml,
+            r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase name="lease::stale_bug"><failure message="known"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let known = sample_known();
+
+        // Runner 1 (nextest) exits 100 with a known failure; runner 2 (pytest)
+        // crashes before writing JUnit (exit 1, no JUnit files).
+        let runs = vec![
+            RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 100,
+                junit_files: vec![nextest_xml.clone()],
+            },
+            RunnerRun {
+                runner: "pytest".to_owned(),
+                exit_status: 1,
+                junit_files: Vec::new(),
+            },
+        ];
+        let (verdict, unaccounted) = evaluate_runner_runs(&runs, &[], &known).unwrap();
+        assert!(!verdict.blocks_merge(false));
+        assert_eq!(unaccounted.len(), 1);
+        assert_eq!(unaccounted[0].runner, "pytest");
+        assert_eq!(unaccounted[0].exit_status, 1);
+
+        // Compile error / non-test-failure exit code (101) fails closed even
+        // when nextest's JUnit contains a known failure.
+        let crash_runs = vec![RunnerRun {
+            runner: "nextest".to_owned(),
+            exit_status: 101,
+            junit_files: vec![nextest_xml.clone()],
+        }];
+        let (_, crash_unaccounted) = evaluate_runner_runs(&crash_runs, &[], &known).unwrap();
+        assert_eq!(crash_unaccounted.len(), 1);
+        assert_eq!(crash_unaccounted[0].exit_status, 101);
+
+        // Non-JUnit runner (insta snapshot/unreferenced rejection) fails closed.
+        let insta_runs = vec![
+            RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 100,
+                junit_files: vec![nextest_xml.clone()],
+            },
+            RunnerRun {
+                runner: "insta".to_owned(),
+                exit_status: 1,
+                junit_files: Vec::new(),
+            },
+        ];
+        let (_, insta_unaccounted) = evaluate_runner_runs(&insta_runs, &[], &known).unwrap();
+        assert_eq!(insta_unaccounted.len(), 1);
+        assert_eq!(insta_unaccounted[0].runner, "insta");
+
+        // Both runners exiting with their own expected test-failure codes and
+        // known failures pass.
+        let vitest_xml = dir.path().join("vitest.xml");
+        std::fs::write(
+            &vitest_xml,
+            r#"<testsuites><testsuite name="sdks/typescript/collie/src/client.test.ts"><testcase name="sdks/typescript/collie/src/client.test.ts &gt; reconnect"><failure message="known"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let passing_runs = vec![
+            RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 100,
+                junit_files: vec![nextest_xml],
+            },
+            RunnerRun {
+                runner: "vitest".to_owned(),
+                exit_status: 1,
+                junit_files: vec![vitest_xml],
+            },
+        ];
+        let (ok_verdict, ok_unaccounted) =
+            evaluate_runner_runs(&passing_runs, &[], &known).unwrap();
+        assert!(!ok_verdict.blocks_merge(false));
+        assert!(ok_unaccounted.is_empty(), "{ok_unaccounted:?}");
     }
 }

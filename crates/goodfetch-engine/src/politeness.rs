@@ -1809,7 +1809,7 @@ impl Politeness {
             return self.change(key, reads, change).await;
         }
         self.send(Box::new(move |backend, _| {
-            memory_of(backend).1.change(key.borrow(), reads, change);
+            change_in_memory(memory_of(backend).1, key.borrow(), reads, change);
         }))
         .await
     }
@@ -2045,6 +2045,19 @@ impl Politeness {
     }
 }
 
+/// Loads what `reads` names from `tables`, runs `change`, and saves what it wrote.
+fn change_in_memory<S: KeyState, T>(
+    tables: &mut MemoryTables,
+    key: &S::Key,
+    reads: S::Reads,
+    change: impl FnOnce(&mut S) -> (T, S::Writes),
+) -> T {
+    let mut state = S::load_from(tables, key, reads);
+    let (answer, writes) = change(&mut state);
+    state.save_to(tables, key, &writes);
+    answer
+}
+
 /// The job that changes the state `S` keeps under `key`, in one
 /// transaction on the file ([`Politeness::change`]).
 fn change_job<S, K, T, F>(
@@ -2060,7 +2073,7 @@ where
 {
     move |backend, context| match backend {
         Backend::File(file) => file.change(context, key.borrow(), reads, change),
-        Backend::Memory(_, tables) => Ok(tables.change(key.borrow(), reads, change)),
+        Backend::Memory(_, tables) => Ok(change_in_memory(tables, key.borrow(), reads, change)),
     }
 }
 

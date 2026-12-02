@@ -15,7 +15,7 @@ use super::{
 
 /// The values a Politeness of one Run's own keeps for its contributions,
 /// one table of each type, such as Foxhound's domain keys' limits by key:
-/// what a [`KeyState`] loads from and saves to when no file holds it.
+/// what a `KeyState` loads from and saves to when no file holds it.
 #[derive(Default)]
 pub struct MemoryTables(HashMap<TypeId, Box<dyn Any + Send>>);
 
@@ -34,20 +34,6 @@ impl MemoryTables {
             .or_insert_with(|| Box::new(T::default()))
             .downcast_mut()
             .expect("invariant: a table is kept under its own type")
-    }
-
-    /// As [`Politeness::change`](super::Politeness::change): loads what
-    /// `reads` names, runs `change` and saves what it wrote.
-    pub(super) fn change<S: KeyState, T>(
-        &mut self,
-        key: &S::Key,
-        reads: S::Reads,
-        change: impl FnOnce(&mut S) -> (T, S::Writes),
-    ) -> T {
-        let mut state = S::load_from(self, key, reads);
-        let (answer, writes) = change(&mut state);
-        state.save_to(self, key, &writes);
-        answer
     }
 }
 

@@ -12,9 +12,16 @@ use std::path::{Path, PathBuf};
 
 use crate::workspace::Workspace;
 
-/// Two tests that share state: `test_second` passes only after
-/// `test_first`, so it fails in about half the orders a seed gives.
+/// Two tests that share state in one xdist loadgroup: `just test` runs pytest
+/// with `-n <workers> --dist=loadgroup`, which distributes ungrouped tests
+/// across separate worker processes; grouping them puts both on one worker in
+/// `pytest-randomly`'s shuffled order, so `test_second` passes only after
+/// `test_first` (about half the orders a seed gives).
 const ORDER_DEPENDENT: &str = r#""""Two tests that share state."""
+
+import pytest
+
+pytestmark = pytest.mark.xdist_group("shared")
 
 SEEN: list[int] = []
 

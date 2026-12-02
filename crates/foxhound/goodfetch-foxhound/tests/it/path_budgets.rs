@@ -20,7 +20,7 @@ use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
 use serde_json::{Value, json};
 
 use crate::attached;
-use crate::frontier::{Inside, attributes, crawl_under};
+use crate::frontier::{Inside, attributes, crawl_with};
 
 /// The Proving ground's seed.
 const SEED: u64 = 847;
@@ -57,11 +57,14 @@ fn crawl_shop(settings: &Value) -> Crawled {
     let mut engine = crate::site::engine_on(&env, &proving_ground);
 
     let mut answers = BTreeMap::new();
-    let report = crawl_under(
+    let report = crawl_with(
         &mut engine,
         "shop",
         &seeds,
-        settings,
+        &json!({
+            "crawl": settings,
+            "politeness": { "domain": { "delay": 0 } },
+        }),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let body = crate::site::html_of(inside, handle);
             for href in attributes(&body, "a href") {

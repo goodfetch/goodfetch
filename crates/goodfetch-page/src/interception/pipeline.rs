@@ -440,10 +440,18 @@ impl Answering {
     }
 
     /// Runs `answer` as a task of the Run when it `waits`, or else on the
-    /// reader's task.
+    /// reader's task. A cancelled owner stops the spawned answer at once, as
+    /// `dispatch` drops `answers` on cancel (ADR 0146).
     fn take(&mut self, waits: bool, answer: impl Future<Output = ()> + Send + 'static) {
         if waits {
-            self.run.spawn(answer);
+            let stopping = self.run.owner().child_token();
+            self.run.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = answer => {}
+                }
+            });
         } else {
             let counted = self.run.metrics().counted_work().clone();
             self.answers.push(Box::pin(tasks::counting_starts(

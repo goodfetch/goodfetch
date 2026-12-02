@@ -3,39 +3,10 @@
 // axe in both themes, every footer links the accessibility statement, and
 // the header's switcher, the version switcher, the copy buttons and the
 // section-scoped search work.
-import { expect, expectAccessible, test } from "@goodfetch/test-support/playwright";
-import type { BrowserContext, Locator, Page } from "@playwright/test";
-import { keptVersions, nextPages, serveSite, sitemapPages, type Site } from "./site.ts";
-
-const PAGE_CONCURRENCY = 4;
-const AXE_SHARDS = 16;
-const AXE_PAGE_CONCURRENCY = 2;
-
-/** Visits every path in `paths` across a bounded pool of pages in `context`. */
-async function visitAll(
-  context: BrowserContext,
-  paths: readonly string[],
-  check: (page: Page, path: string) => Promise<void>,
-  concurrency: number = PAGE_CONCURRENCY,
-): Promise<void> {
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    const tab = await context.newPage();
-    try {
-      while (cursor < paths.length) {
-        const path = paths[cursor++];
-        if (path !== undefined) {
-          await check(tab, path);
-        }
-      }
-    } finally {
-      await tab.close();
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, paths.length)) }, () => worker()),
-  );
-}
+import { expect, test } from "@goodfetch/test-support/playwright";
+import type { Locator, Page } from "@playwright/test";
+import { keptVersions, serveSite, sitemapPages, type Site } from "./site.ts";
+import { openHydratedPage, sweepSitemapPages } from "./sitemap-sweep.ts";
 
 let site: Site;
 
@@ -49,61 +20,23 @@ test.afterAll(async () => {
 
 /** Opens `path` under the base URL, and waits until React has hydrated it. */
 async function open(page: Page, path: string): Promise<void> {
-  const response = await page.goto(site.at(path));
-  expect(response?.status(), `${path} answers`).toBe(200);
-  await expect(page.locator("html")).toHaveAttribute("data-has-hydrated", "true");
+  await openHydratedPage(page, site, path);
 }
 
 test(
-  "every page of every kept version loads with no console, hydration or request error",
-  { annotation: { type: "covers", description: "story:1-48" } },
-  async ({ context }) => {
-    const pages = sitemapPages();
-    expect(pages).toContain("collie/install");
-    await visitAll(context, pages, (tab, path) => open(tab, path));
+  "every page of every kept version loads cleanly and links the accessibility statement",
+  {
+    annotation: [
+      { type: "covers", description: "story:1-48" },
+      { type: "covers", description: "story:1-116" },
+    ],
   },
-);
-
-for (const colorScheme of ["light", "dark"] as const) {
-  test.describe(`in the ${colorScheme} theme`, () => {
-    test.use({ colorScheme });
-
-    for (let shard = 0; shard < AXE_SHARDS; shard++) {
-      test(
-        `every page of next passes axe (shard ${shard + 1}/${AXE_SHARDS})`,
-        { annotation: { type: "covers", description: "story:1-116" } },
-        async ({ context }) => {
-          const pages = nextPages(sitemapPages()).filter(
-            (_, index) => index % AXE_SHARDS === shard,
-          );
-          await visitAll(
-            context,
-            pages,
-            async (tab, path) => {
-              await open(tab, path);
-              await expect(tab.locator("html")).toHaveAttribute("data-theme", colorScheme);
-              await expectAccessible(tab);
-            },
-            AXE_PAGE_CONCURRENCY,
-          );
-        },
-      );
-    }
-  });
-}
-
-test(
-  "the accessibility statement is served and every page's footer links it",
-  { annotation: { type: "covers", description: "story:1-116" } },
   async ({ context, page }) => {
     await open(page, "accessibility");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Accessibility statement");
-    await visitAll(context, sitemapPages(), async (tab, path) => {
-      await open(tab, path);
-      await expect(
-        tab.getByRole("contentinfo").getByRole("link", { name: "Accessibility statement" }),
-      ).toHaveAttribute("href", "/docs/accessibility");
-    });
+    const pages = sitemapPages();
+    expect(pages).toContain("collie/install");
+    await sweepSitemapPages(context, site, pages);
   },
 );
 

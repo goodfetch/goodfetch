@@ -30,7 +30,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use sha2::{Digest as _, Sha256};
 
+use super::host::FingerprintInput;
 use super::plan::{EarnedPasses, GateRun, Layer, Outcome};
 pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
@@ -336,6 +338,65 @@ pub(crate) fn file(folder: &Path, head: &str) -> PathBuf {
 /// The plan file of the run on `head`.
 pub(crate) fn plan_file(folder: &Path, head: &str) -> PathBuf {
     folder.join(format!("{head}.plan"))
+}
+
+/// Safe flat filename stem for a host fingerprint digest table under
+/// `records/hosts/`.
+fn host_file_key(fingerprint: &str) -> String {
+    if !fingerprint.is_empty()
+        && fingerprint.len() <= 64
+        && fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        fingerprint.to_owned()
+    } else {
+        format!("{:x}", Sha256::digest(fingerprint.as_bytes()))
+    }
+}
+
+/// The persisted `(input_name, sha256_digest)` table for `fingerprint` (`M3`).
+pub(crate) fn host_file(folder: &Path, fingerprint: &str) -> PathBuf {
+    folder
+        .join("hosts")
+        .join(format!("{}.tsv", host_file_key(fingerprint)))
+}
+
+/// Persists the host fingerprint's `(input_name, sha256_digest)` table without
+/// any raw environment values (`M3`, #4319).
+pub(crate) fn write_host_inputs(
+    folder: &Path,
+    fingerprint: &str,
+    inputs: &[FingerprintInput],
+) -> Result<()> {
+    let path = host_file(folder, fingerprint);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut text = String::new();
+    for entry in inputs {
+        let _ = writeln!(text, "{}\t{}", entry.name, entry.digest);
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Reads the persisted `(input_name, sha256_digest)` table for `fingerprint`,
+/// returning `None` for older records that lack a stored digest table.
+pub(crate) fn read_host_inputs(folder: &Path, fingerprint: &str) -> Option<Vec<FingerprintInput>> {
+    let text = std::fs::read_to_string(host_file(folder, fingerprint)).ok()?;
+    let mut inputs = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (name, digest) = line.split_once('\t')?;
+        if !is_mac_field(digest) {
+            return None;
+        }
+        inputs.push(FingerprintInput {
+            name: name.to_owned(),
+            digest: digest.to_owned(),
+        });
+    }
+    Some(inputs)
 }
 
 /// The heads that have a record in `folder`.

@@ -481,7 +481,8 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let base = plan_base(root, options.layer, &head)?;
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     let image = host::ci_image(root, &tree).unwrap_or_default();
-    let host = plan_host(environment, options, &image)?;
+    let host_details = plan_host(environment, options, &image)?;
+    let host = host_details.fingerprint.clone();
     let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
@@ -549,7 +550,13 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &planned,
     );
     output::error(&plan_log(
-        records, &earlier, &hosted, &planned, &perf_base, &beyond,
+        records,
+        &host_details,
+        &earlier,
+        &hosted,
+        &planned,
+        &perf_base,
+        &beyond,
     ));
     output::line(machine.trim_end());
     if options.dry_run {
@@ -558,6 +565,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     write(
         records,
         &carried(head, base, host, &planned),
+        &host_details.inputs,
         &machine,
         &key,
     )
@@ -608,20 +616,31 @@ fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
     Ok(git::commit(root, &base)?)
 }
 
-/// The fingerprint the plan's records carry: the hosted one on the hosted
-/// layer, else the gate host's.
-fn plan_host(environment: &Environment, options: &PlanArguments, image: &str) -> Result<String> {
+/// The fingerprint the plan's records carry and its per-input digest table:
+/// the hosted one on the hosted layer, else the gate host's (`M3`, #4319).
+fn plan_host(
+    environment: &Environment,
+    options: &PlanArguments,
+    image: &str,
+) -> Result<host::HostFingerprint> {
     let worktree = host::worktree(&environment.root)?;
     let variables = host::step_variables(&options.environment, &worktree);
     Ok(if options.layer == Layer::Hosted {
-        plan::hosted_fingerprint(
+        let fingerprint = plan::hosted_fingerprint(
             image,
             &options.head_repository,
             &options.runner_image,
             &host::variables_digest(&variables),
+        );
+        host::hosted_fingerprint_details(
+            fingerprint,
+            image,
+            &options.head_repository,
+            &options.runner_image,
+            &variables,
         )
     } else {
-        host::host_fingerprint(&environment.root, &environment.cargo, &variables)
+        host::host_fingerprint_details(&environment.root, &environment.cargo, &variables)
     })
 }
 
@@ -643,11 +662,33 @@ fn carried(head: String, base: String, host: String, planned: &[Planned]) -> Gat
     }
 }
 
+/// Formats the differing input key explanation between a prior host
+/// fingerprint and the current host's digest table, degrading gracefully when
+/// the prior record lacks a stored digest table (`M3`, #4319).
+fn describe_host_diff(
+    records: &Path,
+    other_host: &str,
+    current_inputs: &[host::FingerprintInput],
+) -> String {
+    match runs::read_host_inputs(records, other_host) {
+        Some(other_inputs) => {
+            let differing = host::diff_inputs(&other_inputs, current_inputs);
+            if differing.is_empty() {
+                " Differing host inputs: (none; digest table order/format changed).".to_owned()
+            } else {
+                format!(" Differing host inputs: {}.", differing.join(", "))
+            }
+        }
+        None => String::new(),
+    }
+}
+
 /// The plan's log: each record passed over for another host fingerprint,
 /// the plan in words, the stress run's base, and the members the evidence
 /// reaches beyond `xtask affected`'s selection.
 fn plan_log(
     records: &Path,
+    current_host: &host::HostFingerprint,
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
@@ -663,12 +704,23 @@ fn plan_log(
             run.host
         );
     }
-    for (other, layers) in &previous.other_hosts {
+    for other in &previous.other_hosts {
+        let diff = describe_host_diff(records, &other.host, &current_host.inputs);
         let _ = writeln!(
             log,
-            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            runs::file(records, other).display(),
-            layer_names(layers)
+            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.{diff}",
+            runs::file(records, &other.head).display(),
+            layer_names(&other.layers)
+        );
+    }
+    if let Some(prev) = previous.record.as_ref()
+        && prev.host != current_host.fingerprint
+    {
+        let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135): the nearest record {} has another host fingerprint.{diff}",
+            runs::file(records, &prev.head).display(),
         );
     }
     let record = previous
@@ -729,12 +781,20 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     Ok(())
 }
 
-/// Writes the run's signed record, its carried results and earned passes, and its plan.
-fn write(records: &Path, carried: &GateRun, plan: &str, key: &runs::Key) -> Result<()> {
+/// Writes the run's signed record, its carried results and earned passes, its
+/// host fingerprint digest table (`M3`), and its plan.
+fn write(
+    records: &Path,
+    carried: &GateRun,
+    host_inputs: &[host::FingerprintInput],
+    plan: &str,
+    key: &runs::Key,
+) -> Result<()> {
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
     let record_file = runs::file(records, &carried.head);
     std::fs::write(&record_file, runs::render(carried, key))
         .with_context(|| format!("writing {}", record_file.display()))?;
+    runs::write_host_inputs(records, &carried.host, host_inputs)?;
     runs::write_earned(records, &carried.head, &carried.earned)?;
     let plan_file = runs::plan_file(records, &carried.head);
     std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))

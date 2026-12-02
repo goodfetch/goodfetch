@@ -13,8 +13,9 @@ use super::circuit_breaker::{
     TripReason,
 };
 use super::host::{
-    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
-    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB,
+    FingerprintInput, HostCapacity, HostOs, IsolationMode, check_quiet_share_lock, compute_budget,
+    diff_inputs, fingerprint_from_inputs, host_fingerprint_details, step_variables, worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
@@ -225,6 +226,89 @@ fn pytest_workers_override_does_not_alter_host_fingerprint_inputs() {
     assert_eq!(
         step_variables(without, Path::new("/worktree")),
         step_variables(with_override, Path::new("/worktree")),
+    );
+}
+
+#[test]
+fn host_fingerprint_is_reproduced_from_digest_table_without_leaking_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = "SENTINEL_RAW_ENV_VALUE_DO_NOT_PERSIST";
+    let base_env = format!(
+        "CARGO_INCREMENTAL=0\nMY_SENTINEL_VAR={sentinel}\nGOODFETCH_GATE_CORES=12\nGOODFETCH_STEP=lint\nNEXTEST_TEST_THREADS=12"
+    );
+    let excluded_changed = format!(
+        "CARGO_INCREMENTAL=0\nMY_SENTINEL_VAR={sentinel}\nGOODFETCH_GATE_CORES=8\nGOODFETCH_STEP=perf\nNEXTEST_TEST_THREADS=4"
+    );
+    let cargo = std::ffi::OsStr::new("cargo");
+    let first = host_fingerprint_details(dir.path(), cargo, &step_variables(&base_env, dir.path()));
+    let second = host_fingerprint_details(
+        dir.path(),
+        cargo,
+        &step_variables(&excluded_changed, dir.path()),
+    );
+
+    assert_eq!(
+        fingerprint_from_inputs(&first.inputs),
+        first.fingerprint,
+        "host fingerprint must be deterministically reproduced from its digest table"
+    );
+    assert_eq!(first.inputs, second.inputs);
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert!(
+        first
+            .inputs
+            .iter()
+            .any(|entry| entry.name == "env:MY_SENTINEL_VAR"),
+        "expected env:MY_SENTINEL_VAR in {:?}",
+        first.inputs
+    );
+    for entry in &first.inputs {
+        assert!(
+            !entry.name.contains(sentinel) && !entry.digest.contains(sentinel),
+            "raw env value must never appear in digest table: {entry:?}"
+        );
+        assert_eq!(entry.digest.len(), 64, "expected sha256 hex: {entry:?}");
+    }
+}
+
+#[test]
+fn diff_inputs_names_exact_changed_added_and_removed_keys() {
+    let before = vec![
+        FingerprintInput {
+            name: "probe:rustc".to_owned(),
+            digest: "a".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:CI".to_owned(),
+            digest: "b".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:REMOVED".to_owned(),
+            digest: "c".repeat(64),
+        },
+    ];
+    let after = vec![
+        FingerprintInput {
+            name: "probe:rustc".to_owned(),
+            digest: "a".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:CI".to_owned(),
+            digest: "d".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:ADDED".to_owned(),
+            digest: "e".repeat(64),
+        },
+    ];
+
+    assert_eq!(
+        diff_inputs(&before, &after),
+        vec![
+            "env:ADDED".to_owned(),
+            "env:CI".to_owned(),
+            "env:REMOVED".to_owned(),
+        ]
     );
 }
 

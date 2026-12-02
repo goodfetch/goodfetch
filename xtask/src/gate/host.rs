@@ -362,18 +362,137 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
     }
 }
 
-/// The fingerprint of this host and the tools the gate's steps run: the
-/// kernel, the system's packages, the runtimes, the test runners, the
-/// container engines, the toolchain, the toolchains rustup holds with their
-/// components, the tools no package of the system holds ([`TOOLS`],
-/// [`CARGO_TOOLS`]), the Python of the project's environment, the ignore
-/// files Git reads outside the tree ([`ignore_files`]), and the run's
-/// environment `variables` a step can read ([`step_variables`]). A command
-/// or a file that is missing counts as such. Java is asked without its
-/// performance data file: when `/tmp` is full, the JVM warns on stderr that
-/// it cannot write it, naming its own process ID, and each probe would then
-/// fingerprint another host (FQ50).
-pub(super) fn host_fingerprint(root: &Path, cargo: &OsStr, variables: &str) -> String {
+/// One hashed input that contributes to a host fingerprint (`M3`, #4319):
+/// only its stable `name` and lowercase hex SHA-256 `digest` are persisted,
+/// never raw environment variable values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FingerprintInput {
+    pub(crate) name: String,
+    pub(crate) digest: String,
+}
+
+/// The computed host fingerprint together with the ordered `(name, sha256)`
+/// table it was deterministically derived from (`M3`, #4319).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostFingerprint {
+    pub(super) fingerprint: String,
+    pub(super) inputs: Vec<FingerprintInput>,
+}
+
+/// Deterministically derives the host fingerprint from its ordered
+/// `(input_name, sha256_digest)` table alone (`M3`, #4319).
+pub(super) fn fingerprint_from_inputs(inputs: &[FingerprintInput]) -> String {
+    let mut digest = Sha256::new();
+    for input in inputs {
+        digest.update((input.name.len() as u64).to_le_bytes());
+        digest.update(input.name.as_bytes());
+        digest.update(b"=");
+        digest.update(input.digest.as_bytes());
+        digest.update(b"\n");
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Returns the sorted input names whose SHA-256 digests differ between
+/// `previous` and `current` (including added and removed inputs).
+pub(super) fn diff_inputs(
+    previous: &[FingerprintInput],
+    current: &[FingerprintInput],
+) -> Vec<String> {
+    let prev_map: std::collections::BTreeMap<&str, &str> = previous
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.digest.as_str()))
+        .collect();
+    let curr_map: std::collections::BTreeMap<&str, &str> = current
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.digest.as_str()))
+        .collect();
+    let mut keys: std::collections::BTreeSet<&str> = prev_map.keys().copied().collect();
+    keys.extend(curr_map.keys().copied());
+    keys.into_iter()
+        .filter(|key| prev_map.get(key) != curr_map.get(key))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn is_env_name(candidate: &str) -> bool {
+    !candidate.is_empty()
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Hashes each filtered step environment variable individually as
+/// `("env:<NAME>", sha256(value))` in deterministic sorted order, never
+/// retaining raw values in any input name.
+fn env_inputs(variables: &str) -> Vec<FingerprintInput> {
+    let mut by_name: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    for line in variables.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=')
+            && is_env_name(name)
+        {
+            let key = format!("env:{name}");
+            by_name
+                .entry(key.clone())
+                .or_default()
+                .push(value.to_owned());
+            last_key = Some(key);
+        } else if let Some(prev) = &last_key {
+            if let Some(values) = by_name.get_mut(prev)
+                && let Some(last) = values.last_mut()
+            {
+                last.push('\n');
+                last.push_str(line);
+            }
+        } else {
+            by_name
+                .entry("env:<anonymous>".to_owned())
+                .or_default()
+                .push(line.to_owned());
+        }
+    }
+    by_name
+        .into_iter()
+        .map(|(name, values)| {
+            let mut hasher = Sha256::new();
+            for (idx, value) in values.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update([0u8]);
+                }
+                hasher.update(value.as_bytes());
+            }
+            FingerprintInput {
+                name,
+                digest: format!("{:x}", hasher.finalize()),
+            }
+        })
+        .collect()
+}
+
+/// The fingerprint of this host and its ordered per-input `(name, sha256)`
+/// digest table (`M3`, #4319): the kernel, the system's packages, the runtimes,
+/// the test runners, the container engines, the toolchain, the toolchains
+/// rustup holds with their components, the tools no package of the system holds
+/// ([`TOOLS`], [`CARGO_TOOLS`]), the Python of the project's environment, the
+/// ignore files Git reads outside the tree ([`named_ignore_files`]), and each
+/// filtered environment variable ([`step_variables`]). A command or a file that
+/// is missing counts as such. Java is asked without its performance data file:
+/// when `/tmp` is full, the JVM warns on stderr that it cannot write it, naming
+/// its own process ID, and each probe would then fingerprint another host (FQ50).
+pub(super) fn host_fingerprint_details(
+    root: &Path,
+    cargo: &OsStr,
+    variables: &str,
+) -> HostFingerprint {
     const PROBES: [&[&str]; 11] = [
         &["uname", "-srvm"],
         &["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
@@ -387,53 +506,115 @@ pub(super) fn host_fingerprint(root: &Path, cargo: &OsStr, variables: &str) -> S
         &["java", "-XX:-UsePerfData", "-version"],
         &["rustc", "-Vv"],
     ];
-    let mut digest = Sha256::new();
-    let mut probe = |command: &mut Process| {
-        let Ok(output) = command.current_dir(root).output() else {
-            digest.update(b"missing");
-            return String::new();
+    let mut inputs = Vec::new();
+    let mut probe = |name: String, command: &mut Process| -> String {
+        let mut hasher = Sha256::new();
+        let stdout = if let Ok(output) = command.current_dir(root).output() {
+            hasher.update(output.status.code().unwrap_or(-1).to_le_bytes());
+            hasher.update(&output.stdout);
+            hasher.update(&output.stderr);
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        } else {
+            hasher.update(b"missing");
+            String::new()
         };
-        digest.update(output.status.code().unwrap_or(-1).to_le_bytes());
-        digest.update(&output.stdout);
-        digest.update(&output.stderr);
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        inputs.push(FingerprintInput {
+            name,
+            digest: format!("{:x}", hasher.finalize()),
+        });
+        stdout
     };
-    for arguments in PROBES.into_iter().chain(TOOLS) {
+    for arguments in PROBES {
         let (program, rest) = arguments.split_first().unwrap_or((&"true", &[]));
-        probe(Process::new(program).args(rest));
+        probe(format!("probe:{program}"), Process::new(program).args(rest));
+    }
+    for arguments in TOOLS {
+        let (program, rest) = arguments.split_first().unwrap_or((&"true", &[]));
+        probe(format!("tool:{program}"), Process::new(program).args(rest));
     }
     for subcommand in ["nextest"].into_iter().chain(CARGO_TOOLS) {
-        probe(crate::child_cargo::command(cargo).args([subcommand, "--version"]));
+        probe(
+            format!("cargo-tool:{subcommand}"),
+            crate::child_cargo::command(cargo).args([subcommand, "--version"]),
+        );
     }
     // The fuzz-target check lists itself as skipped, and passes, on a host
     // without its pinned toolchain (ci/fuzz-check.sh), and the proofs' Miri
     // fails on one without its `miri` component (ci/proofs/run.sh).
-    let toolchains = probe(Process::new("rustup").args(["toolchain", "list"]));
+    let toolchains = probe(
+        "rustup:toolchains".to_owned(),
+        Process::new("rustup").args(["toolchain", "list"]),
+    );
     for toolchain in toolchains
         .lines()
         .filter_map(|line| line.split_whitespace().next())
     {
-        probe(Process::new("rustup").args([
-            "component",
-            "list",
-            "--installed",
-            "--toolchain",
-            toolchain,
-        ]));
+        probe(
+            format!("rustup:components:{toolchain}"),
+            Process::new("rustup").args([
+                "component",
+                "list",
+                "--installed",
+                "--toolchain",
+                toolchain,
+            ]),
+        );
     }
     // Pyright, mypy and pytest run on the environment's Python, which no
     // file of the tree pins and the system's `python3` need not be.
-    for file in [root.join(".venv/pyvenv.cfg")]
-        .into_iter()
-        .chain(ignore_files(root))
-    {
-        match std::fs::read(&file) {
-            Ok(contents) => digest.update(contents),
-            Err(_) => digest.update(b"missing"),
-        }
+    let mut files = vec![("file:.venv/pyvenv.cfg", Some(root.join(".venv/pyvenv.cfg")))];
+    files.extend(named_ignore_files(root));
+    for (name, file) in files {
+        let digest = match file.and_then(|path| std::fs::read(path).ok()) {
+            Some(contents) => sha256_hex(&contents),
+            None => sha256_hex(b"missing"),
+        };
+        inputs.push(FingerprintInput {
+            name: name.to_owned(),
+            digest,
+        });
     }
-    digest.update(variables.as_bytes());
-    format!("{:x}", digest.finalize())
+    inputs.extend(env_inputs(variables));
+    let fingerprint = fingerprint_from_inputs(&inputs);
+    HostFingerprint {
+        fingerprint,
+        inputs,
+    }
+}
+
+/// Convenience wrapper returning only the deterministic host fingerprint hash.
+pub(super) fn host_fingerprint(root: &Path, cargo: &OsStr, variables: &str) -> String {
+    host_fingerprint_details(root, cargo, variables).fingerprint
+}
+
+/// Constructs a [`HostFingerprint`] for a hosted CI layer from its pinned
+/// image, repository, runner image, and step variables.
+pub(super) fn hosted_fingerprint_details(
+    fingerprint: String,
+    image: &str,
+    repository: &str,
+    runner_image: &str,
+    variables: &str,
+) -> HostFingerprint {
+    let mut inputs = vec![
+        FingerprintInput {
+            name: "hosted:ci-image".to_owned(),
+            digest: sha256_hex(image.as_bytes()),
+        },
+        FingerprintInput {
+            name: "hosted:repository".to_owned(),
+            digest: sha256_hex(repository.as_bytes()),
+        },
+        FingerprintInput {
+            name: "hosted:runner-image".to_owned(),
+            digest: sha256_hex(runner_image.as_bytes()),
+        },
+    ];
+    inputs.extend(env_inputs(variables));
+    HostFingerprint {
+        fingerprint,
+        inputs,
+    }
 }
 
 /// The identity of the CI image `tree` pins: the SHA-256 of its
@@ -464,7 +645,7 @@ pub(super) fn variables_digest(variables: &str) -> String {
 /// or Git's default beside the user's configuration). Lint's check of
 /// `.gitignore` (ci/ignored-sources.sh) and the tools that skip ignored
 /// files read them with the tree's own.
-fn ignore_files(root: &Path) -> Vec<PathBuf> {
+fn named_ignore_files(root: &Path) -> [(&'static str, Option<PathBuf>); 2] {
     let git = |arguments: &[&str]| {
         Process::new("git")
             .args(arguments)
@@ -491,7 +672,10 @@ fn ignore_files(root: &Path) -> Vec<PathBuf> {
                 });
             configuration.map(|folder| folder.join("git/ignore"))
         });
-    own.into_iter().chain(users).collect()
+    [
+        ("file:git-info-exclude", own),
+        ("file:git-global-ignore", users),
+    ]
 }
 
 /// The tools the steps run that the host installs outside its package

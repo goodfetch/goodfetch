@@ -3855,3 +3855,81 @@ fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
         "failing and unrun crates must be rerun: {rerun:?}"
     );
 }
+
+/// Host fingerprint digest table (`M3`, #4319): persisted host metadata stores
+/// only `(input_name, sha256_digest)` pairs without raw env values, planner
+/// stderr names the exact differing input keys when passing over another host
+/// fingerprint, and older records lacking stored digest tables degrade cleanly.
+#[test]
+fn planner_persists_host_digests_without_raw_values_and_explains_differing_keys() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let secret_alpha = "fixture_sentinel_alpha_not_for_logs_111";
+    let secret_beta = "fixture_sentinel_beta_not_for_logs_222";
+    let env_alpha = format!("CI=1\nSENTINEL_TOKEN={secret_alpha}");
+    let env_beta = format!("CI=1\nSENTINEL_TOKEN={secret_beta}");
+
+    let first = plan_in(&workspace, &records, &env_alpha);
+    record(&workspace, &records, &first.head, "perf", "pass");
+
+    let hosts_dir = records.join("hosts");
+    let host_files: Vec<PathBuf> = std::fs::read_dir(&hosts_dir)
+        .expect("records/hosts directory persisted")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(host_files.len(), 1, "{host_files:?}");
+    let persisted = std::fs::read_to_string(&host_files[0]).unwrap();
+    assert!(
+        persisted.contains("env:SENTINEL_TOKEN\t") && persisted.contains("env:CI\t"),
+        "expected env digest entries in:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains(secret_alpha),
+        "raw secret leaked into persisted host digests:\n{persisted}"
+    );
+
+    workspace.write("docs/second.md", b"# Second\n");
+    commit_all(&workspace, "Second commit on another host env");
+    let second_outcome = planned(&workspace, &records, &env_beta, &[]);
+    assert!(
+        second_outcome.stderr.contains("env:SENTINEL_TOKEN"),
+        "expected differing key env:SENTINEL_TOKEN in stderr:\n{}",
+        second_outcome.stderr
+    );
+    assert!(
+        !second_outcome.stderr.contains("env:CI")
+            && !second_outcome.stderr.contains(secret_alpha)
+            && !second_outcome.stderr.contains(secret_beta),
+        "stderr leaked unchanged key or raw env value:\n{}",
+        second_outcome.stderr
+    );
+    let second = parse(&second_outcome);
+    record(&workspace, &records, &second.head, "perf", "pass");
+
+    workspace.write("docs/third.md", b"# Third\n");
+    commit_all(&workspace, "Third commit back on first host env");
+    let third_outcome = planned(&workspace, &records, &env_alpha, &[]);
+    assert!(
+        third_outcome.stderr.contains("is passed over.")
+            && third_outcome.stderr.contains("env:SENTINEL_TOKEN"),
+        "expected passed-over log to name env:SENTINEL_TOKEN:\n{}",
+        third_outcome.stderr
+    );
+    assert!(
+        !third_outcome.stderr.contains(secret_alpha) && !third_outcome.stderr.contains(secret_beta),
+        "raw secret leaked into passed-over stderr:\n{}",
+        third_outcome.stderr
+    );
+
+    // Removing persisted digest tables (and third's own carried record) simulates
+    // older records lacking M3 metadata when passing over `second`.
+    let third = parse(&third_outcome);
+    std::fs::remove_file(records.join(format!("{}.tsv", third.head))).unwrap();
+    std::fs::remove_dir_all(&hosts_dir).unwrap();
+    let legacy_outcome = planned(&workspace, &records, &env_alpha, &[]);
+    assert_eq!(legacy_outcome.code, 0, "{}", legacy_outcome.stderr);
+    assert!(
+        legacy_outcome.stderr.contains("is passed over."),
+        "{}",
+        legacy_outcome.stderr
+    );
+}

@@ -15,12 +15,19 @@ use super::runs::{self, Key};
 use super::steps::Step;
 use crate::{git, output};
 
+/// A nearer record of another host fingerprint that the planner passed over.
+pub(super) struct OtherHost {
+    pub(super) head: String,
+    pub(super) host: String,
+    pub(super) layers: Vec<Layer>,
+}
+
 /// The nearest run a plan reads, and the nearer records it passed over.
 struct Nearest {
     record: Option<GateRun>,
     /// Each nearer record of another host fingerprint, by its head, with
-    /// the layers that ran its results.
-    other_hosts: Vec<(String, Vec<Layer>)>,
+    /// its fingerprint and the layers that ran its results.
+    other_hosts: Vec<OtherHost>,
 }
 
 /// The record of the nearest run on `head` or one of its ancestors, the
@@ -55,7 +62,11 @@ fn nearest(root: &Path, records: &Path, head: &str, host: &str, key: &Key) -> Re
                 layers.push(outcome.by);
             }
         }
-        other_hosts.push((candidate, layers));
+        other_hosts.push(OtherHost {
+            head: candidate,
+            host: record.host.clone(),
+            layers,
+        });
         nearest_of_any.get_or_insert(record);
     }
     Ok(Nearest {
@@ -70,8 +81,8 @@ pub(super) struct Previous {
     /// Why there is none, when there is none.
     pub(super) why_none: String,
     /// The nearer records passed over, of another host fingerprint, with
-    /// their layers.
-    pub(super) other_hosts: Vec<(String, Vec<Layer>)>,
+    /// their fingerprints and layers.
+    pub(super) other_hosts: Vec<OtherHost>,
 }
 
 /// The earlier run a plan on `head` reads, or why it reads none: none for a

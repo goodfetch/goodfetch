@@ -68,6 +68,8 @@ fn base_and_head_mode_selects_what_the_head_changed() {
     jobs=["pre-merge","sinks","perf"]
     crates=goodfetch-engine goodfetch-frontier
     vitest-packages=
+    vitest-t2-tiers=
+    vitest-t2-tags-filter=
     pytest-packages=
     sinks=goodfetch-sink-s3
     sinks-touched=
@@ -281,6 +283,8 @@ fn local_mode_reads_uncommitted_and_untracked_changes() {
     jobs=["pre-merge","sinks"]
     crates=goodfetch-frontier
     vitest-packages=sdks/typescript/collie-client sdks/typescript/foxhound
+    vitest-t2-tiers=hermetic registry
+    vitest-t2-tags-filter=!browser && !container
     pytest-packages=sdks/python/collie-client sdks/python/foxhound
     sinks=goodfetch-sink-s3
     sinks-touched=

@@ -29,8 +29,12 @@ try {
   // sets the exit code, which fails the listing. `collect` runs no reporter,
   // so nothing would say why: each error goes to stderr, which the failure
   // quotes.
+  // Collect by loading each file (`staticParse: false`), as a run collects it:
+  // read statically, a `test.for` or `test.each` test is one test under its
+  // unformatted title (`reads %s`), not one per case under the name it runs as.
   const { testModules, unhandledErrors } = await vitest.collect(
     filter.length > 0 ? filter : undefined,
+    { staticParse: false },
   );
   for (const testModule of testModules) {
     for (const error of testModule.errors()) {

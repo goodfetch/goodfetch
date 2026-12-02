@@ -3557,9 +3557,7 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
     } else if root == Path::new(".") {
         std::env::current_dir().unwrap_or_else(|_| root.to_path_buf())
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(root))
-            .unwrap_or_else(|_| root.to_path_buf())
+        std::env::current_dir().map_or_else(|_| root.to_path_buf(), |cwd| cwd.join(root))
     };
     let executor = Arc::new(ProcessStepExecutor {
         root: abs_root,

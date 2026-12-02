@@ -214,6 +214,12 @@ pub(crate) enum Command {
         /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
         #[arg(long)]
         memory_high_gib: Option<u64>,
+        /// Print a human-readable, secret-free diagnostic breakdown of host
+        /// capacity, isolation, budget, tracked build environment variables,
+        /// resolved linker / `mold` version, fingerprint inputs/exclusions,
+        /// and shared `quiet share` lock status (`H1`, spec #4334, #4338).
+        #[arg(long)]
+        explain: bool,
     },
     /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
@@ -262,6 +268,45 @@ pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
         },
     )
     .allocated_cpus
+}
+
+fn run_host_check(
+    environment: &Environment,
+    quiet_share_lock: Option<&Path>,
+    lock_held: bool,
+    overrides: host::BudgetOverrides,
+    explain: bool,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    let lock_path = if let Some(path) = quiet_share_lock {
+        environment.path(path)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+    };
+    let host_capacity = host::detect_host_capacity();
+    let budget = host::compute_budget(host_capacity, overrides);
+    if explain {
+        let lock_status = host::probe_quiet_share_lock(&lock_path, lock_held);
+        let mold_version = host::probe_mold_version(root);
+        output::line(&host::render_host_explain(
+            host_capacity,
+            &budget,
+            &environment.tracked_build_env,
+            mold_version.as_deref(),
+            &lock_status,
+        ));
+    } else {
+        if !lock_held {
+            host::check_quiet_share_lock(&lock_path)?;
+        }
+        output::line(&host::render_budget(&budget));
+    }
+    Ok(())
 }
 
 /// What `xtask gate plan` takes.
@@ -397,29 +442,19 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             cores,
             cpus,
             memory_high_gib,
+            explain,
         } => {
-            if !lock_held {
-                let lock_path = if let Some(path) = quiet_share_lock {
-                    environment.path(&path)
-                } else {
-                    let common = git::line(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-                };
-                host::check_quiet_share_lock(&lock_path)?;
-            }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
+            run_host_check(
+                environment,
+                quiet_share_lock.as_deref(),
+                lock_held,
                 host::BudgetOverrides {
                     cores,
                     cpus_spec: cpus,
                     memory_high_gib,
                 },
-            );
-            output::line(&host::render_budget(&budget));
+                explain,
+            )?;
         }
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);

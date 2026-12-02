@@ -4,6 +4,14 @@
 # `ci/merge-pr.sh` (spec #4186, #4201; ADR 0135).
 # Sourced, never run. Keeps to bash 3.2, which stock macOS runs.
 
+# Load git-tracked portable gate build environment defaults (spec #4334, #4338).
+_gate_host_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ -f "$_gate_host_dir/gate-build-env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$_gate_host_dir/gate-build-env.sh"
+fi
+unset _gate_host_dir
+
 # Default gate resource floors (spec #4186, #4201).
 GATE_DEFAULT_CORES=12
 GATE_DEFAULT_MIN_FREE_GB=65

@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 48] = [
+const NARROWED: [Narrowed; 49] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -132,6 +132,29 @@ const NARROWED: [Narrowed; 48] = [
     read_by("ci/repository-files.sh", &[]),
     read_by("ci/keep-going.sh", &[]),
     read_by("ci/lint.sh", &[]),
+    read_by(
+        "ci/gate-build-env.sh",
+        &[
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::CrossCompile,
+            Step::Perf,
+            Step::Counts,
+            Step::CountsFast,
+            Step::Stress,
+            Step::SmokeJourneys,
+            Step::CodegenTests,
+            Step::Kennel,
+            Step::Msrv,
+            Step::Simulation,
+            Step::Linux,
+            Step::Windows,
+            Step::Visual,
+            Step::Miri,
+            Step::Loom,
+        ],
+    ),
     // What no gate step runs.
     read_by("ci/coverage.sh", &[]),
     read_by("ci/mutants.sh", &[]),

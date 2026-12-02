@@ -74,6 +74,8 @@ mod gate_backstop;
 mod gate_hardening;
 mod gate_worktree;
 mod head_order;
+#[cfg(unix)]
+mod host_env;
 mod ignored_sources;
 mod image_pins;
 mod ingest;

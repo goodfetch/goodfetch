@@ -252,6 +252,237 @@ fn read_quiet_share_holder(lock_path: &Path) -> String {
     "unknown holder".to_owned()
 }
 
+/// Shared `quiet share` host lock status reported by `xtask gate host-check --explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum QuietShareLockStatus {
+    Free { path: PathBuf },
+    HeldByLauncher { path: PathBuf },
+    HeldByOther { path: PathBuf, holder: String },
+    Unavailable { path: PathBuf, reason: String },
+}
+
+/// Non-destructively probes the shared `quiet share` host lock for diagnostics.
+pub(super) fn probe_quiet_share_lock(lock_path: &Path, lock_held: bool) -> QuietShareLockStatus {
+    if lock_held {
+        return QuietShareLockStatus::HeldByLauncher {
+            path: lock_path.to_path_buf(),
+        };
+    }
+    if let Some(parent) = lock_path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return QuietShareLockStatus::Unavailable {
+            path: lock_path.to_path_buf(),
+            reason: error.to_string(),
+        };
+    }
+    let file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return QuietShareLockStatus::Unavailable {
+                path: lock_path.to_path_buf(),
+                reason: error.to_string(),
+            };
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            QuietShareLockStatus::Free {
+                path: lock_path.to_path_buf(),
+            }
+        }
+        Err(TryLockError::WouldBlock) => QuietShareLockStatus::HeldByOther {
+            path: lock_path.to_path_buf(),
+            holder: read_quiet_share_holder(lock_path),
+        },
+        Err(TryLockError::Error(error)) => QuietShareLockStatus::Unavailable {
+            path: lock_path.to_path_buf(),
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// Probes `mold --version` in `root`, returning its first trimmed output line
+/// when available or `None` when `mold` is missing.
+pub(super) fn probe_mold_version(root: &Path) -> Option<String> {
+    let output = Process::new("mold")
+        .arg("--version")
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_owned())
+    }
+}
+
+fn provenance_line(name: &str, actual: Option<&str>, tracked_default: Option<&str>) -> String {
+    match (actual, tracked_default) {
+        (Some(val), Some(def)) if val == def => format!("  {name}={val} (tracked-default)"),
+        (Some(val), Some(def)) => format!("  {name}={val} (override; tracked-default={def})"),
+        (Some(val), None) => format!("  {name}={val} (override)"),
+        (None, Some(def)) => format!("  {name}=<unset> (not sourced; tracked-default={def})"),
+        (None, None) => format!("  {name}=<unset> (platform-default)"),
+    }
+}
+
+fn write_tracked_build_env_section(
+    out: &mut String,
+    host: HostCapacity,
+    build_env: &crate::environment::TrackedBuildEnv,
+    mold_version: Option<&str>,
+) {
+    use std::fmt::Write as _;
+
+    let expected_mold_flag =
+        (host.os == HostOs::Linux && cfg!(target_arch = "x86_64") && mold_version.is_some())
+            .then_some("-C link-arg=-fuse-ld=mold");
+    let expected_sccache_verbatim = build_env
+        .rustc_wrapper
+        .as_deref()
+        .is_some_and(|w| w.contains("sccache"))
+        .then_some("CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,OUT_DIR,MIME_TYPES_GENERATED_PATH");
+
+    let rows: [(&str, Option<&str>, Option<&str>); 7] = [
+        (
+            "CARGO_INCREMENTAL",
+            build_env.cargo_incremental.as_deref(),
+            Some("0"),
+        ),
+        (
+            "CARGO_PROFILE_DEV_DEBUG",
+            build_env.cargo_profile_dev_debug.as_deref(),
+            Some("line-tables-only"),
+        ),
+        (
+            "CARGO_PROFILE_TEST_DEBUG",
+            build_env.cargo_profile_test_debug.as_deref(),
+            Some("line-tables-only"),
+        ),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            build_env.linux_x86_64_rustflags.as_deref(),
+            expected_mold_flag,
+        ),
+        (
+            "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS",
+            build_env.sccache_verbatim_env_deps.as_deref(),
+            expected_sccache_verbatim,
+        ),
+        ("RUSTC_WRAPPER", build_env.rustc_wrapper.as_deref(), None),
+        ("TMPDIR", build_env.tmpdir.as_deref(), None),
+    ];
+
+    let _ = writeln!(
+        out,
+        "Tracked gate build environment (ci/gate-build-env.sh):"
+    );
+    for (name, actual, default) in rows {
+        let _ = writeln!(out, "{}", provenance_line(name, actual, default));
+    }
+    let _ = writeln!(out);
+}
+
+/// Renders a secret-free, human-readable diagnostic breakdown for
+/// `xtask gate host-check --explain` (`H1`, spec #4334, #4338).
+pub(super) fn render_host_explain(
+    host: HostCapacity,
+    budget: &ResourceBudget,
+    build_env: &crate::environment::TrackedBuildEnv,
+    mold_version: Option<&str>,
+    lock_status: &QuietShareLockStatus,
+) -> String {
+    use std::fmt::Write as _;
+
+    let os_name = match host.os {
+        HostOs::Linux => "linux",
+        HostOs::MacOs => "macos",
+        HostOs::Windows => "windows",
+    };
+    let isolation_desc = match &budget.isolation {
+        IsolationMode::LinuxCgroupV2 {
+            allowed_cpus,
+            memory_high_gib,
+        } => format!("linux-cgroup-v2 (cpus={allowed_cpus}, memory_high={memory_high_gib}GiB)"),
+        IsolationMode::ExplicitCapsFallback { reason } => {
+            format!("explicit-caps-fallback ({reason})")
+        }
+    };
+    let resolved_linker = match build_env.linux_x86_64_rustflags.as_deref() {
+        Some(flags) if flags.contains("fuse-ld=mold") => {
+            "mold (via CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS)"
+        }
+        Some(_) => "custom (via CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS)",
+        None => "platform-default",
+    };
+    let lock_desc = match lock_status {
+        QuietShareLockStatus::Free { path } => format!("free ({})", path.display()),
+        QuietShareLockStatus::HeldByLauncher { path } => {
+            format!("held-by-launcher (--lock-held; {})", path.display())
+        }
+        QuietShareLockStatus::HeldByOther { path, holder } => {
+            format!("held by {holder} ({})", path.display())
+        }
+        QuietShareLockStatus::Unavailable { path, reason } => {
+            format!("unavailable ({}: {reason})", path.display())
+        }
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Host capacity:\n  os={os_name}\n  total_cpus={}\n  total_memory_gib={}\n  systemd_user_cgroup_v2={}\n  isolation={isolation_desc}\n",
+        host.total_cpus, host.total_memory_gib, host.systemd_user_cgroup_v2
+    );
+    let _ = writeln!(
+        out,
+        "Computed gate budget:\n  allocated_cpus={}\n  allowed_cpus={}\n  memory_high_gib={}\n  nextest_test_threads={}\n  cargo_build_jobs={}\n",
+        budget.allocated_cpus,
+        budget.allowed_cpus_spec,
+        budget.memory_high_gib,
+        budget.nextest_test_threads,
+        budget.cargo_build_jobs
+    );
+
+    write_tracked_build_env_section(&mut out, host, build_env, mold_version);
+
+    let _ = writeln!(
+        out,
+        "Linker:\n  resolved={resolved_linker}\n  mold_version={}\n",
+        mold_version.unwrap_or("missing")
+    );
+
+    let probe_names: Vec<String> = HOST_PROBES
+        .iter()
+        .chain(TOOLS.iter())
+        .map(|args| args.join(" "))
+        .collect();
+    let _ = writeln!(
+        out,
+        "Host fingerprint inputs (secret values excluded):\n  hashed_probes={}\n  hashed_cargo_tools=nextest, {}\n  excluded_launcher_variables={}\n  excluded_step_runner_variables={}\n  excluded_concurrency_variables={}\n",
+        probe_names.join(", "),
+        CARGO_TOOLS.join(", "),
+        LAUNCHER_VARIABLES.join(", "),
+        STEP_RUNNER_VARIABLES.join(", "),
+        CONCURRENCY_VARIABLES.join(", ")
+    );
+    let _ = write!(out, "Shared quiet-share host lock:\n  status={lock_desc}");
+    out
+}
+
 /// The variables only the gate's launchers read: `ci/merge-pr.sh`'s, before
 /// any step starts, which decides whether a gate begins, those that say
 /// where the record is and which layer runs (`ci/gate-records.sh`,
@@ -372,20 +603,25 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
 /// performance data file: when `/tmp` is full, the JVM warns on stderr that
 /// it cannot write it, naming its own process ID, and each probe would then
 /// fingerprint another host (FQ50).
+/// System, runtime, compiler, and linker probes hashed into [`host_fingerprint`].
+/// Includes `mold --version` (`H1`, spec #4334, #4338) so installing, removing,
+/// or upgrading `mold` invalidates reused gate verdicts.
+const HOST_PROBES: [&[&str]; 12] = [
+    &["uname", "-srvm"],
+    &["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
+    &["node", "--version"],
+    &["pnpm", "--version"],
+    &["uv", "--version"],
+    &["python3", "--version"],
+    &["valgrind", "--version"],
+    &["podman", "--version"],
+    &["docker", "--version"],
+    &["java", "-XX:-UsePerfData", "-version"],
+    &["rustc", "-Vv"],
+    &["mold", "--version"],
+];
+
 pub(super) fn host_fingerprint(root: &Path, cargo: &OsStr, variables: &str) -> String {
-    const PROBES: [&[&str]; 11] = [
-        &["uname", "-srvm"],
-        &["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
-        &["node", "--version"],
-        &["pnpm", "--version"],
-        &["uv", "--version"],
-        &["python3", "--version"],
-        &["valgrind", "--version"],
-        &["podman", "--version"],
-        &["docker", "--version"],
-        &["java", "-XX:-UsePerfData", "-version"],
-        &["rustc", "-Vv"],
-    ];
     let mut digest = Sha256::new();
     let mut probe = |command: &mut Process| {
         let Ok(output) = command.current_dir(root).output() else {
@@ -397,7 +633,7 @@ pub(super) fn host_fingerprint(root: &Path, cargo: &OsStr, variables: &str) -> S
         digest.update(&output.stderr);
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    for arguments in PROBES.into_iter().chain(TOOLS) {
+    for arguments in HOST_PROBES.into_iter().chain(TOOLS) {
         let (program, rest) = arguments.split_first().unwrap_or((&"true", &[]));
         probe(Process::new(program).args(rest));
     }

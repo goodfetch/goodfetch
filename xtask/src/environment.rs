@@ -29,6 +29,19 @@ impl fmt::Debug for SecretToken {
 /// at once from: test support's `callgrind::bounded` reads it (#2520).
 pub(crate) const CALLGRIND_AT_ONCE_VARIABLE: &str = "GOODFETCH_COUNTS_CALLGRIND_AT_ONCE";
 
+/// Non-secret tracked gate build environment variables inspected by
+/// `xtask gate host-check --explain` (`H1`, spec #4334, #4338).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrackedBuildEnv {
+    pub(crate) cargo_incremental: Option<String>,
+    pub(crate) cargo_profile_dev_debug: Option<String>,
+    pub(crate) cargo_profile_test_debug: Option<String>,
+    pub(crate) linux_x86_64_rustflags: Option<String>,
+    pub(crate) sccache_verbatim_env_deps: Option<String>,
+    pub(crate) rustc_wrapper: Option<String>,
+    pub(crate) tmpdir: Option<String>,
+}
+
 pub(crate) struct Environment {
     /// The names of the process's `GOODFETCH_*` variables, which a
     /// measured executable runs without, as shipped: an engine stops on one
@@ -82,6 +95,8 @@ pub(crate) struct Environment {
     pub(crate) xtask_bin: Option<PathBuf>,
     /// `GOODFETCH_GATE_CORES`, when set and valid: gate core budget override.
     pub(crate) gate_cores: Option<usize>,
+    /// Non-secret tracked gate build environment variables (`ci/gate-build-env.sh`).
+    pub(crate) tracked_build_env: TrackedBuildEnv,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -151,6 +166,20 @@ impl Environment {
                 .and_then(|value| value.into_string().ok())
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|cores| *cores > 0),
+            tracked_build_env: TrackedBuildEnv {
+                cargo_incremental: variable("CARGO_INCREMENTAL")
+                    .and_then(|value| value.into_string().ok()),
+                cargo_profile_dev_debug: variable("CARGO_PROFILE_DEV_DEBUG")
+                    .and_then(|value| value.into_string().ok()),
+                cargo_profile_test_debug: variable("CARGO_PROFILE_TEST_DEBUG")
+                    .and_then(|value| value.into_string().ok()),
+                linux_x86_64_rustflags: variable("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                    .and_then(|value| value.into_string().ok()),
+                sccache_verbatim_env_deps: variable("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
+                    .and_then(|value| value.into_string().ok()),
+                rustc_wrapper: variable("RUSTC_WRAPPER").and_then(|value| value.into_string().ok()),
+                tmpdir: variable("TMPDIR").and_then(|value| value.into_string().ok()),
+            },
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

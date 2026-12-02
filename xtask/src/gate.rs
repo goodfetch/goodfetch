@@ -71,6 +71,7 @@ mod duplicates;
 mod earlier;
 mod evidence;
 mod host;
+mod inventory;
 mod lint;
 mod plan;
 mod quick_runs;
@@ -260,6 +261,10 @@ pub(crate) enum Command {
         #[arg(long)]
         dir: std::path::PathBuf,
     },
+    /// Compares expected runner test listings against observed JUnit inventory
+    /// per `(runner, member)` in shadow mode (`E6`, #4325): strictly diagnostic,
+    /// never fails a gate step or changes a verdict.
+    ShadowInventory(inventory::Arguments),
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
     T3 {
@@ -371,9 +376,10 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             host_tag,
         } => {
             let key = resolve_key(environment, key.as_deref(), false)?;
+            let records = environment.path(&records);
             return verdict::verify(
                 environment,
-                &environment.path(&records),
+                &records,
                 &key,
                 &head,
                 form,
@@ -391,15 +397,8 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             let records = environment.path(&records);
             let runs = runs.map_or_else(|| records.clone(), |runs| environment.path(&runs));
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return compare::compare(
-                root,
-                &records,
-                &runs,
-                &key,
-                &full,
-                since.as_deref(),
-                host_tag.as_deref(),
-            );
+            let (s, h) = (since.as_deref(), host_tag.as_deref());
+            return compare::compare(root, &records, &runs, &key, &full, s, h);
         }
         Command::Duplicates {
             records,
@@ -448,8 +447,10 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             );
         }
         Command::ValidateEvidence { dir } => {
-            let resolved_dir = environment.path(&dir);
-            crate::junit::manifest::validate_dir(&resolved_dir)?;
+            crate::junit::manifest::validate_dir(&environment.path(&dir))?;
+        }
+        Command::ShadowInventory(arguments) => {
+            return Ok(inventory::run(&arguments, environment));
         }
         Command::T3 { command } => return t3::run(command, environment),
     }

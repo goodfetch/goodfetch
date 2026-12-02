@@ -2722,6 +2722,11 @@ _gate-evaluate-ratchet *args:
 _gate-validate-evidence dir:
     cargo run --quiet --bin xtask -- gate validate-evidence --dir {{ dir }}
 
+# Compares expected runner listings against observed JUnit evidence per
+# `(runner, member)` in shadow mode (`E6`, #4325): strictly diagnostic.
+_gate-shadow-inventory *args:
+    cargo run --quiet --bin xtask -- gate shadow-inventory {{ args }}
+
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
 # defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).

@@ -29,6 +29,10 @@ pub(crate) enum Ending {
 
 pub(crate) struct TestCase {
     pub(crate) test: String,
+    /// Enclosing `<testsuite name="...">` attribute (used for runner-specific member attribution).
+    pub(crate) suite: String,
+    /// `<testcase classname="...">` attribute (used for Vitest/Playwright/pytest file attribution).
+    pub(crate) classname: String,
     pub(crate) ending: Ending,
     /// Its `<failure>` and `<error>` elements: one per failed run of a test
     /// Vitest repeated.
@@ -284,6 +288,8 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     };
     Ok(TestCase {
         test,
+        suite: suite.to_owned(),
+        classname: class,
         ending: Ending::Passed,
         failures: 0,
         duration_seconds,

@@ -568,6 +568,31 @@ record() {
     just _gate-record "$layer" "$planned" "$1" fail ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"}
   fi
 }
+# Shadow-mode test inventory check (`E6`, #4325): compares expected runner
+# listings against observed JUnit evidence per `(runner, member)` during
+# planned runs, strictly diagnostic (never alters gate verdicts).
+shadow_inventory_check() {
+  local step_name=$1 ev_dir="" members_list="" step_action="" shadow_args=()
+  [[ -n $planning && $planned != none ]] || return 0
+  [[ ${#step_evidence_dirs[@]} -gt 0 ]] || return 0
+  shadow_args=(--step "$step_name" --summary-file "target/gate-evidence/${step_name}-shadow-inventory.json")
+  if [[ -n ${GOODFETCH_SHADOW_LISTING_DIR:-} ]]; then
+    shadow_args+=(--listings-dir "$GOODFETCH_SHADOW_LISTING_DIR")
+  fi
+  step_action=$(action "$step_name" 2>/dev/null || true)
+  if [[ $step_action == part ]]; then
+    members_list=$(output_value "$step_name.members" "$plan" 2>/dev/null || true)
+  elif [[ $step_action == run ]]; then
+    members_list=$(output_value members "$plan" 2>/dev/null || true)
+  fi
+  if [[ -n $members_list && $members_list != - ]]; then
+    shadow_args+=(--members "$members_list")
+  fi
+  for ev_dir in "${step_evidence_dirs[@]}"; do
+    [[ ! -f $ev_dir/manifest.json ]] || shadow_args+=(--evidence-dir "$ev_dir")
+  done
+  just _gate-shadow-inventory "${shadow_args[@]}" || true
+}
 # Evaluates the `t2-integration` bounded circuit breaker (#4202): returns 0
 # to continue or 1 when tripped (setting `breaker_tripped` and `halted_reason`).
 breaker_tripped=""
@@ -767,6 +792,7 @@ gated() {
     check_t2_circuit_breaker "$step" "$status" "$log_file" || true
   fi
   record "$step" "$status"
+  [[ -z $ev_dir ]] || shadow_inventory_check "$step"
   [[ $status -eq 0 ]] || keep_results "$step"
   [[ $status -eq 0 ]] || went_red "$step" "$status"
 }
@@ -839,6 +865,7 @@ pre_merge_suite() {
     fi
   fi
   record "$step_name" "$status" "$halted"
+  shadow_inventory_check "$step_name"
   [[ $status -eq 0 ]] || keep_results "$step_name"
   [[ $status -eq 0 ]] || went_red "$step_name" "$status"
 }
@@ -973,6 +1000,7 @@ pre_merge_suite_chunked() {
     halted_reason=""
   fi
   record "$step_name" "$overall" "$halted"
+  shadow_inventory_check "$step_name"
   [[ $overall -eq 0 ]] || keep_results "$step_name"
   [[ $overall -eq 0 ]] || went_red "$step_name" "$overall"
 }

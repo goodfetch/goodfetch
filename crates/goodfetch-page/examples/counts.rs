@@ -94,6 +94,16 @@ const FILTER_LISTS_OFF: &str = "filter_lists_off";
 /// clean pages skip `Fetch.enable` and pause nothing (#1895).
 const CLEAN_POOL: &str = "clean_pool";
 
+/// The Borrowed cell whose page registers a service worker that fetches
+/// allowed, egress-refused, and Filter-list-blocked requests through the
+/// interception pipeline and Run trace writer (ADRs 0121 and 0140, #2375).
+const SERVICE_WORKER: &str = "service_worker";
+
+/// The clean relayed pool cell with `browser.service_workers: block`: the
+/// blocked service worker never runs and costs zero `Fetch` messages
+/// (ADRs 0121 and 0140, #2375).
+const SERVICE_WORKERS_BLOCK: &str = "service_workers_block";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -198,12 +208,34 @@ fn cells() -> Vec<Cell> {
             removes: &[],
             counts_none_of: &[],
         },
+        service_worker_cell(),
     ];
     cells.extend(pool_cells());
     cells
 }
 
-fn pool_cells() -> [Cell; 6] {
+/// A Borrowed page whose service worker fetches allowed, egress-refused, and
+/// Filter-list-blocked requests through the interception pipeline and Run trace
+/// writer (ADRs 0121 and 0140, #2375).
+fn service_worker_cell() -> Cell {
+    Cell {
+        name: SERVICE_WORKER,
+        browsers: session::Browsers::Borrowed,
+        viewer: session::Viewer::Off,
+        settings: json!({}),
+        removes: &[],
+        counts_none_of: &[
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ],
+    }
+}
+
+fn pool_cells() -> [Cell; 7] {
     [
         // The same documents on pages of a browser pool (C7), as Foxhound's
         // crawl opens and releases them for its handlers with page reuse on
@@ -269,6 +301,35 @@ fn pool_cells() -> [Cell; 6] {
                 Row::InterceptedMatches,
                 Row::InterceptedCompilations,
                 Row::InterceptedFetchMessages,
+            ],
+        },
+        // A clean relayed pool Session with `browser.service_workers: block`:
+        // the blocked service worker is closed before running and costs zero
+        // `Fetch` messages (ADRs 0121 and 0140, #2375).
+        Cell {
+            name: SERVICE_WORKERS_BLOCK,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "filter_lists": {
+                    "ads": false, "trackers": false, "annoyances": false, "first_party_scripts": false,
+                },
+                "browser": { "block_resources": [], "service_workers": "block" },
+            }),
+            removes: &[
+                Row::CdpSends,
+                Row::InterceptedMatches,
+                Row::InterceptedFetchMessages,
+            ],
+            counts_none_of: &[
+                Row::InterceptedMatches,
+                Row::InterceptedCompilations,
+                Row::InterceptedFetchMessages,
+                Row::InterceptedSpawns,
+                Row::InterceptedFileOpens,
+                Row::RunTraceFileOpens,
+                Row::RunTraceSpawns,
+                Row::RunTraceFormattingOff,
             ],
         },
         // The pool's pages again, of an `identified` Session: its key was
@@ -341,10 +402,10 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         Value::Object(settings) => settings,
         other => panic!("a cell's settings are an object, not {other}"),
     };
-    let armed = if cell.name == ROUTED {
-        session::Armed::RouteAndListener
-    } else {
-        session::Armed::Nothing
+    let armed = match cell.name {
+        ROUTED => session::Armed::RouteAndListener,
+        SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
+        _ => session::Armed::Nothing,
     };
     Counted {
         name: cell.name,
@@ -364,7 +425,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 
 /// The units the browser and the program counted of `session`, by name.
 fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
-    let is_clean_pool = name == CLEAN_POOL;
+    let is_clean_pool = name == CLEAN_POOL || name == SERVICE_WORKERS_BLOCK;
     let is_defaults = name == "default" || name == "pool";
     let no_listener_pages = if name == ROUTED {
         0
@@ -446,6 +507,28 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
     );
 }
 
+/// Fails unless `cell`'s service worker attachment, closure, request, and
+/// `Fetch` message counts match its configuration (ADRs 0121 and 0140, #2375).
+fn service_worker_checked(cell: &Counted) {
+    let session = &cell.session;
+    let expected = match cell.name {
+        SERVICE_WORKER => (1, 0, 3, 7),
+        SERVICE_WORKERS_BLOCK => (1, 1, 0, 0),
+        _ => (0, 0, 0, 0),
+    };
+    assert_eq!(
+        (
+            session.worker_attached,
+            session.worker_closed,
+            session.worker_requests,
+            session.worker_fetch_messages,
+        ),
+        expected,
+        "the cell {} observed unexpected service worker counts",
+        cell.name
+    );
+}
+
 /// Fails unless `cell`'s browser paused requests, answered stand-ins when
 /// Filter lists are on (and none when all lists are off), fulfilled its routed
 /// requests through `route.handle` / `route.fulfill` only in the
@@ -453,8 +536,9 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
 /// `browser.block_resources`, and signed each continued request only in the
 /// `identified` cell.
 fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
+    service_worker_checked(cell);
     let session = &cell.session;
-    if cell.name == CLEAN_POOL {
+    if cell.name == CLEAN_POOL || cell.name == SERVICE_WORKERS_BLOCK {
         assert!(
             session.requests > 0
                 && session.paused == 0
@@ -775,7 +859,10 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
     // `C5.pauses_at_defaults` applies to the default-settings cells alone
     // (#1895). A planted run still reports the planted count in every cell.
-    if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+    if cell.name != CLEAN_POOL
+        && cell.name != SERVICE_WORKERS_BLOCK
+        && planted != Some(Row::InterceptedFetchMessages.name())
+    {
         counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
     }
     if cell.name != "default"

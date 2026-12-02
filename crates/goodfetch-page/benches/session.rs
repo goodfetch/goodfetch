@@ -341,6 +341,15 @@ const ROUTED_BODY_BASE64: &str = "R0lGODlhAQABAAAAACw=";
 /// when `cache.mode` is `revalidate` or `replay` (ADR 0140, #796).
 const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
 
+/// Synthetic service worker target, session, script URL, and worker-originated
+/// request URLs for B2's service worker cells (ADRs 0121 and 0140, #2375).
+const SERVICE_WORKER_TARGET: &str = "sw-target-1";
+const SERVICE_WORKER_SESSION: &str = "sw-session-1";
+const SERVICE_WORKER_SCRIPT: &str = "http://192.0.2.1/sw.js";
+const SERVICE_WORKER_ALLOWED: &str = "http://192.0.2.1/sw/data.json";
+const SERVICE_WORKER_REFUSED: &str = "http://198.51.100.7/sw/blocked.json";
+const SERVICE_WORKER_TRACKER: &str = "http://192.0.2.1/js/adobe-analytics.js";
+
 /// The guard's check, disarm, and `set_value` source markers, so the scripted
 /// browser verifies that none are sent outside the one-time per-document
 /// guard bundle evaluation (ADR 0140's C3, #1893).
@@ -454,6 +463,14 @@ pub(crate) struct Counted {
     /// The requests the browser was told to continue with a `Signature`
     /// header, each once.
     pub(crate) signed: u64,
+    /// Service worker targets attached by the scripted browser (#2375).
+    pub(crate) worker_attached: u64,
+    /// Service worker targets closed before running (`Target.closeTarget`, #2375).
+    pub(crate) worker_closed: u64,
+    /// Requests paused on a service worker's own session (#2375).
+    pub(crate) worker_requests: u64,
+    /// `Fetch.*` commands and events sent or read on a service worker's session (#2375).
+    pub(crate) worker_fetch_messages: u64,
     /// The Live view frames the viewer got, each once: none with no viewer.
     pub(crate) frames: u64,
     /// Its Counted work.
@@ -617,12 +634,30 @@ struct Units {
     /// The requests continued with a `Signature` header, which no row is
     /// held per.
     signed: AtomicU64,
+    /// Service worker targets attached by the scripted browser (#2375).
+    worker_attached: AtomicU64,
+    /// Service worker targets closed before running (#2375).
+    worker_closed: AtomicU64,
+    /// Requests paused on a service worker session (#2375).
+    worker_requests: AtomicU64,
+    /// `Fetch.*` commands and events on a service worker session (#2375).
+    worker_fetch_messages: AtomicU64,
 }
 
 impl Units {
     fn reading(&self) -> [u64; 4] {
         [&self.commands, &self.requests, &self.paused, &self.refused]
             .map(|unit| unit.load(Ordering::Relaxed))
+    }
+
+    fn worker_reading(&self) -> [u64; 4] {
+        [
+            &self.worker_attached,
+            &self.worker_closed,
+            &self.worker_requests,
+            &self.worker_fetch_messages,
+        ]
+        .map(|unit| unit.load(Ordering::Relaxed))
     }
 }
 
@@ -651,6 +686,12 @@ struct Requests {
     /// Target sessions on which `Fetch.enable` was sent; clean relayed pages
     /// omit `Fetch.enable` and navigate without pausing any request (#1895).
     fetch_enabled: BTreeSet<String>,
+    /// Whether this cell registers a service worker on `PAGES[1]` (#2375).
+    service_worker_armed: bool,
+    /// Whether the service worker target has already been attached once.
+    service_worker_attached: bool,
+    /// Whether the service worker target was closed before running.
+    service_worker_closed: bool,
     next: u64,
 }
 
@@ -697,12 +738,96 @@ impl Requests {
     /// Simulates navigating a clean page whose target never enabled `Fetch`:
     /// loads the document and its 5 subresources directly through the relay
     /// with zero `Fetch.requestPaused` events (#1895).
-    fn navigate_unpaused(&mut self, url: &str, frame_id: &str, units: &Units) -> Vec<Value> {
+    fn navigate_unpaused(
+        &mut self,
+        url: &str,
+        frame_id: &str,
+        context_id: &str,
+        units: &Units,
+    ) -> Vec<Value> {
         self.next += 1;
         let network_id = format!("network-{}", self.next);
         // 1 Document + 5 subresources, matching `answered`'s `subresources`.
         units.requests.fetch_add(6, Ordering::Relaxed);
-        navigated(url, &network_id, frame_id)
+        let mut events = navigated(url, &network_id, frame_id);
+        if let Some(attached) = self.attach_service_worker_if_due(url, context_id, units) {
+            events.push(attached);
+        }
+        events
+    }
+
+    /// Emits a root `Target.attachedToTarget` for B2's synthetic service worker
+    /// once per Session on `PAGES[1]` when `service_worker_armed` is set (#2375).
+    fn attach_service_worker_if_due(
+        &mut self,
+        url: &str,
+        context_id: &str,
+        units: &Units,
+    ) -> Option<Value> {
+        if !self.service_worker_armed || self.service_worker_attached || url != PAGES[1] {
+            return None;
+        }
+        self.service_worker_attached = true;
+        units.worker_attached.fetch_add(1, Ordering::Relaxed);
+        Some(json!({
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": SERVICE_WORKER_SESSION,
+                "targetInfo": {
+                    "targetId": SERVICE_WORKER_TARGET,
+                    "type": "service_worker",
+                    "title": "",
+                    "url": SERVICE_WORKER_SCRIPT,
+                    "attached": true,
+                    "canAccessOpener": false,
+                    "browserContextId": context_id,
+                },
+                "waitingForDebugger": true,
+            },
+        }))
+    }
+
+    /// Pauses one service-worker-originated request on [`SERVICE_WORKER_SESSION`]
+    /// (ADRs 0121 and 0140, #2375).
+    fn pause_worker(&mut self, url: &str, kind: &'static str, units: &Units) -> Value {
+        self.next += 1;
+        let (id, network_id) = (
+            format!("interception-{}", self.next),
+            format!("network-{}", self.next),
+        );
+        units.requests.fetch_add(1, Ordering::Relaxed);
+        units.paused.fetch_add(1, Ordering::Relaxed);
+        units.worker_requests.fetch_add(1, Ordering::Relaxed);
+        units.worker_fetch_messages.fetch_add(1, Ordering::Relaxed);
+        self.paused.insert(
+            id.clone(),
+            Request {
+                url: url.to_owned(),
+                network_id: network_id.clone(),
+                frame_id: SERVICE_WORKER_TARGET.to_owned(),
+                kind,
+                hidden: false,
+                responded: false,
+                failed: false,
+            },
+        );
+        json!({
+            "method": "Fetch.requestPaused",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": id,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "frameId": SERVICE_WORKER_TARGET,
+                "resourceType": kind,
+                "networkId": network_id,
+            },
+        })
     }
     /// Pauses a request of `kind` to `url`, sent from the document at
     /// `document` in `frame_id`: its events, as the browser sends them, its
@@ -820,6 +945,7 @@ impl Requests {
         method: &str,
         id: &str,
         intercept_response: bool,
+        context_id: &str,
         units: &Units,
     ) -> Vec<Value> {
         let request = self
@@ -957,6 +1083,9 @@ impl Requests {
                 for (sub_url, kind) in subresources {
                     events.extend(self.pause(sub_url, kind, &url, &frame_id, false, units));
                 }
+                if let Some(attached) = self.attach_service_worker_if_due(&url, context_id, units) {
+                    events.push(attached);
+                }
                 events.extend(load);
                 events
             }
@@ -995,14 +1124,31 @@ impl Requests {
         method: &str,
         session_id: Option<&str>,
         params: &Value,
-        (frame_id, hop): (&str, bool),
+        (frame_id, context_id, hop): (&str, &str, bool),
         units: &Units,
     ) -> Vec<Value> {
+        if session_id == Some(SERVICE_WORKER_SESSION) && method.starts_with("Fetch.") {
+            units.worker_fetch_messages.fetch_add(1, Ordering::Relaxed);
+        }
         if method == "Fetch.enable" {
             if let Some(session_id) = session_id {
                 self.fetch_enabled.insert(session_id.to_owned());
             }
             return Vec::new();
+        }
+        if method == "Runtime.runIfWaitingForDebugger"
+            && session_id == Some(SERVICE_WORKER_SESSION)
+            && self.fetch_enabled.contains(SERVICE_WORKER_SESSION)
+            && !self.service_worker_closed
+        {
+            return [
+                (SERVICE_WORKER_ALLOWED, "Fetch"),
+                (SERVICE_WORKER_REFUSED, "Fetch"),
+                (SERVICE_WORKER_TRACKER, "Script"),
+            ]
+            .into_iter()
+            .map(|(url, kind)| self.pause_worker(url, kind, units))
+            .collect();
         }
         if method == "Page.navigate" {
             let url = params["url"].as_str().unwrap_or_default();
@@ -1015,7 +1161,7 @@ impl Requests {
             if session_id.is_some_and(|session_id| self.fetch_enabled.contains(session_id)) {
                 return self.pause(url, "Document", url, frame_id, hop, units);
             }
-            return self.navigate_unpaused(url, frame_id, units);
+            return self.navigate_unpaused(url, frame_id, context_id, units);
         }
         if method == "Fetch.continueRequest" {
             let is_probe = params["requestId"]
@@ -1032,7 +1178,7 @@ impl Requests {
         match params["requestId"].as_str() {
             Some(id) if method.starts_with("Fetch.") => {
                 let intercept_response = params["interceptResponse"] == json!(true);
-                self.answered(method, id, intercept_response, units)
+                self.answered(method, id, intercept_response, context_id, units)
             }
             _ => Vec::new(),
         }
@@ -1668,6 +1814,11 @@ struct Attachments {
     created_hidden: BTreeSet<String>,
     /// Engine browser-fetch hop sessions (identified by `Emulation.setScriptExecutionDisabled`).
     hop: BTreeSet<String>,
+    /// Each created target's `browserContextId`, so service worker targets
+    /// attach under their page's exact browser context (#2375).
+    target_context: BTreeMap<String, String>,
+    /// Each attached session's `browserContextId`.
+    session_context: BTreeMap<String, String>,
 }
 
 /// The screencast the browser plays of its page, as Chromium's: a frame as
@@ -1809,6 +1960,32 @@ fn dispatch_browser_command(
     (id, method, frame_id): (u64, &str, &str),
     (fake, page, attachments): (&mut CertifiedFakeCdp, &mut Page, &mut Attachments),
 ) -> (Vec<Value>, bool, Vec<Value>) {
+    if command.get("sessionId").and_then(Value::as_str) == Some(SERVICE_WORKER_SESSION) {
+        return (
+            vec![json!({
+                "id": id,
+                "sessionId": SERVICE_WORKER_SESSION,
+                "result": {},
+            })],
+            false,
+            Vec::new(),
+        );
+    }
+    if method == "Target.closeTarget"
+        && command["params"]["targetId"].as_str() == Some(SERVICE_WORKER_TARGET)
+    {
+        return (
+            vec![json!({ "id": id, "result": { "success": true } })],
+            false,
+            vec![json!({
+                "method": "Target.detachedFromTarget",
+                "params": {
+                    "sessionId": SERVICE_WORKER_SESSION,
+                    "targetId": SERVICE_WORKER_TARGET,
+                },
+            })],
+        );
+    }
     if let Some(handled) = benchmark_answered(method, &command["params"], frame_id, page) {
         let (mut answer, events) = match handled {
             Ok((result, events)) => (json!({ "id": id, "result": result }), events),
@@ -1820,6 +1997,21 @@ fn dispatch_browser_command(
         return (vec![answer], false, events);
     }
     let exchange = fake.handle_raw(text);
+    if method == "Target.createTarget"
+        && let Some(tid) = exchange
+            .messages
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .and_then(|m| m["result"]["targetId"].as_str())
+    {
+        let context_id = command["params"]["browserContextId"]
+            .as_str()
+            .unwrap_or("DEFAULT-CONTEXT-1")
+            .to_owned();
+        attachments
+            .target_context
+            .insert(tid.to_owned(), context_id);
+    }
     if method == "Target.attachToTarget"
         && let Some(sid) = exchange
             .messages
@@ -1827,6 +2019,14 @@ fn dispatch_browser_command(
             .find(|m| m.get("id") == Some(&json!(id)))
             .and_then(|m| m["result"]["sessionId"].as_str())
     {
+        let context_id = command["params"]["targetId"]
+            .as_str()
+            .and_then(|tid| attachments.target_context.get(tid))
+            .cloned()
+            .unwrap_or_else(|| "DEFAULT-CONTEXT-1".to_owned());
+        attachments
+            .session_context
+            .insert(sid.to_owned(), context_id);
         if attachments.background_next {
             attachments.background.insert(sid.to_owned());
         }
@@ -1902,11 +2102,14 @@ fn record_target_command(
 /// lifecycle through [`CertifiedFakeCdp`], answers B2 benchmark workload
 /// commands, and sends each command's response and events until the engine
 /// closes it or asks it to close.
-async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
+async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, service_worker: bool) {
     let mut fake = CertifiedFakeCdp::new();
     let mut seen = BTreeSet::new();
     let mut page = Page::blank();
-    let mut requests = Requests::default();
+    let mut requests = Requests {
+        service_worker_armed: service_worker,
+        ..Requests::default()
+    };
     let mut attachments = Attachments::default();
     let mut screencast = Screencast::default();
     while let Some(text) = wire.next().await {
@@ -1921,6 +2124,12 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             counts.units.commands.fetch_add(1, Ordering::Relaxed);
             record_target_command(method, &command, &mut attachments, &mut page, &counts);
             record_reading(method, &command["params"], &page, &counts);
+            if method == "Target.closeTarget"
+                && command["params"]["targetId"].as_str() == Some(SERVICE_WORKER_TARGET)
+            {
+                requests.service_worker_closed = true;
+                counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Some(plant) = &plant {
             plant();
@@ -1928,6 +2137,10 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
         let frame_id = session_id
             .and_then(|sid| fake.frame_id_for_session(sid))
             .unwrap_or(FRAME)
+            .to_owned();
+        let context_id = session_id
+            .and_then(|sid| attachments.session_context.get(sid))
+            .map_or("DEFAULT-CONTEXT-1", String::as_str)
             .to_owned();
         let (mut messages, close_transport, mut extra_events) = dispatch_browser_command(
             &text,
@@ -1941,11 +2154,11 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
                 method,
                 session_id,
                 &command["params"],
-                (&frame_id, on_hop),
+                (&frame_id, &context_id, on_hop),
                 &counts.units,
             ));
             let on_background = session_id.is_some_and(|s| attachments.background.contains(s));
-            if !on_background && !on_hop {
+            if !on_background && !on_hop && session_id != Some(SERVICE_WORKER_SESSION) {
                 extra_events.extend(screencast.heard(method));
             }
         }
@@ -2298,7 +2511,7 @@ impl Client {
     }
 }
 
-/// What the program arms on a Borrowed browser's page before it navigates.
+/// What the program arms on a Borrowed or Pool browser's page before it navigates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Armed {
     /// Nothing.
@@ -2307,6 +2520,10 @@ pub(crate) enum Armed {
     /// `route.fulfill` (#2064), and a `page.on` listener of the page's
     /// requests: two more parts of the Page that read its events.
     RouteAndListener,
+    /// Attaches a synthetic service worker target on `PAGES[1]` so its own
+    /// requests pass interception under `allow` or the worker is closed with
+    /// zero `Fetch` messages under `block` (ADRs 0121 and 0140, #2375).
+    ServiceWorker,
 }
 
 /// What the program hands the viewer once its Session's page opened: the
@@ -2893,7 +3110,7 @@ fn declared(count: usize) -> Value {
 async fn quiet(units: &Units, work: &CountedWork) {
     let reading = || {
         let counts: Vec<u64> = Row::ALL.iter().map(|row| work.read(*row)).collect();
-        (units.reading(), counts)
+        (units.reading(), units.worker_reading(), counts)
     };
     let mut last = reading();
     loop {
@@ -3325,12 +3542,21 @@ pub(crate) fn counted(
         let engine = engine_with_pins(metrics, launcher, pins);
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
+        let service_worker = armed == Armed::ServiceWorker;
         let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
-            Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
+            Browsers::Borrowed => {
+                Box::pin(browser_end(listener, heard.clone(), plant, service_worker))
+            }
             Browsers::Pool
             | Browsers::PoolReuseOff
             | Browsers::PoolSpareBlank
-            | Browsers::PoolHops => Box::pin(pool_ends(listener, heard.clone(), plant, None)),
+            | Browsers::PoolHops => Box::pin(pool_ends(
+                listener,
+                heard.clone(),
+                plant,
+                None,
+                service_worker,
+            )),
         };
         let (watch, watched) = oneshot::channel();
         let watch = (viewer == Viewer::On).then_some(watch);
@@ -3441,6 +3667,10 @@ fn build_counted(
         route_fulfilled: heard.units.route_fulfilled.load(Ordering::Relaxed),
         routed_handled,
         signed: heard.units.signed.load(Ordering::Relaxed),
+        worker_attached: heard.units.worker_attached.load(Ordering::Relaxed),
+        worker_closed: heard.units.worker_closed.load(Ordering::Relaxed),
+        worker_requests: heard.units.worker_requests.load(Ordering::Relaxed),
+        worker_fetch_messages: heard.units.worker_fetch_messages.load(Ordering::Relaxed),
         frames,
         work,
         encodings,
@@ -3479,7 +3709,7 @@ pub(crate) fn alive_around_a_recycle(home: &Path, metrics: Metrics) -> (u64, u64
         let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
         let engine = engine(metrics, launcher);
         let (network, dialer) = transport::in_memory();
-        let served = pool_ends(listener, heard.clone(), None, None);
+        let served = pool_ends(listener, heard.clone(), None, None, false);
         let client = async {
             let mut client = Client::connected(&dialer).await;
             client.start_run(settings).await;
@@ -3567,6 +3797,7 @@ pub(crate) fn recycle_on_governor_sample(
             heard.clone(),
             None,
             Some(Arc::clone(&launched_count)),
+            false,
         );
         let client = async {
             let mut client = Client::connected(&dialer).await;
@@ -3628,7 +3859,7 @@ pub(crate) fn alive_around_a_retirement(home: &Path, metrics: Metrics) -> (u64, 
         let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
         let engine = engine(metrics, launcher);
         let (network, dialer) = transport::in_memory();
-        let served = pool_ends(listener, heard.clone(), None, None);
+        let served = pool_ends(listener, heard.clone(), None, None, false);
         let client = async {
             let mut client = Client::connected(&dialer).await;
             client.start_run(settings).await;
@@ -3687,7 +3918,12 @@ pub(crate) fn dependencies(home: &Path) -> Dependencies {
 }
 
 /// Accepts the engine's one connection and plays the browser on it.
-async fn browser_end(listener: TcpListener, heard: Heard, plant: Option<Plant>) {
+async fn browser_end(
+    listener: TcpListener,
+    heard: Heard,
+    plant: Option<Plant>,
+    service_worker: bool,
+) {
     let (stream, _) = listener
         .accept()
         .await
@@ -3695,7 +3931,7 @@ async fn browser_end(listener: TcpListener, heard: Heard, plant: Option<Plant>) 
     let socket = tokio_tungstenite::accept_async(stream)
         .await
         .expect("invariant: the engine speaks WebSocket");
-    browser(Wire(Box::new(socket)), heard, plant).await;
+    browser(Wire(Box::new(socket)), heard, plant, service_worker).await;
 }
 
 /// Accepts every loopback WebSocket connection the browser pool launches and
@@ -3705,6 +3941,7 @@ async fn pool_ends(
     heard: Heard,
     plant: Option<Plant>,
     accepted: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    service_worker: bool,
 ) {
     let mut browsers = FuturesUnordered::new();
     loop {
@@ -3718,7 +3955,12 @@ async fn pool_ends(
                     let socket = tokio_tungstenite::accept_async(stream)
                         .await
                         .expect("invariant: the engine speaks WebSocket");
-                    browsers.push(browser(Wire(Box::new(socket)), heard.clone(), plant.clone()));
+                    browsers.push(browser(
+                        Wire(Box::new(socket)),
+                        heard.clone(),
+                        plant.clone(),
+                        service_worker,
+                    ));
                 }
                 Err(_) => break,
             },

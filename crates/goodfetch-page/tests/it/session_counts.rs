@@ -1528,3 +1528,140 @@ fn a_planted_unit_on_the_routed_cell_adds_one_a_command(#[case] row: Row) {
         row.name()
     );
 }
+
+/// On the service-worker cell (`Armed::ServiceWorker`), the worker's own
+/// requests (allowed, egress-refused, and Filter-list-blocked) pass the
+/// interception pipeline and the Run trace's one writer with zero spawns, zero
+/// file opens, zero compilations, zero off-kind formatting, and one CDP answer
+/// per pause (ADRs 0121 and 0140, #2375).
+///
+/// Covers: setting:browser.service_workers
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run trace request log once its engine ended"
+)]
+#[test]
+fn a_service_workers_requests_pass_interception_and_run_trace_within_c5_and_e5_limits() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let Counted {
+        requests,
+        paused,
+        refused,
+        worker_attached,
+        worker_closed,
+        worker_requests,
+        worker_fetch_messages,
+        work,
+        ..
+    } = counted(
+        (Browsers::Borrowed, Armed::ServiceWorker, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+
+    assert_eq!((worker_attached, worker_closed, worker_requests), (1, 0, 3));
+    assert_eq!(worker_fetch_messages, 7);
+    assert_eq!((requests, paused, refused), (39, 45, 13));
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedAnswers,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, paused, 0, 0, 0]
+    );
+    let trace = std::fs::read_to_string(
+        HomeLayout::of(home.path()).run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_REQUESTS),
+    )
+    .expect("Run trace request log was written");
+    let worker_entries: Vec<Value> = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["event"] == json!("service_worker.request"))
+        .collect();
+    assert_eq!(worker_entries.len(), 3, "{worker_entries:?}");
+}
+
+/// With `browser.service_workers: block` on a clean relayed pool Session, the
+/// blocked service worker is closed before running, emits zero requests and
+/// zero `Fetch` messages (`C5.fetch_messages_no_rule == 0`), and planting a
+/// unit of `C5.fetch_messages_no_rule` adds one per command (ADRs 0121 and
+/// 0140, #2375).
+///
+/// Covers: setting:browser.service_workers
+#[test]
+fn a_blocked_service_worker_costs_zero_fetch_messages_and_a_plant_fails_it() {
+    let settings = Map::from_iter([
+        (
+            "filter_lists".to_owned(),
+            json!({
+                "ads": false,
+                "trackers": false,
+                "annoyances": false,
+                "first_party_scripts": false,
+            }),
+        ),
+        (
+            "browser".to_owned(),
+            json!({ "block_resources": [], "service_workers": "block" }),
+        ),
+    ]);
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::ServiceWorker, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        settings.clone(),
+        None,
+    );
+
+    assert_eq!(
+        (
+            unplanted.worker_attached,
+            unplanted.worker_closed,
+            unplanted.worker_requests,
+            unplanted.worker_fetch_messages,
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
+            Row::InterceptedAnswers,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| unplanted.work.read(row)),
+        [0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(
+        metrics.counted_work(),
+        Row::InterceptedFetchMessages,
+    ));
+    let planted = counted(
+        (Browsers::Pool, Armed::ServiceWorker, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        settings,
+        plant,
+    );
+    assert_eq!(
+        planted.work.read(Row::InterceptedFetchMessages),
+        planted.commands
+    );
+}

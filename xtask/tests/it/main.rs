@@ -24,6 +24,7 @@ mod artifacts;
 mod batch_check;
 mod browser_releases;
 mod budgets;
+mod child_cargo_guard;
 mod chromium_expectations;
 mod chromium_gate;
 mod chromium_launch_args;
@@ -178,6 +179,8 @@ mod test_seams;
 mod test_tiers;
 mod test_tools;
 mod tlc;
+#[cfg(unix)]
+mod tool_versions;
 mod watchlist;
 mod wording;
 mod workflow_policy;

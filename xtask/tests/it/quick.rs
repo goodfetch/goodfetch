@@ -1735,8 +1735,14 @@ fn the_pre_merge_suite_selects_every_test_the_quick_suite_selects() {
     );
     workspace.write(
         "Cargo.toml",
-        b"[workspace]\nmembers = [\"tool\", \"derive\"]\nresolver = \"3\"\n",
+        b"[workspace]\nmembers = [\"tool\", \"derive\", \"goodfetch-foxhound\"]\nresolver = \"3\"\n",
     );
+    workspace.write(
+        "goodfetch-foxhound/Cargo.toml",
+        b"[package]\nname = \"goodfetch-foxhound\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write("goodfetch-foxhound/src/lib.rs", b"");
+    workspace.write("goodfetch-foxhound/tests/it.rs", b"");
     workspace.write(
         "tool/Cargo.toml",
         b"[package]\nname = \"tool\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",

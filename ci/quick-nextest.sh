@@ -17,7 +17,21 @@ filter=
 for name in ${GOODFETCH_QUICK_PACKAGES:-}; do
   filter="${filter:+$filter | }package(=$name)"
 done
+rc=0
 if [[ -z $filter ]]; then
-  exec "$cargo" nextest "$command" "$@"
+  if [[ -n ${GOODFETCH_REAL_CARGO_NEXTEST:-} ]]; then
+    "$GOODFETCH_REAL_CARGO_NEXTEST" nextest "$command" "$@" || rc=$?
+  else
+    "$cargo" nextest "$command" "$@" || rc=$?
+  fi
+else
+  if [[ -n ${GOODFETCH_REAL_CARGO_NEXTEST:-} ]]; then
+    "$GOODFETCH_REAL_CARGO_NEXTEST" nextest "$command" -E "$filter" "$@" || rc=$?
+  else
+    "$cargo" nextest "$command" -E "$filter" "$@" || rc=$?
+  fi
 fi
-exec "$cargo" nextest "$command" -E "$filter" "$@"
+if [[ -n ${GOODFETCH_NEXTEST_EXIT_FILE:-} ]]; then
+  printf '%s\n' "$rc" >"$GOODFETCH_NEXTEST_EXIT_FILE" || true
+fi
+exit "$rc"

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 import pytest
 from goodfetch_test_support.docs_samples import (
     DocsSample,
+    active_docs_samples_run_id,
+    docs_samples_counts_dir,
     lint_python_samples,
     proving_ground_docs_origin,
     read_manifest,
@@ -65,10 +67,11 @@ def executed_samples() -> Iterator[set[str]]:
     yield executed
     if MANIFEST_PATH.exists():
         write_runner_count(
-            MANIFEST_DIR / "counts" / "pytest-foxhound.json",
+            docs_samples_counts_dir(REPO_ROOT) / "pytest-foxhound.json",
             runner="pytest",
             product="foxhound",
             count=len(executed),
+            run_id=active_docs_samples_run_id(),
         )
 
 

@@ -136,3 +136,68 @@ fn one_seed_gives_one_order_in_each_runner_and_another_seed_another(#[case] runn
     assert_eq!(first, again);
     assert_ne!(first, other);
 }
+
+/// Vitest order-seed reduction (`E4`, #4323): any 64-bit unsigned seed above
+/// `2^53` is reduced modulo `2^53` in `ci/order-arguments.sh vitest` (matching
+/// `vitest.config.ts`), while Playwright and pytest keep the raw 64-bit seed.
+#[rstest]
+#[case::empty_tree(EMPTY_TREE_SEED)]
+#[case::just_above_2_pow_53("9007199254740993")]
+#[case::observed_64bit_high_bit_1("12345678901234567890")]
+#[case::observed_64bit_u64_max("18446744073709551615")]
+fn vitest_order_argument_reduces_64bit_seeds_modulo_2_pow_53_without_changing_other_runners(
+    #[case] seed_text: &str,
+) {
+    const TWO_POW_53: u64 = 1u64 << 53;
+    let seed: u64 = seed_text.parse().unwrap();
+    let expected_vitest = seed % TWO_POW_53;
+    assert!(expected_vitest < TWO_POW_53);
+
+    let workspace = Workspace::from_fixture("empty");
+    let vitest = order_arguments(&workspace, "vitest", seed_text);
+    assert_eq!(
+        vitest,
+        vec![
+            "--sequence.shuffle.tests",
+            "--sequence.shuffle.files",
+            &format!("--sequence.seed={expected_vitest}"),
+        ]
+    );
+    assert_eq!(
+        order_arguments(&workspace, "playwright", seed_text),
+        vec![format!("--shuffle={seed_text}")]
+    );
+    assert_eq!(
+        order_arguments(&workspace, "pytest", seed_text),
+        vec![
+            "-p".to_owned(),
+            "randomly".to_owned(),
+            format!("--randomly-seed={seed_text}"),
+        ]
+    );
+}
+
+/// Two consecutive 64-bit seeds above `2^63` (`12345678901234567890` and
+/// `12345678901234567891`, IEEE-754 ULP = 2048) collapse to the exact same
+/// IEEE-754 double if passed unreduced, but after modulo-2^53 reduction Vitest
+/// produces distinct, deterministic shuffle orders.
+#[test]
+fn vitest_shuffle_with_large_64bit_seeds_produces_distinct_reproducible_orders() {
+    let workspace = Workspace::from_fixture("quarantine");
+    workspace.link_installed_runners();
+    write_eight_tests(&workspace, "vitest");
+
+    let seed_a = "12345678901234567890";
+    let seed_b = "12345678901234567891";
+
+    let first_a = order(&workspace, "vitest", seed_a);
+    let again_a = order(&workspace, "vitest", seed_a);
+    let first_b = order(&workspace, "vitest", seed_b);
+
+    assert_eq!(first_a.len(), 8, "{first_a:?}");
+    assert_eq!(first_a, again_a);
+    assert_ne!(
+        first_a, first_b,
+        "large 64-bit seeds must not collapse in Vitest shuffle"
+    );
+}

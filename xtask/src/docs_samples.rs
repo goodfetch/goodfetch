@@ -74,6 +74,22 @@ pub(crate) enum Command {
         /// runner's reported count differs from the manifest's count for it.
         #[arg(long)]
         runner_counts: Vec<PathBuf>,
+        /// Optional directory of runner case-count JSON files (`*.json`).
+        #[arg(long)]
+        runner_counts_dir: Option<PathBuf>,
+        /// Fail closed when zero runner count files are supplied or found.
+        #[arg(long)]
+        require_runner_counts: bool,
+        /// Expected active run ID stamped on every runner count report (implies
+        /// `--require-runner-counts`).
+        #[arg(long)]
+        expected_run_id: Option<String>,
+        /// Restrict completeness checks to these products (`collie`, `foxhound`,
+        /// or `none` to validate only the reports present without demanding
+        /// unscheduled products). When omitted, every `(runner, product)` in
+        /// `manifest.json` must report.
+        #[arg(long)]
+        expected_product: Vec<String>,
     },
 }
 
@@ -98,11 +114,22 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             manifest,
             language_check,
             runner_counts,
+            runner_counts_dir,
+            require_runner_counts,
+            expected_run_id,
+            expected_product,
         } => check_manifest(
             &environment.root,
             manifest.as_deref(),
             language_check.as_deref(),
-            runner_counts,
+            &RunnerCountOptions {
+                paths: runner_counts,
+                dir: runner_counts_dir.as_deref(),
+                require_counts: *require_runner_counts
+                    || (expected_run_id.is_some() && !expected_product.iter().any(|p| p == "none")),
+                expected_run_id: expected_run_id.as_deref(),
+                expected_products: expected_product,
+            },
         ),
     }
 }
@@ -226,10 +253,6 @@ struct Extraction {
 
 fn extract(root: &Path) -> Result<ExitCode> {
     let output = root.join(OUTPUT);
-    if output.exists() {
-        std::fs::remove_dir_all(&output)
-            .with_context(|| format!("clearing {}", output.display()))?;
-    }
     let mut extraction = Extraction::default();
     for source in sources(root)? {
         let text = std::fs::read_to_string(root.join(&source.path))
@@ -255,8 +278,14 @@ fn extract(root: &Path) -> Result<ExitCode> {
         }
     }
     if !extraction.findings.is_empty() {
+        if output.exists() {
+            std::fs::remove_dir_all(&output)
+                .with_context(|| format!("clearing {}", output.display()))?;
+        }
         return Ok(check::report(&extraction.findings));
     }
+
+    let mut desired: BTreeMap<String, String> = BTreeMap::new();
     for product in [Product::Collie, Product::Foxhound] {
         let prefix = format!("rust/{}/", product.key());
         let mut includes =
@@ -280,18 +309,30 @@ fn extract(root: &Path) -> Result<ExitCode> {
                 "#[doc = include_str!(concat!(env!(\"GOODFETCH_DOCS_SAMPLES_DIR\"), \"/{path}\"))]\npub mod {ident} {{}}"
             );
         }
-        write(&output.join(format!("{prefix}include.rs")), &includes)?;
+        desired.insert(format!("{prefix}include.rs"), includes);
     }
     for (path, contents) in &extraction.files {
-        write(&output.join(path), contents)?;
+        desired.insert(path.clone(), contents.clone());
     }
     let manifest = serde_json::to_string_pretty(&Manifest {
         samples: extraction.samples,
     })
     .context("writing the manifest")?;
-    write(&output.join("manifest.json"), &format!("{manifest}\n"))?;
+    desired.insert("manifest.json".to_owned(), format!("{manifest}\n"));
+
+    std::fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
+    let mut written = 0usize;
+    let mut unchanged = 0usize;
+    for (rel, contents) in &desired {
+        if write_if_changed(&output.join(rel), contents)? {
+            written += 1;
+        } else {
+            unchanged += 1;
+        }
+    }
+    let pruned = prune_stale(&output, &output, &desired)?;
     output::line(&format!(
-        "{} files of samples written to {OUTPUT}",
+        "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
         extraction.files.len()
     ));
     Ok(ExitCode::SUCCESS)
@@ -319,6 +360,16 @@ struct RunnerCountEntry {
     count: usize,
     #[serde(default)]
     check: Option<Check>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+struct RunnerCountOptions<'a> {
+    paths: &'a [PathBuf],
+    dir: Option<&'a Path>,
+    require_counts: bool,
+    expected_run_id: Option<&'a str>,
+    expected_products: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -369,20 +420,51 @@ fn count_from_sources(root: &Path) -> Result<Result<Vec<LanguageCheckEntry>, Vec
     Ok(Ok(counted))
 }
 
-/// Checks each runner count report against `manifest`, returning the number of
-/// runner entries checked. When `runner_counts_paths` is non-empty, every
-/// `(runner, product)` with non-zero expected samples in `manifest` must appear
-/// in the supplied reports.
-fn check_runner_counts(
-    manifest: &Manifest,
-    runner_counts_paths: &[PathBuf],
-    findings: &mut Vec<Finding>,
-) -> Result<usize> {
-    if runner_counts_paths.is_empty() {
-        return Ok(0);
+fn collect_runner_count_paths(options: &RunnerCountOptions<'_>) -> Result<Vec<PathBuf>> {
+    let mut paths = options.paths.to_vec();
+    if let Some(dir) = options.dir
+        && dir.is_dir()
+    {
+        let mut from_dir = Vec::new();
+        for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                from_dir.push(path);
+            }
+        }
+        from_dir.sort();
+        paths.extend(from_dir);
     }
+    Ok(paths)
+}
+
+fn expected_counts_by_runner(
+    manifest: &Manifest,
+    expected_products: &[String],
+) -> BTreeMap<(String, String), usize> {
+    let expected_filter: Option<BTreeSet<&str>> = if expected_products.is_empty() {
+        None
+    } else {
+        Some(
+            expected_products
+                .iter()
+                .map(String::as_str)
+                .filter(|product| *product != "none")
+                .collect(),
+        )
+    };
     let mut expected_by_runner: BTreeMap<(String, String), usize> = BTreeMap::new();
     for sample in &manifest.samples {
+        if let Some(ref allowed) = expected_filter
+            && !allowed.contains(sample.product.as_str())
+        {
+            continue;
+        }
         let counts_for_runner = if sample.runner == "rustdoc" {
             matches!(sample.check, Check::Run | Check::Static)
         } else {
@@ -394,10 +476,35 @@ fn check_runner_counts(
                 .or_default() += 1;
         }
     }
+    expected_by_runner
+}
+
+/// Checks each runner count report against `manifest`, returning the number of
+/// runner entries checked. When `options.require_counts` is set or any runner
+/// count file is supplied, every `(runner, product)` with non-zero expected
+/// samples in `manifest` must appear in the supplied reports, and every entry
+/// must match `options.expected_run_id` when set.
+fn check_runner_counts(
+    manifest: &Manifest,
+    options: &RunnerCountOptions<'_>,
+    findings: &mut Vec<Finding>,
+) -> Result<usize> {
+    let runner_counts_paths = collect_runner_count_paths(options)?;
+    if runner_counts_paths.is_empty() {
+        if options.require_counts {
+            findings.push(Finding::new(
+                "docs-samples-runner-count",
+                "runner-counts",
+                "no runner count files were supplied or found in the counts directory",
+            ));
+        }
+        return Ok(0);
+    }
+    let expected_by_runner = expected_counts_by_runner(manifest, options.expected_products);
 
     let mut runner_checks = 0usize;
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for path in runner_counts_paths {
+    for path in &runner_counts_paths {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let parsed: RunnerCountsFile =
@@ -405,6 +512,19 @@ fn check_runner_counts(
         for entry in parsed.into_entries() {
             runner_checks += 1;
             seen.insert((entry.runner.clone(), entry.product.clone()));
+            if let Some(expected_id) = options.expected_run_id
+                && entry.run_id.as_deref() != Some(expected_id)
+            {
+                let got = entry.run_id.as_deref().unwrap_or("<missing>");
+                findings.push(Finding::new(
+                    "docs-samples-runner-run-id",
+                    format!("{}:{}", entry.runner, entry.product),
+                    format!(
+                        "{} ({}) reported run_id {got}, expected {expected_id}",
+                        entry.runner, entry.product
+                    ),
+                ));
+            }
             let expected_count = manifest
                 .samples
                 .iter()
@@ -453,7 +573,7 @@ fn check_manifest(
     root: &Path,
     manifest_path: Option<&Path>,
     language_check_path: Option<&Path>,
-    runner_counts_paths: &[PathBuf],
+    runner_options: &RunnerCountOptions<'_>,
 ) -> Result<ExitCode> {
     let manifest_file = manifest_path.map_or_else(
         || root.join(OUTPUT).join("manifest.json"),
@@ -521,7 +641,7 @@ fn check_manifest(
         }
     }
 
-    let runner_checks = check_runner_counts(&manifest, runner_counts_paths, &mut findings)?;
+    let runner_checks = check_runner_counts(&manifest, runner_options, &mut findings)?;
 
     if !findings.is_empty() {
         return Ok(check::report(&findings));
@@ -533,12 +653,57 @@ fn check_manifest(
     Ok(ExitCode::SUCCESS)
 }
 
-fn write(path: &Path, contents: &str) -> Result<()> {
+/// Writes `contents` to `path` only when the file does not exist or its bytes
+/// differ, preserving the file's modification time when unchanged.
+fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == contents.as_bytes()
+    {
+        return Ok(false);
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
+/// Removes files under `dir` whose relative path is absent from `desired`,
+/// then prunes any emptied subdirectories (never removing `root`).
+fn prune_stale(root: &Path, dir: &Path, desired: &BTreeMap<String, String>) -> Result<usize> {
+    let mut pruned = 0usize;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let path = entry.path();
+        if entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", path.display()))?
+            .is_dir()
+        {
+            pruned += prune_stale(root, &path, desired)?;
+            if std::fs::read_dir(&path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .next()
+                .is_none()
+            {
+                std::fs::remove_dir(&path)
+                    .with_context(|| format!("removing empty {}", path.display()))?;
+            }
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("stripping {}", root.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !desired.contains_key(&rel) {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing stale {}", path.display()))?;
+                pruned += 1;
+            }
+        }
+    }
+    Ok(pruned)
 }
 
 /// A deterministic Rust module identifier for a generated `#[cfg(doctest)]`
@@ -812,4 +977,101 @@ fn mcp_pair(request: &Block, answer: &Block) -> Result<String, String> {
     serde_json::to_string_pretty(&pair)
         .map(|text| format!("{text}\n"))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(runner: &str, product: &str) -> Sample {
+        Sample {
+            page: "docs/collie/install.md".to_owned(),
+            rendering: "docs/collie/install.md".to_owned(),
+            line: 1,
+            language: "bash".to_owned(),
+            markers: Vec::new(),
+            runner: runner.to_owned(),
+            product: product.to_owned(),
+            check: Check::Run,
+            file: None,
+            origin: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn check_runner_counts_honors_expected_product_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest {
+            samples: vec![sample("trycmd", "collie"), sample("trycmd", "foxhound")],
+        };
+        std::fs::write(
+            dir.path().join("trycmd-collie.json"),
+            r#"{"runner":"trycmd","product":"collie","count":1,"run_id":"run-1"}"#,
+        )
+        .unwrap();
+
+        // Scoped to collie only: passes without foxhound report.
+        let expected_collie = vec!["collie".to_owned()];
+        let mut findings = Vec::new();
+        let checked = check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: Some("run-1"),
+                expected_products: &expected_collie,
+            },
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(checked, 1);
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {}",
+            findings.len()
+        );
+
+        // Scoped to collie with wrong run_id: still fails closed.
+        let mut stale_findings = Vec::new();
+        check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: Some("run-2"),
+                expected_products: &expected_collie,
+            },
+            &mut stale_findings,
+        )
+        .unwrap();
+        assert!(
+            stale_findings
+                .iter()
+                .any(|f| f.kind == "docs-samples-runner-run-id"),
+            "expected run_id mismatch finding, got {} findings",
+            stale_findings.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_removes_symlink_without_traversing_target_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let external_file = external.path().join("keep.txt");
+        std::fs::write(&external_file, "precious").unwrap();
+
+        let link = root.path().join("stale-link");
+        std::os::unix::fs::symlink(external.path(), &link).unwrap();
+
+        let pruned = prune_stale(root.path(), root.path(), &BTreeMap::new()).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(link.symlink_metadata().is_err(), "stale symlink removed");
+        assert!(
+            external_file.exists(),
+            "external directory contents must not be touched"
+        );
+    }
 }

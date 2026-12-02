@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 47] = [
+const NARROWED: [Narrowed; 49] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -144,7 +144,11 @@ const NARROWED: [Narrowed; 47] = [
     read_by("ci/merge-cap.sh", &[]),
     read_by("ci/backstop-green.sh", &[]),
     read_by("ci/quick.sh", &[]),
-    read_by("ci/results", &[]),
+    // ci/results/store-dir.sh is run by `just _gate-ingest-results` from
+    // `ci/pre-merge.sh`, so it stays an un-narrowed gate input.
+    read_by("ci/results/daily-ingest.sh", &[]),
+    read_by("ci/results/ingest.sh", &[]),
+    read_by("ci/results/push.sh", &[]),
     read_by("ci/release", &[]),
     read_by("ci/stop-format.sh", &[]),
     read_by("ci/v8-corruption.sh", &[]),

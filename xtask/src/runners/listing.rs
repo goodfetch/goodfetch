@@ -61,10 +61,35 @@ pub(crate) fn output(
     target_directory: Option<&Path>,
     changed_since: Option<&str>,
 ) -> Result<Vec<u8>> {
+    output_with_nextest_profile(
+        runner,
+        root,
+        cargo,
+        cargo_profile,
+        None,
+        target_directory,
+        changed_since,
+    )
+}
+
+/// Like [`output`], additionally passing `--profile <nextest_profile>` to
+/// `cargo nextest list` so `.config/nextest.toml` suite filters apply.
+pub(crate) fn output_with_nextest_profile(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    cargo_profile: Option<&str>,
+    nextest_profile: Option<&str>,
+    target_directory: Option<&Path>,
+    changed_since: Option<&str>,
+) -> Result<Vec<u8>> {
     let output = match runner {
         Runner::Nextest => {
             let mut command = crate::child_cargo::command(cargo);
             command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
+            if let Some(profile) = nextest_profile {
+                command.args(["--profile", profile]);
+            }
             if let Some(profile) = cargo_profile {
                 command.args(["--cargo-profile", profile]);
             }

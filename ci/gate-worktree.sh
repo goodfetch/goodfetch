@@ -12,6 +12,7 @@
 # start. Sourced, never run. It
 # keeps to bash 3.2, which stock macOS runs.
 
+gate_worktree_ci_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 worktree="$root/.claude/worktrees/${gate_worktree_name:-merge-gate}"
 lock="$worktree.lock"
@@ -144,32 +145,50 @@ gate_worktree_unlock() {
   guard_release
 }
 
+# Resolves the tracked preserved-directories registry for `target/`, preferring
+# the checked-out commit's copy and falling back to this script's directory.
+gate_preserved_target_dirs_file() {
+  if [[ -f "$worktree/ci/preserved-target-dirs.txt" ]]; then
+    echo "$worktree/ci/preserved-target-dirs.txt"
+  else
+    echo "$gate_worktree_ci_dir/preserved-target-dirs.txt"
+  fi
+}
+
+# Returns 0 when `$2` is listed in the preserved-directories registry `$1`.
+gate_is_preserved_target_dir() {
+  local registry=$1 name=$2 line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == "$name" ]]; then
+      return 0
+    fi
+  done <"$registry"
+  return 1
+}
+
 # Resets the worktree to `commit` and nothing else: tracked files as
 # committed, every other file removed but the build caches (`target/`, the
 # Python environment and the npm packages, which `just fetch` brings to the
 # head's lockfiles, without Vite's pre-bundled dependencies), and no step's
 # output from an earlier gate in `target/`.
 gate_worktree_checkout() {
-  local commit=$1 entry
+  local commit=$1 entry registry
   if [[ -e "$worktree/.git" ]]; then
     git -C "$worktree" checkout --quiet --force --detach "$commit"
     git -C "$worktree" clean -ffdxq -e /target/ -e /.venv/ -e node_modules/
   else
     git worktree add --quiet --lock --detach "$worktree" "$commit"
   fi
+  registry=$(gate_preserved_target_dirs_file)
   shopt -s nullglob
   for entry in "$worktree"/target/*; do
-    case ${entry##*/} in
-      # Cargo's build folders (the profiles', the MSRV's, perf's base's and
-      # the stress run's base listing's), perf's base worktree, which its next
-      # run moves to the next base (xtask perf build), the tests' temporary
-      # folder with its fixture builds, the TLA+ tools, each checked against
-      # its pinned SHA-256 when used,
-      # and the listings saved for the base of the next gate (ci/merge-pr.sh).
-      # The backstop's own record of its full run, which reuses nothing, goes.
-      CACHEDIR.TAG | debug | release | ci-test | msrv | perf-base | perf-base-tree | stress-base | tmp | tla-tools | stress-listings) ;;
-      *) rm -rf "$entry" ;;
-    esac
+    if ! gate_is_preserved_target_dir "$registry" "${entry##*/}"; then
+      rm -rf "$entry"
+    fi
   done
   shopt -u nullglob
   # Vite's pre-bundled dependencies (Vitest's in `node_modules/.vite/`, any

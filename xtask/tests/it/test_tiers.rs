@@ -132,22 +132,25 @@ fn nextest_cost_and_suite_profiles_resolve_expected_tests(
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits directly under the workspace root");
-    let output = Command::new("cargo")
-        .current_dir(repo_root)
-        .env("GOODFETCH_TEST_TOOLS", "")
-        .env("NEXTEST_NO_PAGER", "1")
-        .args([
-            "nextest",
-            "list",
-            "--no-pager",
-            "--cargo-quiet",
-            "-P",
-            profile,
-            "-p",
-            package,
-        ])
-        .output()
-        .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"));
+    let output = goodfetch_test_support::child_cargo::command_with_target_dir(
+        "cargo",
+        repo_root.join("target/tmp/test-tiers-nextest"),
+    )
+    .current_dir(repo_root)
+    .env("GOODFETCH_TEST_TOOLS", "")
+    .env("NEXTEST_NO_PAGER", "1")
+    .args([
+        "nextest",
+        "list",
+        "--no-pager",
+        "--cargo-quiet",
+        "-P",
+        profile,
+        "-p",
+        package,
+    ])
+    .output()
+    .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"));
     assert!(
         output.status.success(),
         "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",

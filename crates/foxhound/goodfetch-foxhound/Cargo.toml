@@ -196,10 +196,12 @@ harness = false
 name = "instructions"
 harness = false
 
-# Its tests start the Proving ground through the test tool manifest, so a
-# change to it runs them (TESTING.md, Commands).
+# Its tests start the Proving ground through the test tool manifest and read
+# generated TypeScript and Python SDK files, so a change to any runs them
+# (TESTING.md, Commands; #4299).
 [package.metadata.goodfetch]
 runs = ["goodfetch-proving-ground"]
+reads = ["sdks/python/foxhound", "sdks/typescript/foxhound"]
 
 [lints]
 workspace = true

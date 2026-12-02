@@ -504,16 +504,42 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
     );
 }
 
-/// Every `page.goto` on a Borrowed browser cell returns the document encoding
-/// read inside the composed detection read (#3239).
-fn encodings_read(name: &str, session: &session::Counted) {
+/// Every non-blocked `page.goto` on a Borrowed browser cell returns the
+/// document encoding read inside the composed detection read, covering both
+/// `UTF-8` pages and B2's `Shift_JIS` page (#699, #3239, #3241).
+fn encodings_read(cell: &Counted) {
+    let session = &cell.session;
+    if cell.browsers != session::Browsers::Borrowed {
+        return;
+    }
+    let has_shift_jis = session
+        .encodings
+        .iter()
+        .any(|encoding| encoding.as_deref() == Some("Shift_JIS"));
+    let has_utf8 = session
+        .encodings
+        .iter()
+        .any(|encoding| encoding.as_deref() == Some("UTF-8"));
+    let all_known = session
+        .encodings
+        .iter()
+        .all(|encoding| matches!(encoding.as_deref(), Some("UTF-8" | "Shift_JIS")));
     assert!(
-        session
-            .encodings
-            .iter()
-            .all(|encoding| encoding.as_deref() == Some("UTF-8")),
-        "the cell {name} missed document encoding: {:?}",
+        has_shift_jis && has_utf8 && all_known,
+        "the cell {} missed UTF-8 or Shift_JIS document encoding: {:?}",
+        cell.name,
         session.encodings
+    );
+}
+
+/// Every cell with `browser.block_classification` on finds B2's challenge
+/// page Block cause once; `block_classification_off` finds none (#849, #3241).
+fn blocks_classified(cell: &Counted) {
+    let expected = u64::from(cell.name != "block_classification_off");
+    assert_eq!(
+        cell.session.blocks_found, expected,
+        "the cell {} found {} Block causes (expected {expected})",
+        cell.name, cell.session.blocks_found
     );
 }
 
@@ -668,7 +694,8 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
         "the cell {} navigated nowhere",
         cell.name
     );
-    encodings_read(cell.name, session);
+    encodings_read(cell);
+    blocks_classified(cell);
     page_events_counted(cell, planted);
     assert_eq!(
         session.frames > 0,

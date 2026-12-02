@@ -2301,8 +2301,8 @@ fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_h
 
 #[test]
 fn stage_fail_fast_skips_heavier_stages_while_keeping_keep_going_within_quick_and_lint() {
-    // 1. Failure in `pre-filter` halts before `cross-compile`, `quick-and-lint`,
-    // and `t2-integration`.
+    // 1. Failure in `pre-filter` halts before the merged `quick-and-lint`
+    // (`cross-compile`, `lint`, and siblings) and `t2-integration` stages.
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
@@ -2337,33 +2337,7 @@ fn stage_fail_fast_skips_heavier_stages_while_keeping_keep_going_within_quick_an
         run.gate
     );
 
-    // 2. Failure in `cross-compile` halts before `quick-and-lint` and `t2-integration`.
-    let workspace2 = Workspace::from_fixture("empty");
-    let stand_in2 = stand_in_just(&workspace2);
-    std::fs::write(
-        stand_in2.join("plan"),
-        no_earlier_run(&workspace2, "planned"),
-    )
-    .unwrap();
-    std::fs::write(stand_in2.join("failing"), "cross-compile").unwrap();
-    let run2 = pre_merge_with_env(
-        &workspace2,
-        &stand_in2,
-        &["all"],
-        &[
-            ("GOODFETCH_GATE_CGROUP", "off"),
-            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
-        ],
-    );
-    assert_eq!(run2.code, Some(3), "{}", run2.stderr);
-    assert!(
-        !run2.calls.contains(&"lint".to_owned())
-            && !run2.calls.contains(&"_suite pre-merge all".to_owned()),
-        "heavier stages must not start after red cross-compile: {:?}",
-        run2.calls
-    );
-
-    // 3. Failure in `quick-and-lint` (`lint`) keeps going within `quick-and-lint`
+    // 2. Failure in `quick-and-lint` (`lint`) keeps going within `quick-and-lint`
     // (runs `msrv`, `journeys-tasks`, `features-tests`) and halts before `t2-integration`.
     let workspace3 = Workspace::from_fixture("empty");
     let stand_in3 = stand_in_just(&workspace3);
@@ -2404,6 +2378,54 @@ fn stage_fail_fast_skips_heavier_stages_while_keeping_keep_going_within_quick_an
                 .contains(&"_gate-record merge planned msrv pass".to_owned()),
         "green units before halt must persist records: {:?}",
         run3.gate
+    );
+}
+
+#[test]
+fn cross_compile_failure_keeps_going_through_lint_and_halts_before_t2_integration() {
+    // P8 (#4332): failure in `cross-compile` keeps going across `lint` and the
+    // remaining `quick-and-lint` siblings in one pass, reporting both failures
+    // while halting before `t2-integration`.
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    std::fs::write(stand_in.join("statuses"), "cross-compile=3\nlint=5\n").unwrap();
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert!(
+        run.calls.contains(&"cross-compile".to_owned())
+            && run.calls.contains(&"lint".to_owned())
+            && run.calls.contains(&"msrv".to_owned())
+            && run.calls.contains(&"journeys-tasks --check".to_owned()),
+        "merged quick-and-lint stage must keep going after red cross-compile: {:?}",
+        run.calls
+    );
+    assert!(
+        run.stderr.contains("cross-compile: exit status 3")
+            && run.stderr.contains("lint: exit status 5"),
+        "both cross-compile and lint failures must be reported in one pass:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.calls.contains(&"_suite pre-merge all".to_owned())
+            && !run.calls.contains(&"perf".to_owned())
+            && !run.calls.contains(&"windows".to_owned()),
+        "t2-integration must not start after red merged quick-and-lint stage: {:?}",
+        run.calls
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned msrv pass".to_owned()),
+        "green siblings in merged stage must persist records: {:?}",
+        run.gate
     );
 }
 

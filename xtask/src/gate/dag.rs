@@ -356,7 +356,6 @@ pub(crate) fn parse_listing(text: &str) -> Result<Vec<ListedStep>> {
 fn parse_stage(raw: &str) -> Result<Stage> {
     match raw {
         "pre-filter" => Ok(Stage::PreFilter),
-        "cross-compile" => Ok(Stage::CrossCompile),
         "quick-and-lint" => Ok(Stage::QuickAndLint),
         "t2-integration" => Ok(Stage::T2Integration),
         other => bail!("unknown gate stage `{other}`"),
@@ -1059,7 +1058,7 @@ mod tests {
     use super::{
         DagNode, ExclusiveToken, FailureClass, KeyValues, ListedStep, PlanHeader,
         RawExecutionResult, ResourceDemand, SchedulerConfig, StepAction, StepExecutionRequest,
-        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, schedule_dag,
+        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, parse_listing, schedule_dag,
     };
     use crate::gate::steps::{Kind, Stage};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1202,7 +1201,7 @@ mod tests {
             ListedStep {
                 name: "cross-compile".to_owned(),
                 kind: Kind::Step,
-                stage: Stage::CrossCompile,
+                stage: Stage::QuickAndLint,
                 just: vec!["cross-compile".to_owned()],
             },
             ListedStep {
@@ -1418,9 +1417,11 @@ smoke-journeys.action=run\n";
         assert_eq!(*fake_only.recorded.lock().unwrap(), vec!["lint".to_owned()]);
         assert_eq!(only_summary.red, []);
 
-        let mut fake_ff = FakeExecutor::new(1);
-        fake_ff.fail_steps.insert("cross-compile".to_owned(), 2);
-        let fake_ff = Arc::new(fake_ff);
+        // Failure in pre-filter halts before merged quick-and-lint (cross-compile + lint)
+        // and t2-integration when stage fail-fast is enabled.
+        let mut prefilter_fake = FakeExecutor::new(1);
+        prefilter_fake.fail_steps.insert("dco".to_owned(), 2);
+        let prefilter_fake = Arc::new(prefilter_fake);
         let ff_cfg = SchedulerConfig {
             total_cpu: 12,
             total_memory_gib: 45,
@@ -1429,17 +1430,50 @@ smoke-journeys.action=run\n";
             plan: None,
             plan_header: PlanHeader::default(),
         };
-        let exec_ff: Arc<dyn StepExecutor> = Arc::clone(&fake_ff) as Arc<dyn StepExecutor>;
-        let ff_summary = schedule_dag(&nodes, &ff_cfg, &exec_ff).expect("ff finishes");
-        assert_eq!(ff_summary.first_red_status, Some(2));
+        let prefilter_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&prefilter_fake) as Arc<dyn StepExecutor>;
+        let pf_summary = schedule_dag(&nodes, &ff_cfg, &prefilter_exec).expect("pf finishes");
+        assert_eq!(pf_summary.first_red_status, Some(2));
         assert!(
-            !fake_ff
+            !prefilter_fake
                 .started_order
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "lint" || s == "pre-merge"),
-            "stage fail-fast must halt before quick-and-lint and t2-integration"
+                .any(|s| s == "cross-compile" || s == "lint" || s == "pre-merge"),
+            "pre-filter fail-fast must halt before cross-compile, lint, and t2-integration"
+        );
+
+        // Failure in cross-compile keeps going through lint (and siblings) in the merged
+        // quick-and-lint stage so all compile + lint faults report in one pass, while
+        // halting before t2-integration when stage fail-fast is enabled (P8, #4332).
+        let rendered_t2 = crate::gate::steps::render(crate::gate::steps::Form::T2);
+        let t2_entries = parse_listing(&rendered_t2).expect("parse T2 listing");
+        let t2_nodes = build_dag(&t2_entries, 12, 45);
+        let mut merged_fake = FakeExecutor::new(1);
+        merged_fake.fail_steps.insert("cross-compile".to_owned(), 2);
+        merged_fake.fail_steps.insert("lint".to_owned(), 4);
+        let merged_fake = Arc::new(merged_fake);
+        let merged_exec: Arc<dyn StepExecutor> = Arc::clone(&merged_fake) as Arc<dyn StepExecutor>;
+        let ff_summary = schedule_dag(&t2_nodes, &ff_cfg, &merged_exec).expect("ff finishes");
+        assert_eq!(ff_summary.first_red_status, Some(2));
+        assert_eq!(
+            ff_summary.red,
+            vec![("cross-compile".to_owned(), 2), ("lint".to_owned(), 4)],
+            "merged quick-and-lint stage must surface both cross-compile and lint failures in one pass"
+        );
+        let started_ff = merged_fake.started_order.lock().unwrap();
+        assert!(
+            started_ff.iter().any(|s| s == "lint")
+                && started_ff.iter().any(|s| s == "counts-fast")
+                && started_ff.iter().any(|s| s == "journeys-tasks"),
+            "quick-and-lint siblings must keep going after cross-compile fails: {started_ff:?}"
+        );
+        assert!(
+            !started_ff
+                .iter()
+                .any(|s| s == "t2-suite" || s == "tlc" || s == "smoke-journeys"),
+            "stage fail-fast must halt before t2-integration after red merged stage: {started_ff:?}"
         );
 
         let mut fake_kg = FakeExecutor::new(1);

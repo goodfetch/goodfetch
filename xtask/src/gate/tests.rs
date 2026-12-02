@@ -1517,9 +1517,10 @@ fn the_whole_changes_checks_end_the_full_gate_before_any_step_beside(#[case] for
     assert!(last_check < first_beside, "{last_check:?} {first_beside:?}");
 }
 
-/// Under stage-level fail-fast (spec #4186, #4202), `beside` steps belong to
-/// `t2-integration` and start only after `pre-filter`, `cross-compile`, and
-/// `quick-and-lint` have passed, and before `pre-merge`.
+/// Under stage-level fail-fast (spec #4186, #4202; P8, #4332), `beside` steps
+/// belong to `t2-integration` and start only after `pre-filter` and the merged
+/// keep-going `quick-and-lint` stage (`cross-compile`, `lint`, and siblings)
+/// have passed, and before `pre-merge`.
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
@@ -1563,9 +1564,42 @@ fn steps_are_strictly_ordered_by_stage() {
     }
     let rendered = steps::render(Form::All);
     assert!(rendered.contains("dco.stage=pre-filter"));
-    assert!(rendered.contains("cross-compile.stage=cross-compile"));
+    assert!(rendered.contains("cross-compile.stage=quick-and-lint"));
     assert!(rendered.contains("lint.stage=quick-and-lint"));
     assert!(rendered.contains("pre-merge.stage=t2-integration"));
+}
+
+#[rstest]
+#[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
+#[case::batch(Form::Batch)]
+#[case::all(Form::All)]
+#[case::changed(Form::Changed)]
+fn cross_compile_and_lint_siblings_share_keep_going_quick_and_lint_stage(#[case] form: Form) {
+    let list = entries(form);
+    let cross = list
+        .iter()
+        .find(|e| e.name == "cross-compile")
+        .unwrap_or_else(|| panic!("form {form:?} missing cross-compile"));
+    let lint = list
+        .iter()
+        .find(|e| e.name == "lint")
+        .unwrap_or_else(|| panic!("form {form:?} missing lint"));
+
+    assert_eq!(cross.stage, super::steps::Stage::QuickAndLint);
+    assert_eq!(lint.stage, super::steps::Stage::QuickAndLint);
+    assert!(super::steps::Stage::PreFilter < cross.stage);
+    assert!(cross.stage < super::steps::Stage::T2Integration);
+
+    for sibling in ["counts-fast", "journeys-tasks", "codegen-tests", "quick"] {
+        if let Some(entry) = list.iter().find(|e| e.name == sibling) {
+            assert_eq!(
+                entry.stage,
+                super::steps::Stage::QuickAndLint,
+                "{sibling} must share QuickAndLint stage in {form:?}"
+            );
+        }
+    }
 }
 
 fn make_breaker_junit(cases: &[(&str, &str, bool)]) -> String {

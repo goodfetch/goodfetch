@@ -125,7 +125,12 @@ export async function checkStandardWebhookSignature(
   }
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const toleranceSeconds = options.toleranceSeconds ?? TOLERANCE_MS / 1000;
-  if (Math.abs(nowSeconds - parsedTimestamp) > toleranceSeconds) {
+  if (
+    !Number.isFinite(nowSeconds) ||
+    !Number.isFinite(toleranceSeconds) ||
+    toleranceSeconds < 0 ||
+    Math.abs(nowSeconds - parsedTimestamp) > toleranceSeconds
+  ) {
     return { ok: false, reason: "timestamp_out_of_range" };
   }
 
@@ -278,7 +283,7 @@ async function trustedOf(
   };
 }
 
-/** Checks whether any whitespace-separated signature entry matches a trusted key. */
+/** Checks whether any space-separated signature entry matches a trusted key. */
 async function verifySignatureEntries(
   keys: readonly Key[],
   endpoint: string | undefined,
@@ -292,7 +297,7 @@ async function verifySignatureEntries(
     endpoint === undefined
       ? undefined
       : await sha256(concat(encoder.encode(`${endpoint}.`), message));
-  for (const entry of signatures.trim().split(/\s+/)) {
+  for (const entry of signatures.split(" ")) {
     const comma = entry.indexOf(",");
     const signature = comma === -1 ? undefined : base64(entry.slice(comma + 1));
     if (signature === undefined) {

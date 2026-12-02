@@ -52,8 +52,7 @@ async def _async_secret(request: SecretRequest) -> str:
 
 
 def _extractor(params: ExtractContentParams) -> ExtractContentResult:
-    del params
-    raise NotImplementedError
+    return ExtractContentResult(markdown=params.html, metadata={}, text=params.html)
 
 
 async def _async_extractor(params: ExtractContentParams) -> ExtractContentResult:

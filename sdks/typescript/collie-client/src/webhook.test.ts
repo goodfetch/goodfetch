@@ -462,13 +462,48 @@ describe("verifyStandardWebhookSignature", { tags: ["story:11-271"] }, () => {
       }),
     ).toEqual({ ok: false, reason: "invalid_timestamp" });
 
-    // Out-of-tolerance timestamp fails closed.
+    // Out-of-tolerance, non-finite, and negative tolerance timestamps fail closed.
     expect(
       await checkStandardWebhookSignature({
         rawBody: body,
         headers: v1Headers,
         secret: current,
         nowSeconds: SIGNED_AT + 301,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: Number.NaN,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: Number.NaN,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: Number.POSITIVE_INFINITY,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: -1,
       }),
     ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
 

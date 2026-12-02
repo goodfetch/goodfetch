@@ -740,6 +740,19 @@ export async function verifyRecordsAvailableDelivery(
   secret: string | readonly string[],
   options: VerifyWebhookOptions = {},
 ): Promise<RecordsAvailablePayload> {
+  const check = await checkStandardWebhookSignature({
+    rawBody: body,
+    headers,
+    secret,
+    endpoint: options.endpoint,
+    nowSeconds: options.at === undefined ? undefined : Math.floor(options.at.getTime() / 1000),
+    toleranceSeconds:
+      options.tolerance === undefined ? undefined : Math.floor(options.tolerance / 1000),
+  });
+  if (!check.ok) {
+    throw webhookFailureError(check.reason);
+  }
+
   let rawBody: string;
   if (typeof body === "string") {
     rawBody = body;
@@ -754,19 +767,6 @@ export async function verifyRecordsAvailableDelivery(
         message: "webhook delivery body is not valid UTF-8",
       });
     }
-  }
-
-  const check = await checkStandardWebhookSignature({
-    rawBody: body,
-    headers,
-    secret,
-    endpoint: options.endpoint,
-    nowSeconds: options.at === undefined ? undefined : Math.floor(options.at.getTime() / 1000),
-    toleranceSeconds:
-      options.tolerance === undefined ? undefined : Math.floor(options.tolerance / 1000),
-  });
-  if (!check.ok) {
-    throw webhookFailureError(check.reason);
   }
 
   let parsedBody: unknown;

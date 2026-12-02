@@ -883,12 +883,13 @@ test suite *packages:
     # in its own process.
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner skips the tests on the test quarantine list through its own
     # filter (ADR 0064): `xtask quarantine exclude` prints each runner's
     # arguments as JSON. nextest's, which also skip the tests of an OS service
@@ -1397,12 +1398,13 @@ _repeat count *selection:
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner's commands, as JSON: `{"<runner>": [[<argument>, …], …]}`,
     # one list of arguments a command, a batch of its tests.
     batched=$(cargo run --quiet --bin xtask -- repeat --count "{{ count }}" "$@")

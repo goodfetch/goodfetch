@@ -527,3 +527,18 @@ fn test_recipe_writes_immutable_evidence_manifest_when_evidence_dir_is_set() {
         "{manifest}"
     );
 }
+
+#[test]
+fn test_recipe_logs_canonical_64bit_and_reduced_vitest_order_seeds() {
+    let run = test_recipe_with(
+        "quick",
+        &["sample"],
+        &[("GOODFETCH_ORDER_SEED", "18446744073709551615")],
+    );
+    assert!(
+        run.output
+            .contains("Test order seed: 18446744073709551615 (Vitest seed: 9007199254740991;"),
+        "expected both canonical 64-bit seed and reduced Vitest seed in output:\n{}",
+        run.output
+    );
+}

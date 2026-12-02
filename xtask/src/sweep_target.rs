@@ -494,7 +494,7 @@ fn rearm(fingerprint: &Fingerprint) -> Result<()> {
 
 /// The device of the file system holding `folder`.
 #[cfg(unix)]
-fn device(folder: &Path) -> Result<u64> {
+pub(crate) fn device(folder: &Path) -> Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
 
     Ok(std::fs::metadata(folder)
@@ -503,7 +503,7 @@ fn device(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn device(_folder: &Path) -> Result<u64> {
+pub(crate) fn device(_folder: &Path) -> Result<u64> {
     bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
 }
 
@@ -514,7 +514,7 @@ fn device(_folder: &Path) -> Result<u64> {
     unsafe_code,
     reason = "Unix gives a file system's free space only through `statvfs`"
 )]
-fn free_bytes(folder: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(folder: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
@@ -532,7 +532,7 @@ fn free_bytes(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_bytes(_folder: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(_folder: &Path) -> Result<u64> {
     bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
 }
 

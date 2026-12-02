@@ -6215,8 +6215,25 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
     failed.units.get_mut("lint").unwrap().status = Status::Fail;
     let mut waived = green_anc.clone();
     waived.units.get_mut("lint").unwrap().status = Status::Waived;
+    let mut hosted_lint = green_anc.clone();
+    hosted_lint.units.get_mut("lint").unwrap().by = Layer::Hosted;
+    let mut missing_carried_origin = green_anc.clone();
+    let absent_origin = "d".repeat(40);
+    missing_carried_origin.units.get_mut("lint").unwrap().origin = absent_origin.clone();
+    let touched_with_absent = BTreeMap::from([
+        (anc.clone(), Touched::default()),
+        (absent_origin, Touched::default()),
+    ]);
 
-    for bad_run in [unclosed, wrong_host, expired, failed, waived] {
+    for bad_run in [
+        unclosed,
+        wrong_host,
+        expired,
+        failed,
+        waived,
+        hosted_lint,
+        missing_carried_origin,
+    ] {
         let bad_chain = [LocalAncestor::Record(bad_run)];
         assert_eq!(
             scoped_ancestor(
@@ -6228,7 +6245,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
                     no_previous: "",
                     hosted: &[],
                 },
-                &clean_touched
+                &touched_with_absent
             ),
             None
         );
@@ -6691,4 +6708,92 @@ fn verify_validates_scoped_ancestor_provenance_and_rejects_all_fail_closed_cases
     // 10. Rejected when backing commit equals head (self-loop).
     write_h2_scoped(&h2, NOW - 100);
     assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 11. Rejected when backing ancestor record carried a hosted (`Layer::Hosted`) pass for `lint`.
+    let mut hosted_lint_outcome = mk(Status::Pass, &h1, &h1_tree, NOW - 100, None);
+    hosted_lint_outcome.by = Layer::Hosted;
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(
+            &h1,
+            &h1_tree,
+            &[(unit(Step::Lint, None), hosted_lint_outcome)],
+        ),
+    );
+    write_h2_scoped(&h1, NOW - 50);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+}
+
+#[test]
+fn resolve_cross_compile_and_lint_scopes_verify_unit_graph_parity_and_fail_closed() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask manifest dir has repo root parent");
+    let cargo_os = std::ffi::OsStr::new("cargo");
+    let ws_crates = crate::affected::WorkspaceMembers::read(cargo_os, root)
+        .expect("read workspace members")
+        .crate_names();
+
+    // 1. `resolve_lint_scope` with empty crates skips clippy + exclusive checks cleanly.
+    let empty_lint = super::resolve_lint_scope(
+        (cargo_os, root, &ws_crates),
+        BTreeSet::new(),
+        (false, false, false),
+    );
+    assert!(matches!(
+        empty_lint,
+        Some(super::StepScopeKind::Lint {
+            clippy_crates: Some(ref c),
+            skip_clippy_excluded: true,
+            skip_codegen: true,
+            skip_compat: true,
+            ..
+        }) if c.is_empty()
+    ));
+
+    // 2. `resolve_lint_scope` on `goodfetch-crawl` runs `clippy --all-targets --all-features`
+    // unit-graph parity and either narrows or fails closed to `clippy_crates: None`.
+    let crawl = BTreeSet::from(["goodfetch-crawl".to_owned()]);
+    let lint_crawl = super::resolve_lint_scope(
+        (cargo_os, root, &ws_crates),
+        crawl.clone(),
+        (false, false, false),
+    );
+    assert!(
+        matches!(
+            lint_crawl,
+            Some(super::StepScopeKind::Lint {
+                skip_clippy_excluded: true,
+                skip_codegen: true,
+                skip_compat: true,
+                ..
+            })
+        ),
+        "expected lint scope for goodfetch-crawl, got {lint_crawl:?}"
+    );
+
+    // 3. `resolve_cross_compile_scope` on `xtask` fails closed (`None`) on reqwest divergence.
+    let xtask_only = BTreeSet::from(["xtask".to_owned()]);
+    let cc_xtask =
+        super::resolve_cross_compile_scope((cargo_os, root, &ws_crates), xtask_only, false);
+    assert_eq!(
+        cc_xtask, None,
+        "xtask must fail closed to --workspace on unit-graph divergence"
+    );
+
+    // 4. `resolve_cross_compile_scope` on `goodfetch-crawl` verifies host, musl, and windows
+    // targets deterministically (either matching across all 4 probes or failing closed cleanly).
+    let cc_crawl = super::resolve_cross_compile_scope((cargo_os, root, &ws_crates), crawl, false);
+    if let Some(super::StepScopeKind::CrossCompile {
+        packages,
+        skip_benches_examples,
+        ..
+    }) = cc_crawl
+    {
+        assert_eq!(packages, BTreeSet::from(["goodfetch-crawl".to_owned()]));
+        assert!(skip_benches_examples);
+    }
 }

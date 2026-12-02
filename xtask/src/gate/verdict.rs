@@ -719,6 +719,12 @@ impl<'a> Earlier<'a> {
                 anc.status.as_str()
             ));
         }
+        if anc.by == Layer::Hosted {
+            return Err(format!(
+                "the record of {} carried a hosted {unit} result (only same-host local passes may back a scoped run)",
+                short(ancestor)
+            ));
+        }
         if super::plan::past_max_age(now, anc.at) {
             return Err(format!(
                 "the green result of {unit} on {} is older than a day",

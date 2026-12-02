@@ -218,7 +218,6 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "release",
         "ci-test",
         "msrv",
-        "x86_64-unknown-linux-musl",
         "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
@@ -229,7 +228,14 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
             "registry missing {expected}: {entries:?}"
         );
     }
-    for excluded in ["miri", "loom", "junit", "tlc", "docs-samples-counts"] {
+    for excluded in [
+        "miri",
+        "loom",
+        "junit",
+        "tlc",
+        "docs-samples-counts",
+        "x86_64-unknown-linux-musl",
+    ] {
         assert!(
             !entries.contains(&excluded),
             "registry must exclude {excluded}: {entries:?}"
@@ -287,7 +293,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
 
     let preserved = [
         "target/debug/sentinel",
-        "target/x86_64-unknown-linux-musl/sentinel",
+        "target/musl-check/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
         "target/docs-samples/manifest.json",
@@ -299,6 +305,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/tlc/state.txt",
         "target/skipped.txt",
         "target/docs-samples-counts/trycmd-collie.json",
+        "target/x86_64-unknown-linux-musl/sentinel",
     ];
     for rel in preserved.iter().chain(&ephemeral) {
         let path = wt.join(rel);
@@ -708,5 +715,67 @@ fn on_merge_promotes_to_main_seed_and_new_pr_claims_warm_cache_with_fresh_unchan
     assert!(
         stderr_2.contains("Compiling leaf_app"),
         "modified leaf_app must recompile:\n{stderr_2}"
+    );
+}
+
+#[test]
+fn target_pool_prune_closed_runs_gh_in_worktree_cwd() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = repository();
+    let wt = workspace.path().to_path_buf();
+    let pool_dir = tempfile::tempdir().unwrap();
+    let outside_cwd = tempfile::tempdir().unwrap();
+    let stand_in = tempfile::tempdir().unwrap();
+    let pwd_log = stand_in.path().join("gh-pwd.txt");
+
+    // Pre-populate a parked `pr-4321` slot so `prune-closed` queries `gh` for PR 4321.
+    std::fs::create_dir_all(pool_dir.path().join("slots/pr-4321")).unwrap();
+    let gh_script = format!(
+        "#!/bin/sh\npwd -P >\"{}\"\necho MERGED\n",
+        pwd_log.display()
+    );
+    let gh_path = stand_in.path().join("gh");
+    std::fs::write(&gh_path, gh_script).unwrap();
+    std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "gate",
+            "target-pool",
+            "prune-closed",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--pool-dir",
+            pool_dir.path().to_str().unwrap(),
+        ])
+        .current_dir(outside_cwd.path())
+        .env("PATH", &path_env)
+        .env("GIT_DIR", "/nonexistent/bogus-git-dir")
+        .output()
+        .expect("run xtask gate target-pool prune-closed");
+
+    assert!(
+        out.status.success(),
+        "prune-closed failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded_pwd = std::fs::read_to_string(&pwd_log).expect("gh must have been invoked");
+    let expected_wt = std::fs::canonicalize(&wt).unwrap();
+    let actual_wt = std::fs::canonicalize(recorded_pwd.trim()).unwrap();
+    assert_eq!(
+        actual_wt, expected_wt,
+        "gh must run in --worktree CWD, not caller CWD"
+    );
+    assert!(
+        !pool_dir.path().join("slots/pr-4321").exists(),
+        "merged PR slot should have been pruned"
     );
 }

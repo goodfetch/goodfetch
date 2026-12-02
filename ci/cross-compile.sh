@@ -304,6 +304,7 @@ if [[ ${GOODFETCH_CROSS_COMPILE_SERIAL:-0} != "1" && $budget_jobs -ge 6 ]]; then
 
   tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-cross-compile.XXXXXX")
   lane_pids=()
+  lane_names=()
 
   kill_tree() {
     local sig=$1 pid=$2 child
@@ -338,18 +339,24 @@ if [[ ${GOODFETCH_CROSS_COMPILE_SERIAL:-0} != "1" && $budget_jobs -ge 6 ]]; then
       CARGO_BUILD_JOBS="$jobs" "$fn"
     ) </dev/null >"$tmp_dir/$lane.log" 2>&1 &
     lane_pids+=("$!")
+    lane_names+=("$lane")
   }
 
   spawn_lane host "$host_jobs" run_host_lane
   spawn_lane musl "$musl_jobs" run_musl_lane
   spawn_lane windows "$win_jobs" run_windows_lane
 
-  for pid in "${lane_pids[@]}"; do
-    wait "$pid" || true
+  lane_rcs=()
+  for ((i = 0; i < ${#lane_pids[@]}; i++)); do
+    wait_rc=0
+    wait "${lane_pids[$i]}" || wait_rc=$?
+    lane_rcs+=("$wait_rc")
   done
   lane_pids=()
 
-  for lane in host musl windows; do
+  for ((i = 0; i < ${#lane_names[@]}; i++)); do
+    lane="${lane_names[$i]}"
+    wait_rc="${lane_rcs[$i]}"
     if [[ -f "$tmp_dir/$lane.log" ]]; then
       cat "$tmp_dir/$lane.log"
     fi
@@ -360,6 +367,9 @@ if [[ ${GOODFETCH_CROSS_COMPILE_SERIAL:-0} != "1" && $budget_jobs -ge 6 ]]; then
       while IFS= read -r failed_name; do
         [[ -z "$failed_name" ]] || failed+=("$failed_name")
       done <"$tmp_dir/$lane.failed"
+      status=1
+    elif [[ $wait_rc -ne 0 ]]; then
+      failed+=("$lane (exit $wait_rc)")
       status=1
     fi
   done

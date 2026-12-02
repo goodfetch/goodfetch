@@ -1894,45 +1894,60 @@ fn resolve_cross_compile_scope(
     if crates.is_empty() || (crates.len() >= ws_crates.len() && include_benches_examples) {
         return None;
     }
-    let test_parity =
-        affected::verify_unit_graph_parity(cargo, root, &["test", "--no-run"], &crates, ws_crates);
-    let check_parity = affected::verify_unit_graph_parity(
-        cargo,
-        root,
+    let probes: &[&[&str]] = &[
+        &["test", "--no-run"],
         &["check", "--all-targets"],
-        &crates,
-        ws_crates,
-    );
-    match (test_parity, check_parity) {
-        (
-            Ok(UnitGraphParity::Matched {
-                extra_features: f_test,
-            }),
-            Ok(UnitGraphParity::Matched {
-                extra_features: f_check,
-            }),
-        ) if f_test == f_check => Some(StepScopeKind::CrossCompile {
-            packages: crates,
-            features: f_test,
-            skip_benches_examples: !include_benches_examples,
-        }),
-        (Ok(p1), Ok(p2)) => {
-            let summary = p1
-                .divergence_summary()
-                .or_else(|| p2.divergence_summary())
-                .unwrap_or_else(|| "test/check unit-graph unified features disagreed".to_owned());
-            output::error(&format!(
-                "Gate (SC1): cross-compile fails closed to --workspace: {summary}"
-            ));
-            None
-        }
-        (Err(err), _) | (_, Err(err)) => {
-            output::error(&format!(
-                "Gate (SC1): cross-compile fails closed to --workspace: {err:#}"
-            ));
-            None
+        &[
+            "check",
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "--all-targets",
+        ],
+        &[
+            "check",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--all-targets",
+        ],
+    ];
+    let mut unified_features: Option<Vec<String>> = None;
+    for probe in probes {
+        match affected::verify_unit_graph_parity(cargo, root, probe, &crates, ws_crates) {
+            Ok(UnitGraphParity::Matched { extra_features }) => match &unified_features {
+                None => unified_features = Some(extra_features),
+                Some(prev) if prev == &extra_features => {}
+                Some(_) => {
+                    output::error(&format!(
+                        "Gate (SC1): cross-compile fails closed to --workspace: unit-graph unified features disagreed on `{}`",
+                        probe.join(" ")
+                    ));
+                    return None;
+                }
+            },
+            Ok(parity @ UnitGraphParity::Diverged { .. }) => {
+                let summary = parity
+                    .divergence_summary()
+                    .unwrap_or_else(|| "unit-graph feature divergence".to_owned());
+                output::error(&format!(
+                    "Gate (SC1): cross-compile fails closed to --workspace ({}): {summary}",
+                    probe.join(" ")
+                ));
+                return None;
+            }
+            Err(err) => {
+                output::error(&format!(
+                    "Gate (SC1): cross-compile fails closed to --workspace ({}): {err:#}",
+                    probe.join(" ")
+                ));
+                return None;
+            }
         }
     }
+    Some(StepScopeKind::CrossCompile {
+        packages: crates,
+        features: unified_features.unwrap_or_default(),
+        skip_benches_examples: !include_benches_examples,
+    })
 }
 
 fn resolve_lint_scope(

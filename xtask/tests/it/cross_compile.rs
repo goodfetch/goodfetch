@@ -1498,6 +1498,46 @@ pub fn alpha_win() -> u32 { windows_planted_break }
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // 2b. Planted musl-only compile break inside scoped `alpha` fails red in linux-musl.
+    let broken_alpha_musl = r#"
+pub fn alpha() -> u32 { 1 }
+#[cfg(target_env = "musl")]
+pub fn alpha_musl() -> u32 { musl_planted_break }
+"#;
+    std::fs::write(ws.path().join("alpha/src/lib.rs"), broken_alpha_musl).unwrap();
+    let out = run_cross_compile_with_args(
+        ws.path(),
+        &["--packages", "alpha", "--skip-benches-examples"],
+    );
+    assert!(
+        !out.status.success(),
+        "scoped cross-compile must fail on planted musl break in alpha:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("linux-musl"),
+        "expected linux-musl lane failure in stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2c. Planted host compile break inside scoped `alpha` fails red in host-tests.
+    let broken_alpha_host = "pub fn alpha() -> u32 { host_planted_break }\n";
+    std::fs::write(ws.path().join("alpha/src/lib.rs"), broken_alpha_host).unwrap();
+    let out = run_cross_compile_with_args(
+        ws.path(),
+        &["--packages", "alpha", "--skip-benches-examples"],
+    );
+    assert!(
+        !out.status.success(),
+        "scoped cross-compile must fail on planted host break in alpha:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("host-tests"),
+        "expected host-tests lane failure in stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // 3. Invalid CLI flags fail closed with exit code 2.
     for bad in [
         &["--packages"][..],
@@ -1515,4 +1555,75 @@ pub fn alpha_win() -> u32 { windows_planted_break }
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn cross_compile_parallel_lane_killed_by_signal_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let stand_in = root.join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+
+    // Stand-in `cargo` SIGKILLs its parent lane subshell on the musl target so the lane
+    // terminates without ever writing `$tmp_dir/musl.failed`, simulating OOM/SIGKILL.
+    let cargo_script = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "x86_64-unknown-linux-musl" ]; then
+    kill -9 "$PPID"
+    exit 137
+  fi
+done
+exit 0
+"#;
+    std::fs::write(stand_in.join("cargo"), cargo_script).unwrap();
+    std::fs::set_permissions(
+        stand_in.join("cargo"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        stand_in.join("rustc"),
+        "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        stand_in.join("rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", &path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_JOBS", "12")
+        .env_remove("GOODFETCH_CROSS_COMPILE_SERIAL")
+        .env_remove("CI")
+        .output()
+        .expect("run parallel cross-compile");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "parallel cross-compile must fail closed when a lane is SIGKILLed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("musl (exit "),
+        "expected killed musl lane and exit code in stderr:\n{stderr}"
+    );
 }

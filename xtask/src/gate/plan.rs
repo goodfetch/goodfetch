@@ -1106,6 +1106,9 @@ pub(crate) fn scoped_ancestor(
         match run.units.get(&unit_key) {
             Some(outcome) if outcome.status.is_not_run() => {}
             Some(outcome) if outcome.status.is_pass() => {
+                if outcome.by == Layer::Hosted {
+                    return None;
+                }
                 if outcome.origin == head_commit || !is_valid_commit_sha(&outcome.origin) {
                     return None;
                 }
@@ -1113,6 +1116,9 @@ pub(crate) fn scoped_ancestor(
                     return None;
                 }
                 if step.reads_the_base() && run.base != head.base {
+                    return None;
+                }
+                if !local_record_backs_scoped_origin(&outcome.origin, &unit_key, head, earlier) {
                     return None;
                 }
                 let since = touched.get(&outcome.origin)?;
@@ -1125,6 +1131,54 @@ pub(crate) fn scoped_ancestor(
         }
     }
     None
+}
+
+/// Checks that `origin` (and any transitive carried `origin` or `scoped_from`
+/// ancestor) resolves to a closed, same-host local ancestor record in
+/// `earlier.previous` whose `unit_key` passed locally (`by != Layer::Hosted`)
+/// within `MAX_AGE`.
+fn local_record_backs_scoped_origin(
+    origin: &str,
+    unit_key: &str,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![origin];
+    while let Some(commit) = pending.pop() {
+        if !visited.insert(commit) {
+            return false;
+        }
+        let Some(rec) = earlier.previous.iter().find_map(|ancestor| match ancestor {
+            LocalAncestor::Record(run) if run.head == commit => Some(run),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if rec.host != head.host || !rec.closed {
+            return false;
+        }
+        let Some(anc_outcome) = rec.units.get(unit_key) else {
+            return false;
+        };
+        if !anc_outcome.status.is_pass()
+            || anc_outcome.by == Layer::Hosted
+            || past_max_age(head.now, anc_outcome.at)
+            || !is_valid_commit_sha(&anc_outcome.origin)
+        {
+            return false;
+        }
+        if anc_outcome.origin != commit {
+            pending.push(&anc_outcome.origin);
+        }
+        if let Some(prev) = anc_outcome.scoped_from.as_deref() {
+            if !is_valid_commit_sha(prev) {
+                return false;
+            }
+            pending.push(prev);
+        }
+    }
+    true
 }
 
 /// Checks whether the ancestor record (local closed or hosted) that supplied a

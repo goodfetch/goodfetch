@@ -440,7 +440,7 @@ fn mutating_kennel_macos_toolchain_stamp_empties_only_kennel_cross_target_dir() 
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 
     workspace.write("target/aarch64-apple-darwin/sentinel", b"keep");
-    workspace.write("target/x86_64-unknown-linux-musl/sentinel", b"keep");
+    workspace.write("target/musl-check/sentinel", b"keep");
     workspace.write("target/windows-check/sentinel", b"keep");
 
     // Unchanged toolchain keeps all sentinels.
@@ -451,11 +451,7 @@ fn mutating_kennel_macos_toolchain_stamp_empties_only_kennel_cross_target_dir() 
             .read("target/aarch64-apple-darwin/sentinel")
             .is_some()
     );
-    assert!(
-        workspace
-            .read("target/x86_64-unknown-linux-musl/sentinel")
-            .is_some()
-    );
+    assert!(workspace.read("target/musl-check/sentinel").is_some());
     assert!(workspace.read("target/windows-check/sentinel").is_some());
 
     // Mutate toolchain -> empties ONLY target/aarch64-apple-darwin.
@@ -469,9 +465,7 @@ fn mutating_kennel_macos_toolchain_stamp_empties_only_kennel_cross_target_dir() 
         "kennel cross target dir must be emptied on toolchain change"
     );
     assert!(
-        workspace
-            .read("target/x86_64-unknown-linux-musl/sentinel")
-            .is_some(),
+        workspace.read("target/musl-check/sentinel").is_some(),
         "musl dir must stay intact"
     );
     assert!(

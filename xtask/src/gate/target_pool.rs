@@ -219,8 +219,22 @@ pub(crate) struct PruneClosedArguments {
 
 /// Validated, path-safe target-pool slot identifier (e.g. `pr-4353`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub(super) struct SlotKey(String);
+
+impl TryFrom<String> for SlotKey {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: String) -> Result<Self> {
+        Self::parse(&raw)
+    }
+}
+
+/// Returns whether `raw` is a safe stored pool key (`SlotKey::parse` passes, or
+/// `allow_seed` is true and `raw == MAIN_SEED_KEY`).
+fn is_valid_stored_key(raw: &str, allow_seed: bool) -> bool {
+    SlotKey::parse(raw).is_ok() || (allow_seed && raw == MAIN_SEED_KEY)
+}
 
 impl SlotKey {
     pub(super) fn parse(raw: &str) -> Result<Self> {
@@ -444,15 +458,16 @@ pub(super) fn run(command: Command, environment: &Environment) -> Result<ExitCod
     Ok(ExitCode::SUCCESS)
 }
 
-fn force_symlink_from_env(explicit: bool) -> bool {
-    explicit || std::env::var_os("GOODFETCH_GATE_TARGET_SYMLINK_MODE").is_some_and(|val| val == "1")
+fn force_symlink_from_env(explicit: bool, environment: &Environment) -> bool {
+    explicit || environment.target_pool_env.symlink_mode
 }
 
 fn run_activate(args: &ActivateArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let max_slots = resolve_u32_setting(
         args.max_slots,
+        environment.target_pool_env.max_slots.as_deref(),
         "GOODFETCH_GATE_TARGET_SLOTS",
         DEFAULT_MAX_SLOTS,
     )?;
@@ -461,11 +476,13 @@ fn run_activate(args: &ActivateArguments, environment: &Environment) -> Result<(
     }
     let min_free_gb = resolve_u64_setting(
         args.min_free_gb,
+        environment.target_pool_env.min_free_gb.as_deref(),
         "GOODFETCH_GATE_MIN_FREE_GB",
         DEFAULT_MIN_FREE_GB,
     )?;
     let headroom_gb = resolve_u64_setting(
         args.headroom_gb,
+        environment.target_pool_env.headroom_gb.as_deref(),
         "GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB",
         DEFAULT_HEADROOM_GB,
     )?;
@@ -477,7 +494,7 @@ fn run_activate(args: &ActivateArguments, environment: &Environment) -> Result<(
         max_slots,
         min_free_gb,
         headroom_gb,
-        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode),
+        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode, environment),
     };
     let free_gb = if let Some(gb) = args.free_gb_override {
         gb
@@ -502,7 +519,7 @@ fn run_activate(args: &ActivateArguments, environment: &Environment) -> Result<(
 
 fn run_park(args: &ParkArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let explicit_key = args.key.as_deref().map(SlotKey::parse).transpose()?;
     let now = args.now.unwrap_or_else(current_unix_secs);
     let report = park_mtimes(&worktree, &pool_dir, explicit_key.as_ref(), now)?;
@@ -517,7 +534,7 @@ fn run_park(args: &ParkArguments, environment: &Environment) -> Result<()> {
 
 fn run_restore_mtimes(args: &RestoreMtimesArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let key = SlotKey::parse(&args.key)?;
     let report = restore_mtimes(&worktree, &pool_dir, &key)?;
     let skipped = report.skipped_reason.unwrap_or("");
@@ -530,9 +547,10 @@ fn run_restore_mtimes(args: &RestoreMtimesArguments, environment: &Environment) 
 
 fn run_on_merge(args: &OnMergeArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let max_slots = resolve_u32_setting(
         args.max_slots,
+        environment.target_pool_env.max_slots.as_deref(),
         "GOODFETCH_GATE_TARGET_SLOTS",
         DEFAULT_MAX_SLOTS,
     )?;
@@ -547,7 +565,7 @@ fn run_on_merge(args: &OnMergeArguments, environment: &Environment) -> Result<()
         max_slots,
         min_free_gb: DEFAULT_MIN_FREE_GB,
         headroom_gb: DEFAULT_HEADROOM_GB,
-        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode),
+        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode, environment),
     };
     let report = on_merge_slot(&config, &key, now)?;
     let seed_dir = report
@@ -567,9 +585,10 @@ fn run_on_merge(args: &OnMergeArguments, environment: &Environment) -> Result<()
 
 fn run_sweep(args: &SweepArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let min_free_gb = resolve_u64_setting(
         args.min_free_gb,
+        environment.target_pool_env.min_free_gb.as_deref(),
         "GOODFETCH_GATE_MIN_FREE_GB",
         DEFAULT_MIN_FREE_GB,
     )?;
@@ -588,13 +607,13 @@ fn run_sweep(args: &SweepArguments, environment: &Environment) -> Result<()> {
         keep_hours,
         include_active: args.include_active,
         dry_run: args.dry_run,
-        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode),
+        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode, environment),
     };
     let now = SystemTime::now();
     let report = if let Some(override_gb) = args.free_gb_override {
         sweep_parked_slots_with_free(&config, now, |_| Ok(override_gb.saturating_mul(GIB)))?
     } else {
-        sweep_parked_slots_with_free(&config, now, free_bytes)?
+        sweep_parked_slots_with_free(&config, now, crate::sweep_target::free_bytes)?
     };
     output::line(&format!(
         "parked_swept={}\nunits_removed={}\nbytes_freed={}\nrearmed={}\nevicted_slots={}\nfree_gb_after={}",
@@ -610,14 +629,14 @@ fn run_sweep(args: &SweepArguments, environment: &Environment) -> Result<()> {
 
 fn run_prune_closed(args: &PruneClosedArguments, environment: &Environment) -> Result<()> {
     let worktree = resolve_worktree(environment, args.worktree.as_deref());
-    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref());
+    let pool_dir = resolve_pool_dir(&worktree, args.pool_dir.as_deref(), environment);
     let active_path = resolve_active_path(&PoolConfig {
-        worktree,
+        worktree: worktree.clone(),
         pool_dir: pool_dir.clone(),
         max_slots: DEFAULT_MAX_SLOTS,
         min_free_gb: DEFAULT_MIN_FREE_GB,
         headroom_gb: DEFAULT_HEADROOM_GB,
-        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode),
+        force_symlink_mode: force_symlink_from_env(args.force_symlink_mode, environment),
     })?;
     let closed_set = &args.closed_pr;
     let offline = args.offline;
@@ -631,7 +650,7 @@ fn run_prune_closed(args: &PruneClosedArguments, environment: &Environment) -> R
         } else if offline {
             PrState::Unknown
         } else {
-            query_gh_pr_state(num)
+            query_gh_pr_state(&worktree, num)
         }
     })?;
     output::line(&format!(
@@ -649,26 +668,33 @@ fn resolve_worktree(environment: &Environment, explicit: Option<&Path>) -> PathB
 
 /// Resolves the portable pool root: `--pool-dir`, else `GOODFETCH_GATE_TARGET_CACHE_DIR`,
 /// else `<worktree-parent>/merge-gate-targets`.
-pub(super) fn resolve_pool_dir(worktree: &Path, explicit: Option<&Path>) -> PathBuf {
+pub(super) fn resolve_pool_dir(
+    worktree: &Path,
+    explicit: Option<&Path>,
+    environment: &Environment,
+) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
-    if let Some(env_dir) = std::env::var_os("GOODFETCH_GATE_TARGET_CACHE_DIR")
-        && !env_dir.is_empty()
-    {
-        return PathBuf::from(env_dir);
+    if let Some(env_dir) = environment.target_pool_env.cache_dir.as_ref() {
+        return env_dir.clone();
     }
     let abs = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     let parent = abs.parent().unwrap_or(abs.as_path());
     parent.join("merge-gate-targets")
 }
 
-fn resolve_u32_setting(explicit: Option<u32>, env_name: &str, default: u32) -> Result<u32> {
+fn resolve_u32_setting(
+    explicit: Option<u32>,
+    env_val: Option<&str>,
+    env_name: &str,
+    default: u32,
+) -> Result<u32> {
     if let Some(val) = explicit {
         return Ok(val);
     }
-    match std::env::var(env_name) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+    match env_val {
+        Some(raw) if !raw.trim().is_empty() => raw
             .trim()
             .parse::<u32>()
             .with_context(|| format!("{env_name} must be a positive integer, got `{raw}`")),
@@ -676,12 +702,17 @@ fn resolve_u32_setting(explicit: Option<u32>, env_name: &str, default: u32) -> R
     }
 }
 
-fn resolve_u64_setting(explicit: Option<u64>, env_name: &str, default: u64) -> Result<u64> {
+fn resolve_u64_setting(
+    explicit: Option<u64>,
+    env_val: Option<&str>,
+    env_name: &str,
+    default: u64,
+) -> Result<u64> {
     if let Some(val) = explicit {
         return Ok(val);
     }
-    match std::env::var(env_name) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+    match env_val {
+        Some(raw) if !raw.trim().is_empty() => raw
             .trim()
             .parse::<u64>()
             .with_context(|| format!("{env_name} must be a non-negative integer, got `{raw}`")),
@@ -723,8 +754,8 @@ fn detect_storage_mode(
     if force_symlink {
         return Ok(StorageMode::ExternalSymlink);
     }
-    let worktree_dev = path_device(worktree)?;
-    let pool_dev = path_device(pool_dir)?;
+    let worktree_dev = crate::sweep_target::device(worktree)?;
+    let pool_dev = crate::sweep_target::device(pool_dir)?;
     if worktree_dev == pool_dev {
         Ok(StorageMode::SameFs)
     } else {
@@ -732,62 +763,9 @@ fn detect_storage_mode(
     }
 }
 
-#[cfg(unix)]
-fn path_device(path: &Path) -> Result<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    Ok(fs::metadata(path)
-        .with_context(|| format!("reading filesystem metadata for {}", path.display()))?
-        .dev())
-}
-
-#[cfg(not(unix))]
-fn path_device(_path: &Path) -> Result<u64> {
-    Ok(0)
-}
-
-/// Free bytes available to an unprivileged user on `folder`'s filesystem.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "Unix exposes filesystem free space only through `statvfs`"
-)]
-fn free_bytes(folder: &Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
-        .with_context(|| format!("{} contains an interior NUL byte", folder.display()))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `path` is a NUL-terminated string and `stat` points to writable `statvfs` storage.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("reading free space for {}", folder.display()));
-    }
-    // SAFETY: `statvfs` returned 0, so `stat` is initialized.
-    let stat = unsafe { stat.assume_init() };
-    Ok(wide(stat.f_bavail).saturating_mul(wide(stat.f_frsize)))
-}
-
 /// Free GiB available to an unprivileged user on `folder`'s filesystem.
-#[cfg(unix)]
 pub(super) fn free_gib(folder: &Path) -> Result<u64> {
-    Ok(free_bytes(folder)? / GIB)
-}
-
-/// A `statvfs` count, whose integer width differs by OS, widened to `u64`.
-#[cfg(unix)]
-fn wide<T: Into<u64>>(count: T) -> u64 {
-    count.into()
-}
-
-#[cfg(not(unix))]
-fn free_bytes(_folder: &Path) -> Result<u64> {
-    Ok((DEFAULT_MIN_FREE_GB + DEFAULT_HEADROOM_GB).saturating_mul(GIB))
-}
-
-#[cfg(not(unix))]
-pub(super) fn free_gib(_folder: &Path) -> Result<u64> {
-    Ok(DEFAULT_MIN_FREE_GB + DEFAULT_HEADROOM_GB)
+    Ok(crate::sweep_target::free_bytes(folder)? / GIB)
 }
 
 /// Ensures `$worktree/target` matches `mode` and returns the canonical directory path
@@ -872,7 +850,25 @@ fn load_index(pool_dir: &Path) -> PoolIndex {
         };
     };
     match serde_json::from_slice::<PoolIndex>(&bytes) {
-        Ok(index) if index.schema_version == POOL_SCHEMA_VERSION => index,
+        Ok(index) if index.schema_version == POOL_SCHEMA_VERSION => {
+            let active_ok = index
+                .active_key
+                .as_deref()
+                .is_none_or(|key| is_valid_stored_key(key, false));
+            let slots_ok = index.slots.keys().all(|key| is_valid_stored_key(key, true));
+            if active_ok && slots_ok {
+                index
+            } else {
+                output::error(&format!(
+                    "warning: target-pool: pool.json at {} contains invalid slot key(s); rebuilding from disk",
+                    path.display()
+                ));
+                PoolIndex {
+                    schema_version: POOL_SCHEMA_VERSION,
+                    ..PoolIndex::default()
+                }
+            }
+        }
         Ok(other) => {
             output::error(&format!(
                 "warning: target-pool: ignoring unsupported pool.json schema_version {} at {}; rebuilding from disk",
@@ -933,7 +929,7 @@ fn recover_and_reconcile(pool_dir: &Path, active_path: &Path, index: &mut PoolIn
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if entry.is_dir() && !name.starts_with('.') {
+        if entry.is_dir() && is_valid_stored_key(name, true) {
             index.slots.entry(name.to_owned()).or_insert(SlotRecord {
                 last_used_epoch: 0,
                 head_commit: None,
@@ -962,9 +958,21 @@ fn recover_in_flight_entries(
         if name.starts_with(IN_FLIGHT_EVICT_PREFIX) {
             remove_path_best_effort(&entry)?;
         } else if let Some(key) = name.strip_prefix(IN_FLIGHT_PARK_PREFIX) {
-            recover_parked_dir(pool_dir, &entry, key, index)?;
+            if is_valid_stored_key(key, true) {
+                recover_parked_dir(pool_dir, &entry, key, index)?;
+            } else {
+                output::error(&format!(
+                    "warning: target-pool: discarding invalid in-flight park entry `{name}`"
+                ));
+                remove_path_best_effort(&entry)?;
+            }
         } else if let Some(key) = name.strip_prefix(IN_FLIGHT_ACTIVATE_PREFIX) {
-            if active_path.exists() {
+            if !is_valid_stored_key(key, false) {
+                output::error(&format!(
+                    "warning: target-pool: discarding invalid in-flight activate entry `{name}`"
+                ));
+                remove_path_best_effort(&entry)?;
+            } else if active_path.exists() {
                 recover_parked_dir(pool_dir, &entry, key, index)?;
             } else {
                 fs::rename(&entry, active_path).with_context(|| {
@@ -1691,8 +1699,13 @@ fn parse_pr_slot_number(key: &str) -> Option<u64> {
     key.strip_prefix("pr-")?.parse::<u64>().ok()
 }
 
-fn query_gh_pr_state(pr_number: u64) -> PrState {
+fn query_gh_pr_state(worktree: &Path, pr_number: u64) -> PrState {
     let Ok(out) = Process::new("gh")
+        .current_dir(worktree)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .args([
             "pr",
             "view",
@@ -1927,7 +1940,7 @@ pub(super) fn restore_mtimes(
             continue;
         }
         if let Some(target_time) = system_time_from_parts(want_secs, want_nanos) {
-            File::open(&full)
+            open_for_set_times(&full)
                 .and_then(|file| file.set_times(FileTimes::new().set_modified(target_time)))
                 .with_context(|| format!("restoring mtime on {}", full.display()))?;
             mtimes_restored += 1;
@@ -1942,6 +1955,17 @@ pub(super) fn restore_mtimes(
     })
 }
 
+fn open_for_set_times(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        File::options().write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 fn write_manifest_atomic(pool_dir: &Path, key: &str, manifest: &MtimeManifest) -> Result<()> {
     let dir = manifests_root(pool_dir);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1954,56 +1978,30 @@ fn write_manifest_atomic(pool_dir: &Path, key: &str, manifest: &MtimeManifest) -
 }
 
 fn is_worktree_clean(worktree: &Path) -> Result<bool> {
-    let out = Process::new("git")
-        .args(["-C", &worktree.to_string_lossy(), "status", "--porcelain"])
-        .output()
-        .with_context(|| format!("running git status in {}", worktree.display()))?;
-    if !out.status.success() {
-        return Ok(false);
+    match crate::git::bytes(worktree, &["status", "--porcelain"]) {
+        Ok(stdout) => Ok(stdout.is_empty()),
+        Err(crate::git::Error::Refused { .. }) => Ok(false),
+        Err(err) => {
+            Err(err).with_context(|| format!("running git status in {}", worktree.display()))
+        }
     }
-    Ok(out.stdout.is_empty())
 }
 
 fn git_head_commit(worktree: &Path) -> Result<Option<String>> {
-    let out = Process::new("git")
-        .args([
-            "-C",
-            &worktree.to_string_lossy(),
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ])
-        .output()
-        .with_context(|| format!("running git rev-parse HEAD in {}", worktree.display()))?;
-    if !out.status.success() {
-        return Ok(None);
+    match crate::git::commit(worktree, "HEAD") {
+        Ok(sha) => Ok((!sha.is_empty()).then_some(sha)),
+        Err(crate::git::Error::Refused { .. }) => Ok(None),
+        Err(err) => Err(err)
+            .with_context(|| format!("running git rev-parse HEAD in {}", worktree.display())),
     }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    Ok((!sha.is_empty()).then_some(sha))
 }
 
 /// Parses `git ls-tree -r -z HEAD` into `(repo_path, blob_oid)` for regular tracked files only.
 fn git_tracked_regular_blobs(worktree: &Path) -> Result<Vec<(String, String)>> {
-    let out = Process::new("git")
-        .args([
-            "-C",
-            &worktree.to_string_lossy(),
-            "ls-tree",
-            "-r",
-            "-z",
-            "HEAD",
-        ])
-        .output()
+    let stdout = crate::git::bytes(worktree, &["ls-tree", "-r", "-z", "HEAD"])
         .with_context(|| format!("running git ls-tree in {}", worktree.display()))?;
-    if !out.status.success() {
-        bail!(
-            "git ls-tree failed in {}: {}",
-            worktree.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
     let mut blobs = Vec::new();
-    for record in out.stdout.split(|byte| *byte == 0) {
+    for record in stdout.split(|byte| *byte == 0) {
         if record.is_empty() {
             continue;
         }
@@ -2599,5 +2597,175 @@ mod tests {
         assert!(slot_dir(&cfg.pool_dir, "pr-103").is_dir());
         assert!(slot_dir(&cfg.pool_dir, MAIN_SEED_KEY).is_dir());
         assert!(active_path.is_dir());
+    }
+
+    #[test]
+    fn slot_key_deserialization_and_pool_recovery_reject_path_traversal_keys() {
+        // 1. `SlotKey` JSON deserialization must run `SlotKey::parse` via `try_from`.
+        for bad in [
+            "\"../escape\"",
+            "\"..\"",
+            "\"\"",
+            "\"main-seed\"",
+            "\".hidden\"",
+        ] {
+            assert!(
+                serde_json::from_str::<SlotKey>(bad).is_err(),
+                "SlotKey must reject {bad}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<SlotKey>("\"pr-4360\"")
+                .unwrap()
+                .as_str(),
+            "pr-4360"
+        );
+
+        // 2. Malicious `pool.json` keys and `.in-flight-*` entries must never touch external sentinels or `slots/`.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path(), 3, false);
+        fs::create_dir_all(slots_root(&cfg.pool_dir)).unwrap();
+        fs::create_dir_all(manifests_root(&cfg.pool_dir)).unwrap();
+        let sentinel_dir = dir.path().join("escape");
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        fs::write(sentinel_dir.join("keep.txt"), b"must-survive").unwrap();
+        let sentinel_manifest = cfg.pool_dir.join("escape.json");
+        fs::write(&sentinel_manifest, b"must-survive").unwrap();
+
+        let poisoned = serde_json::json!({
+            "schema_version": POOL_SCHEMA_VERSION,
+            "active_key": "../escape",
+            "active_last_used_epoch": 1,
+            "active_head_commit": null,
+            "slots": {
+                "../escape": { "last_used_epoch": 1, "head_commit": null },
+                "..": { "last_used_epoch": 2, "head_commit": null },
+                "": { "last_used_epoch": 3, "head_commit": null }
+            }
+        });
+        fs::write(index_path(&cfg.pool_dir), poisoned.to_string()).unwrap();
+        fs::create_dir_all(cfg.pool_dir.join(format!("{IN_FLIGHT_ACTIVATE_PREFIX}.."))).unwrap();
+        fs::create_dir_all(cfg.pool_dir.join(IN_FLIGHT_PARK_PREFIX)).unwrap();
+
+        let pr = SlotKey::parse("pr-77").unwrap();
+        activate_slot(&cfg, &pr, 500, 200).unwrap();
+
+        assert!(
+            sentinel_dir.join("keep.txt").is_file(),
+            "external sentinel dir must stay intact"
+        );
+        assert!(
+            sentinel_manifest.is_file(),
+            "external sentinel manifest must stay intact"
+        );
+        assert!(
+            slots_root(&cfg.pool_dir).is_dir(),
+            "pool/slots directory itself must stay intact"
+        );
+        assert!(
+            !cfg.pool_dir
+                .join(format!("{IN_FLIGHT_ACTIVATE_PREFIX}.."))
+                .exists(),
+            "invalid in-flight activate dir must be discarded"
+        );
+        assert!(
+            !cfg.pool_dir.join(IN_FLIGHT_PARK_PREFIX).exists(),
+            "invalid empty-key in-flight park dir must be discarded"
+        );
+        let loaded = load_index(&cfg.pool_dir);
+        assert_eq!(loaded.active_key.as_deref(), Some("pr-77"));
+        assert!(loaded.slots.is_empty());
+    }
+
+    #[test]
+    fn target_pool_reads_settings_from_environment_without_process_env() {
+        use std::ffi::OsString;
+
+        let env = Environment::of(&[
+            (
+                OsString::from("GOODFETCH_GATE_TARGET_CACHE_DIR"),
+                OsString::from("/tmp/custom-target-pool"),
+            ),
+            (
+                OsString::from("GOODFETCH_GATE_TARGET_SLOTS"),
+                OsString::from("5"),
+            ),
+            (
+                OsString::from("GOODFETCH_GATE_MIN_FREE_GB"),
+                OsString::from("40"),
+            ),
+            (
+                OsString::from("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB"),
+                OsString::from("18"),
+            ),
+            (
+                OsString::from("GOODFETCH_GATE_TARGET_SYMLINK_MODE"),
+                OsString::from("1"),
+            ),
+        ]);
+        let worktree = Path::new("/tmp/some-worktree");
+        assert_eq!(
+            resolve_pool_dir(worktree, None, &env),
+            PathBuf::from("/tmp/custom-target-pool")
+        );
+        assert_eq!(
+            resolve_pool_dir(worktree, Some(Path::new("/tmp/explicit")), &env),
+            PathBuf::from("/tmp/explicit")
+        );
+        assert_eq!(
+            resolve_u32_setting(
+                None,
+                env.target_pool_env.max_slots.as_deref(),
+                "GOODFETCH_GATE_TARGET_SLOTS",
+                DEFAULT_MAX_SLOTS,
+            )
+            .unwrap(),
+            5
+        );
+        assert_eq!(
+            resolve_u64_setting(
+                None,
+                env.target_pool_env.min_free_gb.as_deref(),
+                "GOODFETCH_GATE_MIN_FREE_GB",
+                DEFAULT_MIN_FREE_GB,
+            )
+            .unwrap(),
+            40
+        );
+        assert_eq!(
+            resolve_u64_setting(
+                None,
+                env.target_pool_env.headroom_gb.as_deref(),
+                "GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB",
+                DEFAULT_HEADROOM_GB,
+            )
+            .unwrap(),
+            18
+        );
+        assert!(force_symlink_from_env(false, &env));
+    }
+
+    #[test]
+    fn git_helpers_use_crate_git_and_handle_clean_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("repo");
+        fs::create_dir_all(&wt).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = crate::git::command(&wt).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(wt.join("hello.txt"), b"hello\n").unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        assert!(is_worktree_clean(&wt).unwrap());
+        let head = git_head_commit(&wt).unwrap();
+        assert!(head.is_some());
+        let blobs = git_tracked_regular_blobs(&wt).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].0, "hello.txt");
     }
 }

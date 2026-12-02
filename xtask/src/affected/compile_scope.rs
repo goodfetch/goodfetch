@@ -242,6 +242,7 @@ pub(crate) fn classify(
     }
 
     if crates.contains("goodfetch-protocol")
+        || crates.contains("goodfetch-collie-client")
         || workspace
             .kennel
             .dependencies
@@ -1031,6 +1032,108 @@ mod tests {
             }
             UnitGraphParity::Matched { .. } => {
                 // If hakari ever starts unifying reqwest, exact parity is also valid.
+            }
+        }
+    }
+
+    #[test]
+    fn collie_client_and_its_transitive_deps_trigger_clippy_excluded() {
+        let mut ws = workspace_fixture();
+        ws.crates.push(crate_entry(
+            "goodfetch-encoding",
+            "crates/goodfetch-encoding",
+            &[],
+        ));
+        ws.crates.push(crate_entry(
+            "goodfetch-collie-client",
+            "crates/goodfetch-collie-client",
+            &["goodfetch-encoding"],
+        ));
+
+        let direct = classify(
+            &ws,
+            &paths(&["crates/goodfetch-collie-client/src/lib.rs"]),
+            &ScopeEvidence::default(),
+        );
+        assert_eq!(
+            direct,
+            CompileScope::Crates {
+                crates: names(&["goodfetch-collie-client"]),
+                include_benches_examples: false,
+                run_clippy_excluded: true,
+                run_codegen: false,
+                run_compat: false,
+            }
+        );
+
+        let transitive = classify(
+            &ws,
+            &paths(&["crates/goodfetch-encoding/src/lib.rs"]),
+            &ScopeEvidence::default(),
+        );
+        assert_eq!(
+            transitive,
+            CompileScope::Crates {
+                crates: names(&["goodfetch-collie-client", "goodfetch-encoding"]),
+                include_benches_examples: false,
+                run_clippy_excluded: true,
+                run_codegen: false,
+                run_compat: false,
+            }
+        );
+    }
+
+    #[test]
+    fn unit_graph_parity_covers_clippy_all_features_test_no_run_and_cross_targets() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask manifest dir has repo root parent");
+        let cargo_os = std::ffi::OsStr::new("cargo");
+        let workspace_crates = crate::affected::WorkspaceMembers::read(cargo_os, root)
+            .expect("read workspace members")
+            .crate_names();
+
+        let crawl_only = names(&["goodfetch-crawl"]);
+        let crawl_closure = names(&[
+            "goodfetch-bench",
+            "goodfetch-crawl",
+            "goodfetch-foxhound",
+            "goodfetch-foxhound-compile-fail",
+            "goodfetch-partitioned-crawl",
+        ]);
+        let xtask_only = names(&["xtask"]);
+
+        // 1. `clippy --all-targets --all-features` and `test --no-run` must succeed cleanly
+        // (returning `Ok(Matched | Diverged)`, never `Err`) on leaf, closure, and xtask.
+        for cargo_args in [
+            &["clippy", "--all-targets", "--all-features"][..],
+            &["test", "--no-run"][..],
+            &[
+                "check",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--all-targets",
+            ][..],
+            &[
+                "check",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "--all-targets",
+            ][..],
+        ] {
+            for (label, set) in [
+                ("goodfetch-crawl", &crawl_only),
+                ("crawl_closure", &crawl_closure),
+                ("xtask", &xtask_only),
+            ] {
+                let res =
+                    verify_unit_graph_parity(cargo_os, root, cargo_args, set, &workspace_crates);
+                assert!(
+                    res.is_ok(),
+                    "unit-graph parity errored for `{}` on `{label}`: {:?}",
+                    cargo_args.join(" "),
+                    res.err()
+                );
             }
         }
     }

@@ -43,6 +43,35 @@ pub(crate) struct TrackedBuildEnv {
     pub(crate) tmpdir: Option<String>,
 }
 
+/// Target-pool configuration variables read from the process environment once
+/// by `main` (ADR 0059; spec #4360).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetPoolEnv {
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) max_slots: Option<String>,
+    pub(crate) min_free_gb: Option<String>,
+    pub(crate) headroom_gb: Option<String>,
+    pub(crate) symlink_mode: bool,
+}
+
+impl TargetPoolEnv {
+    fn from_lookup(variable: impl Fn(&str) -> Option<OsString>) -> Self {
+        Self {
+            cache_dir: variable("GOODFETCH_GATE_TARGET_CACHE_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            max_slots: variable("GOODFETCH_GATE_TARGET_SLOTS")
+                .and_then(|value| value.into_string().ok()),
+            min_free_gb: variable("GOODFETCH_GATE_MIN_FREE_GB")
+                .and_then(|value| value.into_string().ok()),
+            headroom_gb: variable("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB")
+                .and_then(|value| value.into_string().ok()),
+            symlink_mode: variable("GOODFETCH_GATE_TARGET_SYMLINK_MODE")
+                .is_some_and(|value| value == "1"),
+        }
+    }
+}
+
 pub(crate) struct Environment {
     /// The names of the process's `GOODFETCH_*` variables, which a
     /// measured executable runs without, as shipped: an engine stops on one
@@ -98,6 +127,8 @@ pub(crate) struct Environment {
     pub(crate) gate_cores: Option<usize>,
     /// Non-secret tracked gate build environment variables (`ci/gate-build-env.sh`).
     pub(crate) tracked_build_env: TrackedBuildEnv,
+    /// Target-pool configuration variables (`GOODFETCH_GATE_TARGET_*`, `GOODFETCH_GATE_MIN_FREE_GB`).
+    pub(crate) target_pool_env: TargetPoolEnv,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -183,6 +214,7 @@ impl Environment {
                     .and_then(|value| value.into_string().ok()),
                 tmpdir: variable("TMPDIR").and_then(|value| value.into_string().ok()),
             },
+            target_pool_env: TargetPoolEnv::from_lookup(variable),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

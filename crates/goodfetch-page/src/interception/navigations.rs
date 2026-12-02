@@ -12,12 +12,13 @@
 //! interception, which its owner holds (ADR 0146); the Session lists its
 //! pages, which its service workers' pipelines search.
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 
 use crate::sync::Mutex;
 
 use super::{PageState, lock};
-use crate::cdp::driver::{AttachedTarget, Browser, PageDriver};
+use crate::cdp::driver::{AttachedTarget, BrowserId, PageDriver, WeakBrowser};
 use crate::page_events::Refusals;
 use crate::page_value::Permit;
 
@@ -26,10 +27,10 @@ use crate::page_value::Permit;
 #[derive(Default)]
 pub(super) struct Pending {
     pages: Mutex<Vec<Weak<PageState>>>,
-    /// Browser handle for wrapping attached service and shared workers;
-    /// dropped with the owning `SessionInterception` (`OnWorker` holds only a
-    /// `Weak<SessionInterception>`, so no reference cycle forms).
-    worker_browser: OnceLock<Browser>,
+    /// Weak handles to browsers whose pages run in this Session, keyed by
+    /// [`BrowserId`], for wrapping attached service and shared workers on the
+    /// browser that owns them without retaining evicted or stopped browsers.
+    worker_browsers: Mutex<BTreeMap<BrowserId, WeakBrowser>>,
 }
 
 /// One page's main-frame navigation, while one is pending.
@@ -73,17 +74,30 @@ impl Pending {
         lock(&self.pages).iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Records the browser handle used to wrap this Session's attached
-    /// service and shared workers.
-    pub(super) fn record_worker_browser(&self, browser: Browser) {
-        let _ = self.worker_browser.set(browser);
+    /// Records a browser handle used to wrap this Session's attached service
+    /// and shared workers, pruning entries for browsers that have already been
+    /// dropped.
+    pub(super) fn record_worker_browser(&self, (id, browser): (BrowserId, WeakBrowser)) {
+        let mut browsers = lock(&self.worker_browsers);
+        browsers.retain(|_, existing| existing.is_alive());
+        browsers.insert(id, browser);
     }
 
-    /// Wraps an attached worker target in a [`PageDriver`] on this Session's
-    /// browser.
+    /// Wraps an attached worker target in a [`PageDriver`] on the browser that
+    /// attached it, returning `None` if that browser is unknown or already
+    /// dropped.
     pub(super) fn worker_driver(&self, attached: AttachedTarget) -> Option<PageDriver> {
-        let browser = self.worker_browser.get()?.clone();
-        Some(PageDriver::service_worker(browser, attached))
+        let browser = {
+            let mut browsers = lock(&self.worker_browsers);
+            browsers.retain(|_, existing| existing.is_alive());
+            browsers.get(&attached.browser_id()).cloned()
+        }?;
+        PageDriver::service_worker(&browser, attached)
+    }
+
+    #[cfg(test)]
+    fn recorded_browser_ids(&self) -> Vec<BrowserId> {
+        lock(&self.worker_browsers).keys().copied().collect()
     }
 
     /// Whether any navigation is pending.
@@ -146,5 +160,109 @@ impl PendingNavigation {
             drop(pending);
             drop(permit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_cdp::SessionId as TargetSession;
+    use goodfetch_cdp::generated::runtime;
+    use goodfetch_test_support::runtime as test_runtime;
+    use serde_json::json;
+
+    use super::*;
+    use crate::cdp::driver::replay;
+
+    fn attached_worker(browser_id: BrowserId, session: &str) -> AttachedTarget {
+        AttachedTarget::played(
+            browser_id,
+            TargetSession(session.to_owned()),
+            format!("ctx-{session}"),
+            format!("target-{session}"),
+        )
+    }
+
+    async fn answer_sessions(mut played: replay::Played, expected_sessions: &[&str]) {
+        for &expected_session in expected_sessions {
+            let cmd = played.command().await;
+            assert_eq!(cmd["sessionId"], expected_session);
+            played
+                .send(&[json!({
+                    "id": cmd["id"],
+                    "sessionId": cmd["sessionId"],
+                    "result": {},
+                })])
+                .await;
+        }
+        drop(played);
+    }
+
+    #[test]
+    fn worker_driver_routes_concurrent_browsers_and_prunes_dropped_ones() {
+        test_runtime().block_on(async {
+            let ((conn1, io1), played1) = replay::connected();
+            let ((conn2, io2), played2) = replay::connected();
+            let page1 = PageDriver::played(conn1);
+            let page2 = PageDriver::played(conn2);
+
+            let (id1, weak1) = page1.worker_browser();
+            let (id2, weak2) = page2.worker_browser();
+            assert_ne!(id1, id2);
+
+            let pending = Pending::default();
+            pending.record_worker_browser((id1, weak1.clone()));
+            pending.record_worker_browser((id2, weak2.clone()));
+
+            let sw1 = pending
+                .worker_driver(attached_worker(id1, "sw-1"))
+                .expect("browser 1 is live");
+            let sw2 = pending
+                .worker_driver(attached_worker(id2, "sw-2"))
+                .expect("browser 2 is live");
+
+            let (_, _, (), (), ()) = tokio::join!(
+                io1.run(),
+                io2.run(),
+                answer_sessions(played1, &["sw-1"]),
+                answer_sessions(played2, &["sw-2", "sw-2b"]),
+                async {
+                    sw1.command(&runtime::RunIfWaitingForDebuggerParams {})
+                        .await
+                        .expect("sw1 command routes to browser 1");
+                    sw2.command(&runtime::RunIfWaitingForDebuggerParams {})
+                        .await
+                        .expect("sw2 command routes to browser 2");
+
+                    drop(sw1);
+                    drop(page1);
+                    assert!(
+                        !weak1.is_alive(),
+                        "Pending must not retain a dropped browser"
+                    );
+                    assert!(weak2.is_alive());
+
+                    assert!(
+                        pending
+                            .worker_driver(attached_worker(id1, "sw-1-late"))
+                            .is_none(),
+                        "dropped browser 1 must not resolve"
+                    );
+                    assert_eq!(pending.recorded_browser_ids(), vec![id2]);
+
+                    let sw2_after = pending
+                        .worker_driver(attached_worker(id2, "sw-2b"))
+                        .expect("browser 2 still resolves after browser 1 dropped");
+                    sw2_after
+                        .command(&runtime::RunIfWaitingForDebuggerParams {})
+                        .await
+                        .expect("sw2_after command routes to browser 2");
+
+                    drop(sw2);
+                    drop(sw2_after);
+                    drop(page2);
+                    assert!(!weak2.is_alive());
+                },
+            );
+        });
     }
 }

@@ -53,7 +53,7 @@ pub(crate) mod world;
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
@@ -72,6 +72,7 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::sync::{AtomicU64, Ordering};
 use goodfetch_engine::tasks::{self, TaskOwner, TaskStarter};
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::BrowserExit;
@@ -106,14 +107,65 @@ use crate::page_worlds::PageWorlds;
 use crate::proxy::{ProxyPermit, SessionProxy};
 use identity::{Emulated, Identity};
 
-/// A page or worker target attached by the browser, carrying its CDP session,
-/// browser context, and target ID so a Session or interception handler can
-/// wrap it in a [`PageDriver`] without creating a callback cycle back into
-/// [`Browser`] or [`PageDriver`].
+/// Unique identifier of a connected [`Browser`], used to route attached worker
+/// targets back to the browser that owns them without storing a [`Browser`]
+/// inside [`AttachedTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BrowserId(u64);
+
+static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+
+impl BrowserId {
+    fn next() -> Self {
+        Self(NEXT_BROWSER_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A page or worker target attached by the browser, carrying its browser's ID,
+/// CDP session, browser context, and target ID so a Session or interception
+/// handler can wrap it in a [`PageDriver`] without creating a callback cycle
+/// back into [`Browser`] or [`PageDriver`].
 pub(crate) struct AttachedTarget {
+    browser_id: BrowserId,
     session: TargetSession,
     context: browser::BrowserContextID,
     target_id: target::TargetID,
+}
+
+impl AttachedTarget {
+    fn new(
+        browser_id: BrowserId,
+        session: TargetSession,
+        context: browser::BrowserContextID,
+        target_id: target::TargetID,
+    ) -> Self {
+        Self {
+            browser_id,
+            session,
+            context,
+            target_id,
+        }
+    }
+
+    /// The browser that attached this target.
+    pub(crate) fn browser_id(&self) -> BrowserId {
+        self.browser_id
+    }
+
+    /// Unwraps the target's CDP session, browser context, and target ID.
+    pub(super) fn into_parts(self) -> (TargetSession, browser::BrowserContextID, target::TargetID) {
+        (self.session, self.context, self.target_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn played(
+        browser_id: BrowserId,
+        session: TargetSession,
+        context: browser::BrowserContextID,
+        target_id: target::TargetID,
+    ) -> Self {
+        Self::new(browser_id, session, context, target_id)
+    }
 }
 
 /// What a browser context's Session does with a page target one of the
@@ -252,9 +304,10 @@ pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 /// page script can read, as the Proving ground's CDP probe checks.
 const GUARD_MARKER: &str = "globalThis.__goodfetch_guard__ = true;";
 
-/// A browser's CDP connection as the driver uses it.
-#[derive(Clone)]
-pub(crate) struct Browser {
+/// Immutable per-browser state shared by every [`Browser`] handle and
+/// referenced weakly by [`WeakBrowser`].
+pub(crate) struct BrowserShared {
+    id: BrowserId,
     connection: Connection,
     exit: watch::Receiver<Option<BrowserExit>>,
     executable: String,
@@ -288,19 +341,51 @@ pub(crate) struct Browser {
     /// meanwhile may wait for the engine forever, so its pool takes it out
     /// of service (spec #2256, #3261).
     root_fell_behind: CancellationToken,
-    /// The request value of the page this connection drives, whose lease
-    /// check, when it has one, is asked before each command it sends; none
-    /// on the browser's own connection (ADR 0087).
-    request: Option<RequestValue>,
     /// Its Run's deadlines, which its commands wait under.
     deadlines: Arc<Deadlines>,
     /// Its Run's Counted work, where its commands and its pages' reads
     /// count (ADR 0140's C2, C3 and C7).
     work: CountedWork,
+}
+
+/// Weak reference to a connected [`Browser`]'s shared state, held by a
+/// Session's interception so attached workers can be wrapped without retaining
+/// evicted or stopped browsers or forming a reference cycle.
+#[derive(Clone)]
+pub(crate) struct WeakBrowser(Weak<BrowserShared>);
+
+impl WeakBrowser {
+    /// Whether the underlying browser is still live.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Upgrades to the browser's shared state if the browser is still live.
+    pub(super) fn upgrade_shared(&self) -> Option<Arc<BrowserShared>> {
+        self.0.upgrade()
+    }
+}
+
+/// A browser's CDP connection as the driver uses it.
+#[derive(Clone)]
+pub(crate) struct Browser {
+    shared: Arc<BrowserShared>,
+    /// The request value of the page this connection drives, whose lease
+    /// check, when it has one, is asked before each command it sends; none
+    /// on the browser's own connection (ADR 0087).
+    request: Option<RequestValue>,
     /// The row each command it sends counts on as well: a guarded action's
     /// attempt, by its kind (ADR 0140's C3), or a guard's check; none on
     /// every other handle.
     counting: Option<Row>,
+}
+
+impl std::ops::Deref for Browser {
+    type Target = BrowserShared;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
 }
 
 tokio::task_local! {
@@ -385,7 +470,8 @@ impl Browser {
     /// As [`Self::played`], sharing `work` with the played connection so
     /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
     fn played_on(connection: Connection, work: CountedWork) -> Self {
-        Self {
+        Self::new(BrowserShared {
+            id: BrowserId::next(),
             connection,
             exit: watch::channel(None).1,
             executable: "played".to_owned(),
@@ -398,8 +484,6 @@ impl Browser {
             local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
-            request: None,
-            counting: None,
             deadlines: Arc::new(Deadlines {
                 launch: Deadline::declared(&TIMEOUT_LAUNCH),
                 navigation: Deadline::declared(&TIMEOUT_NAVIGATION),
@@ -407,7 +491,7 @@ impl Browser {
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
             work,
-        }
+        })
     }
 }
 
@@ -436,6 +520,73 @@ impl PageDriver {
 }
 
 impl Browser {
+    /// Wraps immutable per-browser state in a fresh [`Browser`] handle with no
+    /// page-specific request value or command counting.
+    fn new(shared: BrowserShared) -> Self {
+        Self::from_shared(Arc::new(shared))
+    }
+
+    /// Reconstructs a [`Browser`] handle from shared per-browser state with no
+    /// page-specific request value or command counting.
+    fn from_shared(shared: Arc<BrowserShared>) -> Self {
+        Self {
+            shared,
+            request: None,
+            counting: None,
+        }
+    }
+
+    /// This browser's unique identifier.
+    fn id(&self) -> BrowserId {
+        self.shared.id
+    }
+
+    /// A clone of this browser handle stripped of page-specific request value
+    /// and command counting.
+    fn detached(&self) -> Self {
+        Self::from_shared(Arc::clone(&self.shared))
+    }
+
+    /// Weak reference to this browser's shared state.
+    fn downgrade(&self) -> WeakBrowser {
+        WeakBrowser(Arc::downgrade(&self.shared))
+    }
+
+    /// Returns this browser handle carrying `request`, whose lease check is
+    /// asked before each command it sends.
+    fn with_request(self, request: RequestValue) -> Self {
+        Self {
+            shared: self.shared,
+            request: Some(request),
+            counting: self.counting,
+        }
+    }
+
+    /// Returns this browser handle with each command also counted on `row`.
+    fn with_counting(self, row: Row) -> Self {
+        Self {
+            shared: self.shared,
+            request: self.request,
+            counting: Some(row),
+        }
+    }
+
+    /// Sets the headless window identity during connect, before the browser
+    /// handle is shared with watchers or pages.
+    fn set_identity(&mut self, identity: Identity) {
+        Arc::get_mut(&mut self.shared)
+            .expect("invariant: browser identity is set before the handle is shared")
+            .identity = Some(identity);
+    }
+
+    /// Sets the reported CDP product string during connect, before the browser
+    /// handle is shared with watchers or pages.
+    fn set_product(&mut self, product: Arc<str>) {
+        Arc::get_mut(&mut self.shared)
+            .expect("invariant: browser product is set before the handle is shared")
+            .product = Some(product);
+    }
+
     /// Sends `params` on `session` within the deadline of `call`; a failure
     /// raises the code of `call`.
     async fn send<C: Command>(
@@ -937,11 +1088,8 @@ impl Browser {
         };
         let taken = match self.prepare_page(&session, &emulation).await {
             Ok(()) => {
-                let attached_target = AttachedTarget {
-                    session: session.clone(),
-                    context,
-                    target_id: info.target_id,
-                };
+                let attached_target =
+                    AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
                 if is_lent_created {
                     handler.take_in_lent(attached_target, opener).await
                 } else {
@@ -988,11 +1136,12 @@ impl Browser {
                 self.state
                     .service_workers
                     .attach_worker(session.clone(), gone.clone());
-                let attached_target = AttachedTarget {
-                    session: session.clone(),
+                let attached_target = AttachedTarget::new(
+                    self.id(),
+                    session.clone(),
                     context,
-                    target_id: info.target_id.clone(),
-                };
+                    info.target_id.clone(),
+                );
                 handle(attached_target, gone, tasks).await
             }
             // A worker of a context that blocks them, whose script fetch went
@@ -1558,7 +1707,8 @@ impl Connect for BorrowedBrowser {
                         ws_url.clone(),
                     ),
                 };
-                let mut browser = Browser {
+                let mut browser = Browser::new(BrowserShared {
+                    id: BrowserId::next(),
                     connection,
                     exit: self.exit.clone(),
                     executable: address,
@@ -1571,17 +1721,15 @@ impl Connect for BorrowedBrowser {
                     local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
-                    request: None,
-                    counting: None,
                     deadlines: Deadlines::of(&self.run.identity),
                     work: self.run.identity.metrics().counted_work().clone(),
-                };
+                });
                 // The first answer says a browser speaks CDP there.
                 let version = browser
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
                     .await
                     .map_err(|error| self.map_open_failure(error))?;
-                browser.product = Some(Arc::from(version.product));
+                browser.set_product(Arc::from(version.product));
                 // Local WebSocket endpoints (Lightpanda, issue 1653) do not
                 // host service workers and ignore `Target.setAutoAttach`'s
                 // target filter, which would auto-attach an extra session to
@@ -1825,7 +1973,8 @@ impl Connect for LocalBrowser {
                 .await?;
                 *self.released.lock().await = Some(launched.released.clone());
                 let coming_up = Attempt(Some(attempt.clone().drop_guard()));
-                let mut browser = Browser {
+                let mut browser = Browser::new(BrowserShared {
+                    id: BrowserId::next(),
                     connection: launched.connection,
                     exit: launched.exit,
                     executable: launched.executable.display().to_string(),
@@ -1838,11 +1987,9 @@ impl Connect for LocalBrowser {
                     local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
-                    request: None,
-                    counting: None,
                     deadlines: Deadlines::of(&self.run.identity),
                     work: self.run.identity.metrics().counted_work().clone(),
-                };
+                });
                 // The first answer says the browser is up.
                 let version = browser
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
@@ -1857,7 +2004,8 @@ impl Connect for LocalBrowser {
                         .await?;
                 }
                 if launched.headless {
-                    browser.identity = Some(identity::read(&browser, &version.user_agent).await?);
+                    let identity = identity::read(&browser, &version.user_agent).await?;
+                    browser.set_identity(identity);
                 }
                 crate::version_check::check(
                     &self.run.identity,
@@ -1865,7 +2013,7 @@ impl Connect for LocalBrowser {
                     &version.product,
                 )
                 .await;
-                browser.product = Some(Arc::from(version.product));
+                browser.set_product(Arc::from(version.product));
                 browser.start_target_watchers(&tasks).await?;
                 coming_up.up();
                 Ok(browser)
@@ -2896,7 +3044,7 @@ impl PageDriver {
     /// as that page's request part is replaced; its Run reads time from
     /// `clock`, as [`Self::with_value`] says.
     pub(crate) fn carrying(mut self, carried: RequestValue, clock: Clock) -> Self {
-        self.browser.request = Some(carried.clone());
+        self.browser = self.browser.with_request(carried.clone());
         // Whether or not the value now has a gate: a later request part's
         // value, which every handle follows, may have one.
         let shared = Arc::make_mut(&mut self.shared);
@@ -3284,7 +3432,7 @@ impl PageDriver {
     /// and a guard's check its own (ADR 0140's C3).
     pub(crate) fn counting(&self, row: Row) -> Self {
         let mut page = self.clone();
-        page.browser.counting = Some(row);
+        page.browser = page.browser.with_counting(row);
         page
     }
 
@@ -3364,36 +3512,40 @@ impl PageDriver {
     /// The driver of a prepared popup or lent tab target on this page's
     /// browser; its Session's proxy is the one [`Self::with_egress`] gives it.
     pub(crate) fn attach_popup(&self, attached: AttachedTarget) -> Self {
+        let (session, context, target_id) = attached.into_parts();
         Self::new(
-            self.browser.clone(),
-            attached.session,
+            self.browser.detached(),
+            session,
             SessionEgress::default(),
-            attached.context,
-            attached.target_id,
+            context,
+            target_id,
         )
     }
 
-    /// A browser handle with no page-specific request value or command
-    /// counting, kept by a Session's interception to wrap attached workers.
-    pub(crate) fn worker_browser(&self) -> Browser {
-        let mut browser = self.browser.clone();
-        browser.request = None;
-        browser.counting = None;
-        browser
+    /// The browser's ID and weak handle, kept by a Session's interception to
+    /// wrap attached workers without retaining evicted or stopped browsers.
+    pub(crate) fn worker_browser(&self) -> (BrowserId, WeakBrowser) {
+        (self.browser.id(), self.browser.downgrade())
     }
 
     /// The driver of a service or shared worker attached on `browser`: only
     /// its Session's interception sends commands on it, and no navigation,
     /// gesture or document is its. Its Session's proxy and relay are the ones
-    /// [`Self::with_egress`] gives it.
-    pub(crate) fn service_worker(browser: Browser, attached: AttachedTarget) -> Self {
-        Self::new(
-            browser,
-            attached.session,
+    /// [`Self::with_egress`] gives it. Returns `None` if `browser` has been
+    /// dropped or does not match `attached`.
+    pub(crate) fn service_worker(browser: &WeakBrowser, attached: AttachedTarget) -> Option<Self> {
+        let shared = browser.upgrade_shared()?;
+        if shared.id != attached.browser_id() {
+            return None;
+        }
+        let (session, context, target_id) = attached.into_parts();
+        Some(Self::new(
+            Browser::from_shared(shared),
+            session,
             SessionEgress::default(),
-            attached.context,
-            attached.target_id,
-        )
+            context,
+            target_id,
+        ))
     }
 
     /// Its Session's proxy and egress relay, shared.

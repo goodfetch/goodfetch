@@ -612,8 +612,8 @@ impl Sessions {
         Ok(held.routed)
     }
 
-    /// Takes in `driver`'s popup (or library-created tab on a Lent page when
-    /// `announce_popup` is false), which the page whose target is `opener`
+    /// Takes in `attached`, a popup (or library-created tab on a Lent page when
+    /// `announce_popup` is false) which the page whose target is `opener`
     /// opened in the Session `session`, as a page of the Session, and
     /// announces it on its opener when `announce_popup` is true: whether it
     /// did. A popup of a page the engine no longer holds, or of a Session

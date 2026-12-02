@@ -2859,3 +2859,226 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         run.calls
     );
 }
+
+/// Fixture `T2` gate workspace with one smoke Journey (`J-001`) across
+/// nextest, Vitest, and pytest, where `smoke-journeys` runs the real
+/// `xtask journeys select --smoke` against the `GOODFETCH_T2_SMOKE_EVIDENCE`
+/// handed off by `ci/pre-merge.sh`.
+fn t2_smoke_dedup_fixture(
+    t2_vitest_xml: Option<&str>,
+    t2_pytest_xml: Option<&str>,
+    t2_exit: i32,
+    t2_reused: bool,
+) -> (Workspace, PathBuf, PathBuf) {
+    let workspace = Workspace::from_fixture("journey-listings");
+    workspace.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write(
+        "listings/vitest.json",
+        br#"[{ "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript", "tags": ["J-001", "sdk-typescript"] }]"#,
+    );
+    workspace.write(
+        "listings/pytest.json",
+        br#"{ "tests": [{ "id": "sdks/python/collie/tests/journeys/test_j001.py::test_j001_sdk_python", "journey": [{ "id": "J-001", "surface": "sdk-python" }] }] }"#,
+    );
+    workspace.commit_all();
+    let stand_in = stand_in_just(&workspace);
+    let selected_file = stand_in.join("smoke-selected.tsv");
+    if let Some(xml) = t2_vitest_xml {
+        std::fs::write(stand_in.join("t2-vitest.xml"), xml).unwrap();
+    }
+    if let Some(xml) = t2_pytest_xml {
+        std::fs::write(stand_in.join("t2-pytest.xml"), xml).unwrap();
+    }
+    if t2_reused {
+        let reused_plan = plan(
+            &workspace,
+            "earlier",
+            "planned",
+            "-",
+            "-",
+            &[("t2-suite", "reuse", "-", "reused from earlier")],
+        );
+        std::fs::write(stand_in.join("plan"), reused_plan).unwrap();
+    }
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let hook = format!(
+        r#"if [ "$*" = "_suite t2 all" ]; then
+  mkdir -p target/junit
+  if [ -f "{vitest_src}" ]; then cp "{vitest_src}" target/junit/vitest.xml; fi
+  if [ -f "{pytest_src}" ]; then cp "{pytest_src}" target/junit/pytest.xml; fi
+  exit {t2_exit}
+fi
+if [ "$*" = "journeys --smoke --junit target/smoke-junit" ]; then
+  if [ -n "${{GOODFETCH_T2_SMOKE_EVIDENCE:-}}" ]; then
+    "{xtask}" journeys select --smoke --listings listings --t2-evidence "$GOODFETCH_T2_SMOKE_EVIDENCE" >"{selected}"
+  else
+    "{xtask}" journeys select --smoke --listings listings >"{selected}"
+  fi
+  exit 0
+fi
+"#,
+        vitest_src = stand_in.join("t2-vitest.xml").display(),
+        pytest_src = stand_in.join("t2-pytest.xml").display(),
+        selected = selected_file.display(),
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+    (workspace, stand_in, selected_file)
+}
+
+#[test]
+fn t2_gate_deduplicates_smoke_journeys_when_t2_suite_proves_all_smoke_variants() {
+    let vitest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#;
+    let pytest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#;
+    let (workspace, stand_in, selected_file) =
+        t2_smoke_dedup_fixture(Some(vitest_xml), Some(pytest_xml), 0, false);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    let selected = std::fs::read_to_string(&selected_file).unwrap();
+    let runners: Vec<&str> = selected
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(
+        runners,
+        vec!["nextest"],
+        "smoke-journeys must execute only nextest when t2-suite proved Vitest and pytest:\nselected:\n{selected}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("note[smoke-dedup] vitest:")
+            && run.stderr.contains("note[smoke-dedup] pytest:"),
+        "gate log must record verified t2-suite provenance for skipped halves:\n{}",
+        run.stderr
+    );
+}
+
+#[rstest]
+#[case::waived_t2_suite(
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#),
+    100,
+    false,
+    &["nextest", "vitest", "pytest"]
+)]
+#[case::omitted_pytest_variant(
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.test_other" name="test_other" time="0.1"/></testsuite></testsuites>"#),
+    0,
+    false,
+    &["nextest", "pytest"]
+)]
+#[case::reused_t2_suite(None, None, 0, true, &["nextest", "vitest", "pytest"])]
+fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_or_reused(
+    #[case] vitest_xml: Option<&str>,
+    #[case] pytest_xml: Option<&str>,
+    #[case] t2_exit: i32,
+    #[case] t2_reused: bool,
+    #[case] expected_runners: &[&str],
+) {
+    let (workspace, stand_in, selected_file) =
+        t2_smoke_dedup_fixture(vitest_xml, pytest_xml, t2_exit, t2_reused);
+    if t2_exit == 100 {
+        // Put the known failure in nextest JUnit too so evaluate_t2_ratchet waives t2-suite.
+        let just_path = stand_in.join("just");
+        let original = std::fs::read_to_string(&just_path).unwrap();
+        let patched = original.replacen(
+            "exit 100",
+            "mkdir -p target/nextest/t2 && printf '<testsuites><testsuite name=\"goodfetch-engine::it\"><testcase classname=\"goodfetch-engine::it\" name=\"lease::known_bug\"><failure message=\"known\"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml\n  exit 100",
+            1,
+        );
+        std::fs::write(&just_path, patched).unwrap();
+    }
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    let selected = std::fs::read_to_string(&selected_file).unwrap();
+    let mut runners: Vec<&str> = selected
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    runners.dedup();
+    assert_eq!(
+        runners, expected_runners,
+        "unexpected smoke-journeys runners:\nselected:\n{selected}\nstderr:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn t2_gate_rejects_externally_injected_t2_smoke_evidence_env() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_T2_SMOKE_EVIDENCE", "/tmp/forged"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(2),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("GOODFETCH_T2_SMOKE_EVIDENCE is set"),
+        "expected narrowing error for GOODFETCH_T2_SMOKE_EVIDENCE:\n{}",
+        run.stderr
+    );
+}

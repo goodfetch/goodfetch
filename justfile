@@ -377,7 +377,7 @@ journeys *arguments:
     #!/usr/bin/env bash
     set -euo pipefail
     just="{{ just_executable() }}"
-    select=() engine="" tag="" junit=""
+    select=() engine="" tag="" junit="" t2_evidence="" smoke=false
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --junit) junit="${2:?--junit takes a folder}"; shift 2 ;;
@@ -386,9 +386,18 @@ journeys *arguments:
         --engine=*) engine="${1#--engine=}"; shift ;;
         --tag) tag="${2:?--tag takes a tag}"; select+=(--tag "$tag"); shift 2 ;;
         --tag=*) tag="${1#--tag=}"; select+=(--tag "$tag"); shift ;;
+        --t2-evidence) t2_evidence="${2:?--t2-evidence takes a folder}"; shift 2 ;;
+        --t2-evidence=*) t2_evidence="${1#--t2-evidence=}"; shift ;;
+        --smoke) smoke=true; select+=("$1"); shift ;;
         *) select+=("$1"); shift ;;
       esac
     done
+    if $smoke && [[ -z "$t2_evidence" && -n "${GOODFETCH_T2_SMOKE_EVIDENCE:-}" ]]; then
+      t2_evidence="$GOODFETCH_T2_SMOKE_EVIDENCE"
+    fi
+    if [[ -n "$t2_evidence" ]]; then
+      select+=(--t2-evidence "$t2_evidence")
+    fi
     if [[ -n "$tag" && -z "$engine" ]]; then
       echo "error: --tag runs an old tag's Journeys against a current executable: give --engine <path>" >&2
       exit 2

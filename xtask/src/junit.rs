@@ -27,6 +27,9 @@ pub(crate) enum Ending {
 
 pub(crate) struct TestCase {
     pub(crate) test: String,
+    /// The JUnit `classname` attribute (e.g., the relative test file path for
+    /// Vitest).
+    pub(crate) classname: String,
     pub(crate) ending: Ending,
     /// Its `<failure>` and `<error>` elements: one per failed run of a test
     /// Vitest repeated.
@@ -282,6 +285,7 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     };
     Ok(TestCase {
         test,
+        classname: class,
         ending: Ending::Passed,
         failures: 0,
         duration_seconds,

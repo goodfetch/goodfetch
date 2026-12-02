@@ -225,7 +225,7 @@ fi
 records=""
 if [[ -n $planning ]]; then
   narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
@@ -247,7 +247,7 @@ listing=$(just _gate-steps "$form")
 order=$(output_value steps "$listing")
 read -ra steps <<<"$order"
 
-rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
+rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-smoke-evidence target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
 # The docs form runs its steps one after the other on the host, recording
 # nothing, with stage-level fail-fast between pre-filter and quick-and-lint.
 if [[ $form == docs ]]; then
@@ -575,7 +575,7 @@ clear_evidence() {
   case $1 in
     stress) rm -rf target/stress-selection.tsv target/stress-red-commands.tsv target/junit/repeat-* ;;
     smoke-journeys) rm -rf target/smoke-junit target/non-junit-failure.txt ;;
-    t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
+    t2-suite) rm -rf target/t2-junit target/t2-smoke-evidence target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
   esac
 }
 # When the gated step began, which a failed stress run's clean passes age from.
@@ -597,6 +597,36 @@ keep_results() {
     fi
   done
 }
+# Verified `t2-suite` non-Rust JUnit evidence captured on the current head for
+# `smoke-journeys` deduplication (`#4309` `N2`). Empty whenever `t2-suite` did
+# not run in this gate run, was waived/red/halted, or produced no non-Rust JUnit.
+t2_smoke_evidence=""
+capture_t2_smoke_evidence() {
+  local raw_status=$1 effective_status=$2 halted=${3:-} head copied=0
+  t2_smoke_evidence=""
+  rm -rf target/t2-smoke-evidence
+  [[ $form == t2 ]] || return 0
+  [[ $raw_status -eq 0 && $effective_status -eq 0 && -z $halted ]] || return 0
+  [[ ! -s target/non-junit-failure.txt ]] || return 0
+  head=$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
+  [[ -n $head ]] || return 0
+  mkdir -p target/t2-smoke-evidence
+  if [[ -f target/junit/vitest.xml ]]; then
+    cp target/junit/vitest.xml target/t2-smoke-evidence/vitest.xml
+    copied=1
+  fi
+  if [[ -f target/junit/pytest.xml ]]; then
+    cp target/junit/pytest.xml target/t2-smoke-evidence/pytest.xml
+    copied=1
+  fi
+  if [[ $copied -eq 0 ]]; then
+    rm -rf target/t2-smoke-evidence
+    return 0
+  fi
+  printf '{"head":"%s","step":"t2-suite","status":"pass","waived":false,"inventory_fault":false}\n' \
+    "$head" >target/t2-smoke-evidence/provenance.json
+  t2_smoke_evidence="target/t2-smoke-evidence"
+}
 # Runs a step's command, records its result, and, when it ended red, keeps
 # its result files and notes the step. A result that cannot be recorded ends
 # the gate.
@@ -609,13 +639,21 @@ gated() {
   if [[ ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
     log_file="target/t2-logs/${step}.log"
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      if [[ -n $t2_smoke_evidence ]]; then
+        timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_T2_SMOKE_EVIDENCE="$t2_smoke_evidence" "$@" || status=$?
+      else
+        timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      fi
     else
       timed "$step" run_logged "$log_file" "$@" || status=$?
     fi
   else
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      if [[ -n $t2_smoke_evidence ]]; then
+        timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_T2_SMOKE_EVIDENCE="$t2_smoke_evidence" "$@" || status=$?
+      else
+        timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      fi
     else
       timed "$step" "$@" || status=$?
     fi
@@ -669,7 +707,7 @@ suite_and_audit() {
   return "$status"
 }
 pre_merge_suite() {
-  local step_name=$1 status=0 halted="" log_file=""
+  local step_name=$1 status=0 raw_status=0 halted="" log_file=""
   shift
   suite_step=$step_name
   log_file="target/t2-logs/${step_name}.log"
@@ -682,6 +720,7 @@ pre_merge_suite() {
   else
     timed "$step_name" suite_and_audit || status=$?
   fi
+  raw_status=$status
   if [[ $step_name == t2-suite ]]; then
     if evaluate_t2_ratchet "$step_name" "$status"; then
       status=0
@@ -691,6 +730,9 @@ pre_merge_suite() {
     if ! check_t2_circuit_breaker "$step_name" "$status" "$log_file"; then
       halted="--halted"
     fi
+  fi
+  if [[ $step_name == t2-suite ]]; then
+    capture_t2_smoke_evidence "$raw_status" "$status" "$halted"
   fi
   record "$step_name" "$status" "$halted"
   [[ $status -eq 0 ]] || keep_results "$step_name"
@@ -709,12 +751,12 @@ pre_merge_suite_chunked() {
     suite_name=t2
     junit_file=target/nextest/t2/junit.xml
   fi
-  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 chunk_log=""
+  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 non_rust_raw_status=1 non_rust_ran=0 chunk_log=""
   mark_test_step "$step_name"
   pre_merge_chunked=1
   suite_nextest_status=0
   suite_audit_failed=0
-  rm -rf target/t2-junit target/non-junit-failure.txt
+  rm -rf target/t2-junit target/t2-smoke-evidence target/non-junit-failure.txt
   mkdir -p target/t2-junit
   for ((idx = 0; idx < ${#rust_crates[@]}; idx += chunk_size)); do
     [[ -z $halted ]] || continue
@@ -752,7 +794,9 @@ pre_merge_suite_chunked() {
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
+      non_rust_ran=1
       timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      non_rust_raw_status=$non_rust_status
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi
@@ -780,6 +824,9 @@ pre_merge_suite_chunked() {
     halted=""
     breaker_tripped=""
     halted_reason=""
+  fi
+  if [[ $step_name == t2-suite && $non_rust_ran -eq 1 ]]; then
+    capture_t2_smoke_evidence "$non_rust_raw_status" "$non_rust_status" "$halted"
   fi
   record "$step_name" "$overall" "$halted"
   [[ $overall -eq 0 ]] || keep_results "$step_name"

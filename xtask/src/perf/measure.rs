@@ -905,11 +905,13 @@ fn link_node_modules(root_modules: &Path, modules: &Path) -> Result<()> {
         }
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(root_modules, modules)
-        .context("linking the head's node_modules into the base")?;
+    {
+        std::os::unix::fs::symlink(root_modules, modules)
+            .context("linking the head's node_modules into the base")?;
+        Ok(())
+    }
     #[cfg(not(unix))]
-    bail!("size-limit on the base needs a Unix host to link node_modules");
-    Ok(())
+    bail!("size-limit on the base needs a Unix host to link node_modules")
 }
 
 /// Copies every report into the JUnit folder the job uploads.

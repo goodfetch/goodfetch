@@ -37,6 +37,16 @@ impl Package {
             .map(|goodfetch| goodfetch.runs.clone())
             .unwrap_or_default()
     }
+
+    /// The non-Rust workspace package folders (pnpm or uv) whose files the
+    /// package's tests read at run time, from `[package.metadata.goodfetch] reads`.
+    pub(crate) fn reads(&self) -> Vec<String> {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.goodfetch.as_ref())
+            .map(|goodfetch| goodfetch.reads.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize)]
@@ -50,6 +60,8 @@ struct PackageMetadata {
 struct GoodfetchMetadata {
     #[serde(default)]
     runs: Vec<String>,
+    #[serde(default)]
+    reads: Vec<String>,
 }
 
 #[derive(Deserialize)]

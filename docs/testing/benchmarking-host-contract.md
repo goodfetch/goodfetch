@@ -66,3 +66,25 @@ Every derived report view (raw metrics, per-verified-result ratios, resource-cos
 | `HostError::HostLockHeld` | Another benchmark, build, merge gate or agent holds the exclusive host lock | Wait for the holder (`pid=<pid> owner=<owner_label>`) named in the diagnostic to finish; never force-remove the lock file or run concurrently |
 | `invalidated_host` (`HostError::InvalidatedHost`, `HostError::QuietWindowExpired`) | CPU idle, PSI, memory, disk utilization, thermal thresholds or required telemetry checks failed before or during a timed block, or the quiet window expired | Stop background builds/tests/gates, resolve thermal or I/O contention, and rerun in a quiet window; never publish or cite an `invalidated_host` report |
 | `unsupported_on_os` (`HostError::UnsupportedOnOs`) | A strict capability (`--page-cache cold`, `--netem`, or Linux core pinning without `cgroup v2`) is unavailable on the active OS without elevation | Switch explicitly to the supported cross-platform mode (`--page-cache warm`, Proving ground user-space shaper) or run on Linux where rootless `POSIX_FADV_DONTNEED`, `cgroup v2` delegation, or configured `tc netem` is supported |
+
+### Publishing benchmark and comparison runs
+
+Published benchmark results and comparison reports are committed to the main repository by `goodfetch-bench publish` ([ADR 0025](../adr/0025-benchmark-per-verified-result-on-the-proving-ground.md), [ADR 0032](../adr/0032-one-repository-build-once-publish-per-registry-tiered-ci.md), [ADR 0094](../adr/0094-both-products-are-released-and-signed-together-and-each-test-runs-on-collie-unless-it-needs-foxhound.md), [ADR 0097](../adr/0097-one-docs-site-renders-each-products-section-from-one-source-and-neither-product-leads-with-access.md); `#2452`, `#179`):
+
+1. **Pin competitors before a version's run:** Before running a minor or major version's comparison campaign, bump each external competitor in `goodfetch-bench/competitors/<name>/` to its latest stable release and commit the updated lockfile.
+2. **Run in `strict-exclusive` mode on a named machine:** Only `strict-exclusive` runs with `publishable = true`, a complete named `HostIdentity`, passing `same_work` and oracle checks, at least `5` paired blocks per cell, and competitor versions matching the committed lockfiles at the run's commit can be published.
+3. **Publish a minor/major version (`x.y.0`, including `0.y.0` previews):**
+   - `goodfetch-bench publish --run-dir <run-folder> --version <x.y.0>`
+   - Refuses patch versions (`x.y.z` with `z != 0`) and nightlies, writing nothing.
+   - Accepts a run on the version's tagged commit (`v<x.y.0>`) or a commit differing only in harness files (`goodfetch-bench/`), annotating the latter as a dated harness correction with its commit or pull-request link; refuses any other file diff.
+   - Writes small committed files (`summary.json`, `verdicts.json`, `configurations.json`, `release-assets.json`, `compare/report.md`, `compare/report.json`, `compare/trials.json`) under `bench/results/<version>/` with every cell and every verdict (losses and inconclusive included; no flag selects cells) and each result naming its Product (`Goodfetch Collie`, `Goodfetch Foxhound`).
+4. **Publish an owner-requested inter-version run:**
+   - `goodfetch-bench publish --run-dir <run-folder> --commit <sha>`
+   - Verifies `<sha>` is on public `main` and writes to `bench/results/<date>-<commit>/compare/`. Omitting both `--version` and `--commit` refuses and writes nothing.
+5. **14-day maintainer review hold-back (`bench/review-windows.toml`):**
+   - Each external competitor's crawl program and settings (excluding version bumps and lockfiles) are hashed to a canonical `sha256:<hex>` digest.
+   - Rows whose digest has no announcement entry read `held: not announced`; rows announced less than 14 days ago (counted no earlier than `repository_public_date`) read `held until <YYYY-MM-DD>: maintainers' review`.
+   - A version bump alone changes no digest and opens no new window. A configuration marked `maintainer_corrected = true` is not held again. Re-running `goodfetch-bench publish` on the same run folder after the 14-day date fills the held row from that run.
+6. **Redacted release assets and Benchmarks docs page:**
+   - Raw trials, redacted traces, and Callgrind outputs are scrubbed of credentials, tokens, cookies, personal home paths, and email addresses, staged under `target/bench-release-assets/<folder>/` (or `--assets-out`), and linked by SHA-256 digest in `release-assets.json` and `compare/report.md` rather than committed to Git.
+   - Every successful publish regenerates `docs/root/benchmarks.md` (`goodfetch.dev/docs/benchmarks`), listing all dated results and comparison reports newest-first with Products reached, machine, links, and correction instructions.

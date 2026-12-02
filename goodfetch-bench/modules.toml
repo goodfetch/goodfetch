@@ -62,6 +62,7 @@ pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema"]
+publish = ["compare", "competitor", "identity", "stats", "trial_schema", "views"]
 release_gate = ["stats", "trial_schema", "views"]
 runner = [
     "backend",

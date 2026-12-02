@@ -1,0 +1,21 @@
+# Competitor configuration announcement registry (ADR 0025; #2452, #179).
+#
+# Records the date the owner announced each competitor's crawl program and
+# settings on the competitor's repository, along with the SHA-256 digest of
+# the canonicalized crawl program and settings (excluding version bumps and
+# lockfiles).
+#
+# While the repository is private, no announcement exists and `repository_public_date`
+# remains unset. When the repository becomes public, set `repository_public_date`
+# to that date (`YYYY-MM-DD`); the first 14-day review window opens no earlier
+# than that date.
+#
+# Schema:
+#   repository_public_date = "YYYY-MM-DD"
+#
+#   [[competitor]]
+#   name = "spider"
+#   config_digest = "sha256:..."
+#   announced_date = "YYYY-MM-DD"
+#   announcement_url = "https://github.com/<owner>/<repo>/issues/<n>"
+#   maintainer_corrected = false

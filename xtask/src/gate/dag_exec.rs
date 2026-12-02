@@ -928,36 +928,28 @@ impl ProcessStepExecutor {
         ev_dir: &str,
         suite_args: &[String],
     ) -> Vec<(&'static str, String)> {
+        let docs_counts_dir = self.root.join("target/docs-samples-counts");
+        let _ = std::fs::create_dir_all(&docs_counts_dir);
+        let docs_run_id = format!(
+            "gate-{}-{}-{step_name}",
+            jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+            std::process::id()
+        );
         let mut env = vec![
             ("GOODFETCH_EVIDENCE_DIR", ev_dir.to_owned()),
             ("GOODFETCH_EVIDENCE_STEP", step_name.to_owned()),
             ("GOODFETCH_DOCS_AXE_SEPARATE", "1".to_owned()),
             ("GOODFETCH_DOCS_LINKS_SEPARATE", "1".to_owned()),
-        ];
-        if step_name == "smoke-journeys" {
-            // `just journeys --smoke` runs only journey tests (no rustdoc/docs-samples).
-            env.push((
-                "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK",
-                "1".to_owned(),
-            ));
-        } else {
-            let docs_counts_dir = self.root.join("target/docs-samples-counts");
-            let _ = std::fs::create_dir_all(&docs_counts_dir);
-            let docs_run_id = format!(
-                "gate-{}-{}-{step_name}",
-                jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
-                std::process::id()
-            );
-            env.push((
+            (
                 "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR",
                 docs_counts_dir.display().to_string(),
-            ));
-            env.push(("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id));
-            env.push((
+            ),
+            ("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id),
+            (
                 "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
                 expected_docs_products(suite_args).to_owned(),
-            ));
-        }
+            ),
+        ];
         if self
             .root
             .join("target/docs-site/build/sitemap.xml")
@@ -2905,19 +2897,17 @@ impl ProcessStepExecutor {
         }
         let started_epoch = jiff::Timestamp::now().as_second();
         let args = standard_step_args(request, &self.records);
-        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
-        let ev_dir = (node.kind == Kind::Step && Self::step_requires_evidence(step)).then(|| {
-            let dir = self.allocate_evidence_dir(step, None);
-            extra_env_owned.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.clone()));
-            extra_env_owned.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step.to_owned()));
-            dir
-        });
-        if self.form == Form::T2 && step == "smoke-journeys" {
-            extra_env_owned.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
-            if let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()) {
-                extra_env_owned.push(("GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(), smoke_ev));
-            }
-        }
+        let ev_dir = (node.kind == Kind::Step && Self::step_requires_evidence(step))
+            .then(|| self.allocate_evidence_dir(step, None));
+        let t2_smoke_evidence = (self.form == Form::T2 && step == "smoke-journeys")
+            .then(|| self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()))
+            .flatten();
+        let extra_env_owned = standard_step_env(
+            self.form,
+            step,
+            ev_dir.as_deref(),
+            t2_smoke_evidence.as_deref(),
+        );
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -3258,6 +3248,36 @@ fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<Stri
         args.push(request.node.name.clone());
     }
     args
+}
+
+fn standard_step_env(
+    form: Form,
+    step: &str,
+    ev_dir: Option<&str>,
+    t2_smoke_evidence: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(dir) = ev_dir {
+        env.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.to_owned()));
+        env.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step.to_owned()));
+    }
+    if step == "smoke-journeys" {
+        // `just journeys --smoke` runs only journey tests (no rustdoc/docs-samples).
+        env.push((
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        ));
+        if form == Form::T2 {
+            env.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
+            if let Some(smoke_ev) = t2_smoke_evidence {
+                env.push((
+                    "GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(),
+                    smoke_ev.to_owned(),
+                ));
+            }
+        }
+    }
+    env
 }
 
 fn suite_record_evidence(
@@ -3681,4 +3701,51 @@ fn conclude_run(
         output::error(&format!("  {step}: exit status {status}"));
     }
     ExitCode::from(u8::try_from(verdict).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_journeys_standard_step_skips_docs_samples_check() {
+        let t2_env = standard_step_env(
+            Form::T2,
+            "smoke-journeys",
+            Some("target/gate-evidence/002-smoke-journeys"),
+            Some("target/t2-smoke-evidence"),
+        );
+        assert!(t2_env.contains(&(
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        )));
+        assert!(t2_env.contains(&("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned())));
+        assert!(t2_env.contains(&(
+            "GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(),
+            "target/t2-smoke-evidence".to_owned(),
+        )));
+
+        let all_env = standard_step_env(
+            Form::All,
+            "smoke-journeys",
+            Some("target/gate-evidence/001-smoke-journeys"),
+            None,
+        );
+        assert!(all_env.contains(&(
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        )));
+        assert!(
+            !all_env
+                .iter()
+                .any(|(k, _)| k == "GOODFETCH_TEST_KEEP_GOING")
+        );
+
+        let other_env = standard_step_env(Form::T2, "lint", None, None);
+        assert!(
+            !other_env
+                .iter()
+                .any(|(k, _)| k == "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK")
+        );
+    }
 }

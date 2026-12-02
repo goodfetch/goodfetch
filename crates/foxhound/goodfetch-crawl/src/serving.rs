@@ -159,7 +159,7 @@ impl Crawls {
         datasets: Datasets,
         initial_held_domains: Vec<String>,
     ) -> Opened {
-        let identity = &run.browser.identity;
+        let identity = run.identity();
         let datasets = datasets.keeping_records(keeps_records(identity), indexes_records(identity));
         let (joining, joined) = mpsc::channel(JOINING);
         let (asking, asked) = run_state::mailbox(identity.metrics().counted_work().clone());
@@ -249,9 +249,7 @@ impl AttemptStaging for Crawls {
     fn staging_of<'a>(&'a self, run_id: &'a RunId) -> StagingOf<'a> {
         Box::pin(async move {
             let crawls = self.live.lock().await;
-            let live = crawls
-                .get(run_id)
-                .filter(|live| !live.run.end.is_decided())?;
+            let live = crawls.get(run_id).filter(|live| !live.run.is_decided())?;
             let writes: Arc<dyn AttemptWrites> = Arc::new(live.staging.clone());
             Some(writes)
         })

@@ -64,7 +64,7 @@ static GET: LazyLock<HttpMethod> = LazyLock::new(HttpMethod::get);
 /// entries (`revisit.site_hints.changefreq` and `revisit.site_hints.priority`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SitemapHintPolicy {
-    pub(crate) labels: Arc<goodfetch_fetch_tier::LabelSettings>,
+    pub(crate) labels: Arc<crate::labels::Declared>,
     pub(crate) run_changefreq: bool,
     pub(crate) run_priority: bool,
 }

@@ -66,7 +66,7 @@ async fn retry_failed(
             }
             // Its intake closed, or it ended since.
             Ok(None) | Err(StateError::Closed) => {}
-            Err(error) => return Err(unwritten(&run.browser.identity, &error)),
+            Err(error) => return Err(unwritten(run.identity(), &error)),
         }
         // The crawl is ending its Run: once it ended, its failures are
         // re-admitted as an ended Run's are.

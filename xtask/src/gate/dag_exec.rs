@@ -996,12 +996,7 @@ impl ProcessStepExecutor {
             effective_status,
             record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(
-                raw_exit,
-                effective_status,
-                record_status,
-                halt_kind.is_halted(),
-            ),
+            failure_class: classify_failure(effective_status, record_status, halt_kind.is_halted()),
             log_path: log_opt.map(Path::to_path_buf),
             junit_path: None,
             halt_kind,
@@ -1142,12 +1137,7 @@ impl ProcessStepExecutor {
                 effective_status: extract_status,
                 record_status: RecordStatus::Fail,
                 elapsed_secs: elapsed,
-                failure_class: classify_failure(
-                    extract_status,
-                    extract_status,
-                    RecordStatus::Fail,
-                    false,
-                ),
+                failure_class: classify_failure(extract_status, RecordStatus::Fail, false),
                 log_path: Some(extract_log),
                 junit_path: None,
                 halt_kind: HaltKind::None,
@@ -1527,7 +1517,7 @@ impl ProcessStepExecutor {
             effective_status,
             record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(timing_exit, effective_status, record_status, halted),
+            failure_class: classify_failure(effective_status, record_status, halted),
             log_path: None,
             junit_path: None,
             halt_kind: state.halt_kind,
@@ -2239,12 +2229,7 @@ impl NonRustSubExecutor {
             effective_status,
             record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(
-                raw_status,
-                effective_status,
-                record_status,
-                halt_kind.is_halted(),
-            ),
+            failure_class: classify_failure(effective_status, record_status, halt_kind.is_halted()),
             log_path: Some(log_path),
             junit_path: request.node.junit_path.clone(),
             halt_kind,
@@ -2417,12 +2402,7 @@ impl ProcessStepExecutor {
             effective_status,
             record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(
-                raw_status,
-                effective_status,
-                record_status,
-                halt_kind.is_halted(),
-            ),
+            failure_class: classify_failure(effective_status, record_status, halt_kind.is_halted()),
             log_path: log_opt.map(Path::to_path_buf),
             junit_path: None,
             halt_kind,
@@ -2879,7 +2859,6 @@ fn stress_record_evidence(root: &Path, started_epoch: i64) -> Vec<String> {
 }
 
 fn classify_failure(
-    raw_status: i32,
     effective_status: i32,
     record_status: RecordStatus,
     halted: bool,
@@ -2887,11 +2866,7 @@ fn classify_failure(
     if record_status == RecordStatus::Waived {
         FailureClass::RatchetWaived
     } else if effective_status == 0 {
-        if raw_status == 0 {
-            FailureClass::None
-        } else {
-            FailureClass::RatchetWaived
-        }
+        FailureClass::None
     } else if halted {
         FailureClass::CircuitBreakerHalted
     } else {

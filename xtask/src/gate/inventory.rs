@@ -19,9 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use super::plan::UNOWNED;
@@ -242,11 +242,13 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
         .filter(|s| !s.is_empty() && *s != "-")
         .map(str::to_owned)
         .collect();
+    let selection = read_smoke_selection(&manifests);
     let requested_runners = determine_runners(
         &arguments.step,
         &raw_members,
         workspace_members.as_ref(),
         &manifests,
+        &selection,
         has_explicit_listings(arguments),
     );
     if requested_runners.is_empty() {
@@ -261,7 +263,7 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
         environment,
         &requested_runners,
         workspace_members.as_ref(),
-        &manifests,
+        &selection,
     )?;
     let observed =
         collect_observed_from_manifests(workspace_members.as_ref(), &manifests, &listed_owners)?;
@@ -318,17 +320,16 @@ fn load_expected_inventory(
     environment: &Environment,
     requested_runners: &BTreeSet<Runner>,
     workspace_members: Option<&WorkspaceMembers>,
-    manifests: &[(PathBuf, EvidenceManifest)],
+    selection: &BTreeMap<Runner, Vec<String>>,
 ) -> Result<(ExpectedMap, OwnerMap, bool)> {
     let root = environment.root.as_path();
     let quarantined = read_quarantined_ids(root)?;
     let nextest_service_skips = read_nextest_service_skips(root);
-    let selection = read_smoke_selection(manifests);
     let mut expected: ExpectedMap = BTreeMap::new();
     let mut listed_owners: OwnerMap = BTreeMap::new();
     let mut listing_faults = false;
     for runner in requested_runners {
-        let bytes = match load_listing_bytes(*runner, arguments, environment, &selection) {
+        let bytes = match load_listing_bytes(*runner, arguments, environment, selection) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 output::error(&format!(
@@ -625,10 +626,17 @@ fn read_nextest_service_skips(root: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
+    parse_nextest_service_skips(&text)
+}
+
+fn parse_nextest_service_skips(text: &str) -> Vec<String> {
     text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("tests in `")?;
+            let (pattern, _) = rest.split_once("` modules: skipped,")?;
+            let pattern = pattern.trim();
+            (!pattern.is_empty()).then(|| pattern.to_owned())
+        })
         .collect()
 }
 
@@ -763,7 +771,7 @@ fn planned_units_for_members(
             &mut units,
         );
     }
-    if matches!(step, "t2-suite" | "pre-merge") {
+    if matches!(step, "quick" | "t2-suite" | "pre-merge") {
         let non_rust: BTreeSet<&'static str> = manifests
             .iter()
             .flat_map(|(_, m)| &m.runners)
@@ -866,6 +874,7 @@ fn determine_runners(
     raw_members: &[String],
     members: Option<&WorkspaceMembers>,
     manifests: &[(PathBuf, EvidenceManifest)],
+    selection: &BTreeMap<Runner, Vec<String>>,
     explicit_listings: bool,
 ) -> BTreeSet<Runner> {
     let mut runners = BTreeSet::new();
@@ -878,9 +887,11 @@ fn determine_runners(
     }
     // `smoke-journeys` runs only selected smoke runners (and may skip Vitest
     // or pytest when `t2-suite` already proved them under `N2`), so scope to
-    // the runners recorded in its evidence manifests unless explicit fixture
-    // listings were provided.
+    // the union of runners recorded in its evidence manifests and those
+    // scheduled in `selection.tsv` unless explicit fixture listings were
+    // provided.
     if step == "smoke-journeys" && !explicit_listings {
+        runners.extend(selection.keys().copied());
         return runners;
     }
     let kinds: BTreeMap<String, Kind> = members.map(|ws| ws.all().collect()).unwrap_or_default();
@@ -978,81 +989,37 @@ fn load_listing_bytes(
     live_listing_bytes(runner, &arguments.step, environment, selection).map(Some)
 }
 
+fn test_suite_for_step(step: &str) -> &'static str {
+    match step {
+        "release" => "release",
+        "quick" => "quick",
+        _ => "pre-merge",
+    }
+}
+
 fn live_listing_bytes(
     runner: Runner,
     step: &str,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
 ) -> Result<Vec<u8>> {
-    let root = environment.root.as_path();
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
-    let extra = selection.get(&runner).map_or(&[][..], Vec::as_slice);
-    match runner {
-        Runner::Nextest => {
-            let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
-            if extra.is_empty() {
-                return listing::output_with_nextest_profile(
-                    Runner::Nextest,
-                    root,
-                    &environment.cargo,
-                    cargo_profile,
-                    nextest_profile,
-                    None,
-                    None,
-                );
-            }
-            let mut command = crate::child_cargo::command(&environment.cargo);
-            command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
-            if let Some(profile) = nextest_profile {
-                command.args(["--profile", profile]);
-            }
-            if let Some(profile) = cargo_profile {
-                command.args(["--cargo-profile", profile]);
-            }
-            command.args(extra);
-            Ok(listing::run(command.current_dir(root), "cargo nextest list", &[0])?.stdout)
-        }
-        Runner::Vitest => {
-            let program = root.join("node_modules/.bin/vitest");
-            if !program.is_file() {
-                bail!("{} is missing; run `pnpm install`", program.display());
-            }
-            let mut command = Command::new(program);
-            command.args(["list", "--json", "--staticParse=false"]);
-            if step == "quick" {
-                command.args(["--project", "unit"]);
-            }
-            command.args(extra);
-            Ok(listing::run(command.current_dir(root), "vitest list", &[0])?.stdout)
-        }
-        Runner::Playwright => {
-            let program = root.join("node_modules/.bin/playwright");
-            if !program.is_file() {
-                bail!("{} is missing; run `pnpm install`", program.display());
-            }
-            let mut command = Command::new(program);
-            command.args(["test", "--list", "--reporter=json", "--pass-with-no-tests"]);
-            let suite = match step {
-                "release" => "release",
-                "quick" => "quick",
-                _ => "pre-merge",
-            };
-            command.env("GOODFETCH_TEST_SUITE", suite);
-            command.args(extra);
-            Ok(listing::run(command.current_dir(root), "playwright test --list", &[0])?.stdout)
-        }
-        Runner::Pytest => {
-            let mut command = listing::pytest_collection(root)?;
-            if step == "quick" {
-                command.args([
-                    "--ignore-glob=*/tests/integration/*",
-                    "--ignore-glob=*/tests/journeys/*",
-                ]);
-            }
-            command.args(extra);
-            Ok(listing::run(&mut command, listing::PYTEST_COLLECTION, &[0, 5])?.stdout)
-        }
-    }
+    let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
+    let extra_args = selection.get(&runner).map_or(&[][..], Vec::as_slice);
+    listing::output_with_options(
+        runner,
+        environment.root.as_path(),
+        &environment.cargo,
+        &listing::ListingOptions {
+            cargo_profile,
+            nextest_profile,
+            target_directory: None,
+            changed_since: None,
+            test_suite: Some(test_suite_for_step(step)),
+            quick: step == "quick",
+            extra_args,
+        },
+    )
 }
 
 /// Maps a gate step name and CI flag to `(cargo_profile, nextest_profile)`,
@@ -1062,9 +1029,8 @@ fn nextest_profiles_for_step(step: &str, ci: bool) -> (Option<&'static str>, Opt
     let cargo_profile = if ci { Some("ci-test") } else { Some("test") };
     let nextest_profile = match step {
         "t2-suite" => Some("t2"),
-        "pre-merge" => Some("ci"),
+        "pre-merge" | "smoke-journeys" => Some("ci"),
         "quick" => Some("quick"),
-        "smoke-journeys" => Some("smoke"),
         _ => None,
     };
     (cargo_profile, nextest_profile)
@@ -1332,7 +1298,7 @@ mod tests {
             ("t2-suite", Some("t2")),
             ("pre-merge", Some("ci")),
             ("quick", Some("quick")),
-            ("smoke-journeys", Some("smoke")),
+            ("smoke-journeys", Some("ci")),
             ("other-step", None),
         ] {
             assert_eq!(
@@ -1357,7 +1323,7 @@ mod tests {
             "playwright:website".to_owned(),
             "pytest:adapters/collie/langchain".to_owned(),
         ];
-        let runners = determine_runners("t2-suite", &raw, None, &[], false);
+        let runners = determine_runners("t2-suite", &raw, None, &[], &BTreeMap::new(), false);
         assert_eq!(
             runners,
             BTreeSet::from([
@@ -1400,9 +1366,167 @@ mod tests {
             "ts:sdks/typescript/collie".to_owned(),
             "playwright:website".to_owned(),
         ];
-        let runners = determine_runners("quick", &raw, None, &[], false);
+        let runners = determine_runners("quick", &raw, None, &[], &BTreeMap::new(), false);
         assert!(!runners.contains(&Runner::Playwright), "{runners:?}");
         assert!(runners.contains(&Runner::Vitest), "{runners:?}");
+    }
+
+    #[test]
+    fn service_skips_extract_backtick_module_patterns_from_skipped_txt_prose() {
+        let skipped_txt = "\
+tests in `extra_loopback::` modules: skipped, this host lacks a second loopback address\n\
+visual projects: skipped, no display server\n\
+tests in `` modules: skipped, empty pattern ignored\n";
+        let patterns = parse_nextest_service_skips(skipped_txt);
+        assert_eq!(patterns, vec!["extra_loopback::".to_owned()]);
+
+        let nextest_json = br#"{
+          "rust-suites": {
+            "goodfetch-engine::it": {
+              "package-name": "goodfetch-engine",
+              "kind": "test",
+              "binary-name": "it",
+              "testcases": {
+                "extra_loopback::binds_second_ip": {},
+                "lease::acquires_lock": {}
+              }
+            }
+          }
+        }"#;
+        let listed = parse_expected_listing(Runner::Nextest, Path::new("/ws"), nextest_json)
+            .expect("parse nextest");
+        let mut expected = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        accumulate_expected_filtered(
+            Runner::Nextest,
+            &listed,
+            None,
+            &BTreeSet::new(),
+            &patterns,
+            &mut expected,
+            &mut owners,
+        );
+        let unit = expected
+            .get(&UnitKey::new(Runner::Nextest, "goodfetch-engine"))
+            .expect("goodfetch-engine expected unit");
+        assert!(
+            !unit.contains("goodfetch-engine::it extra_loopback::binds_second_ip"),
+            "service-skipped test must be excluded: {unit:?}"
+        );
+        assert!(
+            unit.contains("goodfetch-engine::it lease::acquires_lock"),
+            "non-skipped test must remain expected: {unit:?}"
+        );
+    }
+
+    #[test]
+    fn smoke_journeys_determine_runners_includes_scheduled_selection_tsv_runners() {
+        use crate::junit::manifest::RunnerEvidence;
+        let manifest = EvidenceManifest {
+            schema_version: 1,
+            invocation_id: "001-smoke-journeys".to_owned(),
+            step: "smoke-journeys".to_owned(),
+            chunk: None,
+            exit_status: 0,
+            runners: vec![RunnerEvidence {
+                runner: "nextest".to_owned(),
+                exit_status: 0,
+                junit_paths: vec!["nextest.xml".to_owned()],
+            }],
+            non_test_failures: Vec::new(),
+        };
+        let manifests = vec![(PathBuf::from("/ev"), manifest)];
+        let selection = BTreeMap::from([
+            (
+                Runner::Nextest,
+                vec!["-E".to_owned(), "test(j001)".to_owned()],
+            ),
+            (
+                Runner::Vitest,
+                vec!["sdks/typescript/collie/tests/journeys/J-001.test.ts".to_owned()],
+            ),
+        ]);
+        let runners = determine_runners("smoke-journeys", &[], None, &manifests, &selection, false);
+        assert_eq!(
+            runners,
+            BTreeSet::from([Runner::Nextest, Runner::Vitest]),
+            "scheduled selection.tsv runners must be unioned without adding omitted pytest"
+        );
+    }
+
+    #[test]
+    fn test_suite_for_step_maps_gate_steps() {
+        assert_eq!(test_suite_for_step("quick"), "quick");
+        assert_eq!(test_suite_for_step("t2-suite"), "pre-merge");
+        assert_eq!(test_suite_for_step("pre-merge"), "pre-merge");
+        assert_eq!(test_suite_for_step("smoke-journeys"), "pre-merge");
+        assert_eq!(test_suite_for_step("release"), "release");
+    }
+
+    #[test]
+    fn quick_part_with_rust_only_members_plans_manifest_vitest_and_pytest_units() {
+        use crate::junit::manifest::RunnerEvidence;
+        let manifest = EvidenceManifest {
+            schema_version: 1,
+            invocation_id: "001-quick".to_owned(),
+            step: "quick".to_owned(),
+            chunk: None,
+            exit_status: 0,
+            runners: vec![
+                RunnerEvidence {
+                    runner: "nextest".to_owned(),
+                    exit_status: 0,
+                    junit_paths: vec!["nextest.xml".to_owned()],
+                },
+                RunnerEvidence {
+                    runner: "vitest".to_owned(),
+                    exit_status: 0,
+                    junit_paths: vec!["vitest.xml".to_owned()],
+                },
+                RunnerEvidence {
+                    runner: "pytest".to_owned(),
+                    exit_status: 0,
+                    junit_paths: vec!["pytest.xml".to_owned()],
+                },
+            ],
+            non_test_failures: Vec::new(),
+        };
+        let manifests = vec![(PathBuf::from("/ev"), manifest)];
+        let active_runners = BTreeSet::from([Runner::Nextest, Runner::Vitest, Runner::Pytest]);
+        let expected = BTreeMap::from([
+            (
+                UnitKey::new(Runner::Nextest, "goodfetch-engine"),
+                BTreeSet::from(["goodfetch-engine::it ok".to_owned()]),
+            ),
+            (
+                UnitKey::new(Runner::Vitest, "sdks/typescript/collie"),
+                BTreeSet::from(["sdks/typescript/collie/tests/a.test.ts > ok".to_owned()]),
+            ),
+            (
+                UnitKey::new(Runner::Pytest, "sdks/python/collie"),
+                BTreeSet::from(["sdks/python/collie/tests/test_a.py::test_ok".to_owned()]),
+            ),
+            (
+                UnitKey::new(Runner::Playwright, "website"),
+                BTreeSet::from(["website/tests/docs.spec.ts › ok".to_owned()]),
+            ),
+        ]);
+        let units = planned_units_for_members(
+            "quick",
+            &["goodfetch-engine".to_owned()],
+            None,
+            &active_runners,
+            &manifests,
+            &expected,
+            &BTreeMap::new(),
+        );
+        assert!(units.contains(&UnitKey::new(Runner::Nextest, "goodfetch-engine")));
+        assert!(units.contains(&UnitKey::new(Runner::Vitest, "sdks/typescript/collie")));
+        assert!(units.contains(&UnitKey::new(Runner::Pytest, "sdks/python/collie")));
+        assert!(
+            !units.iter().any(|u| u.runner == "playwright"),
+            "quick must never plan Playwright units: {units:?}"
+        );
     }
 
     #[test]

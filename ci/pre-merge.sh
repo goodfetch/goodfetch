@@ -125,8 +125,10 @@ halted_reason=""
 fail_fast=${GOODFETCH_GATE_FAIL_FAST:-1}
 # Notes that a step ended red with an exit status.
 went_red() {
-  red+=("$1: exit status $2")
-  [[ $verdict -ne 0 ]] || verdict=$2
+  local code=${2:-1}
+  [[ $code -ne 0 ]] || code=1
+  red+=("$1: exit status $code")
+  [[ $verdict -ne 0 ]] || verdict=$code
 }
 # Tracks whether any test-producing step actually executed during this gate run
 # so early pre-filter or cross-compile halts do not ingest stale JUnit XML.
@@ -249,7 +251,7 @@ fi
 records=""
 if [[ -n $planning ]]; then
   narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|GOODFETCH_INVENTORY_LISTING_DIR|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
@@ -621,9 +623,6 @@ inventory_check() {
   [[ -n $planning && $planned != none ]] || return 0
   [[ ${#step_evidence_dirs[@]} -gt 0 ]] || return 0
   inv_args=(--step "$step_name" --summary-file "target/gate-evidence/${step_name}-inventory.json")
-  if [[ -n ${GOODFETCH_INVENTORY_LISTING_DIR:-} ]]; then
-    inv_args+=(--listings-dir "$GOODFETCH_INVENTORY_LISTING_DIR")
-  fi
   step_action=$(action "$step_name" 2>/dev/null || true)
   if [[ $step_action == part ]]; then
     members_list=$(output_value "$step_name.members" "$plan" 2>/dev/null || true)
@@ -804,23 +803,28 @@ keep_results() {
 # not run in this gate run, was waived/red/halted, or produced no non-Rust JUnit.
 t2_smoke_evidence=""
 capture_t2_smoke_evidence() {
-  local raw_status=$1 effective_status=$2 halted=${3:-} head copied=0
+  local effective_status=$1 halted=${2:-} ev_dir=${3:-} head copied=0 runner rel
   t2_smoke_evidence=""
   rm -rf target/t2-smoke-evidence
   [[ $form == t2 ]] || return 0
-  [[ $raw_status -eq 0 && $effective_status -eq 0 && -z $halted && ${suite_inventory_failed:-0} -eq 0 ]] || return 0
+  [[ $effective_status -eq 0 && -z $halted && ${suite_inventory_failed:-0} -eq 0 ]] || return 0
   [[ ! -s target/non-junit-failure.txt ]] || return 0
+  [[ -n $ev_dir && -f "$ev_dir/manifest.json" ]] || return 0
+  jq -e '(.non_test_failures // []) | length == 0' "$ev_dir/manifest.json" >/dev/null 2>&1 || return 0
   head=$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
   [[ -n $head ]] || return 0
   mkdir -p target/t2-smoke-evidence
-  if [[ -f target/junit/vitest.xml ]]; then
-    cp target/junit/vitest.xml target/t2-smoke-evidence/vitest.xml
-    copied=1
-  fi
-  if [[ -f target/junit/pytest.xml ]]; then
-    cp target/junit/pytest.xml target/t2-smoke-evidence/pytest.xml
-    copied=1
-  fi
+  for runner in vitest pytest; do
+    rel=$(jq -r --arg r "$runner" '
+      (.runners // [])
+      | map(select(.runner == $r and .exit_status == 0 and ((.junit_paths // []) | length > 0)))
+      | .[0].junit_paths[0] // empty
+    ' "$ev_dir/manifest.json" 2>/dev/null || true)
+    if [[ -n $rel && $rel != /* && $rel != *..* && -f "$ev_dir/$rel" ]]; then
+      cp "$ev_dir/$rel" "target/t2-smoke-evidence/${runner}.xml"
+      copied=1
+    fi
+  done
   if [[ $copied -eq 0 ]]; then
     rm -rf target/t2-smoke-evidence
     return 0
@@ -907,7 +911,11 @@ gated() {
   fi
   record "$step" "$record_status"
   [[ $record_status == pass ]] || keep_results "$step"
-  [[ $record_status != fail ]] || went_red "$step" "$raw_status"
+  if [[ $record_status == fail ]]; then
+    local fail_status=$status
+    [[ $fail_status -ne 0 ]] || fail_status=1
+    went_red "$step" "$fail_status"
+  fi
 }
 # The Pre-merge suite's tests (`just` with these arguments), then the
 # exercise audit of the tests that ran (ADR 0072): one step, recorded once
@@ -1017,11 +1025,15 @@ pre_merge_suite() {
   if [[ $step_name == t2-suite ]]; then
     local smoke_effective=1
     [[ $record_status != pass ]] || smoke_effective=0
-    capture_t2_smoke_evidence "$raw_status" "$smoke_effective" "$halted"
+    capture_t2_smoke_evidence "$smoke_effective" "$halted" "$suite_evidence_dir"
   fi
   record "$step_name" "$record_status" "$halted"
   [[ $record_status == pass ]] || keep_results "$step_name"
-  [[ $record_status != fail ]] || went_red "$step_name" "$raw_status"
+  if [[ $record_status == fail ]]; then
+    local fail_status=$status
+    [[ $fail_status -ne 0 ]] || fail_status=1
+    went_red "$step_name" "$fail_status"
+  fi
 }
 # Runs a `pre-merge` or `t2-suite` Rust crate list in chunks of
 # `GOODFETCH_GATE_T2_CHUNK_SIZE` (default 8 when `$fail_fast != 0`), checking
@@ -1036,7 +1048,7 @@ pre_merge_suite_chunked() {
     suite_name=t2
     junit_file=target/nextest/t2/junit.xml
   fi
-  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 non_rust_raw_status=1 non_rust_ran=0 any_waived=0 non_rust_record_status=fail chunk_log="" chunk_ev_dir="" chunk_manifest_missing=0 non_rust_ev_dir="" non_rust_manifest_missing=0
+  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 non_rust_ran=0 any_waived=0 non_rust_record_status=fail chunk_log="" chunk_ev_dir="" chunk_manifest_missing=0 non_rust_ev_dir="" non_rust_manifest_missing=0
   mark_test_step "$step_name"
   pre_merge_chunked=1
   suite_nextest_status=0
@@ -1138,7 +1150,10 @@ pre_merge_suite_chunked() {
       fi
     fi
     if [[ $chunk_record_status == fail ]]; then
-      [[ $overall -ne 0 ]] || overall=$chunk_status
+      if [[ $overall -eq 0 ]]; then
+        overall=$chunk_status
+        [[ $overall -ne 0 ]] || overall=1
+      fi
       if [[ $suite_nextest_status -eq 0 ]]; then
         suite_nextest_status=$chunk_status
       elif [[ $chunk_status -ne 100 ]]; then
@@ -1201,7 +1216,6 @@ pre_merge_suite_chunked() {
       non_rust_ran=1
       non_rust_env+=(GOODFETCH_TEST_KEEP_GOING=1)
       timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just ${gate_just_args[@]+"${gate_just_args[@]}"} test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
-      non_rust_raw_status=$non_rust_status
       if ! require_evidence_manifest "$step_name" "$non_rust_ev_dir"; then
         non_rust_manifest_missing=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
@@ -1238,7 +1252,10 @@ pre_merge_suite_chunked() {
       fi
     fi
     if [[ $non_rust_record_status == fail ]]; then
-      [[ $overall -ne 0 ]] || overall=$non_rust_status
+      if [[ $overall -eq 0 ]]; then
+        overall=$non_rust_status
+        [[ $overall -ne 0 ]] || overall=1
+      fi
       if [[ $non_rust_dirty -eq 1 ]]; then
         halted="--halted"
         breaker_tripped=$dirty_worktree_halted
@@ -1303,11 +1320,15 @@ pre_merge_suite_chunked() {
   if [[ $step_name == t2-suite && $non_rust_ran -eq 1 ]]; then
     local smoke_effective=1
     [[ $non_rust_record_status != pass || $step_record_status != pass ]] || smoke_effective=0
-    capture_t2_smoke_evidence "$non_rust_raw_status" "$smoke_effective" "$halted"
+    capture_t2_smoke_evidence "$smoke_effective" "$halted" "$non_rust_ev_dir"
   fi
   record "$step_name" "$step_record_status" "$halted"
   [[ $step_record_status == pass ]] || keep_results "$step_name"
-  [[ $step_record_status != fail ]] || went_red "$step_name" "${overall:-1}"
+  if [[ $step_record_status == fail ]]; then
+    local fail_status=1
+    [[ $overall -eq 0 ]] || fail_status=$overall
+    went_red "$step_name" "$fail_status"
+  fi
 }
 # Routes `pre-merge` or `t2-suite` (`action=part` or `action=run`) through
 # chunked Rust execution whenever `$fail_fast != 0` and the planned Rust crate

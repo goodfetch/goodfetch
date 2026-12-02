@@ -2920,7 +2920,7 @@ _gate-steps form:
 _gate-plan form="all" layer="merge":
     ci/gate-plan.sh {{ form }} {{ layer }} {{ quote(xtask_bin) }}
 
-# Records a gate step's result (`pass` or `fail`) for the head the plan was
+# Records a gate step's result (`pass`, `fail`, or `waived`) for the head the plan was
 # made for, which must still be checked out on a clean tree (ADR 0135), by
 # the layer `by` that ran it (`merge`, `preflight`, `backstop`); a failed
 # step run per member's `evidence` (`--junit`, `--selection`) records each
@@ -2936,9 +2936,10 @@ _gate-circuit-breaker *args:
     {{ _xtask }} gate circuit-breaker {{ args }}
 
 # Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
-# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
-# failure is accounted for (or `--observe-t2` is active) and emits
-# `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
+# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits `0` (`pass`) when
+# every failure is accounted for, `10` (`waived`) when `--observe-t2` waives
+# unlisted test failures, or `1` (`fail`), and emits `note[ratchet-cleanup]`
+# reminders whenever a listed failure now passes.
 _gate-evaluate-ratchet *args:
     {{ _xtask }} gate evaluate-ratchet {{ args }}
 

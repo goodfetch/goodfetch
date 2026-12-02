@@ -72,6 +72,18 @@ pub(crate) fn output(
     )
 }
 
+/// Options controlling how a runner lists workspace tests.
+#[derive(Default)]
+pub(crate) struct ListingOptions<'a> {
+    pub(crate) cargo_profile: Option<&'a str>,
+    pub(crate) nextest_profile: Option<&'a str>,
+    pub(crate) target_directory: Option<&'a Path>,
+    pub(crate) changed_since: Option<&'a str>,
+    pub(crate) test_suite: Option<&'a str>,
+    pub(crate) quick: bool,
+    pub(crate) extra_args: &'a [String],
+}
+
 /// Like [`output`], additionally passing `--profile <nextest_profile>` to
 /// `cargo nextest list` so `.config/nextest.toml` suite filters apply.
 pub(crate) fn output_with_nextest_profile(
@@ -83,20 +95,55 @@ pub(crate) fn output_with_nextest_profile(
     target_directory: Option<&Path>,
     changed_since: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let output = match runner {
+    output_with_options(
+        runner,
+        root,
+        cargo,
+        &ListingOptions {
+            cargo_profile,
+            nextest_profile,
+            target_directory,
+            changed_since,
+            ..ListingOptions::default()
+        },
+    )
+}
+
+/// Lists the workspace's tests for `runner` using [`ListingOptions`].
+pub(crate) fn output_with_options(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    options: &ListingOptions<'_>,
+) -> Result<Vec<u8>> {
+    let (mut command, description, allowed) = build_command(runner, root, cargo, options)?;
+    Ok(run(&mut command, description, allowed)?.stdout)
+}
+
+/// Builds the listing [`Command`] for `runner` along with its human label and
+/// accepted exit codes.
+pub(crate) fn build_command(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    options: &ListingOptions<'_>,
+) -> Result<(Command, &'static str, &'static [i32])> {
+    match runner {
         Runner::Nextest => {
             let mut command = crate::child_cargo::command(cargo);
             command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
-            if let Some(profile) = nextest_profile {
+            if let Some(profile) = options.nextest_profile {
                 command.args(["--profile", profile]);
             }
-            if let Some(profile) = cargo_profile {
+            if let Some(profile) = options.cargo_profile {
                 command.args(["--cargo-profile", profile]);
             }
-            if let Some(folder) = target_directory {
+            if let Some(folder) = options.target_directory {
                 command.env("CARGO_TARGET_DIR", folder);
             }
-            run(command.current_dir(root), "cargo nextest list", &[0])?
+            command.args(options.extra_args);
+            command.current_dir(root);
+            Ok((command, "cargo nextest list", &[0]))
         }
         Runner::Vitest => {
             let program = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
@@ -106,24 +153,49 @@ pub(crate) fn output_with_nextest_profile(
             // its unformatted title (`reads %s`), not one per case under the
             // name it runs as.
             command.args(["list", "--json", "--staticParse=false"]);
-            if let Some(commit) = changed_since {
+            if options.quick {
+                command.args(["--project", "unit"]);
+            }
+            if let Some(commit) = options.changed_since {
                 command.arg(format!("--changed={commit}"));
             }
-            run(command.current_dir(root), "vitest list", &[0])?
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            command.current_dir(root);
+            Ok((command, "vitest list", &[0]))
         }
         Runner::Playwright => {
             let program = installed(root, "node_modules/.bin/playwright", "pnpm install")?;
             let mut command = Command::new(program);
             // No test is no failure: a workspace may hold none yet.
             command.args(["test", "--list", "--reporter=json", "--pass-with-no-tests"]);
-            if let Some(commit) = changed_since {
+            if let Some(commit) = options.changed_since {
                 command.arg(format!("--only-changed={commit}"));
             }
-            run(command.current_dir(root), "playwright test --list", &[0])?
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            command.current_dir(root);
+            Ok((command, "playwright test --list", &[0]))
         }
-        Runner::Pytest => run(&mut pytest_collection(root)?, PYTEST_COLLECTION, &[0, 5])?,
-    };
-    Ok(output.stdout)
+        Runner::Pytest => {
+            let mut command = pytest_collection(root)?;
+            if options.quick {
+                command.args([
+                    "--ignore-glob=*/tests/integration/*",
+                    "--ignore-glob=*/tests/journeys/*",
+                ]);
+            }
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            Ok((command, PYTEST_COLLECTION, &[0, 5]))
+        }
+    }
 }
 
 /// What [`pytest_collection`] runs, as an error names it. It exits with 5
@@ -430,5 +502,66 @@ mod tests {
             error.to_string().replace("\r\n", "\n"),
             "the listing failed: unknown tag\n"
         );
+    }
+
+    #[test]
+    fn build_command_sets_test_suite_env_and_quick_filters() {
+        let root = tempfile::tempdir().unwrap();
+        for rel in [
+            "node_modules/.bin/vitest",
+            "node_modules/.bin/playwright",
+            ".venv/bin/pytest",
+        ] {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        let extra = vec!["--extra-arg".to_owned()];
+        let opts = ListingOptions {
+            test_suite: Some("quick"),
+            quick: true,
+            extra_args: &extra,
+            ..ListingOptions::default()
+        };
+
+        for runner in [Runner::Vitest, Runner::Playwright, Runner::Pytest] {
+            let (cmd, _, _) =
+                build_command(runner, root.path(), OsStr::new("cargo"), &opts).unwrap();
+            let env_suite = cmd
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new("GOODFETCH_TEST_SUITE"))
+                .and_then(|(_, v)| v)
+                .and_then(OsStr::to_str);
+            assert_eq!(
+                env_suite,
+                Some("quick"),
+                "GOODFETCH_TEST_SUITE must be set for {runner:?}"
+            );
+            let args: Vec<&str> = cmd.get_args().filter_map(OsStr::to_str).collect();
+            assert!(
+                args.contains(&"--extra-arg"),
+                "extra_args must be forwarded for {runner:?}: {args:?}"
+            );
+            match runner {
+                Runner::Vitest => {
+                    assert!(
+                        args.windows(2).any(|w| w == ["--project", "unit"]),
+                        "{args:?}"
+                    );
+                }
+                Runner::Pytest => {
+                    assert!(
+                        args.contains(&"--ignore-glob=*/tests/integration/*"),
+                        "{args:?}"
+                    );
+                    assert!(
+                        args.contains(&"--ignore-glob=*/tests/journeys/*"),
+                        "{args:?}"
+                    );
+                }
+                Runner::Playwright => {}
+                Runner::Nextest => unreachable!(),
+            }
+        }
     }
 }

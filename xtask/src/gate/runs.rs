@@ -5,7 +5,7 @@
 //! the plan that run follows; and `<head>.earned`, the clean passes of the
 //! members its stress run has short of their counts.
 //! A record is a `base\t<commit>` line and a `host\t<fingerprint>` line,
-//! then one `<unit>\t<pass|fail>\t<origin commit>\t<origin tree>\t<unix time>\t<layer>`
+//! then one `<unit>\t<pass|fail|waived>\t<origin commit>\t<origin tree>\t<unix time>\t<layer>`
 //! line per result, the layer being the one that ran it ([`Layer`]), with
 //! `\t<commit>` after it for a stress result that counted passes from an
 //! earlier head; the last line for a unit wins, so a run appends each step's

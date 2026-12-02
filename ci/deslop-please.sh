@@ -22,6 +22,11 @@
 # 0126 rejected a cap in favour of its `Size:` alarm (ADR 0126's note of
 # 2026-11-26).
 #
+# Exempted from `shallow-module` only: pure wire-protocol DTO modules
+# (`goodfetch_protocol::catalog`, `goodfetch_protocol::plugin`), whose public
+# types are consumed directly across crates by design. `module-cycle`,
+# `tangle`, and `field-leak` remain gated on them.
+#
 # The list and this script are files of the gate (TESTING.md, Floor): a
 # commit that edits either carries a `Quality-change` trailer naming it.
 # The check reads the tree alone, never the change's base, as the gate
@@ -31,13 +36,14 @@ cd "$(dirname "$0")/.."
 
 list=ci/deslop-please.allow
 ignored='["long-file", "wide-directory"]'
-gated=".diagnostics[] | select(.lint as \$lint | \$ignored | index(\$lint) | not)"
+shallow_exempt='["goodfetch_protocol::catalog", "goodfetch_protocol::plugin"]'
+gated=".diagnostics[] | select((.lint as \$lint | \$ignored | index(\$lint) | not) and (.lint != \"shallow-module\" or (.key as \$key | \$shallow_exempt | index(\$key) | not)))"
 
 # deslop-please exits 1 whenever it reports a finding, with its JSON still
 # whole; a run that wrote nothing failed on its own.
 if [[ ${1:-} == --shrink ]]; then
   report=$(deslop-please --json) || [[ -n ${report:-} ]] || exit 1
-  current=$(jq -r --argjson ignored "$ignored" "$gated"' | "\(.lint) \(.key)"' <<< "$report" | sort -u)
+  current=$(jq -r --argjson ignored "$ignored" --argjson shallow_exempt "$shallow_exempt" "$gated"' | "\(.lint) \(.key)"' <<< "$report" | sort -u)
   kept=$(grep -v '^#' "$list" | sort -u | comm -12 - <(printf '%s\n' "$current"))
   {
     grep '^#' "$list"
@@ -49,7 +55,7 @@ if [[ ${1:-} == --shrink ]]; then
 fi
 
 report=$(deslop-please --allow "$list" --json) || [[ -n ${report:-} ]] || exit 1
-new=$(jq -r --argjson ignored "$ignored" "$gated"' | "error[\(.lint)]: \(.message)\n  --> \(.file // "?"):\(.line // 0)\n  key: \(.key)" + ((.notes // []) | map("\n  = note: " + .) | join(""))' <<< "$report")
+new=$(jq -r --argjson ignored "$ignored" --argjson shallow_exempt "$shallow_exempt" "$gated"' | "error[\(.lint)]: \(.message)\n  --> \(.file // "?"):\(.line // 0)\n  key: \(.key)" + ((.notes // []) | map("\n  = note: " + .) | join(""))' <<< "$report")
 gone=$(jq -r '.fixed_allowed' <<< "$report")
 
 if [[ $gone != 0 ]]; then

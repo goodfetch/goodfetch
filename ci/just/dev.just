@@ -280,18 +280,6 @@ screenshots-update:
 visual-repeatability browsers="chromium,firefox,webkit":
     ci/visual/repeatability.sh "{{ browsers }}"
 
-# Applies the Reference screenshots of an `update-screenshots` run of this
-# branch (ADR 0073), refusing a run made in another image than the pinned one
-# or on another commit than the head. Commit them with your own sign-off,
-# naming the run in the message.
-screenshots-fetch run:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    folder=$(mktemp -d)
-    trap 'rm -rf "$folder"' EXIT
-    gh run download "{{ run }}" --name reference-screenshots --dir "$folder"
-    cargo run --quiet --bin xtask -- screenshots fetch "$folder"
-
 # The Release suite's AddressSanitizer run of the tests of every crate that
 # opts into `unsafe` (ADR 0067), on the pinned nightly; CI runs it on Linux
 # glibc. `build` builds them (before the deny in CI), `test` builds and runs
@@ -393,7 +381,7 @@ load-proofs-sweep:
 # those of a spec whose run has started (`spec/<n>`). A dry run by default,
 # which only prints what it would do; `--apply` takes `ready-for-agent` from
 # each issue that fails, applies `needs-triage` and comments once with what
-# moved. The backstop runs it with `--apply` (ci/gate-backstop.sh).
+# moved.
 existing-code-sweep *arguments:
     git fetch --quiet origin
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \

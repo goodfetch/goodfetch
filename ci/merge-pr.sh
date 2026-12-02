@@ -21,10 +21,9 @@
 # Every gate runs all its units on the gate host: it reads no hosted run of
 # the pull-request workflow (ADR 0135's note of 2026-11-25).
 # The gate's log and the merge's message name the gate that ran and why, and
-# a quick merge of a change a test reads says what it did not run. First the
-# merge cap (ci/merge-cap.sh) refuses once 10 merges have
-# landed on `main` since the backstop's last green run, unless the owner
-# passes `--past-cap`. It refuses to start a gate while the file system of
+# a quick merge of a change a test reads says what it did not run. Before the
+# gate, `ci/t3-debt.sh` prints `N/10 merges since last green T3` (spec #4188;
+# `--past-cap` is accepted for compatibility). It refuses to start a gate while the file system of
 # the gate's `target/` has less free space than a gate's builds take (#1822)
 # or, on Linux, a full gate whose stress run could not run a LazyFS power cut;
 # keeps a failing gate's log and test results where no cleanup reaches them
@@ -682,7 +681,6 @@ read_pull_request() {
 
   git fetch --quiet origin "$base"
   git fetch --quiet origin main
-  "$(dirname "$0")/merge-cap.sh" ${cap[@]+"${cap[@]}"}
   "$(dirname "$0")/t3-debt.sh" status --ref origin/main || true
   git fetch --quiet origin "pull/$number/head"
   if [[ $(git rev-parse FETCH_HEAD) != "$head" ]]; then

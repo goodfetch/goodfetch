@@ -1559,13 +1559,13 @@ fn domain_justfile_narrowing_invalidates_only_mapped_steps() {
     }
 }
 
-/// K4 (`R4`, #4347): Editing `ci/t3-run.sh`, `ci/mutants.sh`, or
-/// `ci/backstop-green.sh` must invalidate `xtask` (`PreMerge` part) and
-/// `Step::Linux` in `gate plan`, while reusing unrelated steps like `Visual`.
+/// K4 (`R4`, #4347): Editing `ci/t3-run.sh` or `ci/mutants.sh` must
+/// invalidate `xtask` (`PreMerge` part) and `Step::Linux` in `gate plan`,
+/// while reusing unrelated steps like `Visual`.
 #[test]
 fn xtask_tested_ci_scripts_rerun_xtask_and_linux_in_gate_plan() {
     let record = full_green_run();
-    for script in ["ci/t3-run.sh", "ci/mutants.sh", "ci/backstop-green.sh"] {
+    for script in ["ci/t3-run.sh", "ci/mutants.sh"] {
         let paths = [RepoPath::new(script)];
         let entry = narrowed(&paths[0]).expect("script must be in NARROWED");
         assert_eq!(entry.member, Some("xtask"));

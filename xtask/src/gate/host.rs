@@ -267,7 +267,7 @@ fn read_quiet_share_holder(lock_path: &Path) -> String {
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 31] = [
+const LAUNCHER_VARIABLES: [&str; 32] = [
     "GOODFETCH_EVIDENCE_CHUNK",
     "GOODFETCH_EVIDENCE_DIR",
     "GOODFETCH_EVIDENCE_STEP",
@@ -284,6 +284,7 @@ const LAUNCHER_VARIABLES: [&str; 31] = [
     "GOODFETCH_GATE_RECORDS",
     "GOODFETCH_GATE_LAYER",
     "GOODFETCH_GATE_T2_CHUNK_SIZE",
+    "GOODFETCH_GATE_TIMINGS",
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_PYTEST_WORKERS",
     "GOODFETCH_QUICK_BASE",
@@ -423,10 +424,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn is_env_name(candidate: &str) -> bool {
-    !candidate.is_empty()
-        && candidate
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    let mut bytes = candidate.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'_'))
+        && bytes.all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
 }
 
 /// Hashes each filtered step environment variable individually as

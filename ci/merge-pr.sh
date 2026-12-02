@@ -340,14 +340,19 @@ record_gate_timing() {
         } else {
           $archive .= ".v1.jsonl";
         }
+        my $archived = 0;
         if (open my $afh, ">>", $archive) {
-          flock($afh, LOCK_EX);
-          print $afh @legacy_v1;
-          close $afh;
+          if (flock($afh, LOCK_EX) && print($afh @legacy_v1) && close($afh)) {
+            $archived = 1;
+          } else {
+            close $afh;
+          }
         }
-        truncate($fh, 0);
-        seek($fh, 0, 0);
-        print $fh @kept_v2;
+        if ($archived) {
+          truncate($fh, 0);
+          seek($fh, 0, 0);
+          print $fh @kept_v2;
+        }
       }
       seek($fh, 0, 2);
       print $fh $json;

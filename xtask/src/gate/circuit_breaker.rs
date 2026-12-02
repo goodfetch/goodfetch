@@ -171,12 +171,11 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let mut junit_files = collect_xml_paths(&arguments.junit, environment)?;
     for dir in &arguments.evidence_dirs {
         let resolved_dir = environment.path(dir);
-        if let Ok(manifest) = crate::junit::manifest::read_manifest(&resolved_dir) {
-            junit_files.extend(crate::junit::manifest::resolved_junit_paths(
-                &resolved_dir,
-                &manifest,
-            )?);
-        }
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        junit_files.extend(crate::junit::manifest::resolved_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
     }
     junit_files.sort();
     junit_files.dedup();

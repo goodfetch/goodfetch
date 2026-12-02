@@ -428,6 +428,11 @@ journeys *arguments:
       mkdir -p "$junit"
       junit=$(cd "$junit" && pwd)
     fi
+    if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
+      mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+      GOODFETCH_EVIDENCE_DIR=$(cd "$GOODFETCH_EVIDENCE_DIR" && pwd)
+      export GOODFETCH_EVIDENCE_DIR
+    fi
     if [[ -n "$tag" ]]; then
       git worktree add --quiet --detach "$tree" "$tag^{commit}"
       cd "$tree"

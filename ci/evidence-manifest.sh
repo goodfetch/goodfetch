@@ -60,7 +60,12 @@ if [[ -z $dir || -z $invocation_id || -z $step ]]; then
 fi
 
 mkdir -p "$dir"
+if [[ -e "$dir/manifest.json" ]]; then
+  echo "error: evidence manifest already exists at $dir/manifest.json" >&2
+  exit 1
+fi
 tmp="$dir/manifest.json.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
 
 perl -e '
   use strict;
@@ -102,4 +107,8 @@ perl -e '
 ' "$tmp" "$invocation_id" "$step" "$chunk" "$exit_status" "${#runners[@]}" \
   ${runners[@]+"${runners[@]}"} ${non_test_failures[@]+"${non_test_failures[@]}"}
 
-mv -f "$tmp" "$dir/manifest.json"
+if ! ln "$tmp" "$dir/manifest.json" 2>/dev/null; then
+  echo "error: evidence manifest already exists at $dir/manifest.json" >&2
+  exit 1
+fi
+rm -f "$tmp"

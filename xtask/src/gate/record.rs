@@ -69,6 +69,10 @@ pub(crate) struct Arguments {
     /// recorded green; unrun crates remain red.
     #[arg(long)]
     halted: bool,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -87,6 +91,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         red_commands,
         started,
         halted,
+        host_tag,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
@@ -94,14 +99,25 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
     };
     let mut resolved_junit: Vec<PathBuf> =
         junit.iter().map(|path| environment.path(path)).collect();
+    let mut unhalted_non_test_failure = false;
     for dir in &evidence_dirs {
         let resolved_dir = environment.path(dir);
-        if let Ok(manifest) = crate::junit::manifest::read_manifest(&resolved_dir) {
-            resolved_junit.extend(crate::junit::manifest::resolved_junit_paths(
-                &resolved_dir,
-                &manifest,
-            )?);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            if halted {
+                // Skip crashed/non-test-failed invocations so they cannot attribute green.
+                continue;
+            }
+            unhalted_non_test_failure = true;
+            continue;
         }
+        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+    }
+    if unhalted_non_test_failure {
+        resolved_junit.clear();
     }
     resolved_junit.sort();
     resolved_junit.dedup();
@@ -145,6 +161,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         &key,
         &Recorded {
             head,
+            host_tag,
             by,
             now,
             step,
@@ -157,6 +174,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
 /// A step's result, for the head its plan was made for.
 struct Recorded {
     head: String,
+    host_tag: Option<String>,
     by: Layer,
     now: u64,
     step: Step,
@@ -199,13 +217,14 @@ fn dirty_worktree_detail(porcelain: &str) -> String {
 fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Result<()> {
     let Recorded {
         head,
+        host_tag,
         by,
         now,
         step,
         status,
         evidence,
     } = recorded;
-    let id = runs::active_key(records, head);
+    let id = runs::resolve_key(records, head, host_tag.as_deref())?;
     let plan_file = runs::plan_file_for(records, &id);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
         output::error(&format!(

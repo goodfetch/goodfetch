@@ -210,7 +210,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -1261,7 +1261,8 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
     )
     .unwrap();
     let listed = runs::keys(dir.path()).unwrap();
-    assert_eq!(listed, vec![legacy, key_a]);
+    // Keyed slots sort ahead of legacy `<head>.tsv` so `earlier::nearest` agrees with `read_for_host_or_legacy`.
+    assert_eq!(listed, vec![key_a, legacy]);
 }
 
 /// The checks a run on the tree of their green result reuses (the codegen
@@ -2928,4 +2929,104 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     );
     assert!(disjoint_stdout.contains("nextest-t3"), "{disjoint_stdout}");
     assert!(disjoint_stdout.contains("fuzz-32"), "{disjoint_stdout}");
+}
+
+#[test]
+fn record_key_orders_keyed_before_legacy_and_rejects_unvalidated_tags() {
+    let keyed = runs::RecordKey::for_host("abc123", "host-alpha");
+    let legacy = runs::RecordKey::legacy("abc123");
+    assert!(
+        keyed < legacy,
+        "keyed slot must sort ahead of legacy slot for the same head"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("abc123.active"), "../../evil\n").unwrap();
+    assert_eq!(
+        runs::active_key(dir.path(), "abc123"),
+        runs::RecordKey::legacy("abc123"),
+        "invalid traversal content in .active must be ignored"
+    );
+    assert!(runs::resolve_key(dir.path(), "abc123", Some("../evil")).is_err());
+
+    let key = runs::Key::load_or_create(&dir.path().join("gate.key")).unwrap();
+    let mismatched_id = runs::RecordKey::for_host("abc123", "host-other");
+    let context = mismatched_id.signing_context();
+    let signed = format!(
+        "{}\n{}\n",
+        runs::signed_line(&context, "base\t0000", &key),
+        runs::signed_line(&context, "host\thost-alpha", &key),
+    );
+    let err = runs::parse_keyed(&mismatched_id, &signed, &key).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not match slot tag"),
+        "expected host tag mismatch error, got: {err:#}"
+    );
+}
+
+#[test]
+fn multiline_env_continuation_with_equals_is_not_parsed_as_env_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = std::ffi::OsStr::new("cargo");
+    let raw = "CI=1\nMULTILINE_CERT=line1\nAbCdEf0123456789==\n9bad_key=val\n";
+    let details = host_fingerprint_details(dir.path(), cargo, raw);
+    let names: Vec<&str> = details.inputs.iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"env:CI"), "{names:?}");
+    assert!(names.contains(&"env:MULTILINE_CERT"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("AbCdEf") || n.contains("9bad_key")),
+        "continuation lines must not become env keys: {names:?}"
+    );
+}
+
+#[test]
+fn evidence_manifest_script_refuses_to_overwrite_existing_manifest() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script = repo_root.join("ci/evidence-manifest.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let first = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--invocation-id",
+            "001-t2",
+            "--step",
+            "t2-suite",
+            "--exit-status",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "first manifest write failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let original = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap();
+
+    let second = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--invocation-id",
+            "002-overwrite",
+            "--step",
+            "t2-suite",
+            "--exit-status",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !second.status.success(),
+        "second write to existing manifest.json must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        original
+    );
 }

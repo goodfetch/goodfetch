@@ -44,10 +44,29 @@ const FAIL: &str = "fail";
 /// host_tag)` (`<head>--<host_tag>.{tsv,plan,earned}`) for newly written
 /// records, or legacy `<head>.{tsv,plan,earned}` (`host_tag: None`) for
 /// pre-existing single-head records.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Ordering sorts keyed slots (`host_tag: Some(_)`) ahead of legacy slots
+/// (`host_tag: None`) for the same `head` so `earlier::nearest` agrees with
+/// `read_for_host_or_legacy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordKey {
     pub(crate) head: String,
     pub(crate) host_tag: Option<String>,
+}
+
+impl Ord for RecordKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.head
+            .cmp(&other.head)
+            .then_with(|| other.host_tag.is_some().cmp(&self.host_tag.is_some()))
+            .then_with(|| self.host_tag.cmp(&other.host_tag))
+    }
+}
+
+impl PartialOrd for RecordKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl RecordKey {
@@ -71,7 +90,7 @@ impl RecordKey {
     pub(crate) fn from_stem(stem: &str) -> Self {
         if let Some((head, tag)) = stem.split_once("--")
             && !head.is_empty()
-            && !tag.is_empty()
+            && is_valid_host_tag(tag)
         {
             return Self {
                 head: head.to_owned(),
@@ -93,6 +112,15 @@ impl RecordKey {
     pub(crate) fn signing_context(&self) -> String {
         self.stem()
     }
+}
+
+/// Validates that `tag` is a 16-character lowercase hex host tag matching
+/// [`host_tag`], preventing path traversal through `.active` or `--host-tag`.
+pub(crate) fn is_valid_host_tag(tag: &str) -> bool {
+    tag.len() == 16
+        && tag
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Compact 16-char lowercase hex tag derived from a host fingerprint.
@@ -170,10 +198,20 @@ pub(crate) fn parse_keyed(id: &RecordKey, text: &str, key: &Key) -> Result<GateR
         };
         parse_payload_line(line, &mut base, &mut host, &mut units)?;
     }
+    let base = base.context("a record names its base on a `base` line")?;
+    let host = host.context("a record names its host on a `host` line")?;
+    if let Some(tag) = &id.host_tag {
+        ensure!(
+            host_tag(&host) == *tag,
+            "the record {} names host {host} whose tag {} does not match slot tag {tag}",
+            id.stem(),
+            host_tag(&host)
+        );
+    }
     Ok(GateRun {
         head: id.head.clone(),
-        base: base.context("a record names its base on a `base` line")?,
-        host: host.context("a record names its host on a `host` line")?,
+        base,
+        host,
         units,
         earned: BTreeMap::new(),
     })
@@ -436,13 +474,34 @@ pub(crate) fn write_active(folder: &Path, id: &RecordKey) -> Result<()> {
     Ok(())
 }
 
+/// Resolves the [`RecordKey`] for `head`: uses an explicit validated
+/// `--host-tag` when supplied, otherwise falls back to [`active_key`].
+pub(crate) fn resolve_key(
+    folder: &Path,
+    head: &str,
+    explicit_host_tag: Option<&str>,
+) -> Result<RecordKey> {
+    if let Some(tag) = explicit_host_tag {
+        ensure!(
+            is_valid_host_tag(tag),
+            "invalid host tag {tag:?}: expected 16 lowercase hexadecimal characters"
+        );
+        return Ok(RecordKey {
+            head: head.to_owned(),
+            host_tag: Some(tag.to_owned()),
+        });
+    }
+    Ok(active_key(folder, head))
+}
+
 /// Resolves the active [`RecordKey`] for `head` in `folder`: reads
-/// `<head>.active` when present, falls back to a legacy `<head>.tsv`/`.plan`,
-/// or a single `<head>--*.tsv`/`.plan` slot if one exists.
+/// `<head>.active` when present and valid (16 lowercase hex chars), falls back
+/// to a legacy `<head>.tsv`/`.plan`, or a single `<head>--*.tsv`/`.plan` slot
+/// if one exists.
 pub(crate) fn active_key(folder: &Path, head: &str) -> RecordKey {
     if let Ok(text) = std::fs::read_to_string(active_file(folder, head)) {
         let tag = text.trim();
-        if !tag.is_empty() {
+        if is_valid_host_tag(tag) {
             return RecordKey {
                 head: head.to_owned(),
                 host_tag: Some(tag.to_owned()),

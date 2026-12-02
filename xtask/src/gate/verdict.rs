@@ -35,6 +35,7 @@ pub(super) fn verify(
     key: &Key,
     head: &str,
     form: Form,
+    host_tag: Option<&str>,
 ) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let head = git::commit(root, head)?;
@@ -45,7 +46,7 @@ pub(super) fn verify(
             "HEAD is {checked_out}: the verdict of {head} is checked in its own checkout"
         ));
     }
-    let id = runs::active_key(records, &head);
+    let id = runs::resolve_key(records, &head, host_tag)?;
     let record = match runs::read_keyed(records, &id, key) {
         Ok(record) => Some(record),
         Err(error) => {

@@ -145,6 +145,10 @@ pub(crate) enum Command {
         /// The gate form whose required steps must all hold (`all`, `quick`, `batch`).
         #[arg(long, value_enum, default_value = "all")]
         form: steps::Form,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -170,6 +174,10 @@ pub(crate) enum Command {
         /// it holds has been checked. With none, every run `full` holds counts.
         #[arg(long)]
         since: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(full, host_tag)`
+        /// ledger slot instead of relying on `<full>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Fails, naming both layers, on each unit a run ran, not reused, on a
     /// tree where an earlier run had recorded it green (`duplicates`).
@@ -360,9 +368,17 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             head,
             form,
+            host_tag,
         } => {
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return verdict::verify(environment, &environment.path(&records), &key, &head, form);
+            return verdict::verify(
+                environment,
+                &environment.path(&records),
+                &key,
+                &head,
+                form,
+                host_tag.as_deref(),
+            );
         }
         Command::Compare {
             records,
@@ -370,11 +386,20 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             full,
             since,
+            host_tag,
         } => {
             let records = environment.path(&records);
             let runs = runs.map_or_else(|| records.clone(), |runs| environment.path(&runs));
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return compare::compare(root, &records, &runs, &key, &full, since.as_deref());
+            return compare::compare(
+                root,
+                &records,
+                &runs,
+                &key,
+                &full,
+                since.as_deref(),
+                host_tag.as_deref(),
+            );
         }
         Command::Duplicates {
             records,
@@ -394,28 +419,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             cpus,
             memory_high_gib,
         } => {
-            if !lock_held {
-                let lock_path = if let Some(path) = quiet_share_lock {
-                    environment.path(&path)
-                } else {
-                    let common = git::line(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-                };
-                host::check_quiet_share_lock(&lock_path)?;
-            }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
-            );
-            output::line(&host::render_budget(&budget));
+            run_host_check(
+                environment,
+                quiet_share_lock.as_deref(),
+                lock_held,
+                cores,
+                cpus,
+                memory_high_gib,
+            )?;
         }
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
@@ -443,6 +454,40 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::T3 { command } => return t3::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_host_check(
+    environment: &Environment,
+    quiet_share_lock: Option<&Path>,
+    lock_held: bool,
+    cores: Option<usize>,
+    cpus: Option<String>,
+    memory_high_gib: Option<u64>,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    if !lock_held {
+        let lock_path = if let Some(path) = quiet_share_lock {
+            environment.path(path)
+        } else {
+            let common = git::line(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+            common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+        };
+        host::check_quiet_share_lock(&lock_path)?;
+    }
+    let budget = host::compute_budget(
+        host::detect_host_capacity(),
+        host::BudgetOverrides {
+            cores,
+            cpus_spec: cpus,
+            memory_high_gib,
+        },
+    );
+    output::line(&host::render_budget(&budget));
+    Ok(())
 }
 
 fn run_evaluate_ratchet(
@@ -526,18 +571,18 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let records = environment.path(&options.records);
     let records = records.as_path();
     let head = git::commit(root, "HEAD")?;
-    let active_key = runs::active_key(records, &head);
-    let plan_file = runs::plan_file_for(records, &active_key);
+    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let image = host::ci_image(root, &tree).unwrap_or_default();
+    let host_details = plan_host(environment, options, &image)?;
+    let host = host_details.fingerprint.clone();
+    let record_key = runs::RecordKey::for_host(&head, &host);
+    let plan_file = runs::plan_file_for(records, &record_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
         return plan_dirty(&plan_file, options.form);
     }
 
     let base = plan_base(root, options.layer, &head)?;
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let image = host::ci_image(root, &tree).unwrap_or_default();
-    let host_details = plan_host(environment, options, &image)?;
-    let host = host_details.fingerprint.clone();
     let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
@@ -641,6 +686,9 @@ fn emit_and_write_plan(
         unowned,
         planned,
     );
+    if let Some(tag) = &record_key.host_tag {
+        let _ = writeln!(machine, "host.tag={tag}");
+    }
     let _ = writeln!(machine, "earned.file={}.earned", record_key.stem());
     output::error(&plan_log(
         records,

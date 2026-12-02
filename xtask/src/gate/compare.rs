@@ -106,9 +106,10 @@ pub(super) fn compare(
     key: &runs::Key,
     full: &str,
     since: Option<&str>,
+    host_tag: Option<&str>,
 ) -> Result<ExitCode> {
     let full = crate::git::commit(root, full)?;
-    let full_key = runs::active_key(records, &full);
+    let full_key = runs::resolve_key(records, &full, host_tag)?;
     let record = runs::read_keyed(records, &full_key, key)?;
     if let Some((unit, outcome)) = record
         .units

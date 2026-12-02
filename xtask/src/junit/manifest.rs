@@ -94,6 +94,8 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<EvidenceManifest> {
         "evidence manifest {} has empty step",
         manifest_path.display()
     );
+    let canon_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing evidence folder {}", dir.display()))?;
     for runner in &manifest.runners {
         ensure!(
             !runner.runner.trim().is_empty(),
@@ -107,6 +109,19 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<EvidenceManifest> {
                 "evidence manifest {} references missing JUnit file {}",
                 manifest_path.display(),
                 resolved.display()
+            );
+            let canon_file = std::fs::canonicalize(&resolved).with_context(|| {
+                format!(
+                    "canonicalizing JUnit file {} referenced by {}",
+                    resolved.display(),
+                    manifest_path.display()
+                )
+            })?;
+            ensure!(
+                canon_file.starts_with(&canon_dir),
+                "evidence manifest {} references JUnit path escaping its evidence folder via symlink: {}",
+                manifest_path.display(),
+                junit_path
             );
         }
     }
@@ -129,6 +144,23 @@ pub(crate) fn resolved_junit_paths(
     for runner in &manifest.runners {
         for junit_path in &runner.junit_paths {
             paths.insert(resolve_manifest_junit_path(dir, junit_path)?);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Returns resolved JUnit XML files referenced by `manifest` under `dir` for
+/// the `nextest` runner only, in deterministic sorted order.
+pub(crate) fn resolved_nextest_junit_paths(
+    dir: &Path,
+    manifest: &EvidenceManifest,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    for runner in &manifest.runners {
+        if runner.runner == "nextest" {
+            for junit_path in &runner.junit_paths {
+                paths.insert(resolve_manifest_junit_path(dir, junit_path)?);
+            }
         }
     }
     Ok(paths.into_iter().collect())
@@ -207,5 +239,44 @@ mod tests {
         )
         .unwrap();
         assert!(validate_dir(dangling.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escaping_evidence_folder() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("outside.xml");
+        std::fs::write(&secret, "<testsuites/>").unwrap();
+
+        let ev = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&secret, ev.path().join("nextest.xml")).unwrap();
+        std::fs::write(
+            ev.path().join(MANIFEST_FILE),
+            r#"{"schema_version":1,"invocation_id":"003-sym","step":"t2-suite","exit_status":0,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#,
+        )
+        .unwrap();
+        let err = validate_dir(ev.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlink"),
+            "expected symlink escape error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn resolved_nextest_junit_paths_excludes_other_runners() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nextest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(dir.path().join("vitest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(dir.path().join("pytest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"{"schema_version":1,"invocation_id":"004-mix","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}"#,
+        )
+        .unwrap();
+        let manifest = validate_dir(dir.path()).unwrap();
+        assert_eq!(
+            resolved_nextest_junit_paths(dir.path(), &manifest).unwrap(),
+            vec![dir.path().join("nextest.xml")]
+        );
     }
 }

@@ -2975,3 +2975,40 @@ fn merge_gate_emits_populated_and_null_step_cgroup_counters() {
         report.stdout
     );
 }
+
+/// Regression for K7 (`M1`): if opening/writing the `.v1.jsonl` archive fails,
+/// `ci/merge-pr.sh` must NOT truncate `goodfetch-gate-timings.jsonl` and lose
+/// existing legacy v1 telemetry lines.
+#[test]
+fn merge_gate_preserves_legacy_v1_timings_when_archive_write_fails() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings-keep.jsonl");
+    let archive_blocker = workspace.path().join("gate-timings-keep.v1.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let legacy_line = r#"{"recorded_at":"2026-11-01T00:00:00Z","pr":99,"head":"deadbeef","gate":"quick","exit_status":0,"total_seconds":10}"#;
+    std::fs::write(&timings_path, format!("{legacy_line}\n")).unwrap();
+    // Make the archive path a directory so opening it for append fails.
+    std::fs::create_dir(&archive_blocker).unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+
+    let after = std::fs::read_to_string(&timings_path).unwrap();
+    assert!(
+        after.contains(legacy_line),
+        "legacy v1 record must not be truncated when archive fails:\n{after}"
+    );
+    assert!(
+        after.contains(r#""schema_version":2"#),
+        "new v2 record must still be appended:\n{after}"
+    );
+}

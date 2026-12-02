@@ -2579,9 +2579,10 @@ fi
         run2.gate.iter().any(|g| {
             g.starts_with("_gate-record merge planned pre-merge fail ")
                 && g.contains("--halted")
-                && g.contains("target/t2-junit/chunk-1.xml")
+                && g.contains("--evidence-dir target/gate-evidence/001-pre-merge-chunk-1")
+                && !g.contains("target/t2-junit/chunk-1.xml")
         }),
-        "halted pre-merge must record partial JUnit with --halted: {:?}",
+        "halted pre-merge must record immutable --evidence-dir with --halted (no duplicate legacy --junit): {:?}",
         run2.gate
     );
 }
@@ -3198,7 +3199,18 @@ if [ "$1" = lint ]; then
   echo "untracked" >stray-artifact.tmp
 fi
 "#;
-    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    let dirty_record_hook = r#"if [ "$1" = _gate-record ] && [ -n "$(git status --porcelain --untracked-files=all 2>/dev/null || true)" ]; then
+  echo "error: refusing to record on dirty worktree" >&2
+  exit 1
+fi
+"#;
+    let patched = orig
+        .replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1)
+        .replacen(
+            "if [ \"$1\" = _gate-steps ]; then",
+            &format!("{dirty_record_hook}if [ \"$1\" = _gate-steps ]; then"),
+            1,
+        );
     std::fs::write(&just_path, patched).unwrap();
 
     let run = pre_merge_with_env(
@@ -3223,6 +3235,13 @@ fi
             && run.stderr.contains("README.md")
             && run.stderr.contains("stray-artifact.tmp"),
         "stderr must name offending step and dirty files:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("error: the gate is red: 1 step failed (worktree dirtied by lint)"),
+        "conclude summary must still run even when _gate-record exits 1 on dirty tree:\nstdout:{}\nstderr:{}",
+        run.stdout,
         run.stderr
     );
     assert!(
@@ -3305,6 +3324,67 @@ fi
         !run.gate
             .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
         "dirty chunk must not record t2-suite green: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn observe_t2_does_not_turn_missing_manifest_green_in_chunked_t2_suite() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b",
+        "-",
+        &[("t2-suite", "part", "crate-a crate-b", "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    // Simulate a missing manifest on chunk-1 and a circuit-breaker trip while --observe-t2 is active.
+    let hook = r#"
+if [ "$1" = _gate-validate-evidence ]; then
+  echo "error: missing evidence manifest in $2" >&2
+  exit 1
+fi
+if [ "$1" = _gate-circuit-breaker ]; then
+  exit 1
+fi
+"#;
+    let patched = orig.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+            ("GOODFETCH_OBSERVE_T2", "1"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "missing evidence manifest must stay red even under --observe-t2:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !run.gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "missing manifest must never record t2-suite pass under --observe-t2: {:?}",
         run.gate
     );
 }

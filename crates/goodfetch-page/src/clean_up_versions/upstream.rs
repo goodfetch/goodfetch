@@ -19,12 +19,10 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_clean_up_rules::rules::EMBEDDED_MANIFEST;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::rule_sources;
 use goodfetch_protocol::clean_up_rules::{
     CleanUpRulesManifest, MANIFEST_FILE, RulesLists, RulesSource,
 };
 use goodfetch_protocol::formats::CLEAN_UP_RULES;
-use serde_json::json;
 use tokio::sync::OnceCell;
 
 use super::failures::Unobtained;
@@ -123,7 +121,7 @@ impl Fetches {
 /// them may do, as it prints, so that Runs whose fetches could end
 /// otherwise, offline or trusting other authorities, never share one.
 fn set_of(sources: &Sources) -> String {
-    json!({ "lists": sources.lists, "fetching": format!("{:?}", sources.fetching) }).to_string()
+    sources.upstream_flight_key()
 }
 
 /// The last version fetched from the lists' URLs, as the sources' state
@@ -140,13 +138,12 @@ async fn last(sources: &Sources, now: jiff::Timestamp) -> Last {
     let state = sources.read_state().await;
     let last = match state["upstream"]["version"].as_str() {
         Some(digest) => sources
-            .kept
             .cached(digest, now)
             .await
             .map(|(version, _)| version),
         None => None,
     };
-    let same_urls = state["upstream"]["lists"] == json!(sources.lists);
+    let same_urls = sources.upstream_matches(&state);
     match last {
         Some(last) if same_urls && !last.expired(now) => Last::Fresh(last),
         last => Last::Stale(last),
@@ -161,9 +158,7 @@ async fn fresh_or_fetched(sources: &Sources, now: jiff::Timestamp) -> Result<Ver
         return Ok(last);
     }
     let version = fetched(sources, now).await?;
-    let mut state = sources.read_state().await;
-    state["upstream"] = json!({ "version": version.digest, "lists": sources.lists });
-    sources.write_state(state).await;
+    sources.record_upstream(&version.digest).await;
     Ok(version)
 }
 
@@ -173,14 +168,8 @@ async fn fetched(sources: &Sources, now: jiff::Timestamp) -> Result<Version, Uno
     let mut files = Vec::new();
     let mut expiry = None::<Duration>;
     for (list, file) in by_key(&lists) {
-        let url = sources.lists.get(list).ok_or_else(|| {
-            Unobtained::Unreadable(format!(
-                "`clean_up.lists` names no URL for the `{list}` Filter list"
-            ))
-        })?;
-        let answer = rule_sources::get(url, &[], &sources.fetching, FILE_LIMIT)
-            .await
-            .map_err(|failure| Unobtained::of(failure, &sources.fetching))?;
+        let url = sources.upstream_list_url(list)?;
+        let answer = sources.get_source(url, &[], FILE_LIMIT).await?;
         if answer.status != 200 {
             return Err(Unobtained::Refused {
                 host: url::Url::parse(url)
@@ -209,7 +198,6 @@ async fn fetched(sources: &Sources, now: jiff::Timestamp) -> Result<Version, Uno
     };
     files.push((MANIFEST_FILE.to_owned(), super::manifest_file(&manifest)));
     sources
-        .kept
         .keep(RulesSource::Upstream, files, now)
         .await
         .map(|(version, _)| version)

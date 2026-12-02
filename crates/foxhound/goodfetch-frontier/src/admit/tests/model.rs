@@ -436,8 +436,10 @@ impl StateMachineTest for Subject {
                         let body = to.body();
                         let crawl_request = from.to_string();
                         let store = identity::VisitedStore::new(connection);
-                        let hop = store.redirect_hop(
-                            &Scope::read(connection)?,
+                        let scope = Scope::read(connection)?;
+                        let hop = identity::admit_hop(
+                            connection,
+                            (&scope, None),
                             &Policy::new(&["*"], &[] as &[&str])
                                 .expect("invariant: every host is an entry"),
                             &crawl_request,

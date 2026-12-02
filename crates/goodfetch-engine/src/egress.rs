@@ -471,12 +471,27 @@ impl Policy {
                 && name.is_some_and(|name| self.private_hosts.contains(name)))
     }
 
+    /// Judges `host` against the blocked and allowed domain lists.
+    ///
+    /// # Errors
+    ///
+    /// The setting that would allow it.
+    fn judge_domain_host(&self, host: &Host<&str>) -> Result<(), &'static str> {
+        if self.blocked.matches(host) {
+            return Err(EGRESS_BLOCKED_DOMAINS.name);
+        }
+        if !self.allowed.matches(host) {
+            return Err(EGRESS_ALLOWED_DOMAINS.name);
+        }
+        Ok(())
+    }
+
     /// Judges `key`, a host as [`host_name::key`] leaves it, a name when
     /// `name`, under the domain policy.
     ///
     /// # Errors
     ///
-    /// The setting that would allow it.
+    /// The setting that would allow it, or `None` when `key` is not a valid IP.
     fn judge_host(&self, key: &str, name: bool) -> Result<(), Option<&'static str>> {
         let host = if name {
             Host::Domain(key)
@@ -487,13 +502,7 @@ impl Policy {
                 Err(_) => return Err(None),
             }
         };
-        if self.blocked.matches(&host) {
-            return Err(Some(EGRESS_BLOCKED_DOMAINS.name));
-        }
-        if !self.allowed.matches(&host) {
-            return Err(Some(EGRESS_ALLOWED_DOMAINS.name));
-        }
-        Ok(())
+        self.judge_domain_host(&host).map_err(Some)
     }
 }
 
@@ -691,11 +700,8 @@ pub fn judge(request: &Request<'_>, session: &Policy) -> Judgment {
     let Some(host) = url.host() else {
         return refused(EgressRule::DomainPolicy, None);
     };
-    if session.blocked.matches(&host) {
-        return refused(EgressRule::DomainPolicy, Some(EGRESS_BLOCKED_DOMAINS.name));
-    }
-    if !session.allowed.matches(&host) {
-        return refused(EgressRule::DomainPolicy, Some(EGRESS_ALLOWED_DOMAINS.name));
+    if let Err(setting) = session.judge_domain_host(&host) {
+        return refused(EgressRule::DomainPolicy, Some(setting));
     }
     Judgment::Allowed(url)
 }

@@ -95,11 +95,25 @@ fn the_starting_sides_token_is_cancelled_with_its_owner() {
     assert!(token.is_cancelled());
 }
 
-#[test]
-fn a_child_keeps_its_parents_blocking_policy() {
-    let parent = TaskOwner::root(BlockingPolicy::Threads);
+#[rstest]
+#[case::threads(BlockingPolicy::Threads, false)]
+#[case::inline(BlockingPolicy::Inline, true)]
+fn a_child_keeps_its_parents_blocking_policy(
+    #[case] policy: BlockingPolicy,
+    #[case] runs_on_caller: bool,
+) {
+    let on_caller = goodfetch_test_support::runtime().block_on(async {
+        let parent = TaskOwner::root(policy);
+        let child = parent.child();
+        let caller = std::thread::current().id();
+        let on_caller = child
+            .blocking(move || std::thread::current().id() == caller)
+            .await;
+        parent.stop().await;
+        on_caller
+    });
 
-    assert_eq!(parent.child().policy(), BlockingPolicy::Threads);
+    assert_eq!(on_caller, runs_on_caller);
 }
 
 #[rstest]

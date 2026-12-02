@@ -179,8 +179,8 @@ impl RunIndex {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
-        let file = IndexFile::new(path, opener(engine), vfs);
-        let locked_out = Arc::clone(&file.locked_out);
+        let locked_out = Arc::new(watch::Sender::new(false));
+        let file = IndexFile::with_locked_out(path, opener(engine), vfs, Arc::clone(&locked_out));
         let (written, _) = broadcast::channel(WRITE_FEED_CAPACITY);
         Self {
             store: Arc::new(KeptStore::of(file, "run-index-writer", owner)),
@@ -689,11 +689,20 @@ impl IndexFile {
     }
 
     fn new(path: PathBuf, opener: Opener, vfs: Option<String>) -> Self {
+        Self::with_locked_out(path, opener, vfs, Arc::new(watch::Sender::new(false)))
+    }
+
+    fn with_locked_out(
+        path: PathBuf,
+        opener: Opener,
+        vfs: Option<String>,
+        locked_out: Arc<watch::Sender<bool>>,
+    ) -> Self {
         Self {
             path,
             opener,
             vfs,
-            locked_out: Arc::new(watch::Sender::new(false)),
+            locked_out,
         }
     }
 

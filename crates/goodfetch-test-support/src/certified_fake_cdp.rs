@@ -72,6 +72,16 @@ pub enum CdpPipeAction {
     Withhold,
 }
 
+/// Outcome of handling one WebSocket text frame in [`CertifiedFakeCdp::handle_ws_text`].
+pub(super) enum WsTextOutcome {
+    Reply {
+        messages: Vec<Value>,
+        close_transport: bool,
+    },
+    Disconnect,
+    Withhold,
+}
+
 /// Optional transport-level hook for pipe-backed tests (flooding events,
 /// abrupt disconnects, command inspection) without faking JS evaluation.
 pub type CdpPipeHook =
@@ -195,11 +205,35 @@ impl CertifiedFakeCdp {
             .map(|target| target.frame_id.as_str())
     }
 
-    pub(super) fn maybe_hook(
+    pub(super) fn handle_ws_text(
         &mut self,
         text: &str,
         hook: &mut Option<CdpPipeHook>,
-    ) -> Option<CdpPipeAction> {
+    ) -> (WsTextOutcome, Vec<RecordedCdpCommand>) {
+        let prev_len = self.received.len();
+        let outcome = match self.maybe_hook(text, hook) {
+            Some(CdpPipeAction::Respond {
+                messages,
+                close_transport,
+            }) => WsTextOutcome::Reply {
+                messages,
+                close_transport,
+            },
+            Some(CdpPipeAction::Disconnect) => WsTextOutcome::Disconnect,
+            Some(CdpPipeAction::Withhold) => WsTextOutcome::Withhold,
+            Some(CdpPipeAction::Forward) | None => {
+                let exchange = self.handle_raw(text);
+                WsTextOutcome::Reply {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                }
+            }
+        };
+        let recorded = self.received[prev_len..].to_vec();
+        (outcome, recorded)
+    }
+
+    fn maybe_hook(&mut self, text: &str, hook: &mut Option<CdpPipeHook>) -> Option<CdpPipeAction> {
         let hook = hook.as_mut()?;
         let parsed: Value = serde_json::from_str(text).ok()?;
         let method = parsed.get("method")?.as_str()?.to_owned();

@@ -14,8 +14,8 @@
 
 use goodfetch_engine::browser_cache::HeldArtifact;
 use goodfetch_engine::pinned_download::Digest;
-use goodfetch_engine::response_limits::{JsonFailure, LimitExceeded, parse_json};
-use goodfetch_engine::rule_sources::{self, Fetched};
+use goodfetch_engine::response_limits::{JsonFailure, LimitExceeded};
+use goodfetch_engine::rule_sources::Fetched;
 use goodfetch_protocol::clean_up_rules::RulesSource;
 
 use super::failures::Unobtained;
@@ -39,33 +39,21 @@ pub(super) async fn by_digest(
 ) -> Result<(Version, HeldArtifact), Unobtained> {
     let reference = digest.replacen(':', "-", 1);
     let files = pull(sources, &reference).await?;
-    let (version, held) = sources.kept.keep(RulesSource::Daily, files, now).await?;
+    let (version, held) = sources.keep(RulesSource::Daily, files, now).await?;
     if version.digest != digest {
         return Err(Unobtained::OtherDigest {
-            host: registry(sources).to_owned(),
+            host: sources.daily_registry().to_owned(),
             found: version.digest,
         });
     }
     Ok((version, held))
 }
 
-/// The registry `clean_up.channel` names.
-fn registry(sources: &Sources) -> &str {
-    sources
-        .channel
-        .split_once('/')
-        .map_or(sources.channel.as_str(), |(registry, _)| registry)
-}
-
 /// Pulls the channel's `reference`, a tag: its manifest, then the blob of
 /// each layer, checked against its digest.
 async fn pull(sources: &Sources, reference: &str) -> Result<Vec<(String, Vec<u8>)>, Unobtained> {
     let mut token = None;
-    let (registry, repository) = sources.channel.split_once('/').ok_or_else(|| {
-        Unobtained::Unreadable(
-            "`clean_up.channel` names no repository `host[:port]/path`".to_owned(),
-        )
-    })?;
+    let (registry, repository) = sources.daily_channel_parts()?;
     let url = format!("https://{registry}/v2/{repository}/manifests/{reference}");
     let fetched = get(
         sources,
@@ -81,8 +69,9 @@ async fn pull(sources: &Sources, reference: &str) -> Result<Vec<(String, Vec<u8>
             status: fetched.status,
         });
     }
-    let manifest =
-        parse_json(&url, &fetched.body, &sources.limits).map_err(|failure| match failure {
+    let manifest = sources
+        .parse_json(&url, &fetched.body)
+        .map_err(|failure| match failure {
             JsonFailure::Limit(limit) => Unobtained::PastALimit(limit),
             JsonFailure::Malformed(error) => Unobtained::Unreadable(format!(
                 "the daily channel's manifest does not read: {error}"
@@ -135,18 +124,14 @@ async fn get(
         if let Some(token) = token {
             headers.push(("authorization", format!("Bearer {token}")));
         }
-        async move {
-            rule_sources::get(url, &headers, &sources.fetching, limit)
-                .await
-                .map_err(|failure| Unobtained::of(failure, &sources.fetching))
-        }
+        async move { sources.get_source(url, &headers, limit).await }
     };
     let fetched = send(token.as_ref()).await?;
     if fetched.status != 401 || token.is_some() {
         return Ok(fetched);
     }
     let refused = || Unobtained::Refused {
-        host: registry(sources).to_owned(),
+        host: sources.daily_registry().to_owned(),
         status: 401,
     };
     let challenge = fetched.authenticate.as_deref().ok_or_else(refused)?;
@@ -189,11 +174,10 @@ async fn anonymous_token(
     let Some(url) = realm.and_then(|realm| url::Url::parse_with_params(realm, &query).ok()) else {
         return Ok(None);
     };
-    let Ok(answer) = rule_sources::get(url.as_str(), &[], &sources.fetching, SMALL_LIMIT).await
-    else {
+    let Ok(answer) = sources.get_source(url.as_str(), &[], SMALL_LIMIT).await else {
         return Ok(None);
     };
-    let token = match parse_json(url.as_str(), &answer.body, &sources.limits) {
+    let token = match sources.parse_json(url.as_str(), &answer.body) {
         Ok(token) => token,
         Err(JsonFailure::Limit(limit)) => return Err(limit),
         Err(JsonFailure::Malformed(_)) => return Ok(None),

@@ -4,6 +4,7 @@
 //! a stored response and the moment the caller's Clock gives. Nothing here
 //! reads a clock, a file or the index.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
@@ -13,6 +14,7 @@ use http_cache_semantics::{AfterResponse, BeforeRequest, CacheOptions, CachePoli
 use sha2::{Digest as _, Sha256};
 
 use super::canonical;
+use crate::mask::{Masks, Scope};
 
 /// A request as the cache keys and judges it: its method, its URL without
 /// its fragment, its headers, names in lower case, and its body, whose
@@ -24,7 +26,7 @@ pub struct CacheRequest {
     /// Its URL, without its fragment.
     pub url: String,
     /// Its headers, names in lower case, in the order sent.
-    pub headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
     body: Bytes,
     replay_key: OnceLock<String>,
 }
@@ -57,17 +59,105 @@ impl CacheRequest {
         }
     }
 
-    /// Its body; empty for none.
-    pub fn body(&self) -> &Bytes {
-        &self.body
-    }
-
     /// The SHA-256 of its canonical body, as lower-case hex, which `replay`
     /// keys it by: hashed on the first call only.
     pub(crate) fn replay_key(&self) -> &str {
         self.replay_key.get_or_init(|| {
             canonical::body_sha256(first(&self.headers, "content-type"), &self.body)
         })
+    }
+
+    /// The canonical body hashes this request may match in a recording: its own
+    /// canonical body hash, plus the hash of its masked body when `masks`
+    /// redacts any Secret value from the body.
+    pub(crate) fn replay_keys(&self, masks: &Masks) -> Vec<String> {
+        let mut keys = vec![self.replay_key().to_owned()];
+        if let Cow::Owned(masked) = masks.apply_bytes(&self.body, Scope::Kept) {
+            keys.push(canonical::body_sha256(
+                first(&self.headers, "content-type"),
+                &masked,
+            ));
+        }
+        keys
+    }
+
+    /// Whether this request carries a cookie or a credential header.
+    pub(crate) fn is_credentialed(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(name, _)| CREDENTIALS.contains(&name.as_str()))
+    }
+
+    /// Whether this request's URL, headers, or body carry any value masked by
+    /// `masks` under `Scope::Kept`.
+    pub(crate) fn carries_masked(&self, masks: &Masks) -> bool {
+        let carries = |bytes: &[u8]| matches!(masks.apply_bytes(bytes, Scope::Kept), Cow::Owned(_));
+        carries(self.url.as_bytes())
+            || self
+                .headers
+                .iter()
+                .any(|(_, value)| carries(value.as_bytes()))
+            || carries(&self.body)
+    }
+
+    /// The comma-joined values of all headers named `name`, trimmed, or `None`
+    /// when absent.
+    pub(crate) fn header_joined(&self, name: &str) -> Option<String> {
+        joined(&self.headers, name)
+    }
+
+    /// Consumes this request, dropping headers matched by `is_credential` and
+    /// masking URL, remaining header values, and body under `Scope::Kept`.
+    pub(crate) fn into_sanitized(
+        self,
+        masks: &Masks,
+        is_credential: impl Fn(&str) -> bool,
+    ) -> (String, String, Vec<(String, String)>, Vec<u8>) {
+        let url = masks.apply(&self.url, Scope::Kept).into_owned();
+        let body = masks.apply_bytes(&self.body, Scope::Kept).into_owned();
+        let headers = self
+            .headers
+            .into_iter()
+            .filter(|(name, _)| !is_credential(name))
+            .map(|(name, value)| (name, masks.apply(&value, Scope::Kept).into_owned()))
+            .collect();
+        (self.method, url, headers, body)
+    }
+
+    /// The `Vary`-named variant of its URL this request asks for of `head`.
+    pub(crate) fn variant(&self, head: &ResponseHead) -> Option<Variant> {
+        let mut names: Vec<String> = directives(&head.headers, "vary").collect();
+        if names.iter().any(|name| name == "*") {
+            return None;
+        }
+        names.sort();
+        names.dedup();
+        let mut hash = Sha256::new();
+        for name in &names {
+            hash.update(name.as_bytes());
+            match first(&self.headers, name) {
+                Some(value) => {
+                    hash.update(b"=");
+                    hash.update(value.as_bytes());
+                }
+                None => hash.update(b"!"),
+            }
+            hash.update(b"\n");
+        }
+        let request_headers = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "host" || names.binary_search(name).is_ok())
+            .cloned()
+            .collect();
+        Some(Variant {
+            vary_key: data_encoding::HEXLOWER.encode(&hash.finalize()),
+            request_headers,
+        })
+    }
+
+    fn request_parts(&self) -> Option<http::request::Parts> {
+        request_parts(&self.method, &self.url, &self.headers)
     }
 }
 
@@ -158,10 +248,7 @@ pub(crate) fn revalidates_method(method: &str) -> bool {
 
 /// Whether `request` carries a cookie or a credential.
 pub(crate) fn credentialed(request: &CacheRequest) -> bool {
-    request
-        .headers
-        .iter()
-        .any(|(name, _)| CREDENTIALS.contains(&name.as_str()))
+    request.is_credentialed()
 }
 
 /// Whether `head` keeps its response out of the public partition: it sets
@@ -182,7 +269,7 @@ pub(crate) fn storable(request: &CacheRequest, head: &ResponseHead) -> Option<Va
         return None;
     }
     let policy = CachePolicy::new_options(
-        &request_parts(&request.method, &request.url, &request.headers)?,
+        &request.request_parts()?,
         &response_parts(head)?,
         SystemTime::UNIX_EPOCH,
         options(),
@@ -190,49 +277,19 @@ pub(crate) fn storable(request: &CacheRequest, head: &ResponseHead) -> Option<Va
     if !policy.is_storable() {
         return None;
     }
-    variant(request, head)
+    request.variant(head)
 }
 
 /// The variant of its URL `request` asks for of a response with `head`:
 /// the SHA-256 of the request headers its `Vary` names; none for
 /// `Vary: *`, which no request's headers name.
 pub(crate) fn variant(request: &CacheRequest, head: &ResponseHead) -> Option<Variant> {
-    let mut names: Vec<String> = directives(&head.headers, "vary").collect();
-    if names.iter().any(|name| name == "*") {
-        return None;
-    }
-    names.sort();
-    names.dedup();
-    let mut hash = Sha256::new();
-    for name in &names {
-        hash.update(name.as_bytes());
-        match first(&request.headers, name) {
-            Some(value) => {
-                hash.update(b"=");
-                hash.update(value.as_bytes());
-            }
-            None => hash.update(b"!"),
-        }
-        hash.update(b"\n");
-    }
-    let request_headers = request
-        .headers
-        .iter()
-        .filter(|(name, _)| name == "host" || names.binary_search(name).is_ok())
-        .cloned()
-        .collect();
-    Some(Variant {
-        vary_key: data_encoding::HEXLOWER.encode(&hash.finalize()),
-        request_headers,
-    })
+    request.variant(head)
 }
 
 /// Whether `stored` answers `request` at `now`.
 pub(crate) fn freshness(stored: &Stored, request: &CacheRequest, now: SystemTime) -> Freshness {
-    let (Some(policy), Some(presented)) = (
-        policy(stored),
-        request_parts(&request.method, &request.url, &request.headers),
-    ) else {
+    let (Some(policy), Some(presented)) = (policy(stored), request.request_parts()) else {
         return Freshness::Other;
     };
     match policy.before_request(&presented, now) {
@@ -279,7 +336,7 @@ pub(crate) fn not_modified(
     now: SystemTime,
 ) -> Option<Vec<(String, String)>> {
     let policy = policy(stored)?;
-    let presented = request_parts(&request.method, &request.url, &request.headers)?;
+    let presented = request.request_parts()?;
     match policy.after_response(&presented, &response_parts(head)?, now) {
         AfterResponse::NotModified(..) => {}
         AfterResponse::Modified(..) => return None,
@@ -354,6 +411,17 @@ pub(crate) fn first<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
         .iter()
         .find(|(header, _)| header == name)
         .map(|(_, value)| value.as_str())
+}
+
+/// The values of `headers`' `name`, trimmed and joined with `, `, as a
+/// header sent several times reads; `None` when it is not sent.
+pub(crate) fn joined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(header, _)| header == name)
+        .map(|(_, value)| value.trim())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 fn header_map(headers: &[(String, String)]) -> Option<HeaderMap> {

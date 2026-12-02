@@ -16,7 +16,7 @@ use std::time::Duration;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::governor::{AllowanceSource, GovernorLevel};
 
-use super::storage::{Disks, FilesystemSource};
+use super::storage::{Disks, Filesystem, FilesystemSource, Settled, StorageSample};
 
 pub(crate) use linux::Cgroup;
 #[cfg(all(test, target_os = "macos"))]
@@ -38,7 +38,7 @@ mod windows;
 #[derive(Clone, Debug)]
 pub struct System {
     source: Source,
-    pub(crate) disks: Disks,
+    disks: Disks,
     /// What its counted reads count on: the governor's, once it samples.
     work: CountedWork,
 }
@@ -117,6 +117,21 @@ impl System {
     pub(crate) fn counting(mut self, work: CountedWork) -> Self {
         self.work = work;
         self
+    }
+
+    /// The filesystem holding `path`, read under `settled`. Blocking.
+    pub(crate) fn disk_at(&self, path: &Path, settled: &Settled) -> Option<Filesystem> {
+        self.disks.at(path, settled)
+    }
+
+    /// Samples the filesystems holding `folders` for sample `number` under `settled`. Blocking.
+    pub(crate) fn sample_disks(
+        &self,
+        number: u64,
+        folders: &[PathBuf],
+        settled: &Settled,
+    ) -> StorageSample {
+        self.disks.sample(number, folders, settled)
     }
 
     /// Finds where the engine's limits are: on Linux, its cgroup, from

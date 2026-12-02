@@ -129,6 +129,20 @@ impl PairedStatsConfig {
         }
     }
 
+    /// Overrides the Region of Practical Equivalence half-width `Δ` on the log-ratio scale.
+    #[must_use]
+    pub const fn with_rope_delta(mut self, rope_delta: f64) -> Self {
+        self.rope_delta = rope_delta;
+        self
+    }
+
+    /// Overrides the compute rate card used for cost-based primary metrics.
+    #[must_use]
+    pub fn with_rate_card(mut self, rate_card: ComputeRateCard) -> Self {
+        self.rate_card = rate_card;
+        self
+    }
+
     /// Resolves the single declared primary metric for `family`.
     #[must_use]
     pub fn primary_metric_for(&self, family: &str) -> PrimaryMetric {
@@ -136,6 +150,178 @@ impl PairedStatsConfig {
             .get(family)
             .copied()
             .unwrap_or(PrimaryMetric::ThroughputVerifiedPerSec)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "paired cell evaluation keeps block pairing, fail-closed checks, and bootstrap estimation cohesive"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "block counts fit well within f64 exact integer range"
+    )]
+    fn evaluate_pair(
+        &self,
+        campaign: &str,
+        family: &str,
+        compile_axis: CompileAxis,
+        guarantee_axis: GuaranteeAxis,
+        concurrency: u32,
+        rival_arm: &str,
+        metric: PrimaryMetric,
+        cand_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
+        rival_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
+    ) -> StandingComparison {
+        let paired_block_ids: Vec<u32> = cand_blocks
+            .keys()
+            .filter(|b| rival_blocks.contains_key(*b))
+            .copied()
+            .collect();
+        let blocks_total = paired_block_ids.len();
+
+        let mut invalidation = InvalidationState::Valid;
+        let mut cand_ok = 0usize;
+        let mut rival_ok = 0usize;
+        let mut cand_abs_vals = Vec::new();
+        let mut rival_abs_vals = Vec::new();
+        let mut block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> =
+            Vec::with_capacity(blocks_total);
+
+        for block_id in &paired_block_ids {
+            let c_metric = summarize_block_arm(&cand_blocks[block_id], metric, &self.rate_card);
+            let r_metric = summarize_block_arm(&rival_blocks[block_id], metric, &self.rate_card);
+            invalidation = invalidation
+                .combine(&c_metric.invalidation)
+                .combine(&r_metric.invalidation);
+            if !c_metric.failed {
+                cand_ok += 1;
+                if let Some(v) = c_metric.block_value {
+                    cand_abs_vals.push(v);
+                }
+            }
+            if !r_metric.failed {
+                rival_ok += 1;
+                if let Some(v) = r_metric.block_value {
+                    rival_abs_vals.push(v);
+                }
+            }
+            block_pairs.push((c_metric, r_metric));
+        }
+
+        let cand_rate = if blocks_total > 0 {
+            cand_ok as f64 / blocks_total as f64
+        } else {
+            0.0
+        };
+        let rival_rate = if blocks_total > 0 {
+            rival_ok as f64 / blocks_total as f64
+        } else {
+            0.0
+        };
+        let candidate_absolute = mean_opt(&cand_abs_vals);
+        let rival_absolute = mean_opt(&rival_abs_vals);
+
+        let mut base = StandingComparison {
+            campaign: campaign.to_owned(),
+            family: family.to_owned(),
+            compile_axis,
+            guarantee_axis,
+            concurrency,
+            candidate_arm: self.candidate_arm.clone(),
+            rival_arm: rival_arm.to_owned(),
+            primary_metric: metric,
+            blocks_total,
+            candidate_blocks_ok: cand_ok,
+            rival_blocks_ok: rival_ok,
+            candidate_completion_rate: cand_rate,
+            rival_completion_rate: rival_rate,
+            effect_ratio_geomean: None,
+            candidate_absolute,
+            rival_absolute,
+            ci95_log_low: None,
+            ci95_log_high: None,
+            tost90_log_low: None,
+            tost90_log_high: None,
+            hodges_lehmann_log_ratio: None,
+            wilcoxon_p_value: None,
+            raw_p_value: None,
+            adjusted_p_value: None,
+            rope_delta: self.rope_delta,
+            verdict: StandingVerdict::Inconclusive,
+            reason: String::new(),
+            invalidation: invalidation.clone(),
+        };
+
+        if !invalidation.is_valid() {
+            base.verdict = StandingVerdict::Invalidated;
+            base.reason = format!(
+                "propagated {}: {}",
+                invalidation.label(),
+                invalidation.reason().unwrap_or("unspecified")
+            );
+            return base;
+        }
+
+        if blocks_total < MIN_PAIRED_BLOCKS {
+            base.verdict = StandingVerdict::Inconclusive;
+            base.reason = format!(
+                "insufficient_blocks: observed B={blocks_total} < {MIN_PAIRED_BLOCKS} minimum paired blocks"
+            );
+            return base;
+        }
+
+        let failure_rate = 1.0 - cand_rate;
+        if failure_rate > MAX_FAILURE_RATE_RELIABLE {
+            base.verdict = StandingVerdict::Unreliable;
+            base.reason = format!(
+                "candidate failure rate {:.1}% exceeds {:.0}% reliability threshold ({cand_ok}/{blocks_total} blocks ok)",
+                failure_rate * 100.0,
+                MAX_FAILURE_RATE_RELIABLE * 100.0
+            );
+            return base;
+        }
+
+        let log_ratios = compute_worst_rank_log_ratios(&block_pairs, metric);
+        let ratios: Vec<f64> = log_ratios.iter().map(|d| d.exp()).collect();
+        base.effect_ratio_geomean = geometric_mean(&ratios);
+
+        let single_task_cell = block_pairs
+            .iter()
+            .all(|(c, r)| c.task_values.len() <= 1 && r.task_values.len() <= 1);
+        if single_task_cell {
+            base.hodges_lehmann_log_ratio = paired_hodges_lehmann(&log_ratios);
+        }
+
+        let seed = derive_cell_seed(
+            campaign,
+            family,
+            compile_axis,
+            guarantee_axis,
+            concurrency,
+            &self.candidate_arm,
+            rival_arm,
+        );
+        let boot = hierarchical_block_bootstrap(
+            &block_pairs,
+            &log_ratios,
+            metric,
+            self.bootstrap_resamples.max(200),
+            seed,
+        );
+        base.ci95_log_low = Some(boot.ci95_low);
+        base.ci95_log_high = Some(boot.ci95_high);
+        base.tost90_log_low = Some(boot.tost90_low);
+        base.tost90_log_high = Some(boot.tost90_high);
+
+        // Exact Wilcoxon signed-rank is retained as a secondary diagnostic on
+        // single-task cells; primary p-values come from the hierarchical block
+        // bootstrap so both multi-task cells and B = 5 cells can rank cleanly.
+        base.wilcoxon_p_value = single_task_cell
+            .then(|| exact_wilcoxon_signed_rank_p(&log_ratios))
+            .flatten();
+        base.raw_p_value = Some(boot.two_sided_p);
+        base
     }
 }
 
@@ -263,18 +449,16 @@ pub fn compare_paired_blocks(
             if rival_arm == config.candidate_arm {
                 continue;
             }
-            let comp = evaluate_pair(
+            let comp = config.evaluate_pair(
                 &campaign,
                 &family,
                 compile_axis,
                 guarantee_axis,
                 concurrency,
-                &config.candidate_arm,
                 rival_arm,
                 metric,
                 cand_blocks,
                 rival_blocks,
-                config,
             );
             results.push(comp);
         }
@@ -282,178 +466,6 @@ pub fn compare_paired_blocks(
 
     apply_multiple_testing_correction(&mut results, config);
     results
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "paired cell evaluation keeps block pairing, fail-closed checks, and bootstrap estimation cohesive"
-)]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "block counts fit well within f64 exact integer range"
-)]
-fn evaluate_pair(
-    campaign: &str,
-    family: &str,
-    compile_axis: CompileAxis,
-    guarantee_axis: GuaranteeAxis,
-    concurrency: u32,
-    candidate_arm: &str,
-    rival_arm: &str,
-    metric: PrimaryMetric,
-    cand_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
-    rival_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
-    config: &PairedStatsConfig,
-) -> StandingComparison {
-    let paired_block_ids: Vec<u32> = cand_blocks
-        .keys()
-        .filter(|b| rival_blocks.contains_key(*b))
-        .copied()
-        .collect();
-    let blocks_total = paired_block_ids.len();
-
-    let mut invalidation = InvalidationState::Valid;
-    let mut cand_ok = 0usize;
-    let mut rival_ok = 0usize;
-    let mut cand_abs_vals = Vec::new();
-    let mut rival_abs_vals = Vec::new();
-    let mut block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> = Vec::with_capacity(blocks_total);
-
-    for block_id in &paired_block_ids {
-        let c_metric = summarize_block_arm(&cand_blocks[block_id], metric, &config.rate_card);
-        let r_metric = summarize_block_arm(&rival_blocks[block_id], metric, &config.rate_card);
-        invalidation = invalidation
-            .combine(&c_metric.invalidation)
-            .combine(&r_metric.invalidation);
-        if !c_metric.failed {
-            cand_ok += 1;
-            if let Some(v) = c_metric.block_value {
-                cand_abs_vals.push(v);
-            }
-        }
-        if !r_metric.failed {
-            rival_ok += 1;
-            if let Some(v) = r_metric.block_value {
-                rival_abs_vals.push(v);
-            }
-        }
-        block_pairs.push((c_metric, r_metric));
-    }
-
-    let cand_rate = if blocks_total > 0 {
-        cand_ok as f64 / blocks_total as f64
-    } else {
-        0.0
-    };
-    let rival_rate = if blocks_total > 0 {
-        rival_ok as f64 / blocks_total as f64
-    } else {
-        0.0
-    };
-    let candidate_absolute = mean_opt(&cand_abs_vals);
-    let rival_absolute = mean_opt(&rival_abs_vals);
-
-    let mut base = StandingComparison {
-        campaign: campaign.to_owned(),
-        family: family.to_owned(),
-        compile_axis,
-        guarantee_axis,
-        concurrency,
-        candidate_arm: candidate_arm.to_owned(),
-        rival_arm: rival_arm.to_owned(),
-        primary_metric: metric,
-        blocks_total,
-        candidate_blocks_ok: cand_ok,
-        rival_blocks_ok: rival_ok,
-        candidate_completion_rate: cand_rate,
-        rival_completion_rate: rival_rate,
-        effect_ratio_geomean: None,
-        candidate_absolute,
-        rival_absolute,
-        ci95_log_low: None,
-        ci95_log_high: None,
-        tost90_log_low: None,
-        tost90_log_high: None,
-        hodges_lehmann_log_ratio: None,
-        wilcoxon_p_value: None,
-        raw_p_value: None,
-        adjusted_p_value: None,
-        rope_delta: config.rope_delta,
-        verdict: StandingVerdict::Inconclusive,
-        reason: String::new(),
-        invalidation: invalidation.clone(),
-    };
-
-    if !invalidation.is_valid() {
-        base.verdict = StandingVerdict::Invalidated;
-        base.reason = format!(
-            "propagated {}: {}",
-            invalidation.label(),
-            invalidation.reason().unwrap_or("unspecified")
-        );
-        return base;
-    }
-
-    if blocks_total < MIN_PAIRED_BLOCKS {
-        base.verdict = StandingVerdict::Inconclusive;
-        base.reason = format!(
-            "insufficient_blocks: observed B={blocks_total} < {MIN_PAIRED_BLOCKS} minimum paired blocks"
-        );
-        return base;
-    }
-
-    let failure_rate = 1.0 - cand_rate;
-    if failure_rate > MAX_FAILURE_RATE_RELIABLE {
-        base.verdict = StandingVerdict::Unreliable;
-        base.reason = format!(
-            "candidate failure rate {:.1}% exceeds {:.0}% reliability threshold ({cand_ok}/{blocks_total} blocks ok)",
-            failure_rate * 100.0,
-            MAX_FAILURE_RATE_RELIABLE * 100.0
-        );
-        return base;
-    }
-
-    let log_ratios = compute_worst_rank_log_ratios(&block_pairs, metric);
-    let ratios: Vec<f64> = log_ratios.iter().map(|d| d.exp()).collect();
-    base.effect_ratio_geomean = geometric_mean(&ratios);
-
-    let single_task_cell = block_pairs
-        .iter()
-        .all(|(c, r)| c.task_values.len() <= 1 && r.task_values.len() <= 1);
-    if single_task_cell {
-        base.hodges_lehmann_log_ratio = paired_hodges_lehmann(&log_ratios);
-    }
-
-    let seed = derive_cell_seed(
-        campaign,
-        family,
-        compile_axis,
-        guarantee_axis,
-        concurrency,
-        candidate_arm,
-        rival_arm,
-    );
-    let boot = hierarchical_block_bootstrap(
-        &block_pairs,
-        &log_ratios,
-        metric,
-        config.bootstrap_resamples.max(200),
-        seed,
-    );
-    base.ci95_log_low = Some(boot.ci95_low);
-    base.ci95_log_high = Some(boot.ci95_high);
-    base.tost90_log_low = Some(boot.tost90_low);
-    base.tost90_log_high = Some(boot.tost90_high);
-
-    // Exact Wilcoxon signed-rank is retained as a secondary diagnostic on
-    // single-task cells; primary p-values come from the hierarchical block
-    // bootstrap so both multi-task cells and B = 5 cells can rank cleanly.
-    base.wilcoxon_p_value = single_task_cell
-        .then(|| exact_wilcoxon_signed_rank_p(&log_ratios))
-        .flatten();
-    base.raw_p_value = Some(boot.two_sided_p);
-    base
 }
 
 fn summarize_block_arm(

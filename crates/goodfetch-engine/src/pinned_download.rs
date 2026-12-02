@@ -233,6 +233,31 @@ impl Fetching {
         self.clock.timestamp()
     }
 
+    /// Returns `Ok(())` when downloads are permitted, or `Err(layer)` naming
+    /// the settings layer that enabled `egress.offline`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the layer that set `egress.offline` when downloads are refused.
+    pub fn check_online(&self) -> Result<(), SettingsLayer> {
+        match self.offline {
+            Some(layer) => Err(layer),
+            None => Ok(()),
+        }
+    }
+
+    /// The network parameters (mapping, trust, clock, and Happy Eyeballs
+    /// delays) for a pinned HTTP request.
+    pub(crate) fn network(&self) -> http_client::Network<'_> {
+        http_client::Network {
+            resolve: &self.resolve,
+            trust: &self.trust,
+            presenting: None,
+            clock: self.clock,
+            delays: self.delays,
+        }
+    }
+
     /// Downloads allowed from their pinned URLs, with no mapping, no
     /// private-endpoint refusal, Mozilla's roots alone and RFC 8305's
     /// delays, on `clock`.
@@ -392,7 +417,7 @@ pub(crate) async fn download(
     blocking: &BlockingThreads,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<(), Failure> {
-    if let Some(layer) = fetching.offline {
+    if let Err(layer) = fetching.check_online() {
         return Err(Failure::Offline(layer));
     }
     let mut response = if url.mirrored {
@@ -534,13 +559,7 @@ pub(crate) async fn send_get(
     let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| http_client::Failure::Network)?;
-    let network = http_client::Network {
-        resolve: &fetching.resolve,
-        trust: &fetching.trust,
-        presenting: None,
-        clock: fetching.clock,
-        delays: fetching.delays,
-    };
+    let network = fetching.network();
     let server = Server {
         host: &url.host,
         port: url.port,

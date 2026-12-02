@@ -342,7 +342,7 @@ impl Collie {
             goodfetch_collie_client::ConnectionRuntime::driven(handle.clone()),
             handle,
             Composed::COLLIE,
-            ProductConnection::hello(Composed::COLLIE.product),
+            crate::linked::hello_params(Composed::COLLIE.product),
             dependencies,
             crate::linked::Asked::default(),
             None,

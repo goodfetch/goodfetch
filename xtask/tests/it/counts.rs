@@ -1157,6 +1157,7 @@ fn b2_rows() -> String {
         ("C5.answers", "B2", Some("1"), "after #1583"),
         ("C5.compilations", "B2", Some("0"), "after #1583"),
         ("C5.entries", "B2", Some("1"), "after #1583"),
+        ("C5.observed_body_reads", "B2", Some("1"), "1"),
         ("C5.cache_lookups", "B2", Some("1"), "not run yet (#796)"),
         ("C5.cache_file_opens", "B2", Some("1"), "not run yet (#796)"),
         (
@@ -1220,6 +1221,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C5.answers", 6),
         ("C5.compilations", 0),
         ("C5.entries", 2),
+        ("C5.observed_body_reads", 2),
         ("C3.script_sends", 1),
         ("C3.check_commands", 1),
         ("C3.commands.click", 6),
@@ -1242,7 +1244,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 
@@ -2694,6 +2696,88 @@ fn page_events_no_listener_row_passes_at_zero_and_is_proved_by_its_plant() {
         "counts",
         "--row",
         "C1.page_events_no_listener",
+        "--executable",
+        &executable,
+        "--prove",
+    ]);
+    assert_eq!(
+        (proved.code, proved.findings()),
+        (0, vec![]),
+        "{}\n{}",
+        proved.stdout,
+        proved.stderr
+    );
+}
+
+/// `C5.observed_body_reads` passes at 1 per observed response on
+/// `gated_observer` and at 0 on cells without an observer (`observed_responses`
+/// = 0), fails when a cell with no observer reads a body or when planted, and
+/// passes `--prove` (#2381).
+#[test]
+fn observed_body_reads_row_enforces_zero_without_observer_and_is_proved_by_its_plant() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(MANIFEST, format!("version = 1\n\n{}", b2_rows()).as_bytes());
+    let b2 = executable_script(
+        &workspace,
+        "B2.sh",
+        "#!/bin/sh\nextra=0\n\
+         [ \"$2\" = C5.observed_body_reads ] && extra=1\n\
+         echo '{\"cell\":\"default\",\"units\":{\"observed_responses\":0},\"counts\":{\"C5.observed_body_reads\":'$extra'}}'\n\
+         echo '{\"cell\":\"gated_observer\",\"units\":{\"observed_responses\":4},\"counts\":{\"C5.observed_body_reads\":'$((4 + extra))'}}'\n",
+    );
+    let executable = format!("B2={}", b2.display());
+
+    let clean = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C5.observed_body_reads",
+        "--executable",
+        &executable,
+    ]);
+    assert_eq!(
+        (clean.code, clean.findings()),
+        (0, vec![]),
+        "{}\n{}",
+        clean.stdout,
+        clean.stderr
+    );
+    assert!(
+        clean.stdout.contains(
+            "C5.observed_body_reads [gated_observer]: 1 per observed response, limit 1 (4 over 4)"
+        ),
+        "{}",
+        clean.stdout
+    );
+    assert!(
+        clean
+            .stdout
+            .contains("C5.observed_body_reads [default]: no observed_responses in this cell"),
+        "{}",
+        clean.stdout
+    );
+
+    let planted = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C5.observed_body_reads",
+        "--executable",
+        &executable,
+        "--plant",
+        "C5.observed_body_reads",
+    ]);
+    assert_eq!(planted.code, 1, "{}\n{}", planted.stdout, planted.stderr);
+    assert_eq!(
+        planted.findings(),
+        vec![
+            finding("over-limit", "C5.observed_body_reads"),
+            finding("over-limit", "C5.observed_body_reads"),
+        ]
+    );
+
+    let proved = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C5.observed_body_reads",
         "--executable",
         &executable,
         "--prove",

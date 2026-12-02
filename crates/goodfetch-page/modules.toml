@@ -123,7 +123,7 @@ hops = []
 hosts = ["clean_up"]
 lookups = []
 navigations = []
-pipeline = ["answers", "authentication", "hops", "lookups", "routes", "steps"]
+pipeline = ["answers", "authentication", "hops", "lookups", "navigations", "routes", "steps"]
 routes = []
 steps = []
 

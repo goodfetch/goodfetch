@@ -4,6 +4,7 @@
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 
+use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::{Connection, OptionalExtension as _};
 use sha2::{Digest as _, Sha256};
 
@@ -96,8 +97,8 @@ impl KeepError {
     /// The failure of `doing` with `error`.
     pub(crate) fn io(error: &io::Error, doing: &str) -> Self {
         Self::Storage {
-            reason: super::reason_of(error.kind()),
-            os_code: error.raw_os_error().and_then(super::os_code),
+            reason: reason_of(error.kind()),
+            os_code: error.raw_os_error().and_then(os_code),
             message: format!("could not {doing}: {error}"),
         }
     }

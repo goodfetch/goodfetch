@@ -78,14 +78,8 @@ impl SanitizedExchange {
     ) -> Self {
         let recorded_at =
             jiff::Timestamp::try_from(recorded_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-        let url = masks.apply(&request.url, Scope::Kept).into_owned();
-        let request_body = masks.apply_bytes(request.body(), Scope::Kept).into_owned();
-        let request_headers = request
-            .headers
-            .into_iter()
-            .filter(|(name, _)| !is_credential_header(name))
-            .map(|(name, value)| (name, masks.apply(&value, Scope::Kept).into_owned()))
-            .collect();
+        let (method, url, request_headers, request_body) =
+            request.into_sanitized(masks, is_credential_header);
 
         let (raw_headers, raw_body) = maybe_decode(head.headers, body, truncated);
         let response_headers = raw_headers
@@ -104,7 +98,7 @@ impl SanitizedExchange {
 
         Self {
             recorded_at,
-            method: request.method,
+            method,
             url,
             request_headers,
             request_body,

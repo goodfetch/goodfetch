@@ -37,11 +37,7 @@ fn a_resync_says_what_left_and_what_came_and_keeps_the_numbers() {
 
     let news = list.resync(vec![item("b", "B."), item("c", "C.")], COLLIES);
 
-    let shown: Vec<(usize, &str, bool)> = list
-        .rows()
-        .iter()
-        .map(|row| (row.number, row.item.id.as_str(), row.answered))
-        .collect();
+    let shown = list.all_lines(COLLIES);
     assert_eq!(
         (news, shown),
         (
@@ -50,7 +46,12 @@ fn a_resync_says_what_left_and_what_came_and_keeps_the_numbers() {
                 "Now on the list: 3. C.".to_owned(),
                 "   Nothing here answers it: its summary says what does.".to_owned(),
             ],
-            vec![(2, "b", true), (3, "c", false)]
+            vec![
+                "2. B. (answered)".to_owned(),
+                "   Nothing here answers it: its summary says what does.".to_owned(),
+                "3. C.".to_owned(),
+                "   Nothing here answers it: its summary says what does.".to_owned(),
+            ],
         )
     );
 }
@@ -75,8 +76,8 @@ fn an_item_that_changed_waits_for_an_answer_again() {
         (
             news.first().map(String::as_str),
             list.holds(&asked),
-            list.rows()[0].answered
+            list.all_lines(COLLIES).first().map(String::as_str),
         ),
-        (Some("Changed: 1. A, worse."), false, false)
+        (Some("Changed: 1. A, worse."), false, Some("1. A, worse."),)
     );
 }

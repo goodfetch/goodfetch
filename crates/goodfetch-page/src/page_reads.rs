@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, NotTaken, SerializedDocument, TargetSession};
+use crate::cdp::{CdpPage, KeyPress, NotTaken, SerializedDocument, TargetSession};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
@@ -680,10 +680,48 @@ impl Turn {
         }
     }
 
-    /// The call its commands are sent for, whose deadline bounds them and
-    /// whose codes their failures raise.
-    pub(crate) fn gesture_call(&self) -> &Call {
-        &self.call
+    /// Presses `press` on the page within this gesture's deadline.
+    pub(crate) async fn press_keys(&self, press: &KeyPress) -> Result<(), CallError> {
+        self.cdp.press_keys(press, &self.call).await
+    }
+
+    /// Clicks at `(x, y)` in the page's viewport within this gesture's deadline.
+    pub(crate) async fn pointer_click(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_click(x, y, &self.call).await
+    }
+
+    /// Moves the pointer to `(x, y)` in the page's viewport within this gesture's deadline.
+    pub(crate) async fn pointer_move_to(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_move_to(x, y, &self.call).await
+    }
+
+    /// Presses and releases the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_press_release(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_press_release(x, y, &self.call).await
+    }
+
+    /// Presses the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_down(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_down(x, y, &self.call).await
+    }
+
+    /// Moves the pointer to `(x, y)` while holding the primary button within this gesture's deadline.
+    pub(crate) async fn pointer_drag_to(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_drag_to(x, y, &self.call).await
+    }
+
+    /// Releases the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_up(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_up(x, y, &self.call).await
+    }
+
+    /// Sends one wheel notch `delta` at `anchor` within this gesture's deadline.
+    pub(crate) async fn pointer_wheel(
+        &self,
+        anchor: (f64, f64),
+        delta: (f64, f64),
+    ) -> Result<(), CallError> {
+        self.cdp.pointer_wheel(anchor, delta, &self.call).await
     }
 
     /// Lends the page's pointer between two of the gesture's checks

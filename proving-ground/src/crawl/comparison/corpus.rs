@@ -278,6 +278,12 @@ impl Builder {
         self.boilerplate.push(text);
     }
 
+    /// Boilerplate with fixed `text`, written in `open` and `close`.
+    fn boilerplate(&mut self, open: &str, text: &str, close: &str) {
+        self.raw(format_args!("{open}{text}{close}"));
+        self.boilerplate.push(text.to_owned());
+    }
+
     fn finish(self, title: String) -> Built {
         Built {
             title,
@@ -493,8 +499,7 @@ fn docs(mut b: Builder) -> Built {
     // The table of contents repeats every section heading: a reader of
     // the page reads them once, in the article.
     for heading in &headings {
-        b.raw(format_args!("<li><a href=\"#\">{heading}</a></li>"));
-        b.boilerplate.push(heading.clone());
+        b.boilerplate("<li><a href=\"#\">", heading, "</a></li>");
     }
     b.raw(format_args!("</ol></nav>\n<article class=\"doc\">"));
     b.main(CorpusBlockKind::Heading, "<h1>", &title, "</h1>");

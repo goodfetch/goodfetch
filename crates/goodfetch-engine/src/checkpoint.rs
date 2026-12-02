@@ -25,6 +25,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::checkpoint::{RunBinding, RunStatePosition};
 use goodfetch_protocol::formats::RUN_STATE;
 use goodfetch_protocol::run::{Lifecycle, RunKind};
+use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode};
 use sha2::{Digest as _, Sha256};
@@ -397,8 +398,8 @@ impl Drop for Temporary {
 
 fn storage(error: &io::Error, doing: &str) -> WriteError {
     WriteError::Storage {
-        reason: run_files::reason_of(error.kind()),
-        os_code: error.raw_os_error().and_then(run_files::os_code),
+        reason: reason_of(error.kind()),
+        os_code: error.raw_os_error().and_then(os_code),
         message: format!("could not {doing}: {error}"),
     }
 }

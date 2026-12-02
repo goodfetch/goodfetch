@@ -1461,6 +1461,20 @@ tolerance = 0
 checked_by = "`just counts --fast`"
 
 [[row]]
+id = "C5.observed_body_reads"
+path = "C5"
+family = "B2"
+unit = "observed_responses"
+metric = "body reads per observed response when a response observer is registered (0 when no observer is registered; ADR 0140, #2381)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
 id = "C7.pool_walks"
 path = "C7"
 family = "B2"

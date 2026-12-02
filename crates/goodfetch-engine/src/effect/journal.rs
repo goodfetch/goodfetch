@@ -104,20 +104,20 @@ const ROW: &str = "entry, namespace, request_url, request_label, key, repeatable
 
 /// An entry of the Effect journal.
 pub(super) struct Row {
-    pub(super) entry: i64,
-    pub(super) namespace: String,
-    pub(super) request_url: Option<String>,
-    pub(super) request_label: Option<String>,
-    pub(super) key: String,
-    pub(super) repeatable: bool,
+    entry: i64,
+    namespace: String,
+    request_url: Option<String>,
+    request_label: Option<String>,
+    key: String,
+    repeatable: bool,
     state: String,
-    pub(super) output: Option<String>,
-    pub(super) reason: Option<String>,
-    pub(super) first_command: Option<String>,
-    pub(super) since: Option<SystemTime>,
+    output: Option<String>,
+    reason: Option<String>,
+    first_command: Option<String>,
+    since: Option<SystemTime>,
     performed_at: Option<SystemTime>,
-    pub(super) reconciled_by: Option<String>,
-    pub(super) reconciled_at: Option<SystemTime>,
+    reconciled_by: Option<String>,
+    reconciled_at: Option<SystemTime>,
 }
 
 impl Row {
@@ -207,6 +207,49 @@ impl Row {
                 .expect("invariant: the journal's CHECK keeps a sent or uncertain entry's `since`"),
         }
     }
+    /// The declaration answer for an existing non-open entry in `state`.
+    fn declared_existing(self, state: EffectState) -> Declared {
+        match state {
+            EffectState::Reconciled => Declared::Reconciled {
+                by: self.reconciled_by.unwrap_or_default(),
+                at: self
+                    .reconciled_at
+                    .expect("invariant: the journal's CHECK keeps a reconciled entry's time"),
+            },
+            _ => Declared::Journal {
+                performed_at: self.performed_at(),
+                output: self.output,
+            },
+        }
+    }
+
+    /// Judges this row, left `open` or `sent` by a body no engine runs, as cut
+    /// short, and answers its state after: the entry `uncertain`, or absent.
+    /// Any other entry's state is answered unchanged.
+    fn settle(&self, connection: &Connection) -> rusqlite::Result<EffectState> {
+        let state = self.effect_state()?;
+        if !matches!(
+            state,
+            EffectState::Open
+                | EffectState::OpenRepeatable
+                | EffectState::Sent
+                | EffectState::SentRepeatable
+        ) {
+            return Ok(state);
+        }
+        match apply(state, EffectEvent::Interrupt) {
+            Ok(Next::To(EffectState::Uncertain)) => {
+                turn_uncertain(connection, self.entry, UncertainReason::Interrupted)?;
+                Ok(EffectState::Uncertain)
+            }
+            Ok(Next::Dropped) => {
+                drop_entry(connection, self.entry)?;
+                Ok(EffectState::Absent)
+            }
+            Ok(Next::To(other)) => Ok(other),
+            Ok(Next::Unchanged) | Err(_) => Ok(state),
+        }
+    }
 }
 
 /// The entry `entry`, if the journal holds it.
@@ -232,8 +275,12 @@ fn keyed(connection: &Connection, namespace: &str, key: &str) -> rusqlite::Resul
 /// The earliest entry for `key` that can be reconciled, preferring the Run's
 /// own namespace `""` before any crawl-request namespace.
 pub(super) fn entry_for_key(connection: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
-    if let Some(found) = keyed(connection, "", key)? {
-        return Ok(Some(found.entry));
+    if let Some(entry) = connection
+        .prepare_cached("SELECT entry FROM effect_journal WHERE namespace = '' AND key = ?1")?
+        .query_row([key], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(Some(entry));
     }
     connection
         .prepare_cached(
@@ -245,40 +292,12 @@ pub(super) fn entry_for_key(connection: &Connection, key: &str) -> rusqlite::Res
         .optional()
 }
 
-/// Judges `row`, left `open` or `sent` by a body no engine runs, as cut
-/// short, and answers its state after: the entry `uncertain`, or absent.
-/// Any other entry's state is answered unchanged.
-fn settled(connection: &Connection, row: &Row) -> rusqlite::Result<EffectState> {
-    let state = row.effect_state()?;
-    if !matches!(
-        state,
-        EffectState::Open
-            | EffectState::OpenRepeatable
-            | EffectState::Sent
-            | EffectState::SentRepeatable
-    ) {
-        return Ok(state);
-    }
-    match apply(state, EffectEvent::Interrupt) {
-        Ok(Next::To(EffectState::Uncertain)) => {
-            turn_uncertain(connection, row.entry, UncertainReason::Interrupted)?;
-            Ok(EffectState::Uncertain)
-        }
-        Ok(Next::Dropped) => {
-            drop_entry(connection, row.entry)?;
-            Ok(EffectState::Absent)
-        }
-        Ok(Next::To(other)) => Ok(other),
-        Ok(Next::Unchanged) | Err(_) => Ok(state),
-    }
-}
-
 /// Judges each of `entries`, whose bodies the engine cut short at its Run's
-/// end, as [`settled`] judges one no engine runs.
+/// end, as [`Row::settle`] judges one no engine runs.
 pub(super) fn interrupted(connection: &Connection, entries: &[i64]) -> rusqlite::Result<()> {
     for &entry in entries {
         if let Some(found) = row(connection, entry)? {
-            settled(connection, &found)?;
+            found.settle(connection)?;
         }
     }
     Ok(())
@@ -299,7 +318,7 @@ pub(super) fn declare(
     let request_label = request.map(|request| request.label.as_str());
     let found = keyed(connection, namespace, key)?;
     let state = match &found {
-        Some(row) => settled(connection, row)?,
+        Some(row) => row.settle(connection)?,
         None => EffectState::Absent,
     };
     let event = if repeatable {
@@ -330,18 +349,7 @@ pub(super) fn declare(
         }
         Ok(Next::Unchanged | Next::Dropped) => {
             let row = found.expect("invariant: only an entry the journal holds answers");
-            Ok(match state {
-                EffectState::Reconciled => Declared::Reconciled {
-                    by: row.reconciled_by.unwrap_or_default(),
-                    at: row
-                        .reconciled_at
-                        .expect("invariant: the journal's CHECK keeps a reconciled entry's time"),
-                },
-                _ => Declared::Journal {
-                    performed_at: row.performed_at(),
-                    output: row.output,
-                },
-            })
+            Ok(row.declared_existing(state))
         }
         Err(_) if state == EffectState::Uncertain => {
             let row = keyed(connection, namespace, key)?
@@ -420,7 +428,7 @@ pub(super) fn answer_about(
     let Some(found) = row(connection, entry)? else {
         return Ok(Answering::NotUncertain);
     };
-    if settled(connection, &found)? != EffectState::Uncertain {
+    if found.settle(connection)? != EffectState::Uncertain {
         return Ok(Answering::NotUncertain);
     }
     let found = row(connection, entry)?.expect("invariant: an uncertain entry is in the journal");

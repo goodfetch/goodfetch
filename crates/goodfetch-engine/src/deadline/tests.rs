@@ -56,10 +56,14 @@ fn a_wait_past_its_first_byte_timeout_ends_with_deadline_exceeded_naming_the_set
             .await
     });
 
-    let error = ended.unwrap_err();
-    let (class, retryable, details) = error.wire_parts();
+    let error = ended.unwrap_err().to_error_object();
     assert_eq!(
-        (error.code(), class, retryable, Value::Object(details)),
+        (
+            error.data.code.as_str(),
+            error.code,
+            error.data.retryable,
+            Value::Object(error.data.details),
+        ),
         (
             "deadline_exceeded",
             -32005,
@@ -154,11 +158,16 @@ fn a_calls_own_timeout_replaces_its_scopes_deadline(
 fn a_calls_own_timeout_of_zero_is_setting_invalid_naming_the_null_form() {
     let scope = Deadline::declared(&TIMEOUT_NAVIGATION);
 
-    let refused = Deadline::of_call(&scope, &TIMEOUT_NAVIGATION, Some(Some(0))).unwrap_err();
-
-    let (class, retryable, details) = refused.wire_parts();
+    let refused = Deadline::of_call(&scope, &TIMEOUT_NAVIGATION, Some(Some(0)))
+        .unwrap_err()
+        .to_error_object();
     assert_eq!(
-        (refused.code(), class, retryable, Value::Object(details)),
+        (
+            refused.data.code.as_str(),
+            refused.code,
+            refused.data.retryable,
+            Value::Object(refused.data.details),
+        ),
         (
             "setting_invalid",
             -32001,
@@ -220,10 +229,9 @@ fn an_inner_call_ends_at_its_enclosing_calls_end_which_it_names() {
             .await
     });
 
-    let error = ended.unwrap_err();
-    let (_, _, details) = error.wire_parts();
+    let error = ended.unwrap_err().to_error_object();
     assert_eq!(
-        (error.code(), Value::Object(details)),
+        (error.data.code.as_str(), Value::Object(error.data.details)),
         (
             "deadline_exceeded",
             json!({
@@ -261,10 +269,9 @@ fn an_inner_call_whose_own_timeout_comes_first_ends_with_its_own() {
             .await
     });
 
-    let error = ended.unwrap_err();
-    let (_, _, details) = error.wire_parts();
+    let error = ended.unwrap_err().to_error_object();
     assert_eq!(
-        Value::Object(details),
+        Value::Object(error.data.details),
         json!({
             "limit": { "key": "timeout.action", "value": 5_000, "layer": "user_configuration" },
             "elapsed": 5_000,
@@ -323,10 +330,13 @@ fn an_inner_call_past_its_enclosing_end_never_polls_its_work() {
         enclosing.bound(&clock, work, || None).await
     });
 
-    let error = ended.unwrap_err();
-    let (_, _, details) = error.wire_parts();
+    let error = ended.unwrap_err().to_error_object();
     assert_eq!(
-        (polled, error.code(), details.get("elapsed")),
+        (
+            polled,
+            error.data.code.as_str(),
+            error.data.details.get("elapsed")
+        ),
         (false, "deadline_exceeded", Some(&json!(0)))
     );
 }

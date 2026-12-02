@@ -564,9 +564,9 @@ fn evaluate_standings_and_regressions(
 
     let mut all_standings = Vec::new();
     for product in &input.required_products {
-        let mut cfg = PairedStatsConfig::confirmatory(product.clone());
-        cfg.rope_delta = input.rope_delta;
-        cfg.rate_card = input.rate_card.clone();
+        let cfg = PairedStatsConfig::confirmatory(product.clone())
+            .with_rope_delta(input.rope_delta)
+            .with_rate_card(input.rate_card.clone());
         let standings = compare_paired_blocks(&combined, &cfg);
         for st in &standings {
             if st.rival_arm.ends_with("@previous") {

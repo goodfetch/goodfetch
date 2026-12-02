@@ -94,6 +94,30 @@ const FILTER_LISTS_OFF: &str = "filter_lists_off";
 /// clean pages skip `Fetch.enable` and pause nothing (#1895).
 const CLEAN_POOL: &str = "clean_pool";
 
+/// The Borrowed cell whose page registers a service worker that fetches
+/// allowed, egress-refused, and Filter-list-blocked requests through the
+/// interception pipeline and Run trace writer (ADRs 0121 and 0140, #2375).
+const SERVICE_WORKER: &str = "service_worker";
+
+/// The clean relayed pool cell with `browser.service_workers: block`: the
+/// blocked service worker never runs and costs zero `Fetch` messages
+/// (ADRs 0121 and 0140, #2375).
+const SERVICE_WORKERS_BLOCK: &str = "service_workers_block";
+
+/// A pool Session behind a scripted forward proxy with a `politeness.proxy.*`
+/// limit, 407 `Fetch.authRequired` challenge, and RFC 9209 `Proxy-Status`
+/// judgment (ADRs 0053, 0088, 0140, and 0142, #2376).
+const PROXIED: &str = "proxied";
+
+/// The same proxied pool Session with no `politeness.proxy.*` limit and no
+/// learned ceiling (#2376).
+const PROXIED_UNLIMITED: &str = "proxied_unlimited";
+
+/// A pool Session whose pages carry a `RecordingGate` (refusing one navigation
+/// at step 6, checking its in-memory lease, and observing document response
+/// bodies; ADR 0140, #2381).
+const GATED_OBSERVER: &str = "gated_observer";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -186,8 +210,10 @@ fn cells() -> Vec<Cell> {
             removes: &[Row::NavigationProvenanceEntries],
             counts_none_of: &[],
         },
-        // A Route and a `page.on` listener on the page: two more parts of
-        // the Page read its events, through its one reader (#2265).
+        // A Route on `ALLOWED_IMAGE` (answered with `route.fulfill`, #2064)
+        // and a `page.on` listener on the page: two more parts of the Page
+        // read its events, through its one reader (#2265), while measuring C5
+        // counts on a routed request.
         Cell {
             name: ROUTED,
             browsers: session::Browsers::Borrowed,
@@ -196,12 +222,36 @@ fn cells() -> Vec<Cell> {
             removes: &[],
             counts_none_of: &[],
         },
+        service_worker_cell(),
     ];
     cells.extend(pool_cells());
+    cells.extend(proxied_cells());
+    cells.push(gated_observer_cell());
     cells
 }
 
-fn pool_cells() -> [Cell; 6] {
+/// A Borrowed page whose service worker fetches allowed, egress-refused, and
+/// Filter-list-blocked requests through the interception pipeline and Run trace
+/// writer (ADRs 0121 and 0140, #2375).
+fn service_worker_cell() -> Cell {
+    Cell {
+        name: SERVICE_WORKER,
+        browsers: session::Browsers::Borrowed,
+        viewer: session::Viewer::Off,
+        settings: json!({}),
+        removes: &[],
+        counts_none_of: &[
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ],
+    }
+}
+
+fn pool_cells() -> [Cell; 7] {
     [
         // The same documents on pages of a browser pool (C7), as Foxhound's
         // crawl opens and releases them for its handlers with page reuse on
@@ -269,6 +319,35 @@ fn pool_cells() -> [Cell; 6] {
                 Row::InterceptedFetchMessages,
             ],
         },
+        // A clean relayed pool Session with `browser.service_workers: block`:
+        // the blocked service worker is closed before running and costs zero
+        // `Fetch` messages (ADRs 0121 and 0140, #2375).
+        Cell {
+            name: SERVICE_WORKERS_BLOCK,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "filter_lists": {
+                    "ads": false, "trackers": false, "annoyances": false, "first_party_scripts": false,
+                },
+                "browser": { "block_resources": [], "service_workers": "block" },
+            }),
+            removes: &[
+                Row::CdpSends,
+                Row::InterceptedMatches,
+                Row::InterceptedFetchMessages,
+            ],
+            counts_none_of: &[
+                Row::InterceptedMatches,
+                Row::InterceptedCompilations,
+                Row::InterceptedFetchMessages,
+                Row::InterceptedSpawns,
+                Row::InterceptedFileOpens,
+                Row::RunTraceFileOpens,
+                Row::RunTraceSpawns,
+                Row::RunTraceFormattingOff,
+            ],
+        },
         // The pool's pages again, of an `identified` Session: its key was
         // resolved as it opened, so each request it signs is held to C5's
         // limits as any other (#1551).
@@ -281,6 +360,63 @@ fn pool_cells() -> [Cell; 6] {
             counts_none_of: &[],
         },
     ]
+}
+
+/// Proxied pool Session cells (ADRs 0053, 0088, 0140, and 0142, #2376): one
+/// with a `politeness.proxy.concurrency` limit and one unlimited with no
+/// learned ceiling.
+fn proxied_cells() -> [Cell; 2] {
+    const PROXIED_ZERO: &[Row] = &[
+        Row::CacheDigests,
+        Row::PageReleaseCommands,
+        Row::InterceptedSpawns,
+        Row::InterceptedFileOpens,
+        Row::InterceptedCompilations,
+        Row::PolitenessTransactions,
+    ];
+    [
+        Cell {
+            name: PROXIED,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: Value::Object(session::proxied(true)),
+            removes: &[],
+            counts_none_of: PROXIED_ZERO,
+        },
+        Cell {
+            name: PROXIED_UNLIMITED,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: Value::Object(session::proxied(false)),
+            removes: &[],
+            counts_none_of: PROXIED_ZERO,
+        },
+    ]
+}
+
+/// Pool Session whose pages carry a `RecordingGate` (navigation gate refusing
+/// one navigation at step 6, in-memory lease check, and response observer
+/// reading each observed document body; ADR 0140, #2381).
+fn gated_observer_cell() -> Cell {
+    Cell {
+        name: GATED_OBSERVER,
+        browsers: session::Browsers::Pool,
+        viewer: session::Viewer::Off,
+        settings: json!({}),
+        removes: &[],
+        counts_none_of: &[
+            Row::CdpFileOpens,
+            Row::CdpLogSendsOff,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+            Row::CacheDigests,
+            Row::PageReleaseCommands,
+        ],
+    }
 }
 
 /// The plant of `bypass`: one raw unit of its work per command beside the
@@ -339,10 +475,12 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         Value::Object(settings) => settings,
         other => panic!("a cell's settings are an object, not {other}"),
     };
-    let armed = if cell.name == ROUTED {
-        session::Armed::RouteAndListener
-    } else {
-        session::Armed::Nothing
+    let armed = match cell.name {
+        ROUTED => session::Armed::RouteAndListener,
+        SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
+        PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
+        GATED_OBSERVER => session::Armed::GatedObserver,
+        _ => session::Armed::Nothing,
     };
     Counted {
         name: cell.name,
@@ -362,7 +500,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 
 /// The units the browser and the program counted of `session`, by name.
 fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
-    let is_clean_pool = name == CLEAN_POOL;
+    let is_clean_pool = name == CLEAN_POOL || name == SERVICE_WORKERS_BLOCK;
     let is_defaults = name == "default" || name == "pool";
     let no_listener_pages = if name == ROUTED {
         0
@@ -393,6 +531,10 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ),
         ("pauses".to_owned(), json!(session.paused)),
         ("refusals".to_owned(), json!(session.refused)),
+        (
+            "observed_responses".to_owned(),
+            json!(session.observed_responses),
+        ),
         ("checks".to_owned(), json!(session.checks)),
         ("navigations".to_owned(), json!(session.navigations)),
         ("frames".to_owned(), json!(session.frames)),
@@ -444,24 +586,180 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
     );
 }
 
-/// Fails unless `cell`'s browser paused requests, answered stand-ins when
-/// Filter lists are on (and none when all lists are off), refused more
-/// requests under `browser.block_resources`, and signed each continued
-/// request only in the `identified` cell.
-fn requests_sent(cell: &Counted, default_refused: u64) {
+/// Fails unless `cell`'s service worker attachment, closure, request, and
+/// `Fetch` message counts match its configuration (ADRs 0121 and 0140, #2375).
+fn service_worker_checked(cell: &Counted) {
     let session = &cell.session;
-    if cell.name == CLEAN_POOL {
+    let expected = match cell.name {
+        SERVICE_WORKER => (1, 0, 3, 7),
+        SERVICE_WORKERS_BLOCK => (1, 1, 0, 0),
+        _ => (0, 0, 0, 0),
+    };
+    assert_eq!(
+        (
+            session.worker_attached,
+            session.worker_closed,
+            session.worker_requests,
+            session.worker_fetch_messages,
+        ),
+        expected,
+        "the cell {} observed unexpected service worker counts",
+        cell.name
+    );
+}
+
+/// Fails unless `cell`'s proxy 407 auth challenges and proxy Permit Politeness
+/// work match ADR 0142's contract (#2376).
+fn proxied_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    let is_proxied = cell.name == PROXIED || cell.name == PROXIED_UNLIMITED;
+    if !is_proxied {
+        assert_eq!(
+            (session.proxy_auth_challenges, session.proxy_auth_answered),
+            (0, 0),
+            "the non-proxied cell {} observed proxy 407 auth activity",
+            cell.name
+        );
+        return;
+    }
+    assert_eq!(
+        (session.proxy_auth_challenges, session.proxy_auth_answered),
+        (session.navigations, session.navigations),
+        "the cell {} challenged {} and answered {} proxy 407s over {} navigations",
+        cell.name,
+        session.proxy_auth_challenges,
+        session.proxy_auth_answered,
+        session.navigations
+    );
+    if planted != Some(Row::PolitenessOpens.name()) {
+        assert_eq!(
+            (
+                session.proxy_permit_opens,
+                session.work.read(Row::PolitenessOpens),
+            ),
+            (0, 1),
+            "the cell {} opened Politeness {} times per permit ({} total)",
+            cell.name,
+            session.proxy_permit_opens,
+            session.work.read(Row::PolitenessOpens)
+        );
+    }
+    if planted != Some(Row::PolitenessDelegations.name()) {
+        assert_eq!(
+            session.work.read(Row::PolitenessDelegations),
+            1,
+            "the cell {} took {} proxy Delegations (expected 1)",
+            cell.name,
+            session.work.read(Row::PolitenessDelegations)
+        );
+    }
+    if planted != Some(Row::PolitenessDelegationTransactions.name()) {
+        assert_eq!(
+            session.work.read(Row::PolitenessDelegationTransactions),
+            1,
+            "the cell {} ran {} proxy Delegation transactions (expected 1)",
+            cell.name,
+            session.work.read(Row::PolitenessDelegationTransactions)
+        );
+    }
+    if planted != Some(Row::InterceptedAnswers.name()) {
+        assert_eq!(
+            session.work.read(Row::InterceptedAnswers),
+            session.paused,
+            "the cell {} counted {} C5.answers over {} pauses",
+            cell.name,
+            session.work.read(Row::InterceptedAnswers),
+            session.paused
+        );
+    }
+}
+
+/// Fails unless `cell`'s navigation gate refusal, in-memory lease checks, and
+/// response observer body reads match ADR 0140's contract (#2381): on
+/// `gated_observer`, one navigation is refused at step 6, lease checks run in
+/// memory, and each observed response reads its body once; on every cell
+/// without an observer, zero bodies are read.
+fn gated_observer_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    if cell.name == GATED_OBSERVER {
+        assert_eq!(
+            session.gate_refused, 1,
+            "the cell {} refused {} gated navigations (expected 1)",
+            cell.name, session.gate_refused
+        );
+        assert!(
+            session.lease_checks > 0,
+            "the cell {} ran zero in-memory lease checks",
+            cell.name
+        );
+        assert!(
+            session.observed_responses > 0
+                && session.browser_body_reads == session.observed_responses,
+            "the cell {} read {} browser bodies over {} observed responses",
+            cell.name,
+            session.browser_body_reads,
+            session.observed_responses
+        );
+        if planted != Some(Row::ObservedBodyReads.name()) {
+            assert_eq!(
+                session.work.read(Row::ObservedBodyReads),
+                session.observed_responses,
+                "the cell {} counted {} C5.observed_body_reads over {} observed responses",
+                cell.name,
+                session.work.read(Row::ObservedBodyReads),
+                session.observed_responses
+            );
+        }
+        return;
+    }
+    assert_eq!(
+        (
+            session.gate_refused,
+            session.lease_checks,
+            session.observed_responses,
+            session.browser_body_reads,
+        ),
+        (0, 0, 0, 0),
+        "the cell {} without a gate or observer ran gated/observer work",
+        cell.name
+    );
+    if planted != Some(Row::ObservedBodyReads.name()) {
+        assert_eq!(
+            session.work.read(Row::ObservedBodyReads),
+            0,
+            "the cell {} without an observer counted C5.observed_body_reads",
+            cell.name
+        );
+    }
+}
+
+/// Fails unless `cell`'s browser paused requests, answered stand-ins when
+/// Filter lists are on (and none when all lists are off), fulfilled its routed
+/// requests through `route.handle` / `route.fulfill` only in the
+/// `route_and_listener` cell (#2064), refused more requests under
+/// `browser.block_resources`, and signed each continued request only in the
+/// `identified` cell.
+fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
+    service_worker_checked(cell);
+    proxied_checked(cell, planted);
+    gated_observer_checked(cell, planted);
+    let session = &cell.session;
+    if cell.name == CLEAN_POOL || cell.name == SERVICE_WORKERS_BLOCK {
         assert!(
             session.requests > 0
                 && session.paused == 0
                 && session.refused == 0
-                && session.fulfilled == 0,
-            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled",
+                && session.fulfilled == 0
+                && session.route_fulfilled == 0
+                && session.routed_handled == 0,
+            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled ({} routed / {} handled)",
             cell.name,
             session.requests,
             session.paused,
             session.refused,
-            session.fulfilled
+            session.fulfilled,
+            session.route_fulfilled,
+            session.routed_handled
         );
         return;
     }
@@ -485,6 +783,41 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         "the cell {} fulfilled {} cached subresources with cache.mode off",
         cell.name, session.cache_fulfilled
     );
+    let expected_routed = if cell.name == ROUTED {
+        session.navigations
+    } else {
+        0
+    };
+    assert_eq!(
+        (session.route_fulfilled, session.routed_handled),
+        (expected_routed, expected_routed),
+        "the cell {} fulfilled {} routed requests and handled {} route.handle calls (expected {expected_routed})",
+        cell.name,
+        session.route_fulfilled,
+        session.routed_handled
+    );
+    if cell.name == ROUTED {
+        if planted != Some(Row::InterceptedAnswers.name()) {
+            assert_eq!(
+                session.work.read(Row::InterceptedAnswers),
+                session.paused,
+                "the cell {} counted {} C5.answers over {} pauses",
+                cell.name,
+                session.work.read(Row::InterceptedAnswers),
+                session.paused
+            );
+        }
+        if planted != Some(Row::InterceptedFetchMessages.name()) {
+            assert_eq!(
+                session.work.read(Row::InterceptedFetchMessages),
+                2 * session.paused + 1,
+                "the cell {} counted {} C5.fetch_messages_no_rule over {} pauses",
+                cell.name,
+                session.work.read(Row::InterceptedFetchMessages),
+                session.paused
+            );
+        }
+    }
     if cell.name == BLOCK_RESOURCES {
         assert!(
             session.refused > default_refused,
@@ -504,16 +837,42 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
     );
 }
 
-/// Every `page.goto` on a Borrowed browser cell returns the document encoding
-/// read inside the composed detection read (#3239).
-fn encodings_read(name: &str, session: &session::Counted) {
+/// Every non-blocked `page.goto` on a Borrowed browser cell returns the
+/// document encoding read inside the composed detection read, covering both
+/// `UTF-8` pages and B2's `Shift_JIS` page (#699, #3239, #3241).
+fn encodings_read(cell: &Counted) {
+    let session = &cell.session;
+    if cell.browsers != session::Browsers::Borrowed {
+        return;
+    }
+    let has_shift_jis = session
+        .encodings
+        .iter()
+        .any(|encoding| encoding.as_deref() == Some("Shift_JIS"));
+    let has_utf8 = session
+        .encodings
+        .iter()
+        .any(|encoding| encoding.as_deref() == Some("UTF-8"));
+    let all_known = session
+        .encodings
+        .iter()
+        .all(|encoding| matches!(encoding.as_deref(), Some("UTF-8" | "Shift_JIS")));
     assert!(
-        session
-            .encodings
-            .iter()
-            .all(|encoding| encoding.as_deref() == Some("UTF-8")),
-        "the cell {name} missed document encoding: {:?}",
+        has_shift_jis && has_utf8 && all_known,
+        "the cell {} missed UTF-8 or Shift_JIS document encoding: {:?}",
+        cell.name,
         session.encodings
+    );
+}
+
+/// Every cell with `browser.block_classification` on finds B2's challenge
+/// page Block cause once; `block_classification_off` finds none (#849, #3241).
+fn blocks_classified(cell: &Counted) {
+    let expected = u64::from(cell.name != "block_classification_off");
+    assert_eq!(
+        cell.session.blocks_found, expected,
+        "the cell {} found {} Block causes (expected {expected})",
+        cell.name, cell.session.blocks_found
     );
 }
 
@@ -662,13 +1021,14 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
         "the cell {} opened no page",
         cell.name
     );
-    requests_sent(cell, baseline.refused);
+    requests_sent(cell, baseline.refused, planted);
     assert!(
         session.navigations > 0,
         "the cell {} navigated nowhere",
         cell.name
     );
-    encodings_read(cell.name, session);
+    encodings_read(cell);
+    blocks_classified(cell);
     page_events_counted(cell, planted);
     assert_eq!(
         session.frames > 0,
@@ -705,7 +1065,10 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
     // `C5.pauses_at_defaults` applies to the default-settings cells alone
     // (#1895). A planted run still reports the planted count in every cell.
-    if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+    if cell.name != CLEAN_POOL
+        && cell.name != SERVICE_WORKERS_BLOCK
+        && planted != Some(Row::InterceptedFetchMessages.name())
+    {
         counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
     }
     if cell.name != "default"

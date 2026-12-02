@@ -30,6 +30,7 @@ use goodfetch_protocol::run_trace::{
     RUN_TRACE, RunTraceResult, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
     TraceStreamParams, TraceStreamed,
 };
+use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
 
@@ -568,8 +569,8 @@ pub async fn send_kept(
     let unreadable = |error: std::io::Error| {
         save_error(
             SaveError::Source {
-                reason: run_files::reason_of(error.kind()),
-                os_code: error.raw_os_error().and_then(run_files::os_code),
+                reason: reason_of(error.kind()),
+                os_code: error.raw_os_error().and_then(os_code),
                 message: format!("could not read the kept file: {error}"),
             },
             "",

@@ -244,6 +244,26 @@ impl ReadValues {
         let reading = owner.child();
         owner.spawn(async move { reading.blocking(move || reader(sender)).await });
     }
+
+    /// Reads at least one and at most `most` values from the background reader,
+    /// returning whether the reader ended.
+    async fn ready(&mut self, most: usize) -> (Vec<Value>, bool) {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return (Vec::new(), true);
+        };
+        let Some(first) = receiver.recv().await else {
+            return (Vec::new(), true);
+        };
+        let mut taken = vec![first];
+        while taken.len() < most {
+            match receiver.try_recv() {
+                Ok(value) => taken.push(value),
+                Err(mpsc::error::TryRecvError::Empty) => return (taken, false),
+                Err(mpsc::error::TryRecvError::Disconnected) => return (taken, true),
+            }
+        }
+        (taken, false)
+    }
 }
 
 impl Values<'_> {
@@ -260,23 +280,7 @@ impl Values<'_> {
                 let end = taken.len() < most;
                 (taken, end)
             }
-            Self::Read(read) => {
-                let Some(receiver) = read.receiver.as_mut() else {
-                    return (Vec::new(), true);
-                };
-                let Some(first) = receiver.recv().await else {
-                    return (Vec::new(), true);
-                };
-                let mut taken = vec![first];
-                while taken.len() < most {
-                    match receiver.try_recv() {
-                        Ok(value) => taken.push(value),
-                        Err(mpsc::error::TryRecvError::Empty) => return (taken, false),
-                        Err(mpsc::error::TryRecvError::Disconnected) => return (taken, true),
-                    }
-                }
-                (taken, false)
-            }
+            Self::Read(read) => read.ready(most).await,
         }
     }
 }

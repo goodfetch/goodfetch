@@ -234,14 +234,14 @@ fn a_visit_in_an_uncommitted_batch_makes_a_readers_hop_a_duplicate() {
 
     file.writer.execute_batch("BEGIN").unwrap();
     seed(&file.writer, &invariants, "http://shop.test/a", "1");
-    let from_the_file_alone = VisitedStore::new(&file.reader)
-        .redirect_hop(
-            &Scope::default(),
-            &every_host(),
-            "2",
-            (&Url::parse("http://shop.test/a").unwrap(), &get, None),
-        )
-        .unwrap();
+    let from_the_file_alone = identity::admit_hop(
+        &file.reader,
+        (&Scope::default(), None),
+        &every_host(),
+        "2",
+        (&Url::parse("http://shop.test/a").unwrap(), &get, None),
+    )
+    .unwrap();
     let beside_memory = hop(&file.reader, &invariants, "2", "http://shop.test/a");
     file.writer.execute_batch("COMMIT").unwrap();
     commits.store(1, Ordering::SeqCst);

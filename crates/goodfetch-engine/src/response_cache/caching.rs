@@ -7,7 +7,6 @@
 //! a credential, or that set one, until the Session ends; the Run's own
 //! has no keeper, so such a response is neither served nor stored there.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,7 +18,7 @@ use super::{
     Source, Stale,
 };
 use crate::clock::Clock;
-use crate::mask::{Masks, Scope};
+use crate::mask::Masks;
 
 /// What a Run's transports answer from before they send: its source, the
 /// partition its responses are kept in, its ID, its clock and, when
@@ -94,16 +93,9 @@ impl Caching {
     /// Secrets, in its URL, headers or body (ADRs 0016 and 0046).
     #[must_use]
     pub fn carries_secret(&self, request: &CacheRequest) -> bool {
-        let Some(masks) = &self.masks else {
-            return false;
-        };
-        let carries = |bytes: &[u8]| matches!(masks.apply_bytes(bytes, Scope::Kept), Cow::Owned(_));
-        carries(request.url.as_bytes())
-            || request
-                .headers
-                .iter()
-                .any(|(_, value)| carries(value.as_bytes()))
-            || carries(request.body())
+        self.masks
+            .as_ref()
+            .is_some_and(|masks| request.carries_masked(masks))
     }
 
     /// Whether the Run replays a Response recording, as

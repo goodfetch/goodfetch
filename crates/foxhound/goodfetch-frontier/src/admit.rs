@@ -501,7 +501,7 @@ fn admit_measured(
         }
     }
     if let Some(reason) =
-        invariants.rule_refuses(connection, fixed.url(), url.as_str(), holding.as_ref())?
+        invariants.rule_refuses(connection, fixed, url.as_str(), holding.as_ref())?
     {
         admitting.leaves();
         return Ok(not_added(admitting, answered, reason, None));
@@ -520,20 +520,20 @@ fn admit_measured(
     };
     let id = add(url)?;
     count_admitted(connection, budget)?;
-    visit_all(connection, &identities, &id)?;
+    let learned = visit_all(connection, &identities, &id)?;
     if let Some(holding) = &mut holding
         && admitting.writes()
     {
         holding.counted(budget.map(|budget| budget.pattern.as_str()));
-        holding.written(fixed.plain(), identities.learned(), &id);
+        holding.written(fixed.plain(), learned, &id);
     }
     admitting.admitted(
         &id,
         fixed.plain(),
-        identities.learned(),
+        learned,
         budget.map(|budget| budget.pattern.as_str()),
     );
-    invariants.admission_evidence(connection, (fixed.url(), entering.from), admitting.writes())?;
+    invariants.admission_evidence(connection, (fixed, entering.from), admitting.writes())?;
     if asked.is_none() {
         invariants.widen(connection, url, admitting, holding.as_mut())?;
     }

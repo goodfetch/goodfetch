@@ -650,7 +650,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer) {
         layer.product.name()
     );
     for kind in &layer.plugin_kinds {
-        if let Some(method) = kind.single_method() {
+        if let PluginKindShape::Single(method) = kind.shape() {
             let option = camel(&kind.option_snake());
             let wire_method = format!("{}.{}", kind.name, method.name);
             let _ = writeln!(

@@ -21,7 +21,9 @@ use rstest::rstest;
 use crate::workspace::{Workspace, write_executable};
 
 /// The recipe's helper scripts, copied from the repository.
-const SCRIPTS: [&str; 5] = [
+const SCRIPTS: [&str; 7] = [
+    "ci/evidence-manifest.sh",
+    "ci/insta-nextest-wrapper.sh",
     "ci/order-seed.sh",
     "ci/order-arguments.sh",
     "ci/nextest-skips.sh",
@@ -33,6 +35,10 @@ struct Run {
     code: Option<i32>,
     /// Each `cargo` call's arguments, in order.
     calls: Vec<String>,
+    /// Each `pnpm` call's arguments, in order.
+    pnpm_calls: Vec<String>,
+    /// Each `uv` call's arguments, in order.
+    uv_calls: Vec<String>,
     /// `GOODFETCH_TEST_TOOLS` as the test runner saw it: the manifest's
     /// path, or `unset`; `None` when no runner started.
     tools_variable: Option<String>,
@@ -84,6 +90,10 @@ fn create_fixture_workspace(repository: &Path) -> Workspace {
         "sdks/python/foxhound/pyproject.toml",
         "evals/package.json",
         "adapters/foxhound/custom/package.json",
+        "adapters/collie/langchain/package.json",
+        "adapters/collie/langchain/pyproject.toml",
+        "adapters/foxhound/langchain/package.json",
+        "adapters/foxhound/langchain/pyproject.toml",
         "crates/foxhound/goodfetch-custom-future/Cargo.toml",
     ] {
         let path = workspace.path().join(manifest);
@@ -110,18 +120,23 @@ fn create_fixture_workspace(repository: &Path) -> Workspace {
 /// manifest a `test-tools build` asks for, records the variable when the test
 /// runner starts, and fails on any later command, which ends the recipe after
 /// what this module checks.
-fn test_recipe_with(suite: &str, packages: &[&str], env: &[(&str, &str)]) -> Run {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap();
-    let workspace = create_fixture_workspace(&repository);
-    let stand_in = workspace.path().join("stand-in");
-    std::fs::create_dir_all(&stand_in).unwrap();
-    let calls = stand_in.join("calls");
-    let variable = stand_in.join("tools-variable");
-    let suite_variable = stand_in.join("suite-variable");
+struct StandInLogs {
+    calls: std::path::PathBuf,
+    pnpm_calls: std::path::PathBuf,
+    uv_calls: std::path::PathBuf,
+    variable: std::path::PathBuf,
+    suite_variable: std::path::PathBuf,
+}
+
+fn write_standin_tools(stand_in: &Path) -> StandInLogs {
+    std::fs::create_dir_all(stand_in).unwrap();
+    let logs = StandInLogs {
+        calls: stand_in.join("calls"),
+        pnpm_calls: stand_in.join("pnpm-calls"),
+        uv_calls: stand_in.join("uv-calls"),
+        variable: stand_in.join("tools-variable"),
+        suite_variable: stand_in.join("suite-variable"),
+    };
     write_executable(
         &stand_in.join("cargo"),
         &format!(
@@ -148,6 +163,9 @@ case "$1" in
       mkdir -p "$(dirname "$GOODFETCH_TEST_STANDIN_JUNIT_PATH")"
       printf '%s\n' "${{GOODFETCH_TEST_STANDIN_JUNIT_BODY:-}}" >"$GOODFETCH_TEST_STANDIN_JUNIT_PATH"
     fi
+    if [ "$1" = "insta" ] && [ -n "${{GOODFETCH_NEXTEST_EXIT_FILE:-}}" ] && [ -n "${{GOODFETCH_TEST_STANDIN_NEXTEST_EXIT:-}}" ]; then
+      printf '%s\n' "$GOODFETCH_TEST_STANDIN_NEXTEST_EXIT" >"$GOODFETCH_NEXTEST_EXIT_FILE"
+    fi
     exit "${{GOODFETCH_TEST_STANDIN_EXIT:-0}}"
     ;;
   test)
@@ -157,14 +175,37 @@ case "$1" in
   *) exit 2 ;;
 esac
 "#,
-            calls = calls.display(),
-            variable = variable.display(),
-            suite_variable = suite_variable.display()
+            calls = logs.calls.display(),
+            variable = logs.variable.display(),
+            suite_variable = logs.suite_variable.display()
         ),
     );
-    for runner in ["pnpm", "uv"] {
-        write_executable(&stand_in.join(runner), "#!/bin/sh\nexit 0\n");
-    }
+    write_executable(
+        &stand_in.join("pnpm"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit \"${{GOODFETCH_TEST_STANDIN_PNPM_EXIT:-0}}\"\n",
+            logs.pnpm_calls.display()
+        ),
+    );
+    write_executable(
+        &stand_in.join("uv"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit \"${{GOODFETCH_TEST_STANDIN_UV_EXIT:-0}}\"\n",
+            logs.uv_calls.display()
+        ),
+    );
+    logs
+}
+
+fn test_recipe_with(suite: &str, packages: &[&str], env: &[(&str, &str)]) -> Run {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let workspace = create_fixture_workspace(&repository);
+    let stand_in = workspace.path().join("stand-in");
+    let logs = write_standin_tools(&stand_in);
     let mut command = workspace.just(&stand_in);
     command
         .arg("test")
@@ -178,15 +219,25 @@ esac
     let output = command.output().unwrap();
     Run {
         code: output.status.code(),
-        calls: std::fs::read_to_string(&calls)
+        calls: std::fs::read_to_string(&logs.calls)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
             .collect(),
-        tools_variable: std::fs::read_to_string(&variable)
+        pnpm_calls: std::fs::read_to_string(&logs.pnpm_calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        uv_calls: std::fs::read_to_string(&logs.uv_calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        tools_variable: std::fs::read_to_string(&logs.variable)
             .ok()
             .map(|text| text.trim().to_owned()),
-        suite_variable: std::fs::read_to_string(&suite_variable)
+        suite_variable: std::fs::read_to_string(&logs.suite_variable)
             .ok()
             .map(|text| text.trim().to_owned()),
         non_junit_failure: std::fs::read_to_string(
@@ -483,5 +534,853 @@ fn direct_nextest_exit_one_still_records_nextest_crash() {
         Some("nextest-crash:1"),
         "direct `cargo nextest run` exiting 1 must still be treated as a crash:\n{}",
         run.output
+    );
+}
+
+#[test]
+fn unified_workspace_chunk_uses_workspace_filterset_and_honors_hoisted_setup() {
+    let tools = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tools.path(), "{}\n").unwrap();
+    let quarantine = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        quarantine.path(),
+        r#"{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}"#,
+    )
+    .unwrap();
+
+    let run = test_recipe_with(
+        "pre-merge",
+        &["crate-a", "crate-b"],
+        &[
+            ("GOODFETCH_TEST_UNIFIED_WORKSPACE", "1"),
+            ("GOODFETCH_TEST_TOOLS", tools.path().to_str().unwrap()),
+            ("GOODFETCH_TEST_TOOLS_PREPARED", "1"),
+            (
+                "GOODFETCH_TEST_QUARANTINE_FILE",
+                quarantine.path().to_str().unwrap(),
+            ),
+            ("GOODFETCH_TEST_SKIP_DOCTESTS", "1"),
+            ("GOODFETCH_TEST_DEFER_UNREFERENCED", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert!(
+        !run.builds_the_tools(),
+        "prepared test tools must not be rebuilt per chunk: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.contains("quarantine exclude")),
+        "prepared quarantine exclusions must not be re-queried per chunk: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|c| c.starts_with("test ") && c.contains("--doc")),
+        "doctests must be skipped inside chunk invocations: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls.iter().any(|c| {
+            c.starts_with("insta test --workspace ") && c.contains("--unreferenced ignore")
+        }),
+        "chunked run must invoke cargo insta test --workspace with --unreferenced ignore: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn test_recipe_writes_immutable_evidence_manifest_when_evidence_dir_is_set() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_path = ev_dir.path().join("001-t2-suite-chunk-1");
+    let junit = r#"<testsuites><testsuite name="sample::it"><testcase name="ok"/></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_path.to_str().unwrap()),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_EVIDENCE_CHUNK", "chunk-1"),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "0"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    let manifest_raw = std::fs::read_to_string(ev_path.join("manifest.json"))
+        .expect("just test must write manifest.json into GOODFETCH_EVIDENCE_DIR");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["step"], "t2-suite");
+    assert_eq!(manifest["chunk"], "chunk-1");
+    assert_eq!(manifest["exit_status"], 0);
+    assert!(ev_path.join("nextest.xml").is_file());
+    assert!(
+        manifest["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["runner"] == "nextest"
+                && r["junit_paths"] == serde_json::json!(["nextest.xml"])),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn test_recipe_logs_canonical_64bit_and_reduced_vitest_order_seeds() {
+    let run = test_recipe_with(
+        "quick",
+        &["sample"],
+        &[("GOODFETCH_ORDER_SEED", "18446744073709551615")],
+    );
+    assert!(
+        run.output
+            .contains("Test order seed: 18446744073709551615 (Vitest seed: 9007199254740991;"),
+        "expected both canonical 64-bit seed and reduced Vitest seed in output:\n{}",
+        run.output
+    );
+}
+
+#[test]
+fn dual_manifest_dispatch_honors_runner_prefixes_and_bare_folder_runs_both() {
+    for folder in ["adapters/collie/langchain", "adapters/foxhound/langchain"] {
+        let py_token = format!("pytest:{folder}");
+        let ts_token = format!("ts:{folder}");
+        let ts_arg = format!("{folder}/");
+
+        let py_only = test_recipe_with("quick", &[&py_token], &[]);
+        assert_eq!(py_only.code, Some(0), "{folder}: {}", py_only.output);
+        assert!(
+            py_only.pnpm_calls.is_empty(),
+            "{folder}: pytest: prefix must not invoke pnpm: {:?}",
+            py_only.pnpm_calls
+        );
+        assert!(
+            py_only.uv_calls.iter().any(|call| call.contains(folder)),
+            "{folder}: pytest: prefix must invoke uv on the folder: {:?}",
+            py_only.uv_calls
+        );
+
+        // Planted Python-only break must fail non-zero without invoking pnpm.
+        let py_break = test_recipe_with(
+            "quick",
+            &[&py_token],
+            &[("GOODFETCH_TEST_STANDIN_UV_EXIT", "1")],
+        );
+        assert_ne!(
+            py_break.code,
+            Some(0),
+            "{folder}: planted Python break must return non-zero: {}",
+            py_break.output
+        );
+        assert!(py_break.pnpm_calls.is_empty(), "{:?}", py_break.pnpm_calls);
+
+        let ts_only = test_recipe_with("quick", &[&ts_token], &[]);
+        assert_eq!(ts_only.code, Some(0), "{folder}: {}", ts_only.output);
+        assert!(
+            ts_only.uv_calls.is_empty(),
+            "{folder}: ts: prefix must not invoke uv: {:?}",
+            ts_only.uv_calls
+        );
+        assert!(
+            ts_only.pnpm_calls.iter().any(|call| call.contains(&ts_arg)),
+            "{folder}: ts: prefix must invoke pnpm on the folder: {:?}",
+            ts_only.pnpm_calls
+        );
+
+        // Planted TypeScript-only break must fail non-zero without invoking uv.
+        let ts_break = test_recipe_with(
+            "quick",
+            &[&ts_token],
+            &[("GOODFETCH_TEST_STANDIN_PNPM_EXIT", "1")],
+        );
+        assert_ne!(
+            ts_break.code,
+            Some(0),
+            "{folder}: planted TypeScript break must return non-zero: {}",
+            ts_break.output
+        );
+        assert!(ts_break.uv_calls.is_empty(), "{:?}", ts_break.uv_calls);
+
+        let bare = test_recipe_with("quick", &[folder], &[]);
+        assert_eq!(bare.code, Some(0), "{folder}: {}", bare.output);
+        assert!(
+            bare.pnpm_calls.iter().any(|call| call.contains(&ts_arg)),
+            "{folder}: bare dual-manifest folder must invoke pnpm: {:?}",
+            bare.pnpm_calls
+        );
+        assert!(
+            bare.uv_calls.iter().any(|call| call.contains(folder)),
+            "{folder}: bare dual-manifest folder must also invoke uv instead of dropping Python: {:?}",
+            bare.uv_calls
+        );
+    }
+}
+
+#[test]
+fn cargo_insta_separates_unreferenced_snapshot_from_nextest_failure() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_path = ev_dir.path().join("001-t2-unreferenced");
+    let passing_junit = r#"<testsuites><testsuite name="sample::it"><testcase name="ok"/></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_path.to_str().unwrap()),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_TEST_STANDIN_NEXTEST_EXIT", "0"),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", passing_junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{}", run.output);
+    assert_eq!(
+        run.non_junit_failure.as_deref(),
+        Some("insta-unreferenced:1"),
+        "{}",
+        run.output
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ev_path.join("manifest.json")).unwrap())
+            .unwrap();
+    let runners = manifest["runners"].as_array().unwrap();
+    assert!(
+        runners
+            .iter()
+            .any(|r| r["runner"] == "nextest" && r["exit_status"] == 0),
+        "{manifest}"
+    );
+    assert!(
+        runners
+            .iter()
+            .any(|r| r["runner"] == "insta" && r["exit_status"] == 1),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn standalone_small_subset_retains_package_scoped_invocation() {
+    let run = test_recipe_with(
+        "t2",
+        &["crate-a", "crate-b"],
+        &[("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.starts_with("insta test -p crate-a -p crate-b ")),
+        "standalone <=8 crate run must retain package-scoped -p invocation: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn cargo_insta_separates_snapshot_mismatch_from_nextest_failure() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_path = ev_dir.path().join("002-t2-snapshot");
+    let failing_junit = r#"<testsuites><testsuite name="sample::it"><testcase name="snap"><failure message="snapshot assertion for 'demo' failed in line 42">snapshot assertion for 'demo' failed in line 42</failure></testcase></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_path.to_str().unwrap()),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_TEST_STANDIN_NEXTEST_EXIT", "100"),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", failing_junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(100), "{}", run.output);
+    assert_eq!(
+        run.non_junit_failure.as_deref(),
+        Some("insta-snapshot:1"),
+        "{}",
+        run.output
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ev_path.join("manifest.json")).unwrap())
+            .unwrap();
+    let runners = manifest["runners"].as_array().unwrap();
+    assert!(
+        runners
+            .iter()
+            .any(|r| r["runner"] == "nextest" && r["exit_status"] == 100),
+        "{manifest}"
+    );
+    assert!(
+        runners
+            .iter()
+            .any(|r| r["runner"] == "insta" && r["exit_status"] == 1),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn cargo_insta_pure_nextest_test_failure_records_exit_100_without_insta_error() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_path = ev_dir.path().join("003-t2-nextest-100");
+    let failing_junit = r#"<testsuites><testsuite name="sample::it"><testcase name="known"><failure message="boom"/></testcase></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_path.to_str().unwrap()),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_TEST_STANDIN_NEXTEST_EXIT", "100"),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", failing_junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(100), "{}", run.output);
+    assert_eq!(run.non_junit_failure, None, "{}", run.output);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ev_path.join("manifest.json")).unwrap())
+            .unwrap();
+    let runners = manifest["runners"].as_array().unwrap();
+    assert!(
+        runners
+            .iter()
+            .any(|r| r["runner"] == "nextest" && r["exit_status"] == 100),
+        "{manifest}"
+    );
+    assert!(
+        !runners.iter().any(|r| r["runner"] == "insta"),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn insta_nextest_wrapper_prepends_nextest_subcommand_and_records_raw_exit_codes() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let wrapper = repository.join("ci/insta-nextest-wrapper.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe-cargo");
+    let argv_log = dir.path().join("argv.log");
+    write_executable(
+        &probe,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >\"{}\"\nexit \"${{PROBE_EXIT:-0}}\"\n",
+            argv_log.display()
+        ),
+    );
+
+    for (env_var, expected_code) in [
+        ("CARGO", 0),
+        ("CARGO", 100),
+        ("CARGO", 101),
+        ("GOODFETCH_REAL_CARGO_NEXTEST", 100),
+    ] {
+        let exit_file = dir.path().join(format!("exit-{env_var}-{expected_code}"));
+        let mut command = std::process::Command::new(&wrapper);
+        command
+            .args([
+                "run",
+                "--package",
+                "goodfetch-counted-work",
+                "--profile",
+                "quick",
+            ])
+            .env_remove("CARGO")
+            .env_remove("GOODFETCH_REAL_CARGO_NEXTEST")
+            .env(env_var, &probe)
+            .env("PROBE_EXIT", expected_code.to_string())
+            .env("GOODFETCH_NEXTEST_EXIT_FILE", &exit_file);
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = std::fs::read_to_string(&exit_file).unwrap();
+        assert_eq!(recorded.trim(), expected_code.to_string());
+        let recorded_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert_eq!(
+            recorded_argv.trim(),
+            "nextest run --package goodfetch-counted-work --profile quick",
+            "wrapper must pass `nextest` as the first subcommand when invoked via {env_var}"
+        );
+    }
+}
+
+/// Active inventory (`E6`, #4308): planned gate runs (`GOODFETCH_EVIDENCE_DIR`
+/// set) disable silent empty-pass loopholes across Vitest, Playwright, and
+/// pytest (exit 5 fails closed and writes `pytest-no-tests:5` instead of
+/// rewriting exit 5 to 0).
+#[test]
+fn planned_gate_runs_disable_silent_empty_pass_loopholes_across_non_rust_runners() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_str = ev_dir.path().to_str().unwrap();
+    let run = test_recipe_with(
+        "t2",
+        &["--shuffled-all", "--non-rust-only"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_str),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_TEST_KEEP_GOING", "1"),
+            ("GOODFETCH_TEST_STANDIN_UV_EXIT", "5"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(5),
+        "pytest exit 5 must fail closed in planned gate runs:\n{}",
+        run.output
+    );
+    assert!(
+        run.pnpm_calls
+            .iter()
+            .any(|call| call.contains("vitest run") && call.contains("--passWithNoTests=false")),
+        "planned Vitest run must pass --passWithNoTests=false: {:?}",
+        run.pnpm_calls
+    );
+    assert!(
+        run.pnpm_calls
+            .iter()
+            .any(|call| call.contains("playwright test") && !call.contains("--pass-with-no-tests")),
+        "planned Playwright run must omit --pass-with-no-tests: {:?}",
+        run.pnpm_calls
+    );
+    assert!(
+        run.non_junit_failure
+            .as_deref()
+            .is_some_and(|text| text.contains("pytest-no-tests:5")),
+        "pytest exit 5 must record a non-JUnit/inventory failure: {:?}",
+        run.non_junit_failure
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ev_dir.path().join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest["non_test_failures"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "pytest-no-tests:5")),
+        "manifest must record pytest-no-tests:5: {manifest}"
+    );
+}
+
+fn setup_split_runner_fixture(repository: &Path) -> (Workspace, std::path::PathBuf) {
+    let workspace = create_fixture_workspace(repository);
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let cargo_calls = stand_in.join("cargo-calls");
+    let runner_calls = stand_in.join("runner-calls");
+    write_executable(
+        &stand_in.join("cargo"),
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >>"{cargo_calls}"
+case "$1" in
+  metadata) echo '{{"packages":[{{"name":"sample","targets":[{{"kind":["lib"],"name":"sample"}}]}}]}}' ;;
+  run)
+    while [ "$1" != -- ]; do shift; done
+    shift
+    case "$1" in
+      quarantine) echo '{{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}}' ;;
+      test-tools)
+        while [ "$1" != --out ]; do shift; done
+        mkdir -p "$(dirname "$2")" && echo '{{}}' >"$2"
+        ;;
+      docs-samples) echo "docs-samples $*" >>"{runner_calls}" ;;
+      *) : ;;
+    esac
+    ;;
+  insta | nextest | test) exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+            cargo_calls = cargo_calls.display(),
+            runner_calls = runner_calls.display(),
+        ),
+    );
+    for runner in ["pnpm", "uv"] {
+        write_executable(
+            &stand_in.join(runner),
+            &format!(
+                "#!/bin/sh\necho \"{runner} $*\" >>\"{runner_calls}\"\nexit 0\n",
+                runner_calls = runner_calls.display(),
+            ),
+        );
+    }
+    (workspace, stand_in)
+}
+
+#[rstest]
+#[case::vitest("--vitest-only", "pnpm exec vitest run")]
+#[case::playwright("--playwright-only", "pnpm exec playwright test")]
+#[case::pytest("--pytest-only", "uv run pytest")]
+fn single_runner_flags_isolate_non_rust_runner_and_preserve_rust_artifacts(
+    #[case] flag: &str,
+    #[case] expected_prefix: &str,
+) {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let (workspace, stand_in) = setup_split_runner_fixture(&repository);
+
+    // Pre-populate Rust exercise records, nextest JUnit, test-tools manifest,
+    // and docs-samples manifest to prove concurrent non-Rust runs never wipe
+    // Rust artifacts or rebuild test-tools or run docs-samples check inline.
+    workspace.write("target/test-records/keep.json", b"{}\n");
+    workspace.write("target/nextest/t2/junit.xml", b"<testsuites/>\n");
+    workspace.write("target/test-tools.json", b"{}\n");
+    workspace.write("target/docs-samples/manifest.json", b"{\"samples\":[]}\n");
+    workspace.write("target/docs-samples/counts/vitest-collie.json", b"{}\n");
+
+    let output = workspace
+        .just(&stand_in)
+        .args(["test", "t2", "--shuffled-all", flag])
+        .env("GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY", "1")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{combined}");
+
+    let runner_calls: Vec<String> = std::fs::read_to_string(stand_in.join("runner-calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        runner_calls.len(),
+        1,
+        "expected exactly one runner invocation for {flag}, got: {runner_calls:?}\n{combined}"
+    );
+    assert!(
+        runner_calls[0].starts_with(expected_prefix),
+        "expected `{expected_prefix}`, got `{}`",
+        runner_calls[0]
+    );
+
+    let cargo_calls = std::fs::read_to_string(stand_in.join("cargo-calls")).unwrap_or_default();
+    assert!(
+        !cargo_calls.contains("-- test-tools build "),
+        "GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY=1 with existing manifest must skip test-tools build:\n{cargo_calls}"
+    );
+    assert!(
+        !cargo_calls.contains("insta test ") && !cargo_calls.contains("nextest run "),
+        "single-runner flag {flag} must not invoke Rust nextest:\n{cargo_calls}"
+    );
+    assert!(
+        workspace
+            .path()
+            .join("target/test-records/keep.json")
+            .is_file(),
+        "non-Rust run must not wipe target/test-records"
+    );
+    assert!(
+        workspace
+            .path()
+            .join("target/nextest/t2/junit.xml")
+            .is_file(),
+        "non-Rust run must not wipe target/nextest/t2/junit.xml"
+    );
+}
+
+#[test]
+fn test_tools_ready_flag_fails_safe_when_manifest_missing() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let (workspace, stand_in) = setup_split_runner_fixture(&repository);
+
+    let output = workspace
+        .just(&stand_in)
+        .args(["test", "t2", "--shuffled-all", "--vitest-only"])
+        .env("GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY", "1")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cargo_calls = std::fs::read_to_string(stand_in.join("cargo-calls")).unwrap_or_default();
+    assert!(
+        cargo_calls.contains("-- test-tools build "),
+        "missing target/test-tools.json must fall back to building test tools:\n{cargo_calls}"
+    );
+}
+
+#[test]
+fn skip_docs_samples_check_env_and_private_docs_samples_check_recipe() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let (workspace, stand_in) = setup_split_runner_fixture(&repository);
+
+    workspace.write("target/docs-samples/manifest.json", b"{\"samples\":[]}\n");
+    workspace.write("target/docs-site/language-check.json", b"{}\n");
+    workspace.write("target/docs-samples/counts/rustdoc-collie.json", b"{}\n");
+    workspace.write("target/docs-samples/counts/vitest-collie.json", b"{}\n");
+
+    let skipped = workspace
+        .just(&stand_in)
+        .args(["test", "t2", "sample"])
+        .env("GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK", "1")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        skipped.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&skipped.stdout),
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let calls_during_rust =
+        std::fs::read_to_string(stand_in.join("runner-calls")).unwrap_or_default();
+    assert!(
+        !calls_during_rust.contains("docs-samples check"),
+        "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 must skip inline docs-samples check:\n{calls_during_rust}"
+    );
+
+    let check_out = workspace
+        .just(&stand_in)
+        .arg("_docs-samples-check")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        check_out.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&check_out.stdout),
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let calls_after = std::fs::read_to_string(stand_in.join("runner-calls")).unwrap_or_default();
+    assert!(
+        calls_after.contains("docs-samples check")
+            && calls_after.contains("--language-check target/docs-site/language-check.json")
+            && calls_after
+                .contains("--runner-counts target/docs-samples/counts/rustdoc-collie.json")
+            && calls_after
+                .contains("--runner-counts target/docs-samples/counts/vitest-collie.json"),
+        "_docs-samples-check must pass language-check and all runner-counts files:\n{calls_after}"
+    );
+
+    // Fail-closed: if language-check.json exists without manifest.json, _docs-samples-check must fail.
+    std::fs::remove_file(workspace.path().join("target/docs-samples/manifest.json")).unwrap();
+    let missing_manifest = workspace
+        .just(&stand_in)
+        .arg("_docs-samples-check")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_ne!(
+        missing_manifest.status.code(),
+        Some(0),
+        "_docs-samples-check must fail closed when language-check.json exists without manifest.json"
+    );
+}
+
+#[test]
+fn justfile_pytest_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+
+    // 1. Real `just test t2 --shuffled-all --pytest-only` worker selection.
+    let run_pytest = |envs: &[(&str, &str)]| -> String {
+        let (workspace, stand_in) = setup_split_runner_fixture(&repository);
+        workspace.write("target/test-tools.json", b"{}\n");
+        let mut cmd = workspace.just(&stand_in);
+        cmd.args(["test", "t2", "--shuffled-all", "--pytest-only"])
+            .env_remove("CI")
+            .env_remove("NEXTEST_TEST_THREADS")
+            .env_remove("GOODFETCH_PYTEST_WORKERS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS")
+            .env("GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY", "1")
+            .env("GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK", "1")
+            .env("CARGO_NET_OFFLINE", "true");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(stand_in.join("runner-calls")).unwrap_or_default()
+    };
+
+    let grant_12 = run_pytest(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12")]);
+    assert!(
+        grant_12.contains("-n 12 --dist=loadgroup"),
+        "expected grant 12 in pytest invocation:\n{grant_12}"
+    );
+    let override_0 = run_pytest(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12"),
+        ("GOODFETCH_PYTEST_WORKERS", "0"),
+    ]);
+    assert!(
+        override_0.contains("-n 0 --dist=loadgroup"),
+        "expected operator override 0 in pytest invocation:\n{override_0}"
+    );
+    let zero_grant_local = run_pytest(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "0")]);
+    assert!(
+        zero_grant_local.contains("-n 4 --dist=loadgroup"),
+        "zero grant must be rejected and fall back to local default 4:\n{zero_grant_local}"
+    );
+    let zero_grant_ci = run_pytest(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "0"),
+        ("CI", "true"),
+    ]);
+    assert!(
+        zero_grant_ci.contains("-n 8 --dist=loadgroup"),
+        "zero grant in CI must fall back to CI default 8:\n{zero_grant_ci}"
+    );
+}
+
+#[test]
+fn justfile_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+
+    // Real `just miri` and `just loom` recipes with stand-in `uv` (real python3) and `cargo`.
+    let workspace = create_fixture_workspace(&repository);
+    workspace.write(
+        "ci/miri.toml",
+        b"toolchain = \"nightly-2026-01-01\"\n[[module]]\ncrate = \"goodfetch-engine\"\nfilter = \"lease::\"\n",
+    );
+    workspace.write(
+        "ci/loom.toml",
+        b"preemptions = 2\n[[module]]\ncrate = \"goodfetch-engine\"\nfilter = \"loom::\"\n",
+    );
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let cargo_calls = stand_in.join("cargo-calls");
+    write_executable(
+        &stand_in.join("cargo"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            cargo_calls.display()
+        ),
+    );
+    write_executable(
+        &stand_in.join("uv"),
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    python) shift; exec python3 \"$@\" ;;\n    *) shift ;;\n  esac\ndone\nexit 1\n",
+    );
+
+    let run_recipe = |recipe: &str, envs: &[(&str, &str)]| -> String {
+        let _ = std::fs::remove_file(&cargo_calls);
+        let mut cmd = workspace.just(&stand_in);
+        cmd.arg(recipe)
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{recipe} failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&cargo_calls).unwrap_or_default()
+    };
+
+    let miri_granted = run_recipe(
+        "miri",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS", "8"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS", "6"),
+        ],
+    );
+    assert!(
+        miri_granted.contains("--jobs 8") && miri_granted.contains("--test-threads=6"),
+        "miri must honor grants:\n{miri_granted}"
+    );
+    let miri_default = run_recipe(
+        "miri",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS", "0"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS", "0"),
+        ],
+    );
+    assert!(
+        miri_default.contains("--jobs 4") && miri_default.contains("--test-threads=4"),
+        "miri must reject 0 grants and fall back to 4/4:\n{miri_default}"
+    );
+
+    let loom_granted = run_recipe(
+        "loom",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS", "7"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS", "5"),
+        ],
+    );
+    assert!(
+        loom_granted.contains("--jobs 7") && loom_granted.contains("--test-threads=5"),
+        "loom must honor grants:\n{loom_granted}"
+    );
+    let loom_default = run_recipe(
+        "loom",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS", "0"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS", "0"),
+        ],
+    );
+    assert!(
+        loom_default.contains("--jobs 4") && loom_default.contains("--test-threads=4"),
+        "loom must reject 0 grants and fall back to 4/4:\n{loom_default}"
     );
 }

@@ -165,7 +165,7 @@ async function checkPlayed(clientCase: ClientCaseRecord, answered: Played): Prom
   );
 }
 
-describe("SDK handlers conformance on the Scripted engine", () => {
+describe("SDK handlers conformance on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "registers handlers, refuses ambiguous connect and detached start, dispatches kinds on the event loop, and maps errors (attached)",
     {
@@ -239,7 +239,7 @@ describe("SDK handlers conformance on the Scripted engine", () => {
   );
 });
 
-describe("detached on the Collie engine of the same commit", () => {
+describe("detached on the Collie engine of the same commit", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test(

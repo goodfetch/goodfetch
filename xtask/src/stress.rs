@@ -44,6 +44,7 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::gate;
 use crate::git;
+use crate::known_failures;
 use crate::metadata::{self, Package};
 use crate::output;
 use crate::quarantine;
@@ -241,7 +242,7 @@ fn owed_count(
     tier: StressTier,
     deferred_heavy: &mut usize,
 ) -> Option<u32> {
-    let exit_tier = quarantine::exit_tier(runner, &listed.test, test_file);
+    let exit_tier = quarantine::exit_tier_with_tags(runner, &listed.test, test_file, &listed.tags);
     let heavy = exit_tier.is_heavy();
     let unquarantined_runs = exit_tier.runs();
     let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
@@ -273,6 +274,26 @@ fn owed_count(
     (owed > 0).then_some(owed)
 }
 
+/// Pre-existing baseline failures listed in `ci/known-failures.toml` are
+/// excluded from synchronous `T2` stress (`--tier t2`, no-new-red ratchet mode)
+/// so a PR touching a shared test file is not blocked by an unrelated tracked
+/// baseline failure; `T3` and `all` stress runs still include them.
+fn read_t2_known_failures(
+    root: &Path,
+    tier: StressTier,
+) -> Result<BTreeMap<Runner, BTreeSet<String>>> {
+    let mut known: BTreeMap<Runner, BTreeSet<String>> = BTreeMap::new();
+    if tier != StressTier::T2 || !root.join(known_failures::MANIFEST).is_file() {
+        return Ok(known);
+    }
+    for entry in known_failures::read(root)? {
+        if let Some(runner) = Runner::from_name(&entry.runner) {
+            known.entry(runner).or_default().insert(entry.id);
+        }
+    }
+    Ok(known)
+}
+
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
 fn select(
@@ -301,6 +322,7 @@ fn select(
     } else {
         BTreeSet::new()
     };
+    let t2_known_failures = read_t2_known_failures(root, tier)?;
     let listed_in_the_change = quarantined(lists_in_the_change(root, &base)?);
     let base_listings = base_listings(root, runners, &base, saved, &lists)?;
     let packages = metadata::packages(runners.cargo, root)?;
@@ -328,7 +350,11 @@ fn select(
         };
         let listed_at_base = &base_listings[&runner];
         for listed in head {
-            if head_list.contains(&(runner, listed.test.clone())) {
+            if head_list.contains(&(runner, listed.test.clone()))
+                || t2_known_failures
+                    .get(&runner)
+                    .is_some_and(|ids| ids.contains(listed.test.as_str()))
+            {
                 continue;
             }
             let test_file = file(&root, &packages, &listed.location, &listed.test);
@@ -810,5 +836,40 @@ mod tests {
                 "expected lightweight T2 classification for `{raw}`"
             );
         }
+    }
+
+    #[test]
+    fn t2_stress_excludes_known_failures_while_t3_and_all_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci = dir.path().join("ci");
+        std::fs::create_dir_all(&ci).unwrap();
+        std::fs::write(
+            ci.join("known-failures.toml"),
+            r##"[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing baseline failure"
+"##,
+        )
+        .unwrap();
+
+        let t2 = read_t2_known_failures(dir.path(), StressTier::T2).unwrap();
+        assert!(
+            t2.get(&Runner::Nextest).is_some_and(|ids| ids.contains(
+                "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+            ))
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::T3)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::All)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

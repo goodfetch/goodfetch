@@ -98,7 +98,7 @@ interface Suite {
   readonly suites?: readonly Suite[];
 }
 
-describe("the served fixtures", () => {
+describe("the served fixtures", { tags: ["browser"] }, () => {
   test("fail each test for its own reason, by its Error code", async ({ processes }) => {
     const { report } = await runRepositoryPlaywright(processes, {
       folder: "fixture-failures-test",

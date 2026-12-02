@@ -8,13 +8,20 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::workspace::Workspace;
 
-/// Two tests that share state: `test_second` passes only after
-/// `test_first`, so it fails in about half the orders a seed gives.
+/// Two tests that share state in one xdist loadgroup: `just test` runs pytest
+/// with `-n <workers> --dist=loadgroup`, which distributes ungrouped tests
+/// across separate worker processes; grouping them puts both on one worker in
+/// `pytest-randomly`'s shuffled order, so `test_second` passes only after
+/// `test_first` (about half the orders a seed gives).
 const ORDER_DEPENDENT: &str = r#""""Two tests that share state."""
+
+import pytest
+
+pytestmark = pytest.mark.xdist_group("shared")
 
 SEEN: list[int] = []
 
@@ -42,13 +49,7 @@ pub(crate) struct Fixture {
 pub(crate) fn fixture() -> Fixture {
     let workspace = Workspace::from_fixture("empty");
     workspace.link_installed_runners();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    std::fs::copy(
-        repository.join("justfile"),
-        workspace.path().join("justfile"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(".gitignore", b"node_modules\n.venv\ntarget\nstand-ins\n");
     workspace.write(
         "pyproject.toml",
@@ -188,10 +189,11 @@ fn shuffled_all_runs_the_shuffling_runners_unfiltered_in_the_heads_order() {
         run.calls,
         run.output
     );
+    let vitest_seed = seed.parse::<u64>().unwrap() % (1_u64 << 53);
     assert_eq!(
         ran("pnpm exec vitest run"),
         [&format!(
-            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={seed}"
+            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={vitest_seed}"
         )]
     );
     assert_eq!(

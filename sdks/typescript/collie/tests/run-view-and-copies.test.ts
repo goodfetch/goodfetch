@@ -217,7 +217,7 @@ function scriptWithSavePaths(folder: string, script: string, outDir: string): st
   return pathToFileURL(file).href;
 }
 
-describe("openRun, RunView, KV keys and Checkpoint/RunTrace copies", () => {
+describe("openRun, RunView, KV keys and Checkpoint/RunTrace copies", { tags: ["hermetic"] }, () => {
   test(
     "plays run-view-and-copies on an Attached engine",
     { tags: ["client_case/run-view-and-copies", "attached", ...COVERS] },

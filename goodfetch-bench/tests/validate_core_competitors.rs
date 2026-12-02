@@ -2,14 +2,9 @@
 //! validation, Spider allocator promotion (`RowClass::Main`), license isolation
 //! (zero AGPL/GPL linked into Foxhound/Collie), and live Proving ground
 //! validation.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests read manifests, inspect cargo metadata, and run competitor validation"
-)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use goodfetch_bench::competitor::{
     CompetitorTier, RowClass, discover_competitors, load_competitor_dir, resolve_executable_on_path,
@@ -17,44 +12,10 @@ use goodfetch_bench::competitor::{
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
 
-/// Cargo package variables that `cargo test` sets for the test binary and that
-/// must be stripped before invoking a child `cargo` so build scripts do not see
-/// env drift (mirrors `xtask/src/child_cargo.rs`).
-const CHILD_CARGO_STRIP_VARS: [&str; 23] = [
-    "CARGO_MANIFEST_DIR",
-    "CARGO_MANIFEST_PATH",
-    "CARGO_MANIFEST_LINKS",
-    "CARGO_PKG_VERSION",
-    "CARGO_PKG_VERSION_MAJOR",
-    "CARGO_PKG_VERSION_MINOR",
-    "CARGO_PKG_VERSION_PATCH",
-    "CARGO_PKG_VERSION_PRE",
-    "CARGO_PKG_AUTHORS",
-    "CARGO_PKG_NAME",
-    "CARGO_PKG_DESCRIPTION",
-    "CARGO_PKG_HOMEPAGE",
-    "CARGO_PKG_REPOSITORY",
-    "CARGO_PKG_LICENSE",
-    "CARGO_PKG_LICENSE_FILE",
-    "CARGO_PKG_RUST_VERSION",
-    "CARGO_PKG_README",
-    "CARGO_CRATE_NAME",
-    "CARGO_BIN_NAME",
-    "CARGO_PRIMARY_PACKAGE",
-    "CARGO_TARGET_TMPDIR",
-    "CARGO_RUSTC_CURRENT_DIR",
-    "OUT_DIR",
-];
-
-fn child_cargo_command() -> Command {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    for var in CHILD_CARGO_STRIP_VARS {
-        cmd.env_remove(var);
-    }
-    cmd
-}
-
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test probes local browser cache directories to gate optional browser tests"
+)]
 fn has_cached_chromium() -> bool {
     for env_key in ["CHROME_BIN", "GOODFETCH_CHROME_BIN"] {
         if let Some(val) = std::env::var_os(env_key)
@@ -194,7 +155,7 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
 #[test]
 fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph() {
     let root = workspace_root();
-    let out = child_cargo_command()
+    let out = goodfetch_test_support::child_cargo::command("cargo")
         .args(["metadata", "--format-version", "1", "--locked", "--offline"])
         .current_dir(&root)
         .output()

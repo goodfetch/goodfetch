@@ -60,7 +60,7 @@ function scriptWithRecordingPaths(folder: string, script: string, work: string):
   return file;
 }
 
-describe("Response recordings (Scripted engine)", () => {
+describe("Response recordings (Scripted engine)", { tags: ["hermetic"] }, () => {
   test(
     "uploads replay bytes and streams saveRecording on an Attached engine",
     { tags: ["client_case/response-recordings-daemon", "attached", ...COVERS_DAEMON] },
@@ -186,7 +186,7 @@ describe("Response recordings (Scripted engine)", () => {
   );
 });
 
-describe("Response recordings (Proving ground + TestEngine)", () => {
+describe("Response recordings (Proving ground + TestEngine)", { tags: ["browser"] }, () => {
   test.override("provingGroundSeed", 1291);
   test.override("withBrowser", true);
 

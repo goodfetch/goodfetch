@@ -7,8 +7,6 @@
 //! Repository tooling: the module declares no Feature.
 #![cfg(unix)]
 
-use std::path::Path;
-
 use rstest::rstest;
 
 use crate::workspace::{Outcome, Workspace, write_executable};
@@ -18,12 +16,7 @@ use crate::workspace::{Outcome, Workspace, write_executable};
 /// not. nextest fails when `failing` is there.
 fn workspace() -> Workspace {
     let workspace = Workspace::from_fixture("empty");
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    workspace.write(
-        "justfile",
-        &std::fs::read(repository.join("justfile")).unwrap(),
-    );
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(
         ".gitignore",
         b"/target/\n/stand-in/\n/failing\n/reports/\n/engine\n/plain\n",

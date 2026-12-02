@@ -34,7 +34,7 @@ use anyhow::Result;
 
 use super::selection::{TESTS_FOLDER, needs_no_tests, tests_folder};
 use super::{ChangedParts, RepoPath, WorkspaceMembers};
-use crate::tree;
+use crate::{gate_narrowed, tree};
 
 /// The extensions of the files whose string literals may name a file a test
 /// reads at run time.
@@ -79,7 +79,8 @@ pub(crate) fn literal_readers(
             }
         }
         let read = patterns.iter().find_map(|(literal, path)| {
-            let from_its_folder = member == XTASK && needs_no_tests(path);
+            let from_its_folder = member == XTASK
+                && (needs_no_tests(path) || gate_narrowed::is_zero_step(path.as_str()));
             let (file, _) = files
                 .iter()
                 .find(|(_, code)| names(code, literal, from_its_folder))?;
@@ -559,12 +560,13 @@ fn without_comments(text: &str, file: &RepoPath) -> String {
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
-    let marker =
-        if name == "justfile" || ["py", "sh", "bash", "toml", "yaml", "yml"].contains(&extension) {
-            "#"
-        } else {
-            "//"
-        };
+    let marker = if name == "justfile"
+        || ["py", "sh", "bash", "toml", "yaml", "yml", "just"].contains(&extension)
+    {
+        "#"
+    } else {
+        "//"
+    };
     let rust = extension == "rs";
     let mut in_example = false;
     text.lines()
@@ -682,7 +684,7 @@ fn literals(path: &RepoPath) -> Vec<String> {
             literals.push(format!("{name}{quote}"));
         }
     }
-    if needs_no_tests(path) {
+    if needs_no_tests(path) || gate_narrowed::is_zero_step(path.as_str()) {
         return literals;
     }
     for end in 1..parts.len() {

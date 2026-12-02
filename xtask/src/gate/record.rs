@@ -10,13 +10,63 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use super::attribution::{Evidence, Judged, StressEvidence};
+use super::docs_axe::{self, CachePolicy, SiteEntry, SweepRecordInput};
 use super::plan::{Layer, Outcome, unit};
 use super::runs::{self, Key};
-use super::steps::Step;
+use super::shadow;
+use super::steps::{Form, Step};
 use super::{Status, plan_list, plan_value};
 use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, output};
+
+/// Arguments for `xtask gate close`: appends the signed run-closed marker to
+/// the planned head's gate record once the run concludes cleanly (`R3`, `P19`).
+#[derive(clap::Args)]
+pub(crate) struct CloseArguments {
+    #[arg(long)]
+    records: PathBuf,
+    /// The host's gate key, which signs the closed marker line; defaults to
+    /// the host's key outside every worktree.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// The head the plan was made for: HEAD must still be it.
+    #[arg(long)]
+    head: String,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
+}
+
+/// Appends the HMAC-SHA256-authenticated run-closed marker (`closed\tcomplete`)
+/// to the planned head's ledger file after verifying HEAD is clean and the
+/// existing ledger lines are validly signed (`R3`, owner decision `P19`).
+pub(crate) fn close(arguments: &CloseArguments, environment: &Environment) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(&arguments.records);
+    let key = super::resolve_key(environment, arguments.key.as_deref(), true)?;
+    let id = runs::resolve_key(&records, &arguments.head, arguments.host_tag.as_deref())?;
+    let plan_file = runs::plan_file_for(&records, &id);
+    if !plan_file.is_file() {
+        bail!("no plan for {}: run is not closed", arguments.head);
+    }
+    let checked_out = git::commit(root, "HEAD")?;
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if checked_out != arguments.head || !dirty_output.is_empty() {
+        std::fs::remove_file(&plan_file)
+            .with_context(|| format!("removing {}", plan_file.display()))?;
+        bail!(
+            "the gate planned {} on a clean tree, but HEAD is {checked_out}{}: the run is not closed",
+            arguments.head,
+            dirty_worktree_detail(&dirty_output),
+        );
+    }
+    // Fail closed if the record file is missing or any line was tampered with.
+    let _existing = runs::read_keyed(&records, &id, &key)?;
+    let line = runs::closed_line_keyed(&id, &key);
+    output::append(&runs::file_for(&records, &id), &line)
+}
 
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
@@ -43,9 +93,13 @@ pub(crate) struct Arguments {
     /// A failed step run per member's nextest JUnit file, or a folder
     /// of its `nextest*.xml` files, repeatable: each crate that passed
     /// in full by them records green, its other members red
-    /// (`attribution`). Without it every member of a failed step is red.
+    /// (`attribution`). Also carries Playwright JUnit XML proving all 32
+    /// accessibility shards passed when recording `docs-site-axe`.
     #[arg(long)]
     junit: Vec<PathBuf>,
+    /// Immutable per-invocation evidence directories containing `manifest.json` (`E1`).
+    #[arg(long = "evidence-dir")]
+    evidence_dirs: Vec<PathBuf>,
     /// The stress run's selection, its `<count>\t<runner>\t<test ID>`
     /// lines: a crate passed in full when each of its selected nextest
     /// tests passed its count of times in the `--junit` files.
@@ -66,6 +120,42 @@ pub(crate) struct Arguments {
     /// recorded green; unrun crates remain red.
     #[arg(long)]
     halted: bool,
+    /// Whole-site SHA-256 content key for `docs-site-axe` (`N3`, `#4340`).
+    #[arg(long)]
+    content_key: Option<String>,
+    /// Built docs-site output directory when verifying or recording
+    /// `docs-site-axe` (defaults to `target/docs-site/build`).
+    #[arg(long)]
+    docs_build_dir: Option<PathBuf>,
+    /// Original commit of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires_all = ["content_key", "reused_tree", "reused_at", "reused_by"])]
+    reused_origin: Option<String>,
+    /// Original commit tree of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires = "reused_origin")]
+    reused_tree: Option<String>,
+    /// Original Unix timestamp of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, requires = "reused_origin")]
+    reused_at: Option<u64>,
+    /// Original layer of a reused content-keyed `docs-site-axe` pass.
+    #[arg(long, value_enum, requires = "reused_origin")]
+    reused_by: Option<Layer>,
+    /// Whether `--observe-t2` observation mode is active: forbids recording
+    /// or reusing content-keyed `docs-site-axe` ledger entries.
+    #[arg(long)]
+    observe_t2: bool,
+    /// Whether waived failure status is active: forbids recording or reusing
+    /// content-keyed `docs-site-axe` ledger entries.
+    #[arg(long)]
+    waived: bool,
+    /// Optional JSON array file of targeted `next` sitemap paths audited in an
+    /// incremental `N4` accessibility run; when omitted on a fresh run, all 32
+    /// shards and every `next` page must be proven in both themes.
+    #[arg(long)]
+    pages_file: Option<PathBuf>,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -79,19 +169,37 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         step,
         status,
         junit,
+        evidence_dirs,
         selection,
         red_commands,
         started,
         halted,
+        content_key,
+        docs_build_dir,
+        reused_origin,
+        reused_tree,
+        reused_at,
+        reused_by,
+        observe_t2,
+        waived,
+        pages_file,
+        host_tag,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
+    let (resolved_junit, has_non_rust_junit_failure, unhalted_non_test_failure) =
+        collect_evidence_junit(environment, &junit, &evidence_dirs, step, status, halted)?;
+    let resolved_docs_build = docs_build_dir.map_or_else(
+        || root.join(docs_axe::DEFAULT_BUILD_DIR),
+        |path| environment.path(&path),
+    );
+    let resolved_pages_file = pages_file.map(|path| environment.path(&path));
     // The step's crates are read only for a result they can change.
-    let evidence = if status == Status::Fail
+    let evidence = if matches!(status, Status::Fail | Status::Waived)
         && step.per_member()
-        && (!junit.is_empty() || selection.is_some())
+        && (!resolved_junit.is_empty() || selection.is_some())
     {
         let members = WorkspaceMembers::read(&environment.cargo, root)?;
         let crates = members
@@ -107,7 +215,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             BTreeSet::new()
         };
         Some(Evidence {
-            junit: junit.iter().map(|path| environment.path(path)).collect(),
+            junit: resolved_junit.clone(),
             stress: selection
                 .zip(red_commands)
                 .map(|(selection, red_commands)| StressEvidence {
@@ -118,34 +226,179 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             crates,
             unjudged,
             halted,
+            allow_empty_nextest_failures: status == Status::Waived && has_non_rust_junit_failure,
         })
     } else {
         None
     };
+    let reused = reused_origin.map(|origin| ReusedDocsAxe {
+        origin,
+        tree: reused_tree.expect("invariant: clap requires --reused-tree with --reused-origin"),
+        at: reused_at.expect("invariant: clap requires --reused-at with --reused-origin"),
+        by: reused_by.expect("invariant: clap requires --reused-by with --reused-origin"),
+    });
     record_run(
         root,
         &environment.path(&records),
         &key,
         &Recorded {
             head,
+            host_tag,
             by,
             now,
             step,
             status,
+            halted,
+            unhalted_non_test_failure,
             evidence,
+            docs_axe: DocsAxeEvidence {
+                content_key,
+                build_dir: resolved_docs_build,
+                junit: resolved_junit,
+                pages_file: resolved_pages_file,
+                reused,
+                observe_t2,
+                waived,
+            },
         },
     )
+}
+
+/// Metadata for a reused content-keyed `docs-site-axe` pass.
+struct ReusedDocsAxe {
+    origin: String,
+    tree: String,
+    at: u64,
+    by: Layer,
+}
+
+/// Content-keyed recording evidence and guards for `Step::DocsSiteAxe`.
+struct DocsAxeEvidence {
+    content_key: Option<String>,
+    build_dir: PathBuf,
+    junit: Vec<PathBuf>,
+    pages_file: Option<PathBuf>,
+    reused: Option<ReusedDocsAxe>,
+    observe_t2: bool,
+    waived: bool,
+}
+
+/// Resolves nextest JUnit inputs and detects non-Rust JUnit failures or
+/// unhalted non-test failures from `--junit` and `--evidence-dir` arguments.
+fn collect_evidence_junit(
+    environment: &Environment,
+    junit: &[PathBuf],
+    evidence_dirs: &[PathBuf],
+    step: Step,
+    status: Status,
+    halted: bool,
+) -> Result<(Vec<PathBuf>, bool, bool)> {
+    let mut resolved_junit: Vec<PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let mut non_rust_junit: Vec<(String, PathBuf)> = Vec::new();
+    let mut unhalted_non_test_failure = false;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            if halted {
+                continue;
+            }
+            unhalted_non_test_failure = true;
+            continue;
+        }
+        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+        for runner in &manifest.runners {
+            if runner.runner != "nextest" {
+                for rel in &runner.junit_paths {
+                    non_rust_junit.push((runner.runner.clone(), resolved_dir.join(rel)));
+                }
+            }
+        }
+    }
+    if unhalted_non_test_failure {
+        resolved_junit.clear();
+        non_rust_junit.clear();
+    }
+    resolved_junit.sort();
+    resolved_junit.dedup();
+    let has_non_rust_junit_failure = status == Status::Waived
+        && step.per_member()
+        && non_rust_junit.iter().any(|(runner, path)| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| crate::junit::test_cases(runner, &text).ok())
+                .is_some_and(|cases| {
+                    cases
+                        .iter()
+                        .any(|case| case.ending == crate::junit::Ending::Failed)
+                })
+        });
+    Ok((
+        resolved_junit,
+        has_non_rust_junit_failure,
+        unhalted_non_test_failure,
+    ))
+}
+
+/// Resolves one member's recorded status under `Pass`, `Fail`, `Waived`, or
+/// `NotRun` per-member attribution (`E7`, `R3`).
+fn member_status(member: &str, judged: &Judged, recorded: &Recorded) -> Status {
+    match recorded.status {
+        Status::Pass => Status::Pass,
+        Status::NotRun => Status::NotRun,
+        Status::Fail => {
+            if judged.passed.contains(member) {
+                Status::Pass
+            } else {
+                Status::Fail
+            }
+        }
+        Status::Waived => {
+            if recorded.unhalted_non_test_failure {
+                Status::Fail
+            } else if let Some(ev) = &recorded.evidence {
+                if !judged.accounted {
+                    Status::Fail
+                } else if ev.crates.contains(member) {
+                    if judged.passed.contains(member) {
+                        Status::Pass
+                    } else if judged.failed.contains(member) {
+                        Status::Waived
+                    } else {
+                        Status::Fail
+                    }
+                } else if recorded.halted {
+                    Status::Fail
+                } else {
+                    Status::Waived
+                }
+            } else if recorded.halted {
+                Status::Fail
+            } else {
+                Status::Waived
+            }
+        }
+    }
 }
 
 /// A step's result, for the head its plan was made for.
 struct Recorded {
     head: String,
+    host_tag: Option<String>,
     by: Layer,
     now: u64,
     step: Step,
     status: Status,
-    /// What a failed step run per member's crates are judged by.
+    halted: bool,
+    unhalted_non_test_failure: bool,
+    /// What a failed or waived step run per member's crates are judged by.
     evidence: Option<Evidence>,
+    /// Content-keyed recording parameters for `Step::DocsSiteAxe`.
+    docs_axe: DocsAxeEvidence,
 }
 
 /// The crates whose folders hold a committed insta snapshot (`.snap`).
@@ -162,6 +415,34 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
         .collect())
 }
 
+fn dirty_worktree_detail(porcelain: &str) -> String {
+    if porcelain.is_empty() {
+        return String::new();
+    }
+    let paths = porcelain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" with uncommitted changes ({paths})")
+}
+
+fn verify_clean_planned_head(root: &Path, plan_file: &Path, head: &str, step: Step) -> Result<()> {
+    let checked_out = git::commit(root, "HEAD")?;
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if checked_out != head || !dirty_output.is_empty() {
+        std::fs::remove_file(plan_file)
+            .with_context(|| format!("removing {}", plan_file.display()))?;
+        bail!(
+            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
+            dirty_worktree_detail(&dirty_output),
+            step.name()
+        );
+    }
+    Ok(())
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -169,13 +450,18 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
 fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Result<()> {
     let Recorded {
         head,
+        host_tag,
         by,
         now,
         step,
         status,
+        halted,
+        unhalted_non_test_failure,
         evidence,
+        docs_axe,
     } = recorded;
-    let plan_file = runs::plan_file(records, head);
+    let id = runs::resolve_key(records, head, host_tag.as_deref())?;
+    let plan_file = runs::plan_file_for(records, &id);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
         output::error(&format!(
             "Gate: no plan for {head}, so {} is not recorded",
@@ -183,21 +469,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         ));
         return Ok(());
     };
-    let checked_out = git::commit(root, "HEAD")?;
-    let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
-    if &checked_out != head || dirty {
-        std::fs::remove_file(&plan_file)
-            .with_context(|| format!("removing {}", plan_file.display()))?;
-        bail!(
-            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
-            if dirty {
-                " with uncommitted changes"
-            } else {
-                ""
-            },
-            step.name()
-        );
-    }
+    verify_clean_planned_head(root, &plan_file, head, *step)?;
     let value = |key: &str| {
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
     };
@@ -212,57 +484,234 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         Vec::new()
     };
     let judged = match evidence {
-        Some(evidence) if *status == Status::Fail => evidence.judge(*step, &members),
+        Some(evidence) if matches!(*status, Status::Fail | Status::Waived) => {
+            evidence.judge(*step, &members)
+        }
         _ => Judged::default(),
     };
     let earned = if step.counts_passes() {
         let kept = plan_list(value(&format!("{}.earned", step.name()))?);
-        runs::earned_the_plan_kept(records, head, &kept)
+        runs::earned_the_plan_kept_for(records, &id, &kept)
             .with_context(|| format!("{} is not recorded", step.name()))?
     } else {
         BTreeMap::new()
     };
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let outcome = |member: Option<&str>, green: bool| {
+    let outcome = |member: Option<&str>, unit_status: Status| {
         // A green result that counted earlier passes is as old as they are.
         let counted = member
             .and_then(|member| earned.get(member))
-            .filter(|_| green);
+            .filter(|_| unit_status.is_pass());
         Outcome {
-            green,
+            status: unit_status,
             origin: head.clone(),
             tree: tree.clone(),
             at: counted.map_or(*now, |passes| passes.at),
             by: *by,
             earned_on: counted.map(|passes| passes.origin.clone()),
+            content_key: None,
         }
     };
-    let text: String = if step.per_member() {
+    let mut recorded_units: Vec<(String, Status)> = Vec::new();
+    let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
+        recorded_units.push((unit(Step::DocsSiteAxe, None), Status::Pass));
+        record_docs_site_axe(root, records, key, &id, (head, &tree, *now, *by), docs_axe)?
+    } else if step.per_member() {
         members
             .iter()
             .map(|member| {
-                let green = *status == Status::Pass || judged.passed.contains(member);
-                runs::line(
-                    head,
-                    &unit(*step, Some(member)),
-                    &outcome(Some(member.as_str()), green),
+                let unit_status = member_status(member, &judged, recorded);
+                let unit_name = unit(*step, Some(member));
+                recorded_units.push((unit_name.clone(), unit_status));
+                runs::line_keyed(
+                    &id,
+                    &unit_name,
+                    &outcome(Some(member.as_str()), unit_status),
                     key,
                 )
             })
             .collect()
     } else {
-        runs::line(
-            head,
-            &unit(*step, None),
-            &outcome(None, *status == Status::Pass),
-            key,
-        )
+        let unit_status = if *status == Status::Waived && (*unhalted_non_test_failure || *halted) {
+            Status::Fail
+        } else {
+            *status
+        };
+        let unit_name = unit(*step, None);
+        recorded_units.push((unit_name.clone(), unit_status));
+        runs::line_keyed(&id, &unit_name, &outcome(None, unit_status), key)
     };
-    output::append(&runs::file(records, head), &text)?;
+    output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
-        runs::write_earned(records, head, &kept)?;
+        runs::write_earned_for(records, &id, &kept)?;
     }
+    shadow::record_step_telemetry_best_effort(records, &id, *now, *step, &recorded_units);
     Ok(())
+}
+
+/// Validates fail-closed guards and renders the signed `docs-site-axe` record
+/// line: verifies full-sitemap coverage on reuse, records per-page signed
+/// entries on incremental sweeps (proving full sitemap coverage afterward),
+/// and records both per-page and whole-site signed entries on full 32-shard
+/// sweeps (`N3` + `N4`).
+fn record_docs_site_axe(
+    root: &Path,
+    records: &Path,
+    key: &Key,
+    id: &runs::RecordKey,
+    (head, tree, now, by): (&str, &str, u64, Layer),
+    docs_axe: &DocsAxeEvidence,
+) -> Result<String> {
+    let quarantined = docs_axe::has_quarantined_docs_axe(root)?;
+    let policy = CachePolicy::from_flags(
+        Form::T2,
+        by,
+        (false, false),
+        (docs_axe.observe_t2, docs_axe.waived),
+        quarantined,
+    );
+    policy.check_recordable()?;
+    let existing_record = runs::read_keyed(records, id, key)?;
+    if let Some(reused) = &docs_axe.reused {
+        return record_reused_docs_site_axe(
+            root,
+            records,
+            key,
+            id,
+            (&existing_record.host, now),
+            docs_axe,
+            reused,
+        );
+    }
+
+    let sweep = docs_axe::record_sweep(&SweepRecordInput {
+        root,
+        records,
+        build_dir: &docs_axe.build_dir,
+        key,
+        host: &existing_record.host,
+        origin: head,
+        tree,
+        at: now,
+        by,
+        expected_content_key: docs_axe.content_key.as_deref(),
+        pages_file: docs_axe.pages_file.as_deref(),
+        junit: &docs_axe.junit,
+    })?;
+
+    // Fail closed unless freshly audited pages + unexpired cached entries cover
+    // 100% of the built `next` sitemap.
+    let coverage = docs_axe::verify_full_sitemap_coverage(
+        records,
+        key,
+        &sweep.page_keys,
+        &sweep.content_key,
+        &existing_record.host,
+        now,
+        None,
+    )?;
+    let effective_at = coverage.oldest_at.min(now);
+    if !sweep.full_sweep {
+        // Persist a signed whole-site entry with `at = effective_at` so offline
+        // `xtask gate verify` (when `sitemap.xml` is absent in a clean worktree)
+        // succeeds while preserving the oldest constituent page pass's 24h expiry.
+        let entry = SiteEntry {
+            content_key: sweep.content_key.clone(),
+            host: existing_record.host.clone(),
+            origin: head.to_owned(),
+            tree: tree.to_owned(),
+            at: effective_at,
+            by,
+        };
+        docs_axe::append_site_entry(records, &entry, key)?;
+    }
+    let fresh_outcome = Outcome {
+        status: Status::Pass,
+        origin: head.to_owned(),
+        tree: tree.to_owned(),
+        at: effective_at,
+        by,
+        earned_on: None,
+        content_key: Some(sweep.content_key),
+    };
+    Ok(runs::line_keyed(
+        id,
+        &unit(Step::DocsSiteAxe, None),
+        &fresh_outcome,
+        key,
+    ))
+}
+
+fn record_reused_docs_site_axe(
+    root: &Path,
+    records: &Path,
+    key: &Key,
+    id: &runs::RecordKey,
+    (host, now): (&str, u64),
+    docs_axe: &DocsAxeEvidence,
+    reused: &ReusedDocsAxe,
+) -> Result<String> {
+    let content_key = docs_axe
+        .content_key
+        .as_deref()
+        .context("--reused-origin requires --content-key")?;
+    let recorded_at = if docs_axe.build_dir.join("sitemap.xml").is_file() {
+        let actual_key = docs_axe::compute_content_key(root, &docs_axe.build_dir)?;
+        anyhow::ensure!(
+            actual_key == content_key,
+            "reused docs-site-axe content key {content_key} does not match built site {actual_key}"
+        );
+        let page_keys = docs_axe::compute_page_keys(root, &docs_axe.build_dir)?;
+        let coverage = docs_axe::verify_full_sitemap_coverage(
+            records,
+            key,
+            &page_keys,
+            content_key,
+            host,
+            now,
+            None,
+        )?;
+        let effective_at = coverage.oldest_at.min(reused.at);
+        // Ensure a signed whole-site entry exists (e.g., after a `pages`-mode
+        // zero-miss reuse with no prior `SiteEntry`) so offline `gate verify`
+        // succeeds when `sitemap.xml` is absent while preserving expiry.
+        let entry = SiteEntry {
+            content_key: content_key.to_owned(),
+            host: host.to_owned(),
+            origin: reused.origin.clone(),
+            tree: reused.tree.clone(),
+            at: effective_at,
+            by: reused.by,
+        };
+        docs_axe::append_site_entry(records, &entry, key)?;
+        effective_at
+    } else {
+        let expected = SiteEntry {
+            content_key: content_key.to_owned(),
+            host: host.to_owned(),
+            origin: reused.origin.clone(),
+            tree: reused.tree.clone(),
+            at: reused.at,
+            by: reused.by,
+        };
+        docs_axe::verify_signed_entry(records, key, &expected, now)?;
+        reused.at
+    };
+    let reused_outcome = Outcome {
+        status: Status::Pass,
+        origin: reused.origin.clone(),
+        tree: reused.tree.clone(),
+        at: recorded_at,
+        by: reused.by,
+        earned_on: None,
+        content_key: Some(content_key.to_owned()),
+    };
+    Ok(runs::line_keyed(
+        id,
+        &unit(Step::DocsSiteAxe, None),
+        &reused_outcome,
+        key,
+    ))
 }

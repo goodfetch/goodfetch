@@ -133,7 +133,7 @@ async function handlePage(context: CrawlContext, quotes: Dataset<QuoteRecord>): 
 test(
   "J-164@sdk-typescript",
   {
-    tags: ["J-164", "sdk-typescript"],
+    tags: ["hermetic", "J-164", "sdk-typescript"],
   },
   journey(async (run) => {
     const provingGround = run.provingGround;

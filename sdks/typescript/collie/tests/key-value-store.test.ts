@@ -19,7 +19,7 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("the call succeeded");
 }
 
-describe("a Run's Key-value store on an Attached engine", () => {
+describe("a Run's Key-value store on an Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "answers null for an absent key, a set value, and whether a deleted key existed",
     {

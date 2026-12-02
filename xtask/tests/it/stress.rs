@@ -1085,15 +1085,7 @@ fn recipes(selection: &str) -> Recipes {
     use std::os::unix::fs::PermissionsExt as _;
 
     let workspace = Workspace::from_fixture("quarantine");
-    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap();
-    std::fs::copy(
-        repository.join("justfile"),
-        workspace.path().join("justfile"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.append("src/lib.rs", RED_ON_ITS_SECOND_RUN);
     workspace.write(
         ".config/nextest.toml",

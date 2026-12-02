@@ -56,7 +56,7 @@ const cases: readonly Case[] = [
   },
 ];
 
-describe("hoverReset", () => {
+describe("hoverReset", { tags: ["browser"] }, () => {
   test.for(cases)("$name", async ({ hoverReset, seed, ran }, { processes, onTestFinished }) => {
     const output = await mkdtemp(join(tmpdir(), "goodfetch-hover-reset-"));
     onTestFinished(() => rm(output, { recursive: true, force: true }));

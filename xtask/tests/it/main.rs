@@ -24,6 +24,7 @@ mod artifacts;
 mod batch_check;
 mod browser_releases;
 mod budgets;
+mod child_cargo_guard;
 mod chromium_expectations;
 mod chromium_gate;
 mod chromium_launch_args;
@@ -74,6 +75,8 @@ mod gate_backstop;
 mod gate_hardening;
 mod gate_worktree;
 mod head_order;
+#[cfg(unix)]
+mod host_env;
 mod ignored_sources;
 mod image_pins;
 mod ingest;
@@ -87,6 +90,8 @@ mod journeys_report;
 mod junit_summary;
 mod kennel_manifest;
 mod lazyfs_build;
+#[cfg(unix)]
+mod lint;
 mod live_check;
 mod live_run;
 mod load_proofs;
@@ -178,6 +183,8 @@ mod test_seams;
 mod test_tiers;
 mod test_tools;
 mod tlc;
+#[cfg(unix)]
+mod tool_versions;
 mod watchlist;
 mod wording;
 mod workflow_policy;

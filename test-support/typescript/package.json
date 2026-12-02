@@ -13,6 +13,7 @@
     "./install": "./src/install.ts",
     "./playwright": "./src/playwright.ts",
     "./protocol-contract": "./src/protocol-contract.ts",
+    "./runner-grants": "./src/runner-grants.ts",
     "./screenshot": "./src/screenshot.ts",
     "./serve-static": "./src/serve-static.ts",
     "./smoke": "./src/smoke.ts",

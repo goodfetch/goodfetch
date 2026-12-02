@@ -46,7 +46,7 @@ function crawlSettings(sinkType?: "sqlite"): CrawlSettings {
 test(
   "J-115@sdk-typescript",
   {
-    tags: ["J-115", "sdk-typescript", "story:7-209", "story:7-216"],
+    tags: ["hermetic", "J-115", "sdk-typescript", "story:7-209", "story:7-216"],
   },
   journey(async (run) => {
     const fetchedUrls: string[] = [];

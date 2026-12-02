@@ -30,6 +30,7 @@
 // `testEnvProgram`.
 import { test as base, type TestAPI } from "vitest";
 import { clientCaseRecord, type ClientCaseRecord } from "./case-log.ts";
+import { requireCostTag } from "./cost-tags.ts";
 import { daemonOf, type DaemonDescription } from "./daemon.ts";
 import { ProcessRecord } from "./process-record.ts";
 import { productEnv, type Product } from "./product-env.ts";
@@ -109,6 +110,12 @@ export const test: TestAPI<TestSupportFixtures> = base.extend<TestSupportFixture
     },
     use,
   ) => {
+    if (withBrowser) {
+      requireCostTag("browser", "withBrowser", task);
+    }
+    if (browserDownload !== undefined) {
+      requireCostTag("browser", "browserDownload", task);
+    }
     // At run time, as a skipIf would leave the test out of the case list's
     // listing on every platform.
     if (browserDownload === "read-only-cache" && process.platform === "win32") {

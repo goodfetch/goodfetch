@@ -413,7 +413,6 @@ describe.skipIf(process.platform !== "linux")(
       product: "foxhound",
       withDaemon: true,
       withHttpListener: true,
-      withBrowser: true,
       provingGroundSeed: 1467,
     });
 
@@ -428,6 +427,7 @@ describe.skipIf(process.platform !== "linux")(
       "executes actions (start-crawl, get-records, export-dataset included), receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
       {
         tags: [
+          "container",
           "story:11-1139",
           "story:11-1140",
           "story:11-1145",

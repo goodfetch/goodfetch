@@ -58,7 +58,7 @@ class ScriptedLowestChatModel extends FakeStreamingChatModel {
   }
 }
 
-describe("@goodfetch/collie-langchain peer range cells", () => {
+describe("@goodfetch/collie-langchain peer range cells", { tags: ["hermetic"] }, () => {
   test(
     "drives a bound-tools agent loop against pinned lowest peer (@langchain/core@1.1.8)",
     { tags: ["adapter:langchain", "story:11-244"] },

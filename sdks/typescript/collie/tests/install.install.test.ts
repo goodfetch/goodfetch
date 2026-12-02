@@ -435,7 +435,7 @@ const test = base
     return folder;
   });
 
-describe("packed npm SDK tarballs", { tags: ["story:11-1"] }, () => {
+describe("packed npm SDK tarballs", { tags: ["registry", "story:11-1"] }, () => {
   test("declare no install scripts", ({ harness }) => {
     for (const dir of harness.stagedDirs) {
       const manifest = readJsonRecord(join(dir, "package.json"));
@@ -464,7 +464,7 @@ describe("packed npm SDK tarballs", { tags: ["story:11-1"] }, () => {
 
 describe.each(MANAGERS)(
   "real SDK packages install with %s",
-  { tags: ["story:11-1"] },
+  { tags: ["registry", "story:11-1"] },
   (manager) => {
     test("installs @goodfetch/collie into a path with a space and non-ASCII letter, runs smoke script and executable without downloading browsers", async ({
       harness,
@@ -557,39 +557,43 @@ describe.each(MANAGERS)(
   },
 );
 
-describe("@goodfetch/collie installed with npm --omit=optional", { tags: ["story:11-1"] }, () => {
-  test("fails at first use with Goodfetch's error naming the fix", async ({
-    harness,
-    folder,
-    processes,
-  }) => {
-    const project = await installPacked({
-      manager: "npm",
-      registry: harness.registry,
+describe(
+  "@goodfetch/collie installed with npm --omit=optional",
+  { tags: ["registry", "story:11-1"] },
+  () => {
+    test("fails at first use with Goodfetch's error naming the fix", async ({
+      harness,
       folder,
-      packages: ["@goodfetch/collie"],
-      omitOptional: true,
       processes,
-    });
+    }) => {
+      const project = await installPacked({
+        manager: "npm",
+        registry: harness.registry,
+        folder,
+        packages: ["@goodfetch/collie"],
+        omitOptional: true,
+        processes,
+      });
 
-    expect(project.install).toMatchObject({ exit: { code: 0 } });
+      expect(project.install).toMatchObject({ exit: { code: 0 } });
 
-    const exe = await project.runExecutable("@goodfetch/collie", "goodfetch-collie", ["--json"]);
-    expect(exe.exit.code).toBe(8);
-    expect(JSON.parse(exe.stdout)).toMatchObject({
-      error: {
+      const exe = await project.runExecutable("@goodfetch/collie", "goodfetch-collie", ["--json"]);
+      expect(exe.exit.code).toBe(8);
+      expect(JSON.parse(exe.stdout)).toMatchObject({
+        error: {
+          code: "engine_not_found",
+          group: "unavailable",
+          retryable: false,
+          fix: expect.stringContaining("optional dependencies"),
+        },
+      });
+
+      const script = await project.runScript(harness.omitOptionalScript, []);
+      expect(script.exit.code).toBe(0);
+      expect(JSON.parse(script.stdout)).toMatchObject({
         code: "engine_not_found",
-        group: "unavailable",
-        retryable: false,
-        fix: expect.stringContaining("optional dependencies"),
-      },
+        fix: expect.stringContaining("GOODFETCH_COLLIE_ENGINE_PATH"),
+      });
     });
-
-    const script = await project.runScript(harness.omitOptionalScript, []);
-    expect(script.exit.code).toBe(0);
-    expect(JSON.parse(script.stdout)).toMatchObject({
-      code: "engine_not_found",
-      fix: expect.stringContaining("GOODFETCH_COLLIE_ENGINE_PATH"),
-    });
-  });
-});
+  },
+);

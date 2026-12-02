@@ -23,7 +23,7 @@ import type {
 } from "../src/generated/types.ts";
 import { foxhoundWire } from "../src/generated/wire.ts";
 
-describe("a value a newer engine adds", () => {
+describe("a value a newer engine adds", { tags: ["hermetic"] }, () => {
   test("is kept as received in an outcome, never refused", () => {
     const sent = {
       outcomes: [
@@ -124,7 +124,7 @@ describe("a value a newer engine adds", () => {
   });
 });
 
-describe("a value only Foxhound carries", () => {
+describe("a value only Foxhound carries", { tags: ["hermetic"] }, () => {
   test(
     "reads in a crawl's usage: its Paid fetches, and a Partitioned crawl's Limit on them",
     { tags: ["story:11-1085"] },

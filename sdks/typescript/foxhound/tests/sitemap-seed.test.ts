@@ -14,7 +14,7 @@ import { served } from "./served.ts";
 /** The `sitemap-seed` family's host. */
 const host = "sitemap-seed.test";
 
-describe("a sitemap seed on an Attached engine", () => {
+describe("a sitemap seed on an Attached engine", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 903);
 

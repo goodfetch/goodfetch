@@ -16,7 +16,7 @@ import {
 import { failure, scriptedEngineEnv, startRecordingLogger, test } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 
-describe("A start on the Scripted engine as the Attached engine", () => {
+describe("A start on the Scripted engine as the Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "reaches the Run its Run ID names, logs a resume and an ended Run, and raises each refusal's class",
     {
@@ -116,7 +116,7 @@ describe("A start on the Scripted engine as the Attached engine", () => {
   );
 });
 
-describe("A start on an Attached engine", () => {
+describe("A start on an Attached engine", { tags: ["hermetic"] }, () => {
   test(
     "begins, refuses a live Run, resumes, returns a finished Run ended, and refuses tags past their bounds",
     { tags: ["story:11-126", "story:11-127"] },

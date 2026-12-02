@@ -8,10 +8,10 @@
 # self-contained. Keeps to bash 3.2, which stock macOS runs.
 #
 # Usage:
-#   ci/t3-debt.sh status [--ref origin/main] [--records <dir>] [--threshold 10]
-#   ci/t3-debt.sh record-merge [--records <dir>] [--threshold 10]
-#   ci/t3-debt.sh record-green <commit> [--mode quiet-window|disjoint-cores] [--records <dir>] [--threshold 10]
-#   ci/t3-debt.sh last-green [--records <dir>]
+#   ci/t3-debt.sh status [--xtask <path>] [--ref origin/main] [--records <dir>] [--threshold 10]
+#   ci/t3-debt.sh record-merge [--xtask <path>] [--records <dir>] [--threshold 10]
+#   ci/t3-debt.sh record-green <commit> [--xtask <path>] [--mode quiet-window|disjoint-cores] [--records <dir>] [--threshold 10]
+#   ci/t3-debt.sh last-green [--xtask <path>] [--records <dir>]
 set -euo pipefail
 
 cmd=${1:-status}
@@ -23,6 +23,7 @@ git_ref=""
 threshold=10
 mode="quiet-window"
 commit=""
+explicit_xtask=""
 
 if [[ $cmd == record-green ]]; then
   commit=${1:?record-green requires <commit>}
@@ -31,6 +32,7 @@ fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --xtask) explicit_xtask=${2:?--xtask requires a path}; shift 2 ;;
     --records) records=${2:?--records requires a path}; shift 2 ;;
     --ref) git_ref=${2:?--ref requires a git ref}; shift 2 ;;
     --threshold) threshold=${2:?--threshold requires a number}; shift 2 ;;
@@ -47,7 +49,7 @@ if [[ -z $records ]]; then
   fi
 fi
 
-xtask_bin=${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}
+xtask_bin=${explicit_xtask:-${CARGO_TARGET_DIR:-target}/debug/xtask}
 if [[ -x $xtask_bin && -z ${GOODFETCH_T3_SHELL_ONLY:-} ]]; then
   case "$cmd" in
     status)

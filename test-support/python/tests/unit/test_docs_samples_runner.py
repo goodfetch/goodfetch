@@ -112,12 +112,17 @@ def test_python_docs_sample_runs_against_local_origin_and_fails_on_changed_outpu
 
         count_path = tmp_path / "counts" / "pytest-collie.json"
         write_runner_count(
-            count_path, runner="pytest", product="collie", count=len(selected)
+            count_path,
+            runner="pytest",
+            product="collie",
+            count=len(selected),
+            run_id="gate-test-run",
         )
         assert json.loads(count_path.read_text(encoding="utf-8")) == {
             "runner": "pytest",
             "product": "collie",
             "count": 1,
+            "run_id": "gate-test-run",
         }
 
         sample_path.write_text(

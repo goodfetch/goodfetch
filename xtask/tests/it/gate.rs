@@ -4432,6 +4432,7 @@ fn record_filters_non_nextest_xmls_and_blocks_non_test_failures() {
     );
 }
 
+#[cfg(unix)]
 fn record_green_t2_and_close(workspace: &Workspace, records: &Path, planned: &Plan) {
     const T2_STEPS: [&str; 15] = [
         "dco",
@@ -4464,6 +4465,7 @@ fn record_green_t2_and_close(workspace: &Workspace, records: &Path, planned: &Pl
 /// `ci/deslop-please.allow` reuses `t2-suite` in full (all crates and non-Rust
 /// packages) and unrelated steps, and adding a literal-reader test in another
 /// crate immediately widens `t2-suite` to that crate.
+#[cfg(unix)]
 #[test]
 fn r6_narrowed_policy_files_in_t2_and_literal_reader_widening() {
     const REUSED_T2: [&str; 7] = [

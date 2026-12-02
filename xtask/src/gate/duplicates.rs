@@ -102,7 +102,7 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
                 .iter()
                 .rev()
                 .find(|earlier| run.reads(unit, earlier));
-            if let Some(green) = read.filter(|earlier| earlier.outcome.green)
+            if let Some(green) = read.filter(|earlier| earlier.outcome.status.is_pass())
                 && !past_max_age(run.outcome.at, green.outcome.at)
             {
                 findings.push(Finding::new(
@@ -162,7 +162,11 @@ mod tests {
         reused: &[(&str, &str)],
     ) -> GateRun {
         let outcome = |origin: &str, green| Outcome {
-            green,
+            status: if green {
+                crate::gate::Status::Pass
+            } else {
+                crate::gate::Status::Fail
+            },
             origin: origin.to_owned(),
             tree: TREE.to_owned(),
             at,

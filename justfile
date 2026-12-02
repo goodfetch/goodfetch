@@ -2918,9 +2918,10 @@ _gate-ingest-results form status:
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that
-# ancestor's tree. Prints each reused ancestor as `origin\t<commit>`.
-_gate-verify form head:
-    {{ _xtask }} gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }}
+# ancestor's tree. Prints each reused ancestor as `origin\t<commit>`. Pass
+# `--allow-observe-t2-waived` only from `--observe-t2` merges (`E7`).
+_gate-verify form head *args:
+    {{ _xtask }} gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }} {{ args }}
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in

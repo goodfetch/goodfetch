@@ -2660,6 +2660,11 @@ fn run_t2_with_junit(known_manifest: &[u8], junit_xml: &str, exit_code: i32, obs
     let workspace = Workspace::from_fixture("empty");
     workspace.write("ci/known-failures.toml", known_manifest);
     let stand_in = stand_in_just(&workspace);
+    std::fs::write(
+        stand_in.join("plan"),
+        plan(&workspace, "earlier", "planned", "-", "-", &[]),
+    )
+    .unwrap();
     let junit_payload = stand_in.join("t2-junit.xml");
     std::fs::write(&junit_payload, junit_xml).unwrap();
     let just_path = stand_in.join("just");
@@ -2782,6 +2787,22 @@ fn t2_ratchet_observe_t2_allows_unlisted_failure_non_blocking() {
         "expected note[observe-t2] for observed failure:\nstdout:{}\nstderr:{}",
         observed.stdout,
         observed.stderr
+    );
+    assert!(
+        observed
+            .gate
+            .iter()
+            .any(|c| c.starts_with("_gate-record merge planned t2-suite waived")),
+        "--observe-t2 unlisted JUnit failure must record `waived` (never `pass`): {:?}",
+        observed.gate
+    );
+    assert!(
+        !observed
+            .gate
+            .iter()
+            .any(|c| c == "_gate-record merge planned t2-suite pass"),
+        "--observe-t2 unlisted JUnit failure must NEVER record `pass`: {:?}",
+        observed.gate
     );
 }
 
@@ -4044,4 +4065,148 @@ fn t2_gate_rejects_externally_injected_t2_smoke_evidence_env() {
         "expected narrowing error for GOODFETCH_T2_SMOKE_EVIDENCE:\n{}",
         run.stderr
     );
+}
+
+/// Under `--observe-t2` (`E7`, #4306), unlisted JUnit-only failures in
+/// `t2-suite` record `waived`, keep raw exit status in timing telemetry, and
+/// preserve failure artifacts on disk.
+#[test]
+fn observe_t2_records_waived_and_preserves_raw_telemetry_and_artifacts() {
+    let ws = Workspace::from_fixture("empty");
+    ws.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+    let stand_in = stand_in_just(&ws);
+    std::fs::write(
+        stand_in.join("plan"),
+        plan(&ws, "earlier", "planned", "-", "-", &[]),
+    )
+    .unwrap();
+    let timing_file = stand_in.join("timing.tsv");
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  exit 100
+fi
+"#;
+    std::fs::write(
+        &just_path,
+        orig.replacen(
+            "if [ \"$1\" = _gate-steps ]; then",
+            &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+            1,
+        ),
+    )
+    .unwrap();
+    let run = pre_merge_with_env(
+        &ws,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_OBSERVE_T2", "1"),
+            ("GOODFETCH_GATE_TIMING_FILE", timing_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|c| c.starts_with("_gate-record merge planned t2-suite waived")),
+        "expected waived record: {:?}",
+        run.gate
+    );
+    let timing = std::fs::read_to_string(&timing_file).unwrap();
+    assert!(
+        timing
+            .lines()
+            .any(|line| line.starts_with("step\tt2-suite\t")
+                && line.split('\t').nth(3) == Some("100")),
+        "timing telemetry must preserve raw exit status 100 for waived t2-suite:\n{timing}"
+    );
+    assert!(
+        ws.path().join("target/red-steps/t2-suite").exists(),
+        "failure artifacts must be preserved for waived t2-suite"
+    );
+}
+
+/// Under `--observe-t2` (`E7`, #4306), `stress`, beside formal checks (`tlc`),
+/// non-JUnit crashes, and circuit-breaker halts stay blocking `fail`.
+#[test]
+fn observe_t2_keeps_stress_formal_crash_and_breaker_blocking() {
+    for (label, step_name, fail_hook) in [
+        (
+            "stress",
+            "stress",
+            r#"if [ "$1" = stress ]; then exit 1; fi"#,
+        ),
+        ("tlc", "tlc", r#"if [ "$1" = _tlc ]; then exit 1; fi"#),
+        (
+            "crash",
+            "t2-suite",
+            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then exit 101; fi"#,
+        ),
+        (
+            "breaker-halt",
+            "t2-suite",
+            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  exit 100
+fi
+if [ "$1" = _gate-circuit-breaker ]; then exit 1; fi"#,
+        ),
+    ] {
+        let ws = Workspace::from_fixture("empty");
+        ws.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+        let stand_in = stand_in_just(&ws);
+        std::fs::write(
+            stand_in.join("plan"),
+            plan(&ws, "earlier", "planned", "-", "-", &[]),
+        )
+        .unwrap();
+        let just_path = stand_in.join("just");
+        let orig = std::fs::read_to_string(&just_path).unwrap();
+        std::fs::write(
+            &just_path,
+            orig.replacen(
+                "if [ \"$1\" = _gate-steps ]; then",
+                &format!("{fail_hook}\nif [ \"$1\" = _gate-steps ]; then"),
+                1,
+            ),
+        )
+        .unwrap();
+        let run = pre_merge_with_env(
+            &ws,
+            &stand_in,
+            &["t2"],
+            &[
+                ("GOODFETCH_GATE_CGROUP", "off"),
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("GOODFETCH_OBSERVE_T2", "1"),
+            ],
+        );
+        assert_ne!(
+            run.code,
+            Some(0),
+            "case `{label}` must stay blocking under --observe-t2:\nstdout:{}\nstderr:{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.gate
+                .iter()
+                .any(|c| c.starts_with(&format!("_gate-record merge planned {step_name} fail"))),
+            "case `{label}` must record `fail` (not pass/waived): {:?}",
+            run.gate
+        );
+    }
 }

@@ -3135,3 +3135,58 @@ fn merge_gate_preserves_legacy_v1_timings_when_archive_write_fails() {
         "new v2 record must still be appended:\n{after}"
     );
 }
+
+#[test]
+fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("branch"), "change").unwrap();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+
+    let strict = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(strict.code, Some(0), "{}{}", strict.stdout, strict.stderr);
+    let strict_verify: Vec<&String> = strict
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("just _gate-verify t2 "))
+        .collect();
+    assert!(
+        !strict_verify.is_empty()
+            && strict_verify
+                .iter()
+                .all(|c| !c.contains("--allow-observe-t2-waived")),
+        "strict T2 must call _gate-verify t2 without --allow-observe-t2-waived: {strict_verify:?}"
+    );
+
+    let (workspace2, head2) = pull_request();
+    let stand_in2 = stand_ins(&workspace2, &head2);
+    std::fs::write(stand_in2.join("branch"), "change").unwrap();
+    std::fs::write(stand_in2.join("gate"), "full").unwrap();
+    let observed = merge_with(
+        &workspace2,
+        &stand_in2,
+        &["--observe-t2"],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        observed.code,
+        Some(0),
+        "{}{}",
+        observed.stdout,
+        observed.stderr
+    );
+    assert!(
+        observed
+            .calls
+            .iter()
+            .any(|c| c.starts_with("just _gate-verify t2 ")
+                && c.contains("--allow-observe-t2-waived")),
+        "--observe-t2 must pass --allow-observe-t2-waived explicitly to _gate-verify: {:?}",
+        observed.calls
+    );
+}

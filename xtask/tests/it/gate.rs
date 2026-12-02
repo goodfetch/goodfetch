@@ -250,6 +250,7 @@ pub(crate) fn write_signed_record(
         let _ = writeln!(rendered, "{line}\t{hex}");
     }
     std::fs::create_dir_all(records).unwrap();
+    let _ = std::fs::remove_file(records.join(format!("{head}.active")));
     std::fs::write(records.join(format!("{head}.tsv")), rendered).unwrap();
 }
 

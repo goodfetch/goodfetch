@@ -97,32 +97,10 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
-    let mut resolved_junit: Vec<PathBuf> =
-        junit.iter().map(|path| environment.path(path)).collect();
-    let mut unhalted_non_test_failure = false;
-    for dir in &evidence_dirs {
-        let resolved_dir = environment.path(dir);
-        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
-        if !manifest.non_test_failures.is_empty() {
-            if halted {
-                // Skip crashed/non-test-failed invocations so they cannot attribute green.
-                continue;
-            }
-            unhalted_non_test_failure = true;
-            continue;
-        }
-        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
-            &resolved_dir,
-            &manifest,
-        )?);
-    }
-    if unhalted_non_test_failure {
-        resolved_junit.clear();
-    }
-    resolved_junit.sort();
-    resolved_junit.dedup();
+    let (resolved_junit, has_non_rust_junit_failure, unhalted_non_test_failure) =
+        collect_evidence_junit(environment, &junit, &evidence_dirs, step, status, halted)?;
     // The step's crates are read only for a result they can change.
-    let evidence = if status == Status::Fail
+    let evidence = if matches!(status, Status::Fail | Status::Waived)
         && step.per_member()
         && (!resolved_junit.is_empty() || selection.is_some())
     {
@@ -151,6 +129,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             crates,
             unjudged,
             halted,
+            allow_empty_nextest_failures: status == Status::Waived && has_non_rust_junit_failure,
         })
     } else {
         None
@@ -166,9 +145,112 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             now,
             step,
             status,
+            halted,
+            unhalted_non_test_failure,
             evidence,
         },
     )
+}
+
+/// Resolves nextest JUnit inputs and detects non-Rust JUnit failures or
+/// unhalted non-test failures from `--junit` and `--evidence-dir` arguments.
+fn collect_evidence_junit(
+    environment: &Environment,
+    junit: &[PathBuf],
+    evidence_dirs: &[PathBuf],
+    step: Step,
+    status: Status,
+    halted: bool,
+) -> Result<(Vec<PathBuf>, bool, bool)> {
+    let mut resolved_junit: Vec<PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let mut non_rust_junit: Vec<(String, PathBuf)> = Vec::new();
+    let mut unhalted_non_test_failure = false;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            if halted {
+                continue;
+            }
+            unhalted_non_test_failure = true;
+            continue;
+        }
+        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+        for runner in &manifest.runners {
+            if runner.runner != "nextest" {
+                for rel in &runner.junit_paths {
+                    non_rust_junit.push((runner.runner.clone(), resolved_dir.join(rel)));
+                }
+            }
+        }
+    }
+    if unhalted_non_test_failure {
+        resolved_junit.clear();
+        non_rust_junit.clear();
+    }
+    resolved_junit.sort();
+    resolved_junit.dedup();
+    let has_non_rust_junit_failure = status == Status::Waived
+        && step.per_member()
+        && non_rust_junit.iter().any(|(runner, path)| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| crate::junit::test_cases(runner, &text).ok())
+                .is_some_and(|cases| {
+                    cases
+                        .iter()
+                        .any(|case| case.ending == crate::junit::Ending::Failed)
+                })
+        });
+    Ok((
+        resolved_junit,
+        has_non_rust_junit_failure,
+        unhalted_non_test_failure,
+    ))
+}
+
+/// Resolves one member's recorded status under `Pass`, `Fail`, or `Waived`
+/// per-member attribution (`E7`).
+fn member_status(member: &str, judged: &Judged, recorded: &Recorded) -> Status {
+    match recorded.status {
+        Status::Pass => Status::Pass,
+        Status::Fail => {
+            if judged.passed.contains(member) {
+                Status::Pass
+            } else {
+                Status::Fail
+            }
+        }
+        Status::Waived => {
+            if recorded.unhalted_non_test_failure {
+                Status::Fail
+            } else if let Some(ev) = &recorded.evidence {
+                if !judged.accounted {
+                    Status::Fail
+                } else if ev.crates.contains(member) {
+                    if judged.passed.contains(member) {
+                        Status::Pass
+                    } else if judged.failed.contains(member) {
+                        Status::Waived
+                    } else {
+                        Status::Fail
+                    }
+                } else if recorded.halted {
+                    Status::Fail
+                } else {
+                    Status::Waived
+                }
+            } else if recorded.halted {
+                Status::Fail
+            } else {
+                Status::Waived
+            }
+        }
+    }
 }
 
 /// A step's result, for the head its plan was made for.
@@ -179,7 +261,9 @@ struct Recorded {
     now: u64,
     step: Step,
     status: Status,
-    /// What a failed step run per member's crates are judged by.
+    halted: bool,
+    unhalted_non_test_failure: bool,
+    /// What a failed or waived step run per member's crates are judged by.
     evidence: Option<Evidence>,
 }
 
@@ -222,6 +306,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         now,
         step,
         status,
+        halted,
+        unhalted_non_test_failure,
         evidence,
     } = recorded;
     let id = runs::resolve_key(records, head, host_tag.as_deref())?;
@@ -258,7 +344,9 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         Vec::new()
     };
     let judged = match evidence {
-        Some(evidence) if *status == Status::Fail => evidence.judge(*step, &members),
+        Some(evidence) if matches!(*status, Status::Fail | Status::Waived) => {
+            evidence.judge(*step, &members)
+        }
         _ => Judged::default(),
     };
     let earned = if step.counts_passes() {
@@ -269,13 +357,13 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         BTreeMap::new()
     };
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let outcome = |member: Option<&str>, green: bool| {
+    let outcome = |member: Option<&str>, unit_status: Status| {
         // A green result that counted earlier passes is as old as they are.
         let counted = member
             .and_then(|member| earned.get(member))
-            .filter(|_| green);
+            .filter(|_| unit_status.is_pass());
         Outcome {
-            green,
+            status: unit_status,
             origin: head.clone(),
             tree: tree.clone(),
             at: counted.map_or(*now, |passes| passes.at),
@@ -287,22 +375,22 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         members
             .iter()
             .map(|member| {
-                let green = *status == Status::Pass || judged.passed.contains(member);
+                let unit_status = member_status(member, &judged, recorded);
                 runs::line_keyed(
                     &id,
                     &unit(*step, Some(member)),
-                    &outcome(Some(member.as_str()), green),
+                    &outcome(Some(member.as_str()), unit_status),
                     key,
                 )
             })
             .collect()
     } else {
-        runs::line_keyed(
-            &id,
-            &unit(*step, None),
-            &outcome(None, *status == Status::Pass),
-            key,
-        )
+        let unit_status = if *status == Status::Waived && (*unhalted_non_test_failure || *halted) {
+            Status::Fail
+        } else {
+            *status
+        };
+        runs::line_keyed(&id, &unit(*step, None), &outcome(None, unit_status), key)
     };
     output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {

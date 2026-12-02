@@ -19,7 +19,7 @@ use super::host::{
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
-    Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
+    Status, Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Step, entries};
 use super::{plan_value, render, runs};
@@ -48,7 +48,7 @@ fn members() -> BTreeSet<String> {
 
 fn green(origin: &str) -> Outcome {
     Outcome {
-        green: true,
+        status: Status::Pass,
         origin: origin.to_owned(),
         tree: format!("{origin}-tree"),
         at: NOW - 60,
@@ -499,7 +499,7 @@ fn no_plan_runs_the_quick_suite_whose_tests_the_pre_merge_suite_holds() {
     let mut red_quick = full_green_run();
     for member in members() {
         let outcome = Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         };
         red_quick
@@ -1348,7 +1348,7 @@ fn run_short_of_its_passes() -> GateRun {
     record.units.insert(
         unit(Step::Stress, Some(SHORT)),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
@@ -1561,14 +1561,14 @@ fn a_red_result_is_never_reused() {
     record.units.insert(
         unit(Step::Visual, None),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
     record.units.insert(
         unit(Step::PreMerge, Some("xtask")),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
@@ -1676,7 +1676,7 @@ fn a_record_reads_back_as_written_and_its_last_line_for_a_unit_wins() {
     assert_eq!(
         record.units.get("perf"),
         Some(&Outcome {
-            green: false,
+            status: Status::Fail,
             origin: "feed".to_owned(),
             tree: "t2".to_owned(),
             at: 20,
@@ -1728,7 +1728,7 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
         units: BTreeMap::from([(
             "lint".to_owned(),
             Outcome {
-                green: false,
+                status: Status::Fail,
                 origin: head.to_owned(),
                 tree: "tree".to_owned(),
                 at: 100,
@@ -1867,10 +1867,18 @@ fn lint_reruns_on_the_same_tree_when_what_it_reads_besides_the_tree_no_longer_ho
 #[case::red(
     |record: &mut GateRun| {
         for step in TREE_ONLY {
-            record.units.insert(unit(step, None), Outcome { green: false, ..green(EARLIER) });
+            record.units.insert(unit(step, None), Outcome { status: Status::Fail, ..green(EARLIER) });
         }
     },
     "red on earlier"
+)]
+#[case::waived(
+    |record: &mut GateRun| {
+        for step in TREE_ONLY {
+            record.units.insert(unit(step, None), Outcome { status: Status::Waived, ..green(EARLIER) });
+        }
+    },
+    "waived on earlier"
 )]
 fn a_result_on_the_same_tree_reruns(#[case] change: fn(&mut GateRun), #[case] why: &str) {
     let mut record = full_green_run();
@@ -2794,7 +2802,7 @@ fn a_red_hosted_unit(#[case] tree: &str, #[case] red: bool) {
         .units
         .get_mut(&unit(Step::Quick, Some("goodfetch-engine")))
         .unwrap()
-        .green = false;
+        .status = Status::Fail;
 
     let plan = planned_from_hosted(
         (Form::Quick, Layer::Merge),
@@ -3121,7 +3129,7 @@ fn a_red_hosted_pre_merge_unit_makes_the_quick_gate_red() {
         .units
         .get_mut(&unit(Step::PreMerge, Some(HELD)))
         .unwrap()
-        .green = false;
+        .status = Status::Fail;
 
     let plan = planned_for_a_batch((Form::Quick, Layer::Merge), &[hosted]);
 
@@ -3513,17 +3521,17 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
     let legacy_h1 = runs::RecordKey::legacy(&h1);
     let keyed_h2 = runs::RecordKey::for_host(&h2, host);
 
-    let mk_outcome = |green, origin: &str, tree: &str| Outcome {
-        green,
+    let mk_outcome = |status, origin: &str, tree: &str| Outcome {
+        status,
         origin: origin.to_owned(),
         tree: tree.to_owned(),
         at: NOW,
         by: Layer::Merge,
         earned_on: None,
     };
-    let pass_on_h1 = mk_outcome(true, &h1, &h1_tree);
-    let fail_on_h1 = mk_outcome(false, &h1, &h1_tree);
-    let pass_on_h2 = mk_outcome(true, &h2, &h2_tree);
+    let pass_on_h1 = mk_outcome(Status::Pass, &h1, &h1_tree);
+    let fail_on_h1 = mk_outcome(Status::Fail, &h1, &h1_tree);
+    let pass_on_h2 = mk_outcome(Status::Pass, &h2, &h2_tree);
 
     // Write coexisting legacy `<H1>.tsv` (red `lint`) and keyed `<H1>--<tag>.tsv` (green `lint`).
     let write_record = |rk: &runs::RecordKey, head: &str, units| {
@@ -3573,7 +3581,9 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
     let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
     assert_eq!(prev.record_key.as_ref(), Some(&keyed_h1));
     assert!(
-        prev.record.unwrap().units[&unit(Step::Lint, None)].green,
+        prev.record.unwrap().units[&unit(Step::Lint, None)]
+            .status
+            .is_pass(),
         "earlier::nearest must return the green keyed slot over the red legacy slot"
     );
 
@@ -3597,8 +3607,9 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
     let mut env = crate::environment::Environment::of(&[]);
     env.root = root;
     let host_tag = runs::host_tag(host);
+    let (h2_ref, tag_ref) = (h2.as_str(), Some(host_tag.as_str()));
     let code =
-        super::verdict::verify(&env, &records, &key, &h2, Form::Quick, Some(&host_tag)).unwrap();
+        super::verdict::verify(&env, &records, &key, h2_ref, Form::Quick, tag_ref, false).unwrap();
     assert_eq!(
         code,
         std::process::ExitCode::SUCCESS,
@@ -3670,5 +3681,293 @@ fn evidence_manifest_script_refuses_to_overwrite_existing_manifest() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
         original
+    );
+}
+
+#[test]
+fn signed_ledger_round_trips_pass_fail_waived_and_rejects_unknown_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = runs::Key::load_or_create(&dir.path().join("gate.key")).unwrap();
+    let id = runs::RecordKey::for_host("head-abc", HOST);
+    let record = GateRun {
+        head: "head-abc".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    status: Status::Pass,
+                    ..green("head-abc")
+                },
+            ),
+            (
+                unit(Step::T2Suite, Some("goodfetch-engine")),
+                Outcome {
+                    status: Status::Waived,
+                    ..green("head-abc")
+                },
+            ),
+            (
+                unit(Step::Stress, Some("goodfetch-engine")),
+                Outcome {
+                    status: Status::Fail,
+                    ..green("head-abc")
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+    };
+    let rendered = runs::render_keyed(&id, &record, &key);
+    assert!(
+        rendered.contains("t2-suite:goodfetch-engine\twaived\t"),
+        "rendered ledger must emit literal `waived` token:\n{rendered}"
+    );
+    let parsed = runs::parse_keyed(&id, &rendered, &key).unwrap();
+    assert_eq!(parsed, record);
+
+    // Unknown status token must fail closed even when validly signed.
+    let bogus_line = runs::signed_line(
+        &id.signing_context(),
+        &format!("lint\tmaybe\thead-abc\thead-abc-tree\t{NOW}\tmerge"),
+        &key,
+    );
+    let corrupted = format!("{rendered}{bogus_line}");
+    let err = runs::parse_keyed(&id, &corrupted, &key).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("pass, fail, or waived, not maybe"),
+        "unexpected error: {err:#}"
+    );
+}
+
+fn build_demo_t2_units(
+    h2: &str,
+    h2_tree: &str,
+    overrides: &[(String, Outcome)],
+) -> BTreeMap<String, Outcome> {
+    let mut units = BTreeMap::new();
+    for step in Step::ALL {
+        if !steps::runs_in_version(step, Form::T2, steps::PRE_RELEASE_ZERO) {
+            continue;
+        }
+        let key_name = if step.per_member() {
+            unit(step, Some("demo"))
+        } else {
+            unit(step, None)
+        };
+        units.insert(
+            key_name,
+            Outcome {
+                status: Status::Pass,
+                origin: h2.to_owned(),
+                tree: h2_tree.to_owned(),
+                at: NOW,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        );
+    }
+    for (k, v) in overrides {
+        units.insert(k.clone(), v.clone());
+    }
+    units
+}
+
+#[test]
+fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-observe";
+    let rk_h1 = runs::RecordKey::for_host(&h1, host);
+    let rk_h2 = runs::RecordKey::for_host(&h2, host);
+    let host_tag = rk_h2.host_tag.clone().unwrap();
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+
+    let mk = |status: Status, origin: &str, tree: &str| Outcome {
+        status,
+        origin: origin.to_owned(),
+        tree: tree.to_owned(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+    };
+    let write_rec = |rk: &runs::RecordKey, head: &str, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    let check = |allow: bool| {
+        super::verdict::verify(&env, &records, &key, &h2, Form::T2, Some(&host_tag), allow).unwrap()
+    };
+
+    // 1) Waived `t2-suite:demo` and `smoke-journeys` on `h2`:
+    //    strict rejects; observation accepts.
+    write_rec(
+        &rk_h2,
+        &h2,
+        build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[
+                (
+                    unit(Step::T2Suite, Some("demo")),
+                    mk(Status::Waived, &h2, &h2_tree),
+                ),
+                (
+                    unit(Step::SmokeJourneys, None),
+                    mk(Status::Waived, &h2, &h2_tree),
+                ),
+            ],
+        ),
+    );
+    assert_eq!(check(false), std::process::ExitCode::FAILURE);
+    assert_eq!(check(true), std::process::ExitCode::SUCCESS);
+
+    // 2) Waived non-waivable step MUST be rejected even in observation mode.
+    for non_waivable in [
+        unit(Step::Stress, Some("demo")),
+        unit(Step::Tlc, None),
+        unit(Step::Lint, None),
+        unit(Step::CrossCompile, None),
+    ] {
+        write_rec(
+            &rk_h2,
+            &h2,
+            build_demo_t2_units(
+                &h2,
+                &h2_tree,
+                &[(non_waivable.clone(), mk(Status::Waived, &h2, &h2_tree))],
+            ),
+        );
+        assert_eq!(
+            check(true),
+            std::process::ExitCode::FAILURE,
+            "non-waivable {non_waivable} must be rejected"
+        );
+    }
+
+    // 3) Reused ancestor `waived` unit MUST be rejected even in observation mode.
+    write_rec(
+        &rk_h1,
+        &h1,
+        BTreeMap::from([(
+            unit(Step::T2Suite, Some("demo")),
+            mk(Status::Waived, &h1, &h1_tree),
+        )]),
+    );
+    write_rec(
+        &rk_h2,
+        &h2,
+        build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[(
+                unit(Step::T2Suite, Some("demo")),
+                mk(Status::Waived, &h1, &h1_tree),
+            )],
+        ),
+    );
+    assert_eq!(check(true), std::process::ExitCode::FAILURE);
+}
+
+#[test]
+fn duplicates_and_perf_base_treat_waived_as_non_green() {
+    // 1) Rerunning a unit on the same tree after `waived` is NOT a duplicate.
+    let first = GateRun {
+        head: "head-1".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::T2Suite, Some("goodfetch-engine")),
+            Outcome {
+                status: Status::Waived,
+                origin: "head-1".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 120,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let rerun = GateRun {
+        head: "head-2".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::T2Suite, Some("goodfetch-engine")),
+            Outcome {
+                status: Status::Pass,
+                origin: "head-2".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 60,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let findings = super::duplicates::duplicates(&[first, rerun]);
+    assert!(
+        findings.is_empty(),
+        "rerun after waived must not be flagged as a duplicate (got {} finding(s))",
+        findings.len()
+    );
+
+    // 2) `perf_base` walkback skips an ancestor whose `perf` unit is `waived`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let rk_h1 = runs::RecordKey::for_host(&h1, HOST);
+    let rk_h2 = runs::RecordKey::for_host(&h2, HOST);
+    let write_perf = |rk: &runs::RecordKey, head: &str, tree: &str, status| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: HOST.to_owned(),
+            units: BTreeMap::from([(
+                unit(Step::Perf, None),
+                Outcome {
+                    status,
+                    origin: head.to_owned(),
+                    tree: tree.to_owned(),
+                    at: NOW,
+                    by: Layer::Merge,
+                    earned_on: None,
+                },
+            )]),
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    write_perf(&rk_h1, &h1, &h1_tree, Status::Pass);
+    write_perf(&rk_h2, &h2, &h2_tree, Status::Waived);
+
+    let pb = super::earlier::perf_base(&root, &records, "other-head", &h2, &key).unwrap();
+    assert_eq!(
+        pb.last_green_perf(),
+        Some(h1.as_str()),
+        "perf_base must skip waived perf on h2 and walk back to passing h1"
     );
 }

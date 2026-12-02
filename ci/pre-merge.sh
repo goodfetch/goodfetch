@@ -512,11 +512,16 @@ reused() {
 # its clean passes for the next run, unless that failure takes them all.
 record() {
   [[ -n $planning && $planned != none ]] || return 0
-  local host_args=()
+  local host_args=() record_status=""
   if [[ -n ${plan_host_tag:-} ]]; then
     host_args=(--host-tag "$plan_host_tag")
   fi
-  if [[ $2 -eq 0 ]]; then
+  case "$2" in
+    0 | pass) record_status=pass ;;
+    waived) record_status=waived ;;
+    *) record_status=fail ;;
+  esac
+  if [[ $record_status == pass ]]; then
     if [[ -n ${dirty_worktree_halted:-} ]]; then
       just _gate-record "$layer" "$planned" "$1" pass ${host_args[@]+"${host_args[@]}"} || true
     else
@@ -527,13 +532,30 @@ record() {
   local evidence=() folder file halted=${3:-} has_ev=0
   case $1 in
     # Only after nextest's tests alone failed (the suite's 100, kept when
-    # the exercise audit passed), or after a circuit-breaker halt that left
-    # completed green crates' JUnit files (never when `features-audit` failed).
+    # the exercise audit passed), after a waived JUnit-only run, or after a
+    # circuit-breaker halt that left completed green crates' JUnit files
+    # (never when `features-audit` or compilation failed).
     pre-merge | t2-suite)
       local junit_file=target/nextest/ci/junit.xml ev_dir=""
       [[ $1 != t2-suite ]] || junit_file=target/nextest/t2/junit.xml
       if [[ ${suite_audit_failed:-0} -eq 0 && ${suite_compile_failed:-0} -eq 0 ]]; then
-        if [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
+        if [[ $record_status == waived ]]; then
+          for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
+            if [[ -f $ev_dir/manifest.json ]]; then
+              evidence+=(--evidence-dir "$ev_dir")
+              has_ev=1
+            fi
+          done
+          if [[ $has_ev -eq 0 ]]; then
+            if [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
+              for file in target/t2-junit/*.xml; do
+                [[ ! -f $file ]] || evidence+=(--junit "$file")
+              done
+            else
+              [[ ! -f $junit_file ]] || evidence+=(--junit "$junit_file")
+            fi
+          fi
+        elif [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
           if [[ $halted == --halted || ${suite_nextest_status:-0} -eq 100 ]]; then
             for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
               if [[ -f $ev_dir/manifest.json ]]; then
@@ -561,7 +583,7 @@ record() {
             [[ ! -f $junit_file ]] || evidence+=(--junit "$junit_file")
           fi
           [[ ${#evidence[@]} -eq 0 ]] || evidence+=(--halted)
-        elif [[ ${suite_nextest_status:-0} -eq 100 && $2 -eq 100 ]]; then
+        elif [[ ${suite_nextest_status:-0} -eq 100 && ($2 == 100 || $2 == fail) ]]; then
           for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
             if [[ -f $ev_dir/manifest.json ]]; then
               evidence+=(--evidence-dir "$ev_dir")
@@ -583,9 +605,9 @@ record() {
       ;;
   esac
   if [[ -n ${dirty_worktree_halted:-} ]]; then
-    just _gate-record "$layer" "$planned" "$1" fail ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"} || true
+    just _gate-record "$layer" "$planned" "$1" "$record_status" ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"} || true
   else
-    just _gate-record "$layer" "$planned" "$1" fail ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"}
+    just _gate-record "$layer" "$planned" "$1" "$record_status" ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"}
   fi
 }
 # Shadow-mode test inventory check (`E6`, #4325): compares expected runner
@@ -659,13 +681,17 @@ check_t2_circuit_breaker() {
   return 0
 }
 # Evaluates `T2` test results against the known-failures ratchet in no-new-red
-# mode (`D2`, spec #4187 / #4212): returns 0 when every failure is accounted
-# for (or `--observe-t2` is active), and emits `note[ratchet-cleanup]`
-# reminders whenever a listed failure now passes. Strictly isolates JUnit
-# inputs per step (or explicit chunk/evidence path `$3`) so stale JUnit from an
-# earlier step or chunk can never mask a failure in another.
+# mode (`D2`, spec #4187 / #4212; `E7`, #4306): sets `ratchet_outcome` to
+# `pass` (all tests passed or every failure is in `ci/known-failures.toml`),
+# `waived` (ONLY when `--observe-t2` is active, at least one unlisted JUnit
+# test failed, and zero non-JUnit/crash/policy/inventory faults occurred), or
+# `fail` (blocking fault). Strictly isolates JUnit inputs per step (or explicit
+# chunk/evidence path `$3`) so stale JUnit from an earlier step or chunk can
+# never mask a failure in another.
+ratchet_outcome="fail"
 evaluate_t2_ratchet() {
-  local step=$1 status=$2 explicit_junit=${3:-} file has_junit=0 ratchet_args=()
+  local step=$1 status=$2 explicit_junit=${3:-} file has_junit=0 rc=0 ratchet_args=()
+  ratchet_outcome="fail"
   [[ $form == t2 ]] || return "$status"
   ratchet_args=(--exit-status "$status")
   if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
@@ -702,19 +728,23 @@ evaluate_t2_ratchet() {
     done
   fi
   if [[ $status -eq 0 && $has_junit -eq 0 && ! -s target/non-junit-failure.txt ]]; then
+    ratchet_outcome="pass"
     return 0
   fi
-  if just _gate-evaluate-ratchet "${ratchet_args[@]}"; then
+  just _gate-evaluate-ratchet "${ratchet_args[@]}" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    ratchet_outcome="pass"
     if [[ $status -ne 0 ]]; then
-      if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
-        echo "Gate step $step: non-blocking under --observe-t2 observation window (exit status $status)" >&2
-      else
-        echo "Gate step $step: all failures accounted for in the known-failures ratchet (no-new-red T2 pass)" >&2
-      fi
+      echo "Gate step $step: all failures accounted for in the known-failures ratchet (no-new-red T2 pass)" >&2
     fi
     return 0
+  elif [[ $rc -eq 10 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+    ratchet_outcome="waived"
+    echo "Gate step $step: JUnit-only unlisted failures recorded as waived under --observe-t2 (raw exit status $status)" >&2
+    return 0
   fi
-  return "$status"
+  ratchet_outcome="fail"
+  return 1
 }
 # Captures a `t2-integration` command's stderr into `$1` while echoing it back
 # to stderr unchanged so `check_t2_circuit_breaker --log` can inspect service
@@ -845,23 +875,21 @@ gated() {
     dirty_tree=1
     [[ $status -ne 0 ]] || status=1
   fi
-  if [[ $form == t2 && ${current_stage:-} == t2-integration && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
-    if [[ $step == smoke-journeys ]]; then
-      if evaluate_t2_ratchet "$step" "$status" "$ev_dir"; then
-        status=0
-      fi
-    elif [[ $status -ne 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
-      echo "note[observe-t2] gate step $step exited $status during --observe-t2 ramp (non-blocking)" >&2
-      status=0
+  local raw_status=$status record_status=pass
+  [[ $status -eq 0 ]] || record_status=fail
+  if [[ $form == t2 && ${current_stage:-} == t2-integration && $step == smoke-journeys && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
+    evaluate_t2_ratchet "$step" "$status" "$ev_dir" || true
+    record_status=$ratchet_outcome
+  fi
+  if [[ $record_status != pass && ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
+    if ! check_t2_circuit_breaker "$step" "$raw_status" "$log_file"; then
+      record_status=fail
     fi
   fi
-  if [[ $status -ne 0 && ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
-    check_t2_circuit_breaker "$step" "$status" "$log_file" || true
-  fi
-  record "$step" "$status"
+  record "$step" "$record_status"
   [[ -z $ev_dir ]] || shadow_inventory_check "$step"
-  [[ $status -eq 0 ]] || keep_results "$step"
-  [[ $status -eq 0 ]] || went_red "$step" "$status"
+  [[ $record_status == pass ]] || keep_results "$step"
+  [[ $record_status != fail ]] || went_red "$step" "$raw_status"
 }
 # The Pre-merge suite's tests (`just` with these arguments), then the
 # exercise audit of the tests that ran (ADR 0072): one step, recorded once
@@ -949,23 +977,27 @@ pre_merge_suite() {
     dirty_tree=1
     [[ $status -ne 0 ]] || status=1
   fi
+  local record_status=pass
+  [[ $status -eq 0 ]] || record_status=fail
   if [[ $step_name == t2-suite && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
-    if evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir"; then
-      status=0
-    fi
+    evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir" || true
+    record_status=$ratchet_outcome
   fi
-  if [[ $status -ne 0 && $fail_fast != 0 ]]; then
-    if ! check_t2_circuit_breaker "$step_name" "$status" "$log_file"; then
+  if [[ $record_status != pass && $fail_fast != 0 ]]; then
+    if ! check_t2_circuit_breaker "$step_name" "$raw_status" "$log_file"; then
       halted="--halted"
+      record_status=fail
     fi
   fi
   if [[ $step_name == t2-suite ]]; then
-    capture_t2_smoke_evidence "$raw_status" "$status" "$halted"
+    local smoke_effective=1
+    [[ $record_status != pass ]] || smoke_effective=0
+    capture_t2_smoke_evidence "$raw_status" "$smoke_effective" "$halted"
   fi
-  record "$step_name" "$status" "$halted"
+  record "$step_name" "$record_status" "$halted"
   shadow_inventory_check "$step_name"
-  [[ $status -eq 0 ]] || keep_results "$step_name"
-  [[ $status -eq 0 ]] || went_red "$step_name" "$status"
+  [[ $record_status == pass ]] || keep_results "$step_name"
+  [[ $record_status != fail ]] || went_red "$step_name" "$raw_status"
 }
 # Runs a `pre-merge` or `t2-suite` Rust crate list in chunks of
 # `GOODFETCH_GATE_T2_CHUNK_SIZE` (default 8 when `$fail_fast != 0`), checking
@@ -980,7 +1012,7 @@ pre_merge_suite_chunked() {
     suite_name=t2
     junit_file=target/nextest/t2/junit.xml
   fi
-  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 non_rust_raw_status=1 non_rust_ran=0 chunk_log="" chunk_ev_dir="" chunk_manifest_missing=0 non_rust_ev_dir="" non_rust_manifest_missing=0 any_manifest_missing=0
+  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 non_rust_raw_status=1 non_rust_ran=0 any_waived=0 non_rust_record_status=fail chunk_log="" chunk_ev_dir="" chunk_manifest_missing=0 non_rust_ev_dir="" non_rust_manifest_missing=0
   mark_test_step "$step_name"
   pre_merge_chunked=1
   suite_nextest_status=0
@@ -1057,7 +1089,6 @@ pre_merge_suite_chunked() {
     fi
     if ! require_evidence_manifest "$step_name" "$chunk_ev_dir"; then
       chunk_manifest_missing=1
-      any_manifest_missing=1
       [[ $chunk_status -ne 0 ]] || chunk_status=1
     fi
     if ! check_worktree_clean "${step_name} chunk-${chunk_num}"; then
@@ -1067,12 +1098,21 @@ pre_merge_suite_chunked() {
       breaker_tripped=$dirty_worktree_halted
       continue
     fi
+    local chunk_record_status=pass
+    [[ $chunk_status -eq 0 ]] || chunk_record_status=fail
     if [[ $step_name == t2-suite && $chunk_compile_error -eq 0 && $chunk_manifest_missing -eq 0 ]]; then
-      if evaluate_t2_ratchet "$step_name" "$chunk_status" "$chunk_ev_dir"; then
-        chunk_status=0
+      evaluate_t2_ratchet "$step_name" "$chunk_status" "$chunk_ev_dir" || true
+      chunk_record_status=$ratchet_outcome
+    fi
+    if [[ $chunk_record_status == waived ]]; then
+      if ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
+        chunk_record_status=fail
+        halted="--halted"
+      else
+        any_waived=1
       fi
     fi
-    if [[ $chunk_status -ne 0 ]]; then
+    if [[ $chunk_record_status == fail ]]; then
       [[ $overall -ne 0 ]] || overall=$chunk_status
       if [[ $suite_nextest_status -eq 0 ]]; then
         suite_nextest_status=$chunk_status
@@ -1082,7 +1122,7 @@ pre_merge_suite_chunked() {
       if [[ $chunk_compile_error -eq 1 ]]; then
         suite_compile_failed=1
         halted="--halted"
-      elif ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
+      elif [[ -z $halted ]] && ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
         halted="--halted"
       fi
     fi
@@ -1139,36 +1179,45 @@ pre_merge_suite_chunked() {
       non_rust_raw_status=$non_rust_status
       if ! require_evidence_manifest "$step_name" "$non_rust_ev_dir"; then
         non_rust_manifest_missing=1
-        any_manifest_missing=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
       if ! check_worktree_clean "${step_name} non-rust"; then
         non_rust_dirty=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
+      non_rust_record_status=pass
+      [[ $non_rust_status -eq 0 ]] || non_rust_record_status=fail
       if [[ $non_rust_manifest_missing -eq 0 && $non_rust_dirty -eq 0 ]]; then
-        if evaluate_t2_ratchet "$step_name" "$non_rust_status" "$non_rust_ev_dir"; then
-          non_rust_status=0
-        fi
+        evaluate_t2_ratchet "$step_name" "$non_rust_status" "$non_rust_ev_dir" || true
+        non_rust_record_status=$ratchet_outcome
       fi
     else
       timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just ${gate_just_args[@]+"${gate_just_args[@]}"} test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if ! require_evidence_manifest "$step_name" "$non_rust_ev_dir"; then
         non_rust_manifest_missing=1
-        any_manifest_missing=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
       if ! check_worktree_clean "${step_name} non-rust"; then
         non_rust_dirty=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
+      non_rust_record_status=pass
+      [[ $non_rust_status -eq 0 ]] || non_rust_record_status=fail
     fi
-    if [[ $non_rust_status -ne 0 ]]; then
+    if [[ $non_rust_record_status == waived ]]; then
+      if ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
+        non_rust_record_status=fail
+        halted="--halted"
+      else
+        any_waived=1
+      fi
+    fi
+    if [[ $non_rust_record_status == fail ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status
       if [[ $non_rust_dirty -eq 1 ]]; then
         halted="--halted"
         breaker_tripped=$dirty_worktree_halted
-      elif ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
+      elif [[ -z $halted ]] && ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
         halted="--halted"
       fi
     fi
@@ -1212,20 +1261,21 @@ pre_merge_suite_chunked() {
       overall=$audit_status
     fi
   fi
-  if [[ $step_name == t2-suite && -n $halted && ${suite_compile_failed:-0} -eq 0 && -z $dirty_worktree_halted && $any_manifest_missing -eq 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
-    echo "note[observe-t2] chunked $step_name halted ($breaker_tripped) during --observe-t2 ramp (non-blocking)" >&2
-    overall=0
-    halted=""
-    breaker_tripped=""
-    halted_reason=""
+  local step_record_status=pass
+  if [[ $overall -ne 0 || -n $halted ]]; then
+    step_record_status=fail
+  elif [[ $any_waived -eq 1 ]]; then
+    step_record_status=waived
   fi
   if [[ $step_name == t2-suite && $non_rust_ran -eq 1 ]]; then
-    capture_t2_smoke_evidence "$non_rust_raw_status" "$non_rust_status" "$halted"
+    local smoke_effective=1
+    [[ $non_rust_record_status != pass || $step_record_status != pass ]] || smoke_effective=0
+    capture_t2_smoke_evidence "$non_rust_raw_status" "$smoke_effective" "$halted"
   fi
-  record "$step_name" "$overall" "$halted"
+  record "$step_name" "$step_record_status" "$halted"
   shadow_inventory_check "$step_name"
-  [[ $overall -eq 0 ]] || keep_results "$step_name"
-  [[ $overall -eq 0 ]] || went_red "$step_name" "$overall"
+  [[ $step_record_status == pass ]] || keep_results "$step_name"
+  [[ $step_record_status != fail ]] || went_red "$step_name" "${overall:-1}"
 }
 # Routes `pre-merge` or `t2-suite` (`action=part` or `action=run`) through
 # chunked Rust execution whenever `$fail_fast != 0` and the planned Rust crate
@@ -1350,19 +1400,13 @@ start_beside() {
 # Waits for each step started beside the host's and records it: they run
 # to their own end, whatever the host's steps gave.
 wait_beside() {
-  local i status beside_dirty
+  local i status
   for i in "${!beside_names[@]}"; do
     echo "Waiting for ${beside_names[i]}…"
     status=0
-    beside_dirty=0
     wait "${beside_pids[i]}" || status=$?
     if [[ -z $dirty_worktree_halted ]] && ! check_worktree_clean "${beside_names[i]}"; then
-      beside_dirty=1
       [[ $status -ne 0 ]] || status=1
-    fi
-    if [[ $status -ne 0 && $beside_dirty -eq 0 && $form == t2 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
-      echo "note[observe-t2] gate step ${beside_names[i]} exited $status during --observe-t2 ramp (non-blocking)" >&2
-      status=0
     fi
     if [[ $status -ne 0 && $fail_fast != 0 ]]; then
       check_t2_circuit_breaker "${beside_names[i]}" "$status" "target/t2-logs/${beside_names[i]}.log" || true

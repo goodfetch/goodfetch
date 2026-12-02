@@ -319,5 +319,5 @@ fn perf_passed(records: &Path, id: &RecordKey, key: &Key) -> bool {
     };
     run.units
         .get(&unit(Step::Perf, None))
-        .is_some_and(|outcome| outcome.green)
+        .is_some_and(|outcome| outcome.status.is_pass())
 }

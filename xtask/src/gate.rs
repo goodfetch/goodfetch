@@ -104,12 +104,7 @@ use steps::Step;
 /// The branch whose merge base with the head is the change's base.
 const BASE_BRANCH: &str = "origin/main";
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Status {
-    Pass,
-    Fail,
-}
-
+pub(crate) use plan::Status;
 pub(crate) use runs::earned_passes;
 
 /// `xtask gate`'s commands.
@@ -150,6 +145,11 @@ pub(crate) enum Command {
         /// ledger slot instead of relying on `<head>.active` (`E3`).
         #[arg(long)]
         host_tag: Option<String>,
+        /// Accept `waived` units solely for waivable `T2` JUnit steps
+        /// (`t2-suite`, `smoke-journeys`) recorded on `head` itself during an
+        /// explicit `--observe-t2` merge (`E7`, ADR 0135 `P1`/`P2`).
+        #[arg(long)]
+        allow_observe_t2_waived: bool,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -374,6 +374,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             head,
             form,
             host_tag,
+            allow_observe_t2_waived,
         } => {
             let key = resolve_key(environment, key.as_deref(), false)?;
             let records = environment.path(&records);
@@ -384,6 +385,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 &head,
                 form,
                 host_tag.as_deref(),
+                allow_observe_t2_waived,
             );
         }
         Command::Compare {
@@ -1005,7 +1007,7 @@ impl Reader<'_> {
                 run.units
                     .values()
                     .filter(|outcome| {
-                        outcome.green && of_tree.is_none_or(|tree| outcome.tree == tree)
+                        outcome.status.is_pass() && of_tree.is_none_or(|tree| outcome.tree == tree)
                     })
                     .map(|outcome| &outcome.origin)
                     .chain(
@@ -1153,7 +1155,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         &["rev-parse", "--verify", &format!("{assumed}^{{tree}}")],
     )?;
     let outcome = Outcome {
-        green: true,
+        status: Status::Pass,
         origin: assumed.to_owned(),
         tree,
         at: head.now,

@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 
-use super::plan::{GateRun, Outcome, short, unit};
+use super::plan::{GateRun, Outcome, Status, short, unit};
 use super::runs::{self, Key};
 use super::steps::{self, Form, Step};
 use super::{evidence, head_members};
@@ -36,6 +36,7 @@ pub(super) fn verify(
     head: &str,
     form: Form,
     host_tag: Option<&str>,
+    allow_observe_t2_waived: bool,
 ) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let head = git::commit(root, head)?;
@@ -72,6 +73,7 @@ pub(super) fn verify(
                     !steps::runs_in_version(covering, form, &product_version)
                 })
         }) {
+            let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
             let units: Vec<Option<&str>> = if step.per_member() {
                 members.iter().map(String::as_str).map(Some).collect()
             } else {
@@ -89,6 +91,7 @@ pub(super) fn verify(
                         (&head, &tree),
                         (name, &label, &key_name),
                         outcome,
+                        allow_waived,
                     );
                 } else if let Some(covering) = step.covered_by() {
                     verify_covered_unit(
@@ -147,6 +150,7 @@ fn verify_covered_unit(
                     (head, tree),
                     (name, &cov_label, &cov_key),
                     outcome,
+                    false,
                 ),
             }
         }
@@ -167,6 +171,7 @@ fn verify_covered_unit(
             (head, tree),
             (name, label, &cov_key),
             outcome,
+            false,
         ),
     }
 }
@@ -180,28 +185,52 @@ fn check_outcome(
     (head, tree): (&str, &str),
     (name, label, checked_key): (&str, &str, &str),
     outcome: &Outcome,
+    allow_waived: bool,
 ) {
-    if !outcome.green {
-        problems.push(format!(
-            "{name} is red on {}{label}",
-            short(&outcome.origin)
-        ));
-    } else if outcome.origin == head {
-        if outcome.tree != tree {
+    match outcome.status {
+        Status::Fail => {
             problems.push(format!(
-                "{name}{label} ran on the tree {}, not {head}'s",
-                outcome.tree
+                "{name} is red on {}{label}",
+                short(&outcome.origin)
             ));
         }
-    } else {
-        match earlier.holds(head, checked_key, outcome) {
-            Ok(()) => {
-                origins.insert(outcome.origin.clone());
+        Status::Waived => {
+            if outcome.origin != head {
+                problems.push(format!(
+                    "{name}{label} reuses a waived result from {}; waived results are never reusable",
+                    short(&outcome.origin)
+                ));
+            } else if !allow_waived {
+                problems.push(format!(
+                    "{name} is waived on {}{label} (only pass is accepted)",
+                    short(&outcome.origin)
+                ));
+            } else if outcome.tree != tree {
+                problems.push(format!(
+                    "{name}{label} ran on the tree {}, not {head}'s",
+                    outcome.tree
+                ));
             }
-            Err(why) => problems.push(format!(
-                "{name}{label} reuses the run on {}: {why}",
-                outcome.origin
-            )),
+        }
+        Status::Pass => {
+            if outcome.origin == head {
+                if outcome.tree != tree {
+                    problems.push(format!(
+                        "{name}{label} ran on the tree {}, not {head}'s",
+                        outcome.tree
+                    ));
+                }
+            } else {
+                match earlier.holds(head, checked_key, outcome) {
+                    Ok(()) => {
+                        origins.insert(outcome.origin.clone());
+                    }
+                    Err(why) => problems.push(format!(
+                        "{name}{label} reuses the run on {}: {why}",
+                        outcome.origin
+                    )),
+                }
+            }
         }
     }
 }
@@ -291,6 +320,7 @@ pub(crate) struct RatchetVerdict {
     pub(crate) newly_passing: Vec<KnownFailure>,
 }
 
+#[cfg(test)]
 impl RatchetVerdict {
     /// Whether this verdict blocks a merge in standard blocking `T2` mode
     /// (`observe_t2 == false`).
@@ -472,9 +502,65 @@ pub(crate) fn evaluate_runner_runs(
     Ok((verdict, unaccounted))
 }
 
-/// CLI entry point for `xtask gate evaluate-ratchet` (`#4212`, `E5` #4324):
-/// judges per-runner execution records (from immutable evidence manifests) and
-/// any explicit JUnit paths against `ci/known-failures.toml`.
+/// Exit code returned by `xtask gate evaluate-ratchet` when `--observe-t2` is
+/// active, at least one unlisted JUnit test failed, and zero blocking faults
+/// occurred (`E7`, ADR 0135 `P1`/`P2`). Distinct from `0` (`pass`), `1`
+/// (`fail`), and `2` (clap argument error).
+pub(crate) const RATCHET_WAIVED_EXIT_CODE: u8 = 10;
+
+/// Three-state verdict returned by ratchet evaluation (`E7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RatchetOutcome {
+    /// All executed tests passed or every failure is in `ci/known-failures.toml`,
+    /// with zero non-JUnit, crash, policy, or inventory faults.
+    Pass,
+    /// `--observe-t2` is active, at least one unlisted JUnit test failed, and
+    /// zero non-JUnit, crash, policy, or inventory faults occurred.
+    Waived,
+    /// Blocking fault: any unlisted failure in strict mode, or any crash,
+    /// missing JUnit, non-JUnit failure, policy error, or inventory fault even
+    /// when `--observe-t2` is active.
+    Fail,
+}
+
+impl RatchetOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Waived => "waived",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub(crate) fn exit_code(self) -> ExitCode {
+        match self {
+            Self::Pass => ExitCode::SUCCESS,
+            Self::Waived => ExitCode::from(RATCHET_WAIVED_EXIT_CODE),
+            Self::Fail => ExitCode::FAILURE,
+        }
+    }
+}
+
+/// Classifies a ratchet evaluation into its three-state outcome (`E7`).
+pub(crate) fn classify_ratchet_outcome(
+    verdict: &RatchetVerdict,
+    observe_t2: bool,
+    has_blocking_fault: bool,
+) -> RatchetOutcome {
+    if has_blocking_fault {
+        RatchetOutcome::Fail
+    } else if verdict.new_failures.is_empty() {
+        RatchetOutcome::Pass
+    } else if observe_t2 {
+        RatchetOutcome::Waived
+    } else {
+        RatchetOutcome::Fail
+    }
+}
+
+/// CLI entry point for `xtask gate evaluate-ratchet` (`#4212`, `E5` #4324,
+/// `E7` #4306): judges per-runner execution records (from immutable evidence
+/// manifests) and any explicit JUnit paths against `ci/known-failures.toml`.
 pub(super) fn evaluate_ratchet(
     root: &Path,
     runner_runs: &[RunnerRun],
@@ -506,7 +592,7 @@ pub(super) fn evaluate_ratchet(
     for (runner, id) in &verdict.new_failures {
         if observe_t2 {
             output::line(&format!(
-                "note[observe-t2] {runner} {id}: new failure observed during --observe-t2 ramp (non-blocking)"
+                "note[observe-t2] {runner} {id}: new JUnit failure waived during --observe-t2 ramp (recorded as waived, non-blocking)"
             ));
         } else {
             output::error(&format!(
@@ -516,17 +602,10 @@ pub(super) fn evaluate_ratchet(
         }
     }
     for failure in &runner_unaccounted {
-        if observe_t2 {
-            output::line(&format!(
-                "note[observe-t2] {} (exit {}): {}; non-blocking during --observe-t2 ramp",
-                failure.runner, failure.exit_status, failure.reason
-            ));
-        } else {
-            output::error(&format!(
-                "error[unaccounted-runner-failure] {}; blocks T2 merge",
-                failure.reason
-            ));
-        }
+        output::error(&format!(
+            "error[unaccounted-runner-failure] {}; blocks T2 merge (never waivable under --observe-t2)",
+            failure.reason
+        ));
     }
     let any_runner_nonzero = runner_runs.iter().any(|r| r.exit_status != 0);
     let unaccounted_step_exit = non_test_failure
@@ -537,23 +616,15 @@ pub(super) fn evaluate_ratchet(
                 !any_runner_nonzero
             });
     if unaccounted_step_exit {
-        if observe_t2 {
-            output::line(&format!(
-                "note[observe-t2] step exited {exit_status} with unaccounted non-JUnit failure; non-blocking during --observe-t2 ramp"
-            ));
-        } else {
-            output::error(&format!(
-                "error[unaccounted-failure] step exited {exit_status} with a non-JUnit or crash failure not accounted for in {}; blocks T2 merge",
-                known_failures::MANIFEST
-            ));
-        }
+        output::error(&format!(
+            "error[unaccounted-failure] step exited {exit_status} with a non-JUnit or crash failure not accounted for in {}; blocks T2 merge (never waivable under --observe-t2)",
+            known_failures::MANIFEST
+        ));
     }
-    let has_unaccounted = unaccounted_step_exit || !runner_unaccounted.is_empty();
-    if verdict.blocks_merge(observe_t2) || (has_unaccounted && !observe_t2) {
-        Ok(ExitCode::from(1))
-    } else {
-        Ok(ExitCode::SUCCESS)
-    }
+    let has_blocking_fault = unaccounted_step_exit || !runner_unaccounted.is_empty();
+    let outcome = classify_ratchet_outcome(&verdict, observe_t2, has_blocking_fault);
+    output::line(&format!("outcome={}", outcome.as_str()));
+    Ok(outcome.exit_code())
 }
 
 #[cfg(test)]
@@ -725,5 +796,61 @@ reason = "Captured in D9 baseline."
             evaluate_runner_runs(&passing_runs, &[], &known).unwrap();
         assert!(!ok_verdict.blocks_merge(false));
         assert!(ok_unaccounted.is_empty(), "{ok_unaccounted:?}");
+    }
+
+    #[test]
+    fn ratchet_outcome_distinguishes_pass_waived_and_fail_and_fails_closed_on_faults() {
+        let known = sample_known();
+        let known_only = evaluate_no_new_red(
+            &[ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::stale_bug".to_owned(),
+                passed: false,
+            }],
+            &known,
+        );
+        let unlisted = evaluate_no_new_red(
+            &[ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::brand_new".to_owned(),
+                passed: false,
+            }],
+            &known,
+        );
+
+        // Known-only or clean -> Pass in both strict and observe-t2.
+        assert_eq!(
+            classify_ratchet_outcome(&known_only, false, false),
+            RatchetOutcome::Pass
+        );
+        assert_eq!(
+            classify_ratchet_outcome(&known_only, true, false),
+            RatchetOutcome::Pass
+        );
+        // Unlisted JUnit failure -> Fail in strict, Waived under observe-t2.
+        assert_eq!(
+            classify_ratchet_outcome(&unlisted, false, false),
+            RatchetOutcome::Fail
+        );
+        assert_eq!(
+            classify_ratchet_outcome(&unlisted, true, false),
+            RatchetOutcome::Waived
+        );
+        // Any blocking fault (crash, missing JUnit, non-JUnit/inventory fault)
+        // ALWAYS returns Fail even when --observe-t2 is active.
+        assert_eq!(
+            classify_ratchet_outcome(&known_only, true, true),
+            RatchetOutcome::Fail
+        );
+        assert_eq!(
+            classify_ratchet_outcome(&unlisted, true, true),
+            RatchetOutcome::Fail
+        );
+        assert_eq!(RatchetOutcome::Pass.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(
+            RatchetOutcome::Waived.exit_code(),
+            ExitCode::from(RATCHET_WAIVED_EXIT_CODE)
+        );
+        assert_eq!(RatchetOutcome::Fail.exit_code(), ExitCode::FAILURE);
     }
 }

@@ -1123,7 +1123,7 @@ verify_just_args=()
 [[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
 if [[ $gate == all || $gate == quick || $gate == t2 ]]; then
   span_begin tail verify
-  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; fi); then
+  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; fi); then
     span_end 1
     verdict_epoch=$phase_cursor
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2

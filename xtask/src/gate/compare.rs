@@ -209,7 +209,7 @@ fn compare_run_units(
             .is_ok()
         });
         let earned = merged && outcome.earned_on.is_some() && !held_by_last_green;
-        if !outcome.green || (!earned && (!same_tree || outcome.origin == head)) {
+        if !outcome.status.is_pass() || (!earned && (!same_tree || outcome.origin == head)) {
             continue;
         }
         let (step, member) = unit
@@ -218,7 +218,7 @@ fn compare_run_units(
         let kind = match record.units.get(unit) {
             _ if earned => "earned",
             None => "unchecked",
-            Some(full) if full.green => continue,
+            Some(full) if full.status.is_pass() => continue,
             Some(_) if Step::from_name(step).is_some_and(Step::per_member) => "suspect",
             Some(_) => "miss",
         };

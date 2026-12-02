@@ -33,12 +33,13 @@ use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
 use super::host::FingerprintInput;
-use super::plan::{EarnedPasses, GateRun, Layer, Outcome};
+use super::plan::{EarnedPasses, GateRun, Layer, Outcome, Status};
 pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
 
 const PASS: &str = "pass";
 const FAIL: &str = "fail";
+const WAIVED: &str = "waived";
 
 /// Identity of one local gate ledger slot (`E3`, #4322): keyed by `(head,
 /// host_tag)` (`<head>--<host_tag>.{tsv,plan,earned}`) for newly written
@@ -148,17 +149,18 @@ fn parse_payload_line(
         ["base", commit] => *base = Some((*commit).to_owned()),
         ["host", fingerprint] => *host = Some((*fingerprint).to_owned()),
         [unit, status, origin, tree, at, by, earned_on @ ..] if earned_on.len() <= 1 => {
-            let green = match *status {
-                PASS => true,
-                FAIL => false,
-                other => bail!("the status of {unit} is pass or fail, not {other}"),
+            let status = match *status {
+                PASS => Status::Pass,
+                FAIL => Status::Fail,
+                WAIVED => Status::Waived,
+                other => bail!("the status of {unit} is pass, fail, or waived, not {other}"),
             };
             let by = Layer::from_name(by)
                 .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?;
             units.insert(
                 (*unit).to_owned(),
                 Outcome {
-                    green,
+                    status,
                     origin: (*origin).to_owned(),
                     tree: (*tree).to_owned(),
                     at: at
@@ -274,7 +276,7 @@ pub(crate) fn render(record: &GateRun, key: &Key) -> String {
 /// One unit's signed line in the record of `id`.
 pub(crate) fn line_keyed(id: &RecordKey, unit: &str, outcome: &Outcome, key: &Key) -> String {
     let mut text = String::new();
-    let status = if outcome.green { PASS } else { FAIL };
+    let status = outcome.status.as_str();
     let _ = write!(
         text,
         "{unit}\t{status}\t{}\t{}\t{}\t{}",

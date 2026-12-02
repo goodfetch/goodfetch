@@ -1,7 +1,7 @@
 //! Running chosen tests a set number of times, whatever each run's result
 //! (ADR 0064): the diagnostic run's 20 runs of a failed test, the daily
 //! test-health job's 50 runs of each of the 10 oldest quarantined tests, and
-//! the stress run's 20 runs of each new or changed test. This is no retry:
+//! the stress run's 10 runs of each new or changed test. This is no retry:
 //! every run counts, and a pass changes no verdict. Each runner gets the
 //! arguments that select the tests and repeat them; the `justfile`'s
 //! `repeat` recipe appends them to the runner's command:
@@ -17,12 +17,11 @@
 //! - pytest: pytest-repeat's `--count`, with the tests' node IDs (a
 //!   parameterized case's, one per run).
 //!
-//! The stress run stops at the end of its first red iteration (ADR 0064's
-//! amendment of 2026-10-28): with `--until-red`, nextest's commands run one
-//! iteration each (`--stress-count=1`), and the recipe runs them `count`
-//! times, stopping after a red one. nextest itself has no such stop: its
-//! `--max-fail` ends a stress run in the middle of the iteration that
-//! reaches it.
+//! The stress run stops on failure (ADR 0064's amendments of 2026-10-28 and
+//! 2026-12-02, `#4368`): with `--until-red`, nextest runs all `count`
+//! iterations natively in one command (`--fail-fast --stress-count=<count>`)
+//! instead of looping serial single-iteration invocations, and the recipe
+//! skips any remaining batch or runner once a command goes red.
 //!
 //! A runner's command runs in batches when its arguments would pass the
 //! operating system's limits ([`Limits`]): each batch has the same counts
@@ -211,14 +210,14 @@ fn single_pattern_commands(
     Ok(commands)
 }
 
-/// How nextest's commands run a count's iterations.
+/// How nextest handles failures during a repeated run.
 #[derive(Clone, Copy)]
 pub(crate) enum Iterations {
-    /// All in one command, `--stress-count=<count>`.
+    /// Run every iteration regardless of failure: `--no-fail-fast --stress-count=<count>`.
     InOneCommand,
-    /// One a command, `--stress-count=1`, for the recipe to run `count`
-    /// times and stop at the end of the first red one (the stress run's).
-    OneACommand,
+    /// Stop scheduling new iterations on the first failure while still running
+    /// all `count` iterations natively in one invocation: `--fail-fast --stress-count=<count>`.
+    UntilRed,
 }
 
 /// Each runner's commands, by its name, in the order they run: each
@@ -325,7 +324,8 @@ pub(crate) fn arguments(
 }
 
 /// nextest's arguments besides its filtersets for `tests`, which run
-/// `count` times in one command or once a command (`iterations`): with
+/// `count` times natively in one command (`--stress-count=<count>`) with
+/// `--no-fail-fast` or `--fail-fast` (`iterations`): with
 /// `--ignore-default-filter` when they hold a LazyFS power cut (`lazyfs::`),
 /// which the profiles' default filter leaves out (ADR 0060), and a failure
 /// instead when the host has no LazyFS build (`lazyfs`).
@@ -335,7 +335,11 @@ fn nextest_fixed(
     iterations: Iterations,
     lazyfs: bool,
 ) -> Result<Vec<String>> {
-    let mut fixed = vec!["--no-fail-fast".to_owned()];
+    let fail_mode = match iterations {
+        Iterations::InOneCommand => "--no-fail-fast",
+        Iterations::UntilRed => "--fail-fast",
+    };
+    let mut fixed = vec![fail_mode.to_owned()];
     if let Some(power_cut) = tests
         .iter()
         .find(|test| test.nextest_name().starts_with("lazyfs::"))
@@ -348,10 +352,6 @@ fn nextest_fixed(
         }
         fixed.push("--ignore-default-filter".to_owned());
     }
-    let count = match iterations {
-        Iterations::InOneCommand => count,
-        Iterations::OneACommand => NonZeroU32::MIN,
-    };
     fixed.push(format!("--stress-count={count}"));
     Ok(fixed)
 }
@@ -381,8 +381,8 @@ fn pytest_node_ids(id: &str, count: NonZeroU32) -> Vec<String> {
 pub(crate) struct Arguments {
     #[arg(long)]
     count: NonZeroU32,
-    /// nextest's commands run one iteration each, for the recipe to run
-    /// `count` times and stop at the end of the first red one.
+    /// nextest's commands use `--fail-fast --stress-count=<count>`, and the
+    /// recipe stops after any red batch or runner.
     #[arg(long)]
     until_red: bool,
     /// A test, as `<runner>=<test ID>` (the quarantine list's IDs).
@@ -432,7 +432,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<Exi
         selection,
         arguments.count,
         if arguments.until_red {
-            Iterations::OneACommand
+            Iterations::UntilRed
         } else {
             Iterations::InOneCommand
         },

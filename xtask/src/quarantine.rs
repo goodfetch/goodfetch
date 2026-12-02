@@ -294,8 +294,8 @@ pub(crate) enum Command {
         #[arg(long)]
         write: bool,
     },
-    /// Prints the stratified quarantine exit requirement (`200x` lightweight or
-    /// `50x` heavy inside a `T3` window; ADR 0064 / `#4214`) for a test.
+    /// Prints the stratified quarantine exit requirement (`50x` lightweight or
+    /// `20x` heavy inside a `T3` window; ADR 0064 / `#4214`, amended `#4368`) for a test.
     ExitPlan {
         /// Runner owning the test (`nextest`, `vitest`, `playwright`, `pytest`).
         #[arg(long, value_enum)]
@@ -312,10 +312,10 @@ pub(crate) enum Command {
     },
 }
 
-/// Stratified quarantine exit verification tier (ADR 0064, `#4214`):
-/// lightweight tests require `200` consecutive clean passes; heavy
-/// (`browser`/`container`/E2E) tests require `50` consecutive clean passes
-/// inside a `T3` window.
+/// Stratified quarantine exit verification tier (ADR 0064, `#4214`, amended
+/// 2026-12-02 in `#4368`): lightweight tests require `50` consecutive clean
+/// passes; heavy (`browser`/`container`/E2E/slow harness) tests require `20`
+/// consecutive clean passes inside a `T3` window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitTier {
     Lightweight,
@@ -326,8 +326,8 @@ impl ExitTier {
     /// Required consecutive passing runs to exit `quarantine.toml`.
     pub(crate) const fn runs(self) -> u32 {
         match self {
-            Self::Lightweight => 200,
-            Self::HeavyT3 => 50,
+            Self::Lightweight => 50,
+            Self::HeavyT3 => 20,
         }
     }
 
@@ -504,6 +504,8 @@ fn append_triage_entry(root: &Path, runner: Runner, id: &str, block: &str) -> Re
 mod tests {
     use super::*;
 
+    /// Keeps its original test ID for the deleted-test floor; asserts the
+    /// 2026-12-02 ADR 0064 amendment (`50x` lightweight / `20x` heavy, `#4368`).
     #[test]
     fn stratified_quarantine_exit_requires_200_lightweight_and_50_heavy_in_t3_window() {
         let light = TestId::parse(
@@ -513,7 +515,7 @@ mod tests {
         .unwrap();
         let light_tier = exit_tier(Runner::Nextest, &light, None);
         assert_eq!(light_tier, ExitTier::Lightweight);
-        assert_eq!(light_tier.runs(), 200);
+        assert_eq!(light_tier.runs(), 50);
         assert_eq!(light_tier.window(), "t2");
         assert!(!light_tier.is_heavy());
 
@@ -524,7 +526,7 @@ mod tests {
         .unwrap();
         let heavy_tier = exit_tier(Runner::Nextest, &heavy_browser, None);
         assert_eq!(heavy_tier, ExitTier::HeavyT3);
-        assert_eq!(heavy_tier.runs(), 50);
+        assert_eq!(heavy_tier.runs(), 20);
         assert_eq!(heavy_tier.window(), "t3");
         assert!(heavy_tier.is_heavy());
 
@@ -532,7 +534,7 @@ mod tests {
             TestId::parse(Runner::Playwright, "journeys/j003.spec.ts > crawls page").unwrap();
         let pw_tier = exit_tier(Runner::Playwright, &heavy_playwright, None);
         assert_eq!(pw_tier, ExitTier::HeavyT3);
-        assert_eq!(pw_tier.runs(), 50);
+        assert_eq!(pw_tier.runs(), 20);
         assert_eq!(pw_tier.window(), "t3");
         assert!(pw_tier.is_heavy());
     }

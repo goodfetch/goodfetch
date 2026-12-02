@@ -217,17 +217,19 @@ fn chunk_patterns(
 }
 
 /// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// `registry`, E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier
-/// deferred to asynchronous `T3` stress and `50x` `T3` quarantine exit
-/// (#4205, #4214; spec `#4339` / N6).
+/// `registry`, E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`,
+/// confirmed slow E2E / Valgrind / harness modules) tier deferred to
+/// asynchronous `T3` stress and `20x` `T3` quarantine exit (#4205, #4214;
+/// spec `#4339` / N6; ADR 0064 amendment `#4368`).
 #[cfg(test)]
 pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
     is_heavy_test_with_tags(runner, test, test_file, &[])
 }
 
-/// Classifies whether a test belongs to the heavy tier using declarative tags
-/// when available (Vitest `hermetic`, `browser`, `container`, `registry` cost
-/// tags; spec `#4339` / N6), falling back to path/name rules otherwise.
+/// Classifies whether a test belongs to the heavy tier using confirmed slow
+/// E2E overrides first, then declarative tags when available (Vitest
+/// `hermetic`, `browser`, `container`, `registry` cost tags; spec `#4339` /
+/// N6), falling back to path/name rules otherwise.
 pub(crate) fn is_heavy_test_with_tags(
     runner: Runner,
     test: &TestId,
@@ -238,14 +240,44 @@ pub(crate) fn is_heavy_test_with_tags(
         Runner::Playwright => true,
         Runner::Nextest => is_heavy_nextest(test) || test_file.is_some_and(is_heavy_path),
         Runner::Vitest => {
+            if is_heavy_script_e2e(test, test_file, tags) {
+                return true;
+            }
             if let Some(heavy) = is_heavy_vitest_tags(tags) {
                 heavy
             } else {
                 test_file.is_some_and(is_heavy_vitest_path)
             }
         }
-        Runner::Pytest => test_file.is_some_and(is_heavy_path),
+        Runner::Pytest => {
+            is_heavy_script_e2e(test, test_file, tags)
+                || test_file.is_some_and(is_heavy_path)
+                || is_heavy_path(test.as_str())
+        }
     }
+}
+
+/// Confirmed slow TypeScript / Python E2E or container harness tests deferred
+/// to `HeavyT3` even when tagged `hermetic` (ADR 0064 amendment, 2026-12-02,
+/// `#4368`).
+fn is_heavy_script_e2e(test: &TestId, test_file: Option<&str>, tags: &[String]) -> bool {
+    if tags
+        .iter()
+        .any(|tag| matches!(tag.as_str(), "J-164" | "J-131" | "j-164" | "j-131"))
+    {
+        return true;
+    }
+    let matches_marker = |raw: &str| {
+        let normalized = raw.replace('\\', "/").to_ascii_lowercase();
+        normalized.contains("j-164")
+            || normalized.contains("j164")
+            || normalized.contains("j-131")
+            || normalized.contains("j131")
+            || normalized.contains("n8n-integration")
+            || normalized == "test-support/typescript/tests/integrations.test.ts"
+            || normalized.ends_with("/test-support/typescript/tests/integrations.test.ts")
+    };
+    test_file.is_some_and(matches_marker) || matches_marker(test.as_str())
 }
 
 /// Evaluates Vitest declarative cost tags: `browser`, `container`, and
@@ -270,7 +302,33 @@ fn is_heavy_nextest(test: &TestId) -> bool {
     is_heavy_nextest_name(name)
         || is_heavy_sink_container(binary, name)
         || is_heavy_collie_browser(binary, name)
+        || is_heavy_foxhound_e2e(binary, name)
+        || is_heavy_bench_valgrind(binary, name)
+        || is_heavy_xtask_harness(binary, name)
         || is_heavy_nextest_binary(binary)
+}
+
+fn is_heavy_foxhound_e2e(binary: &str, name: &str) -> bool {
+    binary == "goodfetch-foxhound::it"
+        && has_segment_prefix(
+            name,
+            &[
+                "exports::",
+                "outcomes::",
+                "learned_rules::",
+                "governor::",
+                "partition_handoff::",
+                "seeds::",
+            ],
+        )
+}
+
+fn is_heavy_bench_valgrind(binary: &str, name: &str) -> bool {
+    binary == "goodfetch-bench::it" && has_segment_prefix(name, &["http_parse::"])
+}
+
+fn is_heavy_xtask_harness(binary: &str, name: &str) -> bool {
+    binary == "xtask::it" && has_segment_prefix(name, &["stress::", "gate_hardening::"])
 }
 
 fn is_heavy_nextest_name(name: &str) -> bool {
@@ -510,5 +568,73 @@ mod tests {
                 "`{heavy_tag}` Vitest tests must classify as heavy"
             );
         }
+    }
+
+    #[test]
+    fn heavy_t3_classifies_confirmed_slow_e2e_valgrind_and_harness_modules() {
+        let nextest_heavy = [
+            "goodfetch-foxhound::it exports::an_export_answered_is_whole_after_the_engine_is_killed_during_the_next_call",
+            "goodfetch-foxhound::it outcomes::a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground",
+            "goodfetch-foxhound::it learned_rules::a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified",
+            "goodfetch-foxhound::it governor::two_crawls_take_the_governors_http_admissions_in_turn",
+            "goodfetch-foxhound::it partition_handoff::membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches",
+            "goodfetch-foxhound::it seeds::a_million_seeds_stream_through_add_seeds",
+            "goodfetch-bench::it http_parse::parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available",
+            "xtask::it stress::a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build",
+            "xtask::it gate_hardening::every_gate_step_turns_red_on_a_planted_break",
+        ];
+        for raw in nextest_heavy {
+            let id = TestId::parse(Runner::Nextest, raw).unwrap();
+            assert!(
+                is_heavy_test(Runner::Nextest, &id, None),
+                "expected HeavyT3 classification for `{raw}`"
+            );
+        }
+
+        // Slow Vitest E2E / container files stay HeavyT3 even when tagged `hermetic`.
+        let vitest_id = TestId::parse(Runner::Vitest, "journey > runs").unwrap();
+        for (path, tags) in [
+            (
+                "sdks/typescript/foxhound/tests/journeys/J-164.test.ts",
+                vec!["hermetic".to_owned(), "J-164".to_owned()],
+            ),
+            (
+                "sdks/typescript/collie/tests/journeys/J-131.test.ts",
+                vec!["hermetic".to_owned(), "J-131".to_owned()],
+            ),
+            (
+                "integrations/foxhound/core/tests/n8n-integration.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "integrations/collie/core/tests/n8n-integration.test.ts",
+                vec!["container".to_owned()],
+            ),
+            (
+                "test-support/typescript/tests/integrations.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+        ] {
+            assert!(
+                is_heavy_test_with_tags(Runner::Vitest, &vitest_id, Some(path), &tags),
+                "expected HeavyT3 classification for Vitest `{path}`"
+            );
+        }
+
+        // Heavy Python journeys stay HeavyT3 with or without an explicit test_file.
+        for raw in [
+            "sdks/python/foxhound/tests/journeys/test_j164.py::test_j164",
+            "sdks/python/collie/tests/journeys/test_j131.py::test_j131",
+        ] {
+            let id = TestId::parse(Runner::Pytest, raw).unwrap();
+            assert!(
+                is_heavy_test(Runner::Pytest, &id, None),
+                "expected HeavyT3 classification for pytest `{raw}`"
+            );
+        }
+
+        // Unrelated fast modules stay lightweight.
+        let fast = TestId::parse(Runner::Nextest, "xtask::it repeat::batches").unwrap();
+        assert!(!is_heavy_test(Runner::Nextest, &fast, None));
     }
 }

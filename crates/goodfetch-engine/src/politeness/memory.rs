@@ -35,6 +35,20 @@ impl MemoryTables {
             .downcast_mut()
             .expect("invariant: a table is kept under its own type")
     }
+
+    /// As [`Politeness::change`](super::Politeness::change): loads what
+    /// `reads` names, runs `change` and saves what it wrote.
+    pub(super) fn change<S: KeyState, T>(
+        &mut self,
+        key: &S::Key,
+        reads: S::Reads,
+        change: impl FnOnce(&mut S) -> (T, S::Writes),
+    ) -> T {
+        let mut state = S::load_from(self, key, reads);
+        let (answer, writes) = change(&mut state);
+        state.save_to(self, key, &writes);
+        answer
+    }
 }
 
 /// A waiter of a key, as the file's `waiters` row keeps it; its endpoint
@@ -47,8 +61,8 @@ struct Waiter {
     woken_at: i64,
 }
 
-/// The Permits, waiters and contributions' values of one Run's own
-/// Politeness: the file's tables as plain values.
+/// The Permits and waiters of one Run's own Politeness: the file's permit and
+/// waiter tables as plain values.
 #[derive(Default)]
 pub(super) struct Store {
     /// The key of each Permit held, by its ID.
@@ -61,7 +75,6 @@ pub(super) struct Store {
     waiters: HashMap<String, Vec<Waiter>>,
     /// How many Permits under each key were given back.
     generations: HashMap<String, i64>,
-    pub(super) tables: MemoryTables,
 }
 
 impl Store {
@@ -110,6 +123,7 @@ impl Store {
     /// nothing is reclaimed. `rule` is `take`'s, its type known.
     pub(super) fn taken<R: PermitRule>(
         &mut self,
+        tables: &mut MemoryTables,
         key: &str,
         run_id: &str,
         now: SystemTime,
@@ -117,7 +131,7 @@ impl Store {
         rule: &R,
     ) -> (Taken, Option<Turn>) {
         let in_flight = self.taken_room(key, run_id, now);
-        let mut state = R::State::load_from(&self.tables, key, rule.reads(Step::Take));
+        let mut state = R::State::load_from(tables, key, rule.reads(Step::Take));
         let mut turn = None;
         let taken = match rule.admit(&state, in_flight, now) {
             Verdict::Go => {
@@ -126,7 +140,7 @@ impl Store {
                 self.permits.insert(id, key.to_owned());
                 *self.in_flight.entry(key.to_owned()).or_default() += 1;
                 let writes = rule.started(&mut state, now);
-                state.save_to(&mut self.tables, key, &writes);
+                state.save_to(tables, key, &writes);
                 // A take in turn is a crawl request's own: its send is
                 // reserved with its grant. A copy beside it sends at once.
                 let send_at = in_turn
@@ -134,7 +148,7 @@ impl Store {
                     .then(|| rule.reserved(&mut state, now))
                     .flatten()
                     .map(|(send_at, writes)| {
-                        state.save_to(&mut self.tables, key, &writes);
+                        state.save_to(tables, key, &writes);
                         send_at
                     });
                 if in_turn.waits()
@@ -216,6 +230,7 @@ impl Store {
     /// As the file's `given_back_in`, for a rule `R`.
     pub(super) fn given_back<R: PermitRule>(
         &mut self,
+        tables: &mut MemoryTables,
         permit: &Permit,
         rule: &R,
         ending: Ending,
@@ -227,9 +242,9 @@ impl Store {
             *count = count.saturating_sub(1);
         }
         let others = self.in_flight(&permit.key);
-        let mut state = R::State::load_from(&self.tables, &permit.key, rule.reads(Step::GiveBack));
+        let mut state = R::State::load_from(tables, &permit.key, rule.reads(Step::GiveBack));
         let (ready_at, writes) = rule.ended(&mut state, others, ending, now);
-        state.save_to(&mut self.tables, &permit.key, &writes);
+        state.save_to(tables, &permit.key, &writes);
         let generation = {
             let generation = self.generations.entry(permit.key.clone()).or_default();
             *generation += 1;
@@ -280,19 +295,5 @@ impl Store {
             waiters.retain(|waiter| waiter.run_id != run_id);
             !waiters.is_empty()
         });
-    }
-
-    /// As [`Politeness::change`](super::Politeness::change): loads what
-    /// `reads` names, runs `change` and saves what it wrote.
-    pub(super) fn change<S: KeyState, T>(
-        &mut self,
-        key: &S::Key,
-        reads: S::Reads,
-        change: impl FnOnce(&mut S) -> (T, S::Writes),
-    ) -> T {
-        let mut state = S::load_from(&self.tables, key, reads);
-        let (answer, writes) = change(&mut state);
-        state.save_to(&mut self.tables, key, &writes);
-        answer
     }
 }

@@ -120,6 +120,7 @@ impl StoreBackend {
             metrics: options.metrics.clone(),
             connection: ConnectionState::Connected,
             memory: memory::Store::default(),
+            tables: memory::MemoryTables::default(),
             delegations: BTreeMap::new(),
             recalled: HashMap::new(),
             active_leases: BTreeMap::new(),
@@ -254,11 +255,11 @@ enum StoreCommand {
 trait ErasedStoreChange: Send {
     fn store_target(&self) -> Option<(String, &'static str)>;
     fn delegated_key(&self) -> Option<String>;
-    fn apply_in_memory(&mut self, store: &mut memory::Store) -> Option<Vec<u8>>;
+    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables) -> Option<Vec<u8>>;
     fn apply_with_store_bytes(
         &mut self,
         bytes: Option<&[u8]>,
-        store: &mut memory::Store,
+        tables: &mut memory::MemoryTables,
     ) -> Option<Vec<u8>>;
     fn fail(&mut self, error: PolitenessError);
 }
@@ -287,14 +288,14 @@ where
         S::delegated_under(self.key.borrow()).map(str::to_owned)
     }
 
-    fn apply_in_memory(&mut self, store: &mut memory::Store) -> Option<Vec<u8>> {
+    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables) -> Option<Vec<u8>> {
         let change = self.change.take()?;
         let key = self.key.borrow();
-        let mut state = S::load_from(&store.tables, key, self.reads);
+        let mut state = S::load_from(tables, key, self.reads);
         let (result, writes) = change(&mut state);
-        state.save_to(&mut store.tables, key, &writes);
+        state.save_to(tables, key, &writes);
         let persist = if S::asked(&writes) {
-            S::encode_store_from(&store.tables, key).or_else(|| state.encode_store())
+            S::encode_store_from(tables, key).or_else(|| state.encode_store())
         } else {
             None
         };
@@ -307,15 +308,15 @@ where
     fn apply_with_store_bytes(
         &mut self,
         bytes: Option<&[u8]>,
-        store: &mut memory::Store,
+        tables: &mut memory::MemoryTables,
     ) -> Option<Vec<u8>> {
         let change = self.change.take()?;
         let key = self.key.borrow();
         let mut state = S::load_store(bytes, self.reads)
-            .unwrap_or_else(|| S::load_from(&store.tables, key, self.reads));
+            .unwrap_or_else(|| S::load_from(tables, key, self.reads));
         let (result, writes) = change(&mut state);
-        state.save_to(&mut store.tables, key, &writes);
-        let encoded = S::encode_store_from(&store.tables, key).or_else(|| state.encode_store());
+        state.save_to(tables, key, &writes);
+        let encoded = S::encode_store_from(tables, key).or_else(|| state.encode_store());
         if let Some(answer) = self.answer.take() {
             let _ = answer.send(Ok(result));
         }
@@ -394,6 +395,7 @@ struct StoreActor {
     metrics: Option<Metrics>,
     connection: ConnectionState,
     memory: memory::Store,
+    tables: memory::MemoryTables,
     delegations: BTreeMap<String, StoreDelegation>,
     /// Local delegated permit ID -> `(key, store_token)` for permits promoted
     /// to store leases (or degraded permits on outage expiry).
@@ -791,7 +793,7 @@ impl StoreActor {
                             },
                         );
                     }
-                    delegation.rule.0.forget(&mut self.memory.tables, key);
+                    delegation.rule.0.forget(&mut self.tables, key);
                 }
                 for run_id in waiting {
                     self.record_waiter(key, &run_id);
@@ -812,7 +814,7 @@ impl StoreActor {
         {
             delegation.runs.push(holder.clone());
         }
-        let (mut taken, turn) = take.in_memory(&mut self.memory);
+        let (mut taken, turn) = take.in_memory(&mut self.memory, &mut self.tables);
         if let Taken::Granted(permit) = &mut taken {
             permit.delegated = true;
         }
@@ -897,7 +899,7 @@ impl StoreActor {
         };
         let local_in_flight = self.local_in_flight_count(key);
         let verdict = take.rule.0.admit_degraded_store(
-            &mut self.memory.tables,
+            &mut self.tables,
             key,
             local_in_flight,
             granted_share,
@@ -977,8 +979,7 @@ impl StoreActor {
                 if let Some(part) = rule.0.store_part()
                     && let Some(bytes) = state.get(part)
                 {
-                    rule.0
-                        .decode_store_into(&mut self.memory.tables, key, bytes);
+                    rule.0.decode_store_into(&mut self.tables, key, bytes);
                 }
                 self.delegations.insert(
                     key.to_owned(),
@@ -1089,7 +1090,7 @@ impl StoreActor {
         };
         let stored = state_map.remove(part);
         let (verdict, effective_cap, delay) = take.rule.0.prepare_store_take(
-            &self.memory.tables,
+            &self.tables,
             key,
             stored.as_deref(),
             in_flight,
@@ -1188,7 +1189,7 @@ impl StoreActor {
         match result {
             TakeShared::Granted { in_flight } => {
                 take.rule.0.record_store_granted(
-                    &mut self.memory.tables,
+                    &mut self.tables,
                     key,
                     stored_bytes.as_deref(),
                     take.now,
@@ -1252,7 +1253,7 @@ impl StoreActor {
             .map_or(0, |active| active.last_in_flight.saturating_sub(1));
         let (ready_at, updated_bytes) =
             rule.0
-                .ended_store(&mut self.memory.tables, &permit.key, others, ending, now);
+                .ended_store(&mut self.tables, &permit.key, others, ending, now);
 
         tracing::trace!(
             target: TRACE_TARGET,
@@ -1310,7 +1311,7 @@ impl StoreActor {
             let others = degraded_permit.last_in_flight.saturating_sub(1);
             let (ready_at, _) =
                 rule.0
-                    .ended_store(&mut self.memory.tables, &permit.key, others, ending, now);
+                    .ended_store(&mut self.tables, &permit.key, others, ending, now);
             tracing::trace!(
                 target: TRACE_TARGET,
                 transition = "give_back",
@@ -1328,9 +1329,9 @@ impl StoreActor {
         }
 
         // Delegated Permit: served completely in memory (`E6.transactions = 0`).
-        let (ready_at, turn) = rule
-            .0
-            .given_back_in_memory(&mut self.memory, permit, ending, now);
+        let (ready_at, turn) =
+            rule.0
+                .given_back_in_memory(&mut self.memory, &mut self.tables, permit, ending, now);
         tracing::trace!(
             target: TRACE_TARGET,
             transition = "give_back",
@@ -1340,7 +1341,7 @@ impl StoreActor {
         if ending != Ending::Done
             && !self.is_degraded()
             && let Some(part) = rule.0.store_part()
-            && let Some(bytes) = rule.0.encode_store_from(&self.memory.tables, &permit.key)
+            && let Some(bytes) = rule.0.encode_store_from(&self.tables, &permit.key)
         {
             self.work.count(Row::PolitenessOriginTransactions);
             if let Err(error) = self
@@ -1422,7 +1423,7 @@ impl StoreActor {
         if let Some(delegated_key) = change.delegated_key()
             && self.has_live_delegation(&delegated_key)
         {
-            let persist = change.apply_in_memory(&mut self.memory);
+            let persist = change.apply_in_memory(&mut self.tables);
             if !self.is_degraded()
                 && let (Some(bytes), Some((store_key, part))) = (persist, change.store_target())
             {
@@ -1442,18 +1443,18 @@ impl StoreActor {
             return;
         }
         let Some((store_key, part)) = change.store_target() else {
-            change.apply_in_memory(&mut self.memory);
+            change.apply_in_memory(&mut self.tables);
             return;
         };
         if self.is_degraded() {
-            change.apply_in_memory(&mut self.memory);
+            change.apply_in_memory(&mut self.tables);
             return;
         }
         let loaded = match self.store.load_state(&store_key, part).await {
             Ok(bytes) => bytes,
             Err(error) if matches!(error, StoreError::Unreachable(_)) => {
                 self.enter_degraded(error.to_string());
-                change.apply_in_memory(&mut self.memory);
+                change.apply_in_memory(&mut self.tables);
                 return;
             }
             Err(error) => {
@@ -1461,7 +1462,7 @@ impl StoreActor {
                 return;
             }
         };
-        if let Some(updated) = change.apply_with_store_bytes(loaded.as_deref(), &mut self.memory)
+        if let Some(updated) = change.apply_with_store_bytes(loaded.as_deref(), &mut self.tables)
             && let Err(error) = self
                 .store
                 .save_state(&store_key, STATE_TTL, part, &updated)
@@ -1507,12 +1508,8 @@ impl StoreActor {
             tokens.push(self.permit_token(*permit_id));
         }
         let state_part = delegation.rule.0.store_part();
-        let state_bytes = state_part.and_then(|_| {
-            delegation
-                .rule
-                .0
-                .encode_store_from(&self.memory.tables, key)
-        });
+        let state_bytes =
+            state_part.and_then(|_| delegation.rule.0.encode_store_from(&self.tables, key));
         let mut state_args: Vec<(&str, &[u8])> = Vec::new();
         if let (Some(part), Some(bytes)) = (state_part, state_bytes.as_deref()) {
             state_args.push((part, bytes));
@@ -1558,7 +1555,7 @@ impl StoreActor {
         for run_id in waiting {
             self.record_waiter(key, &run_id);
         }
-        delegation.rule.0.forget(&mut self.memory.tables, key);
+        delegation.rule.0.forget(&mut self.tables, key);
         if recalled {
             self.memory.recall(key);
             self.shared.insert(key.to_owned());

@@ -96,6 +96,7 @@ pub(super) struct FileBackend {
     commits: Commits,
     work: CountedWork,
     store: memory::Store,
+    tables: memory::MemoryTables,
     delegations: BTreeMap<String, Delegation>,
     asked: Vec<Asked>,
     /// The file's row of each Permit a recalled Delegation granted and
@@ -125,6 +126,7 @@ impl FileBackend {
             commits,
             work,
             store: memory::Store::default(),
+            tables: memory::MemoryTables::default(),
             delegations: BTreeMap::new(),
             asked: Vec::new(),
             recalled: HashMap::new(),
@@ -177,7 +179,7 @@ impl FileBackend {
         {
             delegation.runs.push(holder.clone());
         }
-        let (mut taken, turn) = take.in_memory(&mut self.store);
+        let (mut taken, turn) = take.in_memory(&mut self.store, &mut self.tables);
         if let Taken::Granted(permit) = &mut taken {
             permit.delegated = true;
         }
@@ -222,7 +224,7 @@ impl FileBackend {
         let Some(endpoint) = &context.endpoint else {
             return;
         };
-        let tables = &mut self.store.tables;
+        let tables = &mut self.tables;
         let mut delegated = Vec::new();
         let taken = transaction(
             &self.connection,
@@ -261,11 +263,7 @@ impl FileBackend {
             }
             Err(error) => {
                 for asked in delegated {
-                    asked
-                        .take
-                        .rule
-                        .0
-                        .forget(&mut self.store.tables, &asked.take.key);
+                    asked.take.rule.0.forget(&mut self.tables, &asked.take.key);
                 }
                 tracing::warn!(%error, "the Politeness file's Delegations were not taken; their Permits are taken in the file");
             }
@@ -313,13 +311,13 @@ impl FileBackend {
             }
             return Ok(given);
         }
-        let (ready_at, turn) = rule
-            .0
-            .given_back_in_memory(&mut self.store, permit, ending, now);
+        let (ready_at, turn) =
+            rule.0
+                .given_back_in_memory(&mut self.store, &mut self.tables, permit, ending, now);
         // An ending other than done is what the site asked, a back-off or
         // a wait: an origin's work, as a site's ask is (#1899).
         if ending != Ending::Done {
-            let tables = &self.store.tables;
+            let tables = &self.tables;
             transaction(
                 &self.connection,
                 &self.commits,
@@ -379,9 +377,9 @@ impl FileBackend {
             .map_err(failed);
         }
         let mut state =
-            S::load_delegated(&self.connection, &self.store.tables, key, reads).map_err(failed)?;
+            S::load_delegated(&self.connection, &self.tables, key, reads).map_err(failed)?;
         let (answer, writes) = change(&mut state);
-        state.save_to(&mut self.store.tables, key, &writes);
+        state.save_to(&mut self.tables, key, &writes);
         if S::asked(&writes) {
             transaction(
                 &self.connection,
@@ -410,7 +408,7 @@ impl FileBackend {
             return Ok(Vec::new());
         };
         let (permits, waiting) = self.store.recall_view(key);
-        let (holder, tables) = (&delegation.holder, &self.store.tables);
+        let (holder, tables) = (&delegation.holder, &self.tables);
         let endpoint = context.endpoint.as_deref().unwrap_or_default();
         let (rows, turn) = transaction(
             &self.connection,
@@ -453,7 +451,7 @@ impl FileBackend {
         );
         self.recalled.extend(permits.into_iter().zip(rows));
         if let Some(delegation) = self.delegations.remove(key) {
-            delegation.rule.0.forget(&mut self.store.tables, key);
+            delegation.rule.0.forget(&mut self.tables, key);
         }
         self.store.recall(key);
         self.shared.insert(key.to_owned());
@@ -523,7 +521,7 @@ impl FileBackend {
         if idle.is_empty() && rehold.is_empty() {
             return Ok(Vec::new());
         }
-        let (delegations, tables) = (&self.delegations, &self.store.tables);
+        let (delegations, tables) = (&self.delegations, &self.tables);
         let turns = transaction(
             &self.connection,
             &self.commits,
@@ -553,7 +551,7 @@ impl FileBackend {
         )?;
         for key in idle {
             if let Some(delegation) = self.delegations.remove(&key) {
-                delegation.rule.0.forget(&mut self.store.tables, &key);
+                delegation.rule.0.forget(&mut self.tables, &key);
                 self.store.forget(&key);
             }
         }

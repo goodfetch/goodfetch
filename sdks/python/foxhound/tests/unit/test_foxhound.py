@@ -10,6 +10,7 @@ not expect, `hello` included, and on a step left unused. Collie's
 
 from __future__ import annotations
 
+import inspect
 import signal
 import sys
 from typing import TYPE_CHECKING
@@ -18,16 +19,45 @@ import pytest
 from collie_tracer import start_and_finish
 from connection_library import finish_one_run
 from goodfetch_collie import AsyncCollie, Collie
+from goodfetch_collie.testing import (
+    async_connect_over as collie_async_connect_over,
+)
+from goodfetch_collie.testing import (
+    connect_over as collie_connect_over,
+)
+from goodfetch_collie_client._sdk_handlers import (
+    declared_handlers,
+    serve_async_handlers,
+    serve_sync_handlers,
+)
 from goodfetch_collie_client.connection import EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
     NotInProductError,
     UnavailableError,
 )
-from goodfetch_collie_client.generated.models import Product, StartedAs
+from goodfetch_collie_client.generated.models import (
+    ExtractContentParams,
+    ExtractContentResult,
+    Product,
+    StartedAs,
+)
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.run import AsyncRun, Run
-from goodfetch_foxhound import AsyncFoxhound, Foxhound
+from goodfetch_foxhound import (
+    AsyncFoxhound,
+    BackendRequest,
+    BackendResponse,
+    Foxhound,
+    SinkDelivery,
+)
+from goodfetch_foxhound._handler_server import (
+    declared_foxhound_handlers,
+    merge_declared_handlers,
+    merge_served_handlers,
+    serve_async_foxhound_handlers,
+    serve_sync_foxhound_handlers,
+)
 from goodfetch_foxhound.generated.errors import ClientGoneError
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import (
@@ -352,3 +382,93 @@ async def test_foxhounds_engine_path_variable_moves_no_collie_program(
         "Install goodfetch-collie's platform wheel for this system, which holds "
         "its engine, or set GOODFETCH_COLLIE_ENGINE_PATH to Collie's executable.",
     )
+
+
+@pytest.mark.covers("story:11-1003")
+@pytest.mark.parametrize(
+    ("collie_fn", "foxhound_fn"),
+    [
+        pytest.param(AsyncCollie.connect, AsyncFoxhound.connect, id="async-connect"),
+        pytest.param(Collie.connect, Foxhound.connect, id="sync-connect"),
+        pytest.param(
+            collie_async_connect_over, async_connect_over, id="async-connect-over"
+        ),
+        pytest.param(collie_connect_over, connect_over, id="sync-connect-over"),
+    ],
+)
+def test_connect_accepts_every_collie_connect_parameter(
+    collie_fn: object, foxhound_fn: object
+) -> None:
+    """Foxhound `connect` and `connect_over` accept Collie's options."""
+    collie_params = set(inspect.signature(collie_fn).parameters)  # type: ignore[arg-type]
+    foxhound_params = set(inspect.signature(foxhound_fn).parameters)  # type: ignore[arg-type]
+    assert collie_params <= foxhound_params
+    assert "resolve_secret" in foxhound_params
+    assert "sdk_handlers" in foxhound_params
+
+
+@pytest.mark.covers("story:11-1008")
+def test_merge_handlers_combines_collie_sdk_handlers_with_foxhound_handlers() -> None:
+    """Collie Plugin-kind handlers merge cleanly with Foxhound's `fetch`/`sink`."""
+
+    async def _async_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(status=200, headers={}, body=req.url.encode("utf-8"))
+
+    async def _async_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    async def _async_extract(params: ExtractContentParams) -> ExtractContentResult:
+        del params
+        return ExtractContentResult(markdown="ok", metadata={}, text="ok")
+
+    def _sync_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(status=200, headers={}, body=req.url.encode("utf-8"))
+
+    def _sync_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    def _sync_extract(params: ExtractContentParams) -> ExtractContentResult:
+        del params
+        return ExtractContentResult(markdown="ok", metadata={}, text="ok")
+
+    declared = merge_declared_handlers(
+        declared_handlers({"extractors": {"custom-extract": _async_extract}}),
+        declared_foxhound_handlers(
+            {"custom-fetch": _async_fetch}, {"custom-sink": _async_sink}
+        ),
+    )
+    assert declared == {
+        "extract": ["custom-extract"],
+        "fetch": ["custom-fetch"],
+        "sink": ["custom-sink"],
+    }
+
+    async_served = merge_served_handlers(
+        serve_async_handlers({"extractors": {"custom-extract": _async_extract}}),
+        serve_async_foxhound_handlers(
+            {"custom-fetch": _async_fetch}, {"custom-sink": _async_sink}
+        ),
+    )
+    assert async_served is not None
+    assert set(async_served) == {
+        "extract.content",
+        "fetch.request",
+        "sink.probe",
+        "sink.deliver",
+        "sink.finish",
+    }
+
+    sync_served = merge_served_handlers(
+        serve_sync_handlers({"extractors": {"custom-extract": _sync_extract}}),
+        serve_sync_foxhound_handlers(
+            {"custom-fetch": _sync_fetch}, {"custom-sink": _sync_sink}
+        ),
+    )
+    assert sync_served is not None
+    assert set(sync_served) == {
+        "extract.content",
+        "fetch.request",
+        "sink.probe",
+        "sink.deliver",
+        "sink.finish",
+    }

@@ -10,6 +10,11 @@ TypeScript's `settings.test-d.ts` of Foxhound's package is its twin.
 
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client.generated.models import (
+    ExtractContentParams,
+    ExtractContentResult,
+)
+from goodfetch_collie_client.secrets import SecretRequest
 from goodfetch_foxhound import (
     AsyncFoxhound,
     BackendRequest,
@@ -38,20 +43,46 @@ async def _async_sink(delivery: SinkDelivery) -> None:
     del delivery
 
 
+def _secret(request: SecretRequest) -> str:
+    return f"secret:{request.name}"
+
+
+async def _async_secret(request: SecretRequest) -> str:
+    return _secret(request)
+
+
+def _extractor(params: ExtractContentParams) -> ExtractContentResult:
+    del params
+    raise NotImplementedError
+
+
+async def _async_extractor(params: ExtractContentParams) -> ExtractContentResult:
+    return _extractor(params)
+
+
 async def registers_each_ways_handlers() -> None:
     """Coroutine functions on `AsyncFoxhound`, plain ones on `Foxhound`."""
     await AsyncFoxhound.connect(
         fetch_backends={"mine": _async_backend},
         sinks={"mine": _async_sink},
+        resolve_secret=_async_secret,
+        extractors={"mine": _async_extractor},
         settings={"crawl": {"max_depth": 2}},
     )
-    Foxhound.connect(fetch_backends={"mine": _backend}, sinks={"mine": _sink})
+    Foxhound.connect(
+        fetch_backends={"mine": _backend},
+        sinks={"mine": _sink},
+        resolve_secret=_secret,
+        extractors={"mine": _extractor},
+    )
 
 
 async def refuses_the_other_ways_handlers() -> None:
     """A plain function on `AsyncFoxhound`, or a coroutine one on `Foxhound`."""
     await AsyncFoxhound.connect(fetch_backends={"mine": _backend})  # type: ignore[dict-item]
     Foxhound.connect(sinks={"mine": _async_sink})  # type: ignore[dict-item]
+    await AsyncFoxhound.connect(resolve_secret=_secret)  # type: ignore[arg-type]
+    Foxhound.connect(resolve_secret=_async_secret)  # type: ignore[arg-type]
 
 
 def refuses_a_configuration_only_key() -> None:

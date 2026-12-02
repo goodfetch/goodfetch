@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 21] = [
+const ALL_HOST_CALLS: [&str; 22] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -60,6 +60,7 @@ const ALL_HOST_CALLS: [&str; 21] = [
     "journeys-tasks --check",
     "features-tests clients-tests",
     "docs-site-build",
+    "docs-site-links",
     "docs-site-axe",
     "_suite pre-merge all",
     "features-audit",
@@ -68,7 +69,7 @@ const ALL_HOST_CALLS: [&str; 21] = [
 ];
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 21] = [
+const CHANGED_HOST_CALLS: [&str; 22] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -85,6 +86,7 @@ const CHANGED_HOST_CALLS: [&str; 21] = [
     "journeys-tasks --check",
     "features-tests clients-tests",
     "docs-site-build",
+    "docs-site-links",
     "docs-site-axe",
     "_suite pre-merge",
     "features-audit",
@@ -120,10 +122,11 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
     "windows",
 ];
 
-/// The calls `just pre-merge quick` makes, in their order: last, xtask's
-/// codegen tests, which run when the change reaches what only they check
-/// (issue 2892).
-const QUICK_CALLS: [&str; 12] = [
+/// The calls `just pre-merge quick` makes, in their order: includes
+/// `codegen-tests` and (when `Job::Docs` is selected) docs-site build, offline
+/// links, incremental `N4` accessibility check, and changed `docs-samples`
+/// (`N5`, #4344).
+const QUICK_CALLS: [&str; 16] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -136,15 +139,23 @@ const QUICK_CALLS: [&str; 12] = [
     "counts --fast",
     "journeys-tasks --check",
     "codegen-tests",
+    "docs-site-build",
+    "docs-site-links",
+    "docs-site-axe",
+    "docs-samples-changed",
 ];
 
-/// The calls `just pre-merge docs` makes, in their order.
-const DOCS_CALLS: [&str; 5] = [
+/// The calls `just pre-merge docs` makes, in their order (`N5`, #4344).
+const DOCS_CALLS: [&str; 9] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "lint-documents",
+    "docs-site-build",
+    "docs-site-links",
+    "docs-site-axe",
+    "docs-samples-changed",
 ];
 
 /// `setup`, then `calls`, then `last`, as a run lists them.
@@ -177,6 +188,7 @@ fn plan(
         .into_iter()
         .chain(listed(workspace, "quick"))
         .chain(listed(workspace, "t2"))
+        .chain(listed(workspace, "docs"))
         .filter(|step| step.kind != "command" && seen.insert(step.name.clone()))
     {
         let (action, members, why) = actions.iter().find(|(name, ..)| *name == step.name).map_or(
@@ -575,7 +587,13 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
     let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..7]
         .iter()
         .copied()
-        .chain(["counts-fast"])
+        .chain([
+            "counts-fast",
+            "docs-site-build",
+            "docs-site-links",
+            "docs-site-axe",
+            "docs-samples-changed",
+        ])
         .map(|step| (step, "left", "-", "the local layer owns it"))
         .collect();
     let hosted_plan = plan(&workspace, "none", "planned", "-", "-", &left);
@@ -614,9 +632,8 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
     assert_eq!(recorded, expected);
 }
 
-/// The docs form runs its steps, for a change of documents alone (`xtask
-/// affected`'s `gate=docs`), in their order: no OS service, no step beside
-/// the host's.
+/// The docs form runs its planned, recorded steps for a change of documents
+/// alone (`xtask affected`'s `gate=docs`, `N5`, #4344), in their order.
 #[test]
 fn the_docs_form_runs_only_the_checks_that_read_documents_and_commits() {
     let workspace = Workspace::from_fixture("empty");
@@ -627,7 +644,11 @@ fn the_docs_form_runs_only_the_checks_that_read_documents_and_commits() {
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(
         run.calls,
-        calls_between(&[], &DOCS_CALLS, &["_skips-report"])
+        calls_between(HOST_SETUP, &DOCS_CALLS, &["_skips-report"])
+    );
+    assert_eq!(
+        run.gate.first().map(String::as_str),
+        Some("_gate-plan docs merge")
     );
 }
 
@@ -673,7 +694,7 @@ fn red_line(step: &str, status: i32) -> String {
 /// and fail with the red step's status, naming it last.
 #[rstest]
 #[case::quick("quick", HOST_SETUP, &QUICK_CALLS)]
-#[case::docs("docs", &[], &DOCS_CALLS)]
+#[case::docs("docs", HOST_SETUP, &DOCS_CALLS)]
 fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
     #[case] form: &str,
     #[case] setup: &[&str],
@@ -706,7 +727,7 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 29] = [
+const RECORDED_STEPS: [&str; 30] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -723,6 +744,7 @@ const RECORDED_STEPS: [&str; 29] = [
     "journeys-tasks",
     "features-tests",
     "docs-site-build",
+    "docs-site-links",
     "docs-site-axe",
     "pre-merge",
     "stress",
@@ -741,7 +763,7 @@ const RECORDED_STEPS: [&str; 29] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 20] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -758,6 +780,7 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 20] = [
     "journeys-tasks --check",
     "features-tests clients-tests",
     "docs-site-build",
+    "docs-site-links",
     "docs-site-axe",
     "_suite pre-merge all",
     "stress",
@@ -1019,7 +1042,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    17,
+    18,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -1031,7 +1054,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    19,
+    20,
     "`stress.members=`"
 )]
 #[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]
@@ -1316,8 +1339,7 @@ fn each_step_logs_when_it_started_and_ended(#[case] form: &str) {
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let (times, unended) = step_times(&run.stdout);
     assert!(unended.is_empty(), "never ended: {unended:?}");
-    // The docs form runs no test, so it sets up no OS service.
-    let mut expected: Vec<&str> = if cfg!(target_os = "linux") && form != "docs" {
+    let mut expected: Vec<&str> = if cfg!(target_os = "linux") {
         vec!["os-services"]
     } else {
         vec![]
@@ -1846,9 +1868,12 @@ fn a_step_beside_still_running_when_the_gate_cannot_go_on_records_nothing() {
 }
 
 #[rstest]
-#[case::what_changed("")]
-#[case::docs("docs")]
-fn only_the_whole_workspace_gates_plan_and_record(#[case] form: &str) {
+#[case::what_changed("", false)]
+#[case::docs("docs", true)]
+fn only_the_whole_workspace_gates_plan_and_record(
+    #[case] form: &str,
+    #[case] plans_and_records: bool,
+) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), incremental_plan(&workspace)).unwrap();
@@ -1857,7 +1882,7 @@ fn only_the_whole_workspace_gates_plan_and_record(#[case] form: &str) {
     let run = pre_merge(&workspace, &stand_in, args);
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(run.gate.is_empty(), "{:?}", run.gate);
+    assert_eq!(!run.gate.is_empty(), plans_and_records, "{:?}", run.gate);
 }
 
 /// A run stopped during the exercise audit leaves the Pre-merge suite's
@@ -2866,5 +2891,131 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         1,
         "non-Rust suites (including Playwright docs-site) must run exactly once: {:?}",
         run.calls
+    );
+}
+
+/// `Form::Docs` runs through planning, narrowing-variable refusal, signed
+/// recording, local JUnit ingestion, and skips docs-site steps cleanly when
+/// the plan marks them `not-reached` (non-site Markdown fast path; `N5`, #4344).
+#[test]
+fn docs_form_enforces_narrowing_vars_records_steps_ingests_junit_and_honors_not_reached() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    // 1. Narrowing environment variables are refused on `docs` just like `quick`/`t2`/`all`.
+    for (var, val) in [
+        ("GOODFETCH_DOCS_AXE_PAGES_FILE", "pages.json"),
+        ("GOODFETCH_DOCS_SAMPLES_FILTER", "filter.json"),
+        ("GOODFETCH_DOCS_LINKS_SEPARATE", "1"),
+        ("PWTEST_WORKERS", "1"),
+    ] {
+        let refused = pre_merge_with_env(&workspace, &stand_in, &["docs"], &[(var, val)]);
+        assert_eq!(
+            refused.code,
+            Some(2),
+            "{var} must be refused on docs gate: {}",
+            refused.stderr
+        );
+        assert!(refused.stderr.contains(var), "{}", refused.stderr);
+    }
+
+    // 2. Planned docs run with `Job::Docs` selected records all 9 steps and ingests JUnit.
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    let full_docs = pre_merge(&workspace, &stand_in, &["docs"]);
+    assert_eq!(full_docs.code, Some(0), "{}", full_docs.stderr);
+    assert_eq!(
+        full_docs.calls,
+        calls_between(HOST_SETUP, &DOCS_CALLS, &["_skips-report"])
+    );
+    let expected_recorded: Vec<String> = [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "lint-documents",
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ]
+    .iter()
+    .map(|step| format!("_gate-record merge planned {step} pass"))
+    .collect();
+    assert_eq!(full_docs.gate[0], "_gate-plan docs merge");
+    assert_eq!(full_docs.gate[1..], expected_recorded);
+    let raw_calls = std::fs::read_to_string(stand_in.join("calls")).unwrap();
+    assert!(
+        raw_calls
+            .lines()
+            .any(|l| l == "_gate-ingest-results docs pass"),
+        "expected JUnit ingestion for docs gate:\n{raw_calls}"
+    );
+
+    // 3. Non-site Markdown fast path (`not-reached` on the 4 docs-site steps):
+    //    skips build/links/axe/samples cleanly and records only commit checks + lint-documents.
+    assert_docs_non_site_fast_path(&workspace, &stand_in);
+}
+
+fn assert_docs_non_site_fast_path(workspace: &Workspace, stand_in: &Path) {
+    let _ = std::fs::remove_file(stand_in.join("calls"));
+    let fast_plan = plan(
+        workspace,
+        "none",
+        "planned",
+        "-",
+        "-",
+        &[
+            (
+                "docs-site-build",
+                "not-reached",
+                "-",
+                "does not select Job::Docs",
+            ),
+            (
+                "docs-site-links",
+                "not-reached",
+                "-",
+                "does not select Job::Docs",
+            ),
+            (
+                "docs-site-axe",
+                "not-reached",
+                "-",
+                "does not select Job::Docs",
+            ),
+            (
+                "docs-samples-changed",
+                "not-reached",
+                "-",
+                "does not select Job::Docs",
+            ),
+        ],
+    );
+    std::fs::write(stand_in.join("plan"), fast_plan).unwrap();
+    let fast_docs = pre_merge(workspace, stand_in, &["docs"]);
+    assert_eq!(fast_docs.code, Some(0), "{}", fast_docs.stderr);
+    assert_eq!(
+        fast_docs.calls,
+        calls_between(
+            HOST_SETUP,
+            &[
+                "dco",
+                "commit-messages",
+                "floor-guard",
+                "commit-leaks",
+                "lint-documents",
+            ],
+            &["_skips-report"]
+        )
+    );
+    assert_eq!(
+        fast_docs.gate[1..],
+        [
+            "_gate-record merge planned dco pass",
+            "_gate-record merge planned commit-messages pass",
+            "_gate-record merge planned floor-guard pass",
+            "_gate-record merge planned commit-leaks pass",
+            "_gate-record merge planned lint-documents pass",
+        ]
     );
 }

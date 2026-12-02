@@ -108,6 +108,19 @@ docs-site-build:
     cargo run --quiet --bin xtask -- docs-samples extract
     cargo run --quiet --bin xtask -- docs-samples check --language-check target/docs-site/language-check.json
 
+# Runs the offline internal link and `#fragment` check (`lychee`) over the
+# prebuilt docs site (`N5`, #4344; ADR 0135), decoupled from unrelated browser
+# suites so `docs` and `quick` gates verify links directly.
+docs-site-links:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target/junit
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE=target/junit/playwright-docs-links.xml \
+      pnpm exec playwright test \
+        --project=docs-site \
+        website/tests/links.spec.ts
+
 # Runs the docs-site Playwright `axe` WCAG 2.2 AA accessibility shards
 # (16 light + 16 dark, or the targeted incremental subset named in
 # `GOODFETCH_DOCS_AXE_PAGES_FILE`, `N4` #4341) over the prebuilt docs site
@@ -134,6 +147,125 @@ docs-site-axe:
         --grep="every page of next passes axe" \
         "--shuffle=$seed" \
         ${skip_playwright[@]+"${skip_playwright[@]}"}
+
+# Compares extracted runnable docs code samples against the change base and
+# executes only newly added or modified runnable samples through their
+# respective language runners (`N5`, #4344; ADR 0135), invoking zero sample
+# runners when a docs edit alters only prose or non-runnable blocks.
+docs-samples-changed base="" head="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ci/output-value.sh
+    mkdir -p target/docs-samples
+    filter_file="$PWD/target/docs-samples/changed-filter.json"
+    diff_args=(--write-filter "$filter_file")
+    [[ -z "{{ base }}" ]] || diff_args+=(--base "{{ base }}")
+    [[ -z "{{ head }}" ]] || diff_args+=(--head "{{ head }}")
+    summary=$(cargo run --quiet --bin xtask -- docs-samples changed "${diff_args[@]}")
+    count=$(output_value count "$summary")
+    if [[ "$count" == "0" ]]; then
+      echo "docs-samples-changed: zero newly added or modified runnable samples; skipping sample runners."
+      exit 0
+    fi
+    runners=$(output_value runners "$summary")
+    vitest_collie=$(output_value vitest_collie "$summary")
+    vitest_foxhound=$(output_value vitest_foxhound "$summary")
+    pytest_collie=$(output_value pytest_collie "$summary")
+    pytest_foxhound=$(output_value pytest_foxhound "$summary")
+    trycmd_collie=$(output_value trycmd_collie "$summary")
+    trycmd_foxhound=$(output_value trycmd_foxhound "$summary")
+    rmcp_collie=$(output_value rmcp_collie "$summary")
+    rmcp_foxhound=$(output_value rmcp_foxhound "$summary")
+    rustdoc_collie=$(output_value rustdoc_collie "$summary")
+    rustdoc_foxhound=$(output_value rustdoc_foxhound "$summary")
+    echo "docs-samples-changed: executing $count changed runnable sample(s) via [$runners]"
+    if [[ ! -f target/docs-samples/manifest.json ]]; then
+      cargo run --quiet --bin xtask -- docs-samples extract
+    fi
+    tools=(--tool proving_ground --tool test_env)
+    if (( vitest_collie + pytest_collie + trycmd_collie + rmcp_collie > 0 )) || [[ -n "$rustdoc_collie" ]]; then
+      tools+=(--tool collie)
+    fi
+    if (( vitest_foxhound + pytest_foxhound + trycmd_foxhound + rmcp_foxhound > 0 )) || [[ -n "$rustdoc_foxhound" ]]; then
+      tools+=(--tool foxhound)
+    fi
+    export GOODFETCH_TEST_SUITE=pre-merge
+    {{ just_executable() }} _test-tools "${tools[@]}"
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    export GOODFETCH_DOCS_SAMPLES_FILTER="$filter_file"
+    export GOODFETCH_DOCS_SAMPLES_DIR="$PWD/target/docs-samples"
+    if (( vitest_collie > 0 )); then
+      pnpm exec vitest run sdks/typescript/collie/tests/docs-samples.test.ts
+    fi
+    if (( vitest_foxhound > 0 )); then
+      pnpm exec vitest run sdks/typescript/foxhound/tests/docs-samples.test.ts
+    fi
+    if (( pytest_collie > 0 )); then
+      uv run pytest sdks/python/collie/tests/integration/test_collie_docs_samples.py -k "test_collie_python_docs_sample and not fixture"
+    fi
+    if (( pytest_foxhound > 0 )); then
+      uv run pytest sdks/python/foxhound/tests/integration/test_foxhound_docs_samples.py -k "test_foxhound_python_docs_sample"
+    fi
+    if (( trycmd_collie > 0 )); then
+      cargo nextest run --cargo-profile {{ test_profile }} -p goodfetch-collie --test it -E 'test(=docs_samples::trycmd_docs_samples_run_against_local_proving_ground)'
+    fi
+    if (( trycmd_foxhound > 0 )); then
+      cargo nextest run --cargo-profile {{ test_profile }} -p goodfetch-foxhound --test it -E 'test(=docs_samples::trycmd_docs_samples_run_against_local_proving_ground)'
+    fi
+    if (( rmcp_collie > 0 )); then
+      cargo nextest run --cargo-profile {{ test_profile }} -p goodfetch-collie --test it -E 'test(=docs_samples::rmcp_docs_samples_run_against_local_proving_ground)'
+    fi
+    if (( rmcp_foxhound > 0 )); then
+      cargo nextest run --cargo-profile {{ test_profile }} -p goodfetch-foxhound --test it -E 'test(=docs_samples::rmcp_docs_samples_run_against_local_proving_ground)'
+    fi
+    if [[ -n "$rustdoc_collie" || -n "$rustdoc_foxhound" ]]; then
+      doc_env_pid=""
+      doc_env_fifo=""
+      doc_env_out=""
+      cleanup_doc_env() {
+        if [[ -n "$doc_env_pid" ]]; then
+          exec 9>&- 2>/dev/null || true
+          wait "$doc_env_pid" 2>/dev/null || true
+          doc_env_pid=""
+        fi
+        rm -f "$doc_env_fifo" "$doc_env_out"
+      }
+      trap cleanup_doc_env EXIT
+      doc_cmd_env=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+      test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+      if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+        doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+        mkfifo "$doc_env_fifo"
+        doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+        "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+        doc_env_pid=$!
+        exec 9>"$doc_env_fifo"
+        for _ in $(seq 1 300); do
+          if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
+          sleep 0.1
+        done
+        pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+        if [[ -n "$pg_addr" ]]; then
+          pg_port="${pg_addr##*:}"
+          doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
+        fi
+        while IFS= read -r kv; do
+          [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
+        done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
+      fi
+      host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+      runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
+      runner_var="${runner_var//-/_}"
+      doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+      for ident in $rustdoc_collie; do
+        env "${doc_cmd_env[@]}" cargo test -p goodfetch-collie --doc --profile {{ test_profile }} "docs_samples::${ident}"
+      done
+      for ident in $rustdoc_foxhound; do
+        env "${doc_cmd_env[@]}" cargo test -p goodfetch-foxhound --doc --profile {{ test_profile }} "docs_samples::${ident}"
+      done
+      cleanup_doc_env
+      trap - EXIT
+    fi
 
 # Extracts every docs and published-package README sample (enforcing ADR 0097's
 # cross-Product names check) and compares the manifest against `language-check`

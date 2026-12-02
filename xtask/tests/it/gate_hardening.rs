@@ -393,9 +393,10 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted t2-suite/smoke-journeys break.\n",
         ),
-        "docs-site-build" | "docs-site-axe" => {
-            ("t2", "docs/planted-break.md", b"# Planted break\n")
+        "docs-site-build" | "docs-site-links" | "docs-site-axe" | "docs-samples-changed" => {
+            ("docs", "docs/planted-break.md", b"# Planted break\n")
         }
+        "lint-documents" => ("docs", "README.md", b"# Planted doc lint break\n"),
         other => panic!("missing planted-break case for gate step `{other}`"),
     }
 }
@@ -403,13 +404,13 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
 type StepGroups<'a> = BTreeMap<(&'a str, &'a str), (Vec<String>, &'a [u8])>;
 
 /// AC5 (exhaustive): every gate step in `xtask gate steps` (across `all`,
-/// `quick`, and `t2`) reruns when a break is planted in what it covers, turns
-/// red, and causes `xtask gate verify` to refuse the merge.
+/// `quick`, `t2`, and `docs`) reruns when a break is planted in what it covers,
+/// turns red, and causes `xtask gate verify` to refuse the merge.
 #[test]
 fn every_gate_step_turns_red_on_a_planted_break() {
     let probe = Workspace::from_fixture("empty");
     let mut all_steps = BTreeSet::new();
-    for form in ["all", "quick", "t2"] {
+    for form in ["all", "quick", "t2", "docs"] {
         let out = probe.xtask(&["gate", "steps", "--form", form]);
         assert_eq!(out.code, 0, "{}", out.stderr);
         for step in value(&out, "steps").split(' ') {
@@ -1340,4 +1341,299 @@ fn docs_site_axe_per_page_rejects_single_theme_missing_page_and_t3_reuse() {
     assert_eq!(value(&t3_lookup, "hit"), "false");
     assert_eq!(value(&t3_lookup, "reused_pages"), "0");
     assert_eq!(value(&t3_lookup, "missing_pages"), "2");
+}
+
+/// `N5` (#4344): `Form::Docs` and `Form::Quick` skip docs-site verification
+/// (`not-reached`) on non-site Markdown or R&D-only changes while still
+/// requiring and verifying commit checks + lints, and refuse to merge when
+/// any required docs-gate unit is missing, red, unsigned, or tampered.
+#[test]
+fn docs_and_quick_non_site_fast_path_and_signed_verdict_enforcement() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+
+    // 1. Non-site Markdown edit (`README.md`) -> `gate=docs`, `Job::Docs` NOT selected.
+    workspace.write("README.md", b"# Root policy doc update\n");
+    commit_all(&workspace, "Edit top-level README");
+    let non_site_plan = plan_raw(&workspace, &records, "CI=", &["--form", "docs"]);
+    assert_eq!(non_site_plan.code, 0, "{}", non_site_plan.stderr);
+    let (_, non_site_head, non_site_actions) = parse_plan_actions(&non_site_plan);
+    for step in [
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ] {
+        assert_eq!(
+            non_site_actions.get(step).map(String::as_str),
+            Some("not-reached"),
+            "non-site README edit must skip {step}"
+        );
+    }
+    assert_eq!(
+        non_site_actions.get("lint-documents").map(String::as_str),
+        Some("run")
+    );
+
+    // Missing `lint-documents` must fail `xtask gate verify --form docs`.
+    for step in ["dco", "commit-messages", "floor-guard", "commit-leaks"] {
+        record_step(&workspace, &records, &non_site_head, step, "pass");
+    }
+    let missing_lint = verify(&workspace, &records, &non_site_head, "docs");
+    assert_ne!(
+        missing_lint.code, 0,
+        "missing lint-documents must fail docs verify"
+    );
+    assert!(
+        missing_lint.stderr.contains("lint-documents has no result"),
+        "{}",
+        missing_lint.stderr
+    );
+
+    // Recording `lint-documents` green passes `verify --form docs` WITHOUT running
+    // docs-site-build, docs-site-links, docs-site-axe, or docs-samples-changed.
+    record_step(
+        &workspace,
+        &records,
+        &non_site_head,
+        "lint-documents",
+        "pass",
+    );
+    let ok_non_site = verify(&workspace, &records, &non_site_head, "docs");
+    assert_eq!(ok_non_site.code, 0, "{}", ok_non_site.stderr);
+
+    // Tampering with the signed record fails `verify --form docs`.
+    let record_file = records.join(format!("{non_site_head}.tsv"));
+    let original = std::fs::read_to_string(&record_file).unwrap();
+    let tampered = original.replacen("lint-documents\tpass", "lint-documents\tfail", 1);
+    std::fs::write(&record_file, &tampered).unwrap();
+    let bad_sig = verify(&workspace, &records, &non_site_head, "docs");
+    assert_ne!(bad_sig.code, 0, "tampered docs record must be rejected");
+    std::fs::write(&record_file, &original).unwrap();
+
+    // 2. Non-site R&D non-Markdown edit (`rnd/lab/note.txt`) -> `Form::Quick` skips docs steps.
+    workspace.write("rnd/lab/note.txt", b"experiment note\n");
+    commit_all(&workspace, "Edit R&D note");
+    let rnd_plan = plan_raw(&workspace, &records, "CI=", &["--form", "quick"]);
+    assert_eq!(rnd_plan.code, 0, "{}", rnd_plan.stderr);
+    let (_, rnd_head, rnd_actions) = parse_plan_actions(&rnd_plan);
+    for step in [
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ] {
+        assert_eq!(
+            rnd_actions.get(step).map(String::as_str),
+            Some("not-reached"),
+            "non-site R&D edit in quick form must skip {step}"
+        );
+    }
+    record_all_planned(&workspace, &records, &rnd_head, &rnd_actions, &[]);
+    let ok_rnd = verify(&workspace, &records, &rnd_head, "quick");
+    assert_eq!(ok_rnd.code, 0, "{}", ok_rnd.stderr);
+}
+
+/// `N5` (#4344) planted-break verification: both a `docs` PR touching a docs
+/// site page (`docs/guide.md`) and a `quick` PR touching a non-Markdown docs
+/// asset (`website/static/logo.svg`) require `docs-site-build`,
+/// `docs-site-links`, incremental `N4` `docs-site-axe` (light + dark), and
+/// `docs-samples-changed`. A planted broken internal link (`docs-site-links`
+/// red) or WCAG 2.2 AA accessibility violation (`docs-site-axe` red / unverified
+/// page) turns BOTH `docs` and `quick` gates red and fails `xtask gate verify`
+/// before merge.
+#[test]
+fn docs_and_quick_planted_break_broken_link_or_wcag_axe_turns_gate_red_before_merge() {
+    for (form, touched_file, bytes) in [
+        ("docs", "docs/guide.md", b"# Updated Guide\n".as_slice()),
+        (
+            "quick",
+            "website/static/logo.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n".as_slice(),
+        ),
+    ] {
+        assert_planted_docs_link_and_wcag_break(form, touched_file, bytes);
+    }
+}
+
+fn assert_planted_docs_link_and_wcag_break(form: &str, touched_file: &str, bytes: &[u8]) {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, &format!("Seed docs fixture for {form}"));
+    write_multi_page_site(
+        &workspace,
+        &[
+            ("collie/a", "<html><body><h1>Page A</h1></body></html>"),
+            ("collie/b", "<html><body><h1>Page B</h1></body></html>"),
+        ],
+        "body { color: #111; }\n",
+    );
+
+    let (seed_head, _) = plan_t2_without_docs_axe(&workspace, &records);
+    let seed_key = value(
+        &docs_axe_lookup(&workspace, &records, &seed_head, NOW, &["--form", "t2"]),
+        "content_key",
+    );
+    let seed_xml = records.join("seed-axe.xml");
+    let both = ["/collie/a", "/collie/b"];
+    std::fs::write(
+        &seed_xml,
+        docs_axe_junit_xml_for_pages(None, None, None, &both, &both, 16),
+    )
+    .unwrap();
+    let rec_seed =
+        record_docs_axe_fresh(&workspace, &records, &seed_head, NOW, &seed_key, &seed_xml);
+    assert_eq!(rec_seed.code, 0, "{}", rec_seed.stderr);
+
+    workspace.write(touched_file, bytes);
+    commit_all(&workspace, &format!("Change {touched_file} for {form}"));
+    write_multi_page_site(
+        &workspace,
+        &[
+            (
+                "collie/a",
+                "<html><body><h1>Page A Updated</h1><a href=\"/docs/broken#missing\">Broken</a></body></html>",
+            ),
+            ("collie/b", "<html><body><h1>Page B</h1></body></html>"),
+        ],
+        "body { color: #111; }\n",
+    );
+
+    let plan_out = plan_raw(&workspace, &records, "CI=", &["--form", form]);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    let (_, head, actions) = parse_plan_actions(&plan_out);
+    for step in [
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ] {
+        assert_eq!(
+            actions.get(step).map(String::as_str),
+            Some("run"),
+            "{form} touching {touched_file} must run {step}, got {:?}",
+            actions.get(step)
+        );
+    }
+
+    let missing_file = records.join("missing.json");
+    let lookup = docs_axe_lookup(
+        &workspace,
+        &records,
+        &head,
+        "1800000100",
+        &[
+            "--form",
+            form,
+            "--write-missing-pages",
+            missing_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(value(&lookup, "hit"), "false");
+    assert_eq!(value(&lookup, "reused_pages"), "1");
+    assert_eq!(value(&lookup, "missing_pages"), "1");
+    let content_key = value(&lookup, "content_key");
+
+    for (step, action) in &actions {
+        if (action == "run" || action == "part") && step != "docs-site-axe" {
+            let status = if step == "docs-site-links" {
+                "fail"
+            } else {
+                "pass"
+            };
+            record_step(&workspace, &records, &head, step, status);
+        }
+    }
+    assert_wcag_and_link_verify_sequence(
+        &workspace,
+        &records,
+        form,
+        &head,
+        &seed_head,
+        &content_key,
+        &missing_file,
+    );
+}
+
+fn assert_wcag_and_link_verify_sequence(
+    workspace: &Workspace,
+    records: &Path,
+    form: &str,
+    head: &str,
+    seed_head: &str,
+    content_key: &str,
+    missing_file: &Path,
+) {
+    let failed_axe_xml = records.join("wcag-fail.xml");
+    std::fs::write(
+        &failed_axe_xml,
+        docs_axe_junit_xml_for_pages(
+            None,
+            Some(("light", 1)),
+            None,
+            &["/collie/a"],
+            &["/collie/a"],
+            1,
+        ),
+    )
+    .unwrap();
+    let rec_wcag_fail = record_docs_axe_incremental(
+        workspace,
+        records,
+        head,
+        "1800000100",
+        content_key,
+        &failed_axe_xml,
+        missing_file,
+    );
+    assert_ne!(
+        rec_wcag_fail.code, 0,
+        "{form}: WCAG axe failure must refuse recording green"
+    );
+    record_step(workspace, records, head, "docs-site-axe", "fail");
+
+    let red_verify = verify(workspace, records, head, form);
+    assert_ne!(
+        red_verify.code, 0,
+        "{form} must fail verify on broken link + WCAG violation"
+    );
+    assert!(
+        red_verify.stderr.contains("docs-site-links is red on")
+            && red_verify.stderr.contains("docs-site-axe is red on"),
+        "{}",
+        red_verify.stderr
+    );
+
+    let fixed_axe_xml = records.join("wcag-pass.xml");
+    std::fs::write(
+        &fixed_axe_xml,
+        docs_axe_junit_xml_for_pages(None, None, None, &["/collie/a"], &["/collie/a"], 1),
+    )
+    .unwrap();
+    let rec_axe_ok = record_docs_axe_incremental(
+        workspace,
+        records,
+        head,
+        "1800000100",
+        content_key,
+        &fixed_axe_xml,
+        missing_file,
+    );
+    assert_eq!(rec_axe_ok.code, 0, "{}", rec_axe_ok.stderr);
+    let still_red_links = verify(workspace, records, head, form);
+    assert_ne!(
+        still_red_links.code, 0,
+        "{form} must still fail verify while docs-site-links is red"
+    );
+
+    record_step(workspace, records, head, "docs-site-links", "pass");
+    let green_verify = verify(workspace, records, head, form);
+    assert_eq!(green_verify.code, 0, "{}", green_verify.stderr);
+    assert!(
+        green_verify
+            .stdout
+            .contains(&format!("origin\t{seed_head}")),
+        "{form} verify must report verified reused N4 origin:\n{}",
+        green_verify.stdout
+    );
 }

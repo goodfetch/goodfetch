@@ -50,6 +50,11 @@ pub(crate) enum Step {
     /// `Form::Quick`/`Form::Batch` on 2026-11-30 23:45Z as M1 Phase 1 completed).
     CrossCompile,
     Lint,
+    /// Document lints (`just lint-documents`): the docs-gate subset of `Lint`
+    /// covering formatting, spelling, register, features, wording, nextest
+    /// parity, journeys, docs-samples manifest, and repository files. Covered
+    /// by `Lint` in non-docs forms (`N5`, spec `#4339` / `#4344`).
+    LintDocuments,
     FeatureCombinations,
     /// cargo-semver-checks on the Rust crates under semver against the
     /// previous release (ADR 0030, issue 148): minutes of rustdoc builds of
@@ -70,12 +75,26 @@ pub(crate) enum Step {
     /// docs-site Playwright tests run so Playwright consumes the prebuilt site
     /// without rebuilding inside setup.
     DocsSiteBuild,
+    /// Offline internal link and `#fragment` verification over the built docs
+    /// site via pinned `lychee` (`just docs-site-links`; ADR 0135, spec
+    /// `#4339` / `#4344`, `N5`): decoupled from unrelated browser suites so
+    /// `docs` and `quick` gates verify links without running full browser
+    /// projects, while `T2` and `All` pass `GOODFETCH_DOCS_LINKS_SEPARATE=1`
+    /// to avoid running `lychee` twice.
+    DocsSiteLinks,
     /// Docs-site Playwright `axe` WCAG 2.2 AA accessibility sweep across all
     /// 32 shards (16 light + 16 dark), keyed by the deterministic built site
     /// and accessibility audit inputs with an HMAC-SHA256 signed content-keyed
     /// ledger and content-key-derived shuffle seed (ADR 0135, ADR 0073, spec
     /// `#4339` / `#4340`, `N3` / `P9`).
     DocsSiteAxe,
+    /// Changed runnable `docs-samples` execution (`just docs-samples-changed`;
+    /// ADR 0135, spec `#4339` / `#4344`, `N5`): diffs extracted runnable docs
+    /// samples against the change base and runs only newly added or modified
+    /// samples through their respective language runners (invoking zero runners
+    /// on prose-only or `no_run` edits). Covered by `PreMerge` in full/batch
+    /// gates.
+    DocsSamplesChanged,
     PreMerge,
     /// Calibrated `T2` integration suite (`just _suite t2 all`, spec `#4187` /
     /// `#4212`): runs nextest `[profile.t2]` (in-process unit tests plus all
@@ -150,7 +169,7 @@ impl Step {
     /// #4202). Local Wine execution (`Windows`) stays in full gates until
     /// native `windows-x64` Release suite certification passes green (`D6`,
     /// `#4210`).
-    pub(crate) const ALL: [Self; 35] = [
+    pub(crate) const ALL: [Self; 38] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -162,6 +181,7 @@ impl Step {
         Self::CrossCompile,
         // Stage 3: quick-and-lint
         Self::Lint,
+        Self::LintDocuments,
         Self::FeatureCombinations,
         Self::SemverChecks,
         Self::DeslopPlease,
@@ -183,7 +203,9 @@ impl Step {
         Self::Loom,
         Self::Simulation,
         Self::DocsSiteBuild,
+        Self::DocsSiteLinks,
         Self::DocsSiteAxe,
+        Self::DocsSamplesChanged,
         Self::PreMerge,
         Self::T2Suite,
         Self::Stress,
@@ -203,6 +225,7 @@ impl Step {
             | Self::Notices => Stage::PreFilter,
             Self::CrossCompile => Stage::CrossCompile,
             Self::Lint
+            | Self::LintDocuments
             | Self::FeatureCombinations
             | Self::SemverChecks
             | Self::DeslopPlease
@@ -223,7 +246,9 @@ impl Step {
             | Self::Loom
             | Self::Simulation
             | Self::DocsSiteBuild
+            | Self::DocsSiteLinks
             | Self::DocsSiteAxe
+            | Self::DocsSamplesChanged
             | Self::PreMerge
             | Self::T2Suite
             | Self::Stress
@@ -241,6 +266,7 @@ impl Step {
             Self::FloorGuard => "floor-guard",
             Self::CrossCompile => "cross-compile",
             Self::Lint => "lint",
+            Self::LintDocuments => "lint-documents",
             Self::FeatureCombinations => "feature-combinations",
             Self::SemverChecks => "semver-checks",
             Self::DeslopPlease => "deslop-please",
@@ -258,7 +284,9 @@ impl Step {
             Self::Visual => "visual",
             Self::Quick => "quick",
             Self::DocsSiteBuild => "docs-site-build",
+            Self::DocsSiteLinks => "docs-site-links",
             Self::DocsSiteAxe => "docs-site-axe",
+            Self::DocsSamplesChanged => "docs-samples-changed",
             Self::PreMerge => "pre-merge",
             Self::T2Suite => "t2-suite",
             Self::Stress => "stress",
@@ -290,6 +318,7 @@ impl Step {
             // the Feature and case-list checks from the listings of the
             // tree's tests, and the codegen tests from the tree and its base.
             Self::Lint
+            | Self::LintDocuments
             | Self::FeaturesTests
             | Self::FeatureCombinations
             | Self::SemverChecks
@@ -305,7 +334,10 @@ impl Step {
             // elsewhere they are a slice of it, in a container.
             Self::Linux | Self::SmokeJourneys => Reach::Job(Job::PreMerge),
             Self::Visual => Reach::Job(Job::Visual),
-            Self::DocsSiteBuild | Self::DocsSiteAxe => Reach::Job(Job::Docs),
+            Self::DocsSiteBuild
+            | Self::DocsSiteLinks
+            | Self::DocsSiteAxe
+            | Self::DocsSamplesChanged => Reach::Job(Job::Docs),
             Self::Tlc => Reach::Job(Job::Tlc),
             Self::Miri => Reach::Job(Job::Miri),
             Self::Loom => Reach::Job(Job::Loom),
@@ -385,10 +417,13 @@ impl Step {
     /// so they are covered alike.
     pub(crate) const fn covered_by(self) -> Option<Self> {
         match self {
-            Self::Quick | Self::T2Suite | Self::SmokeJourneys | Self::CodegenTests => {
-                Some(Self::PreMerge)
-            }
+            Self::Quick
+            | Self::T2Suite
+            | Self::SmokeJourneys
+            | Self::CodegenTests
+            | Self::DocsSamplesChanged => Some(Self::PreMerge),
             Self::CountsFast => Some(Self::Counts),
+            Self::LintDocuments => Some(Self::Lint),
             _ => None,
         }
     }
@@ -415,9 +450,12 @@ impl Step {
 
     /// Whether the step compares the head with the change's base (the merge
     /// base with `origin/main`), so its result holds only for that base. The
-    /// codegen tests run only when the change since the base reaches them.
+    /// codegen tests and changed docs-samples run only against the change base.
     pub(crate) const fn reads_the_base(self) -> bool {
-        matches!(self, Self::Perf | Self::Stress | Self::CodegenTests)
+        matches!(
+            self,
+            Self::Perf | Self::Stress | Self::CodegenTests | Self::DocsSamplesChanged
+        )
     }
 }
 
@@ -462,8 +500,6 @@ pub(crate) enum Kind {
     /// recorded, the steps beside the host's with them, so it runs alone
     /// ([`Step::after`]).
     After,
-    /// A command on the host that is no step of the record.
-    Command,
 }
 
 impl Kind {
@@ -472,7 +508,6 @@ impl Kind {
             Self::Step => "step",
             Self::Beside => "beside",
             Self::After => "after",
-            Self::Command => "command",
         }
     }
 }
@@ -524,7 +559,9 @@ impl Owner {
                 Step::CrossCompile
                     | Step::CountsFast
                     | Step::DocsSiteBuild
+                    | Step::DocsSiteLinks
                     | Step::DocsSiteAxe
+                    | Step::DocsSamplesChanged
                     | Step::T2Suite
                     | Step::SmokeJourneys
                     | Step::Linux
@@ -559,10 +596,6 @@ pub(crate) struct Entry {
     pub(crate) just: Vec<&'static str>,
 }
 
-/// The checks of `just lint` that read documents: the docs form's only
-/// lint.
-const LINT_DOCUMENTS: &str = "lint-documents";
-
 /// The workspace version while the repository is `pre-release 0.0.0`, during
 /// which `cargo-semver-checks` is restricted strictly to `T4` release
 /// certification (`D7`, spec `#4187` / `#4210`).
@@ -577,14 +610,6 @@ pub(crate) fn entries(form: Form) -> Vec<Entry> {
 
 /// The entries `form` runs, in their order, given the workspace's `product_version`.
 pub(crate) fn entries_for_version(form: Form, product_version: &str) -> Vec<Entry> {
-    // A command is part of a hosted step: the documents' lint is lint's.
-    let command = |name, stage| Entry {
-        name,
-        kind: Kind::Command,
-        stage,
-        owner: Owner::Hosted,
-        just: vec![name],
-    };
     let mut entries = Vec::new();
     for step in Step::ALL
         .into_iter()
@@ -603,9 +628,6 @@ pub(crate) fn entries_for_version(form: Form, product_version: &str) -> Vec<Entr
             owner: Owner::of(step),
             just: just(step, form),
         });
-    }
-    if form == Form::Docs {
-        entries.push(command(LINT_DOCUMENTS, Stage::QuickAndLint));
     }
     entries
 }
@@ -633,23 +655,34 @@ const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
         Form::All | Form::Changed => step.covered_by().is_none(),
         Form::Quick => in_the_quick_form(step),
         Form::T2 => in_the_t2_form(step),
-        Form::Batch => {
-            in_the_quick_form(step)
-                || matches!(
-                    step,
-                    Step::DocsSiteBuild | Step::DocsSiteAxe | Step::PreMerge
-                )
-        }
-        Form::Docs => step.reads_the_commits(),
+        Form::Batch => in_the_quick_form(step) || matches!(step, Step::PreMerge),
+        Form::Docs => in_the_docs_form(step),
         Form::Preflight => matches!(step, Step::Counts | Step::Stress),
     }
+}
+
+/// The planned, recording `docs` merge-gate form (`N5`, spec `#4339` / `#4344`,
+/// owner decision `P10`): commit checks, document lints, and (when the change
+/// selects `Job::Docs`) docs-site build, offline `lychee` link check,
+/// incremental `N4` per-page accessibility audit, and changed `docs-samples`
+/// execution.
+const fn in_the_docs_form(step: Step) -> bool {
+    step.reads_the_commits()
+        || matches!(
+            step,
+            Step::LintDocuments
+                | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
+                | Step::DocsSiteAxe
+                | Step::DocsSamplesChanged
+        )
 }
 
 /// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`):
 /// `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
 /// `codegen-tests`, path-triggered formal checks (`tlc`, `miri`, `loom`),
-/// affected `t2` suite (hermetic Rust `tests/it/` + non-Rust
-/// TS/Python/conformance/docs), PR-scoped lightweight stress, and the
+/// docs-site build/links/axe, affected `t2` suite (hermetic Rust `tests/it/` +
+/// non-Rust TS/Python/conformance/docs), PR-scoped lightweight stress, and the
 /// 8-Journey E2E Smoke Core.
 const fn in_the_t2_form(step: Step) -> bool {
     step.judges_the_whole_change()
@@ -664,6 +697,7 @@ const fn in_the_t2_form(step: Step) -> bool {
                 | Step::Miri
                 | Step::Loom
                 | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
                 | Step::DocsSiteAxe
                 | Step::T2Suite
                 | Step::Stress
@@ -673,7 +707,9 @@ const fn in_the_t2_form(step: Step) -> bool {
 
 /// The quick form's steps: the checks that judge the whole change, early
 /// cross-compile, lint, the Quick suite, fast counts, the Journey task lists,
-/// and xtask's codegen tests.
+/// xtask's codegen tests, and (when `Job::Docs` is selected) docs-site build,
+/// offline links, incremental `N4` accessibility check, and changed
+/// `docs-samples` execution (`N5`, spec `#4339` / `#4344`).
 const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
@@ -684,6 +720,10 @@ const fn in_the_quick_form(step: Step) -> bool {
                 | Step::CountsFast
                 | Step::JourneysTasks
                 | Step::CodegenTests
+                | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
+                | Step::DocsSiteAxe
+                | Step::DocsSamplesChanged
         )
 }
 

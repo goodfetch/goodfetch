@@ -1,3 +1,6 @@
+//! Size: one concern, the pure incremental gate planner (inputs, `Touched`,
+//! `Head`, `Action`, coverage, and reuse judgment), with no I/O or CLI parsing.
+//!
 //! The incremental gate's choice (ADR 0135): for each step of `just
 //! pre-merge all`, whether this run reruns it in full, reruns it over some
 //! packages only, or reuses the green result that a gate run on an ancestor
@@ -394,6 +397,11 @@ pub(crate) struct Head<'a> {
     /// units run again whatever ran them (`release::differing`). Empty on
     /// the other layers.
     pub(crate) release_differs: &'a BTreeMap<String, String>,
+    /// Whether the change since `base` selects `Job::Docs` (`N5`, spec `#4339`
+    /// / `#4344`): in `Form::Docs` and `Form::Quick`, docs-site verification
+    /// steps (`Reach::Job(Job::Docs)`) run only when true and are cleanly
+    /// marked [`Action::NotReached`] on non-site Markdown or R&D-only changes.
+    pub(crate) change_selects_docs: bool,
 }
 
 /// The CI image the head's tree pins, and the repository whose pull
@@ -473,6 +481,32 @@ pub(crate) enum Action {
     /// Runs nothing: a hosted run went red on a unit of it on this tree, so
     /// the gate is red (ADR 0064), and the unit is never run again beside it.
     Red { why: String },
+    /// Runs nothing and records nothing: conditional on `Reach::Job(Job::Docs)`
+    /// in `Form::Docs` / `Form::Quick`, and the change since `base` does not
+    /// select `Job::Docs` (`N5`, spec `#4339` / `#4344`).
+    NotReached { why: String },
+}
+
+/// Conditional fast path for non-site changes in `Form::Docs` and `Form::Quick`
+/// (`N5`, spec `#4339` / `#4344`): when `base..head` does not select
+/// `Job::Docs`, docs-site verification steps (`Reach::Job(Job::Docs)`) are
+/// skipped cleanly without recording false reusable passes.
+pub(crate) fn not_reached_in_form(step: Step, head: &Head<'_>) -> Option<Planned> {
+    if matches!(head.form, Form::Docs | Form::Quick)
+        && matches!(step.reach(), Reach::Job(Job::Docs))
+        && !head.change_selects_docs
+    {
+        return Some(carrying_nothing(
+            step,
+            Action::NotReached {
+                why: format!(
+                    "the change since {} does not select the docs job",
+                    short(head.base)
+                ),
+            },
+        ));
+    }
+    None
 }
 
 /// The plan of a step another step's units cover where `form` runs those,
@@ -561,6 +595,8 @@ pub(crate) fn plan(
                         by: Layer::Release,
                     },
                 )
+            } else if let Some(not_reached) = not_reached_in_form(step, head) {
+                not_reached
             } else if step.covered_by() == Some(Step::PreMerge) {
                 plan_covered(step, (head, earlier, touched), &pre_merge, &in_hand)
             } else if let Some(planned_covered) = covered(step, head.form) {
@@ -621,6 +657,24 @@ fn plan_covered(
     let covered_here = if step == Step::CodegenTests {
         // xtask's Pre-merge unit runs its codegen tests.
         in_hand.contains(XTASK)
+    } else if matches!(step.reach(), Reach::Job(job) if !steps::runs_in(Step::PreMerge, head.form) && {
+        let base_ok = !step.reads_the_base()
+            || earlier
+                .previous
+                .is_some_and(|previous| previous.base == head.base);
+        let job_untouched = !pre_merge.carried.is_empty()
+            && pre_merge.carried.values().all(|outcome| {
+                touched
+                    .get(&outcome.origin)
+                    .is_some_and(|since| !since.jobs.contains(&job))
+            });
+        !(base_ok && job_untouched)
+    }) {
+        // When PreMerge is not running in this form (e.g. Form::Docs or
+        // Form::Quick), an earlier carried PreMerge pass only covers a
+        // Reach::Job step if that job did not change since its origin and the
+        // change base did not move (`N5`, #4344).
+        false
     } else {
         all_held
     };
@@ -876,8 +930,9 @@ fn judge(
         touched,
     )
     .map_err(Unreused::Rerun)?;
-    // Lint alone reads more than the tree and the host.
-    if matches!(step, Step::Lint) {
+    // Lint and lint-documents read more than the tree and the host (register
+    // expiry date; lint also reads quarantine issues).
+    if matches!(step, Step::Lint | Step::LintDocuments) {
         head.lint.hold().map_err(Unreused::Rerun)?;
     }
     Ok(outcome.clone())

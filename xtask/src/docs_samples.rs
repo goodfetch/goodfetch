@@ -30,6 +30,7 @@
 )]
 
 mod blocks;
+mod changed;
 mod names;
 mod origin;
 pub(crate) mod render;
@@ -75,6 +76,22 @@ pub(crate) enum Command {
         #[arg(long)]
         runner_counts: Vec<PathBuf>,
     },
+    /// Compares extracted runnable docs samples between a base commit and head
+    /// commit (`N5`, spec `#4339` / `#4344`), printing `key=value` counts per
+    /// runner/Product and optionally writing a JSON array of changed extracted
+    /// sample files for `GOODFETCH_DOCS_SAMPLES_FILTER`.
+    Changed {
+        /// Base commit to compare against (defaults to `git merge-base origin/main HEAD`).
+        #[arg(long)]
+        base: Option<String>,
+        /// Head commit to inspect (defaults to `HEAD`).
+        #[arg(long)]
+        head: Option<String>,
+        /// Optional path to write the JSON array of changed runnable extracted
+        /// sample file paths.
+        #[arg(long)]
+        write_filter: Option<PathBuf>,
+    },
 }
 
 /// Where the samples are written, from the workspace's folder.
@@ -104,6 +121,19 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             language_check.as_deref(),
             runner_counts,
         ),
+        Command::Changed {
+            base,
+            head,
+            write_filter,
+        } => {
+            let filter_path = write_filter.as_ref().map(|path| environment.path(path));
+            changed::run(
+                &environment.root,
+                base.as_deref(),
+                head.as_deref(),
+                filter_path.as_deref(),
+            )
+        }
     }
 }
 
@@ -216,11 +246,12 @@ fn pieces(blocks: &[Block]) -> Vec<Result<Piece<'_>, (&Block, &'static str)>> {
 }
 
 /// What the extraction writes: each file by its path from the output
-/// folder, and the manifest's entries.
+/// folder, the manifest's entries, and each sample's rendered content body.
 #[derive(Default)]
 struct Extraction {
     files: Vec<(String, String)>,
     samples: Vec<Sample>,
+    bodies: Vec<String>,
     findings: Vec<Finding>,
 }
 
@@ -626,34 +657,45 @@ impl Extraction {
             };
             let (product, mut check) = placement(block, rendering.product);
             let mut origin = origin_lines(&block.body);
-            let file = match piece {
-                Piece::One(_, Tool::TypeScript) => Some(self.file(
-                    format!(
-                        "{}/line_{}.{}",
-                        folder("typescript"),
-                        block.line,
-                        block.language
-                    ),
-                    module(&block.body, true),
-                )),
-                Piece::One(_, Tool::Python) => Some(self.file(
-                    format!("{}/line_{}.py", folder("python"), block.line),
-                    module(&block.body, false),
-                )),
+            let (file, body) = match piece {
+                Piece::One(_, Tool::TypeScript) => {
+                    let body = module(&block.body, true);
+                    let path = self.file(
+                        format!(
+                            "{}/line_{}.{}",
+                            folder("typescript"),
+                            block.line,
+                            block.language
+                        ),
+                        body.clone(),
+                    );
+                    (Some(path), body)
+                }
+                Piece::One(_, Tool::Python) => {
+                    let body = module(&block.body, false);
+                    let path = self.file(
+                        format!("{}/line_{}.py", folder("python"), block.line),
+                        body.clone(),
+                    );
+                    (Some(path), body)
+                }
                 // The page's one file, written once all its blocks are read.
                 Piece::One(_, Tool::Rust) => {
-                    rust.push(rust_block(block, check));
-                    Some(format!("{}.md", folder("rust")))
+                    let rendered = rust_block(block, check);
+                    rust.push(rendered.clone());
+                    (Some(format!("{}.md", folder("rust"))), rendered)
                 }
                 // A `console` block: `pieces` pairs the MCP blocks.
                 Piece::One(_, _) => {
                     check = listed_unless_run(check);
-                    (check == Check::Run).then(|| {
+                    let body = format!("```console\n{}```\n", module(&block.body, false));
+                    let path = (check == Check::Run).then(|| {
                         self.file(
                             format!("{}/line_{}.trycmd", folder("trycmd"), block.line),
-                            format!("```console\n{}```\n", module(&block.body, false)),
+                            body.clone(),
                         )
-                    })
+                    });
+                    (path, body)
                 }
                 Piece::Pair(_, answer) => {
                     if answer.marked("no_run") {
@@ -662,10 +704,14 @@ impl Extraction {
                     check = listed_unless_run(check);
                     origin.extend(origin_lines(&answer.body));
                     match (check == Check::Run).then(|| mcp_pair(block, answer)) {
-                        None => None,
-                        Some(Ok(pair)) => Some(
-                            self.file(format!("{}/line_{}.json", folder("mcp"), block.line), pair),
-                        ),
+                        None => (None, String::new()),
+                        Some(Ok(pair)) => {
+                            let path = self.file(
+                                format!("{}/line_{}.json", folder("mcp"), block.line),
+                                pair.clone(),
+                            );
+                            (Some(path), pair)
+                        }
                         Some(Err(message)) => {
                             self.malformed(page, rendering, block, &message);
                             continue;
@@ -685,6 +731,7 @@ impl Extraction {
                 file,
                 origin,
             });
+            self.bodies.push(body);
         }
         if !rust.is_empty() {
             self.file(format!("{}.md", folder("rust")), rust.join("\n"));

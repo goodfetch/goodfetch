@@ -114,6 +114,7 @@ fn planned_shuffling(
         layer: Layer::Merge,
         pin: PIN,
         release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
     };
     plan(&head, &earlier(record, &[]), touched)
 }
@@ -153,6 +154,7 @@ fn planned_on_earliers_tree(record: &GateRun, lint_holds: Result<(), &str>) -> V
         layer: Layer::Merge,
         pin: PIN,
         release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
     };
     plan(
         &head,
@@ -184,7 +186,8 @@ fn reruns(plan: &[Planned]) -> (BTreeSet<&'static str>, BTreeMap<&'static str, V
             Action::Reuse { .. }
             | Action::Covered { .. }
             | Action::Left { .. }
-            | Action::Red { .. } => {}
+            | Action::Red { .. }
+            | Action::NotReached { .. } => {}
         }
     }
     (full, part)
@@ -1428,11 +1431,13 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 14] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 16] = [
         "cross-compile",
         "counts-fast",
         "docs-site-build",
+        "docs-site-links",
         "docs-site-axe",
+        "docs-samples-changed",
         "t2-suite",
         "smoke-journeys",
         "windows",
@@ -2008,6 +2013,7 @@ fn planned_from_hosted(
         layer,
         pin: PIN,
         release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
     };
     plan(&head, &earlier(None, hosted), touched)
 }
@@ -2310,7 +2316,7 @@ fn the_batch_form_runs_the_quick_forms_steps_and_the_pre_merge_suite() {
     let names: Vec<&str> = batch.iter().map(|entry| entry.name).collect();
 
     let mut expected = quick.clone();
-    expected.extend(["docs-site-build", "docs-site-axe", "pre-merge"]);
+    expected.push("pre-merge");
     assert_eq!(names, expected);
     let pre_merge = batch
         .iter()
@@ -2356,6 +2362,7 @@ fn planned_for_a_batch((form, layer): (Form, Layer), hosted: &[GateRun]) -> Vec<
         layer,
         pin: PIN,
         release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
     };
     plan(
         &head,
@@ -2802,4 +2809,145 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     );
     assert!(disjoint_stdout.contains("nextest-t3"), "{disjoint_stdout}");
     assert!(disjoint_stdout.contains("fuzz-32"), "{disjoint_stdout}");
+}
+
+/// `Form::Docs` is a first-class planned, recording form whose entries are all
+/// `Kind::Step` (including `lint-documents` and the 4 docs-site verification
+/// steps), while `Form::All` and `Form::T2` never duplicate `docs-samples-changed`
+/// or `lint-documents` (`N5`, #4344).
+#[test]
+fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_all() {
+    let docs_names: Vec<&str> = entries(Form::Docs)
+        .iter()
+        .map(|entry| {
+            assert_eq!(
+                entry.kind,
+                Kind::Step,
+                "every Form::Docs entry must be a recorded Kind::Step: {}",
+                entry.name
+            );
+            entry.name
+        })
+        .collect();
+    assert_eq!(
+        docs_names,
+        [
+            "dco",
+            "commit-messages",
+            "floor-guard",
+            "commit-leaks",
+            "lint-documents",
+            "docs-site-build",
+            "docs-site-links",
+            "docs-site-axe",
+            "docs-samples-changed",
+        ]
+    );
+    let quick_names: Vec<&str> = entries(Form::Quick)
+        .iter()
+        .map(|entry| entry.name)
+        .collect();
+    for expected in [
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ] {
+        assert!(
+            quick_names.contains(&expected),
+            "Form::Quick must include {expected}: {quick_names:?}"
+        );
+    }
+    assert!(!quick_names.contains(&"lint-documents"));
+
+    let t2_names: Vec<&str> = entries(Form::T2).iter().map(|entry| entry.name).collect();
+    assert!(t2_names.contains(&"docs-site-build"));
+    assert!(t2_names.contains(&"docs-site-links"));
+    assert!(t2_names.contains(&"docs-site-axe"));
+    assert!(!t2_names.contains(&"docs-samples-changed"));
+    assert!(!t2_names.contains(&"lint-documents"));
+
+    let all_names: Vec<&str> = entries(Form::All).iter().map(|entry| entry.name).collect();
+    assert!(all_names.contains(&"docs-site-build"));
+    assert!(all_names.contains(&"docs-site-links"));
+    assert!(all_names.contains(&"docs-site-axe"));
+    assert!(!all_names.contains(&"docs-samples-changed"));
+    assert!(!all_names.contains(&"lint-documents"));
+}
+
+/// Non-site Markdown fast path (`N5`, #4344): when `change_selects_docs` is
+/// false in `Form::Docs` or `Form::Quick`, docs-site build/links/axe/samples
+/// plan as `Action::NotReached` and carry no fake green units, whereas when
+/// `change_selects_docs` is true they run (and a stale ancestor `PreMerge`
+/// does not falsely cover `DocsSamplesChanged` after a `Job::Docs` edit).
+#[rstest]
+#[case::docs(Form::Docs)]
+#[case::quick(Form::Quick)]
+fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
+    let members = members();
+    let lint_holds = || Ok(());
+
+    // 1. Non-site change (change_selects_docs = false) -> NotReached even with no prior run.
+    let head_non_site = Head {
+        base: BASE,
+        members: &members,
+        shuffled: &BTreeSet::new(),
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: false,
+    };
+    let fast_plan = plan(&head_non_site, &earlier(None, &[]), &BTreeMap::new());
+    for step in [
+        Step::DocsSiteBuild,
+        Step::DocsSiteLinks,
+        Step::DocsSiteAxe,
+        Step::DocsSamplesChanged,
+    ] {
+        let planned_step = fast_plan.iter().find(|p| p.step == step).unwrap();
+        assert!(
+            matches!(planned_step.action, Action::NotReached { .. }),
+            "{form:?} {step:?} should be NotReached, got {:?}",
+            planned_step.action
+        );
+        assert!(
+            planned_step.carried.is_empty(),
+            "NotReached must carry zero fake green units"
+        );
+    }
+
+    // 2. Docs change after an earlier full green run: Job::Docs in touched
+    //    must force all 4 docs steps to run (including DocsSamplesChanged, NOT
+    //    falsely covered by the stale PreMerge pass from EARLIER).
+    let record = full_green_run();
+    let touched = Touched {
+        jobs: BTreeSet::from([Job::Docs]),
+        ..Touched::default()
+    };
+    let head_docs = Head {
+        change_selects_docs: true,
+        ..head_non_site
+    };
+    let docs_plan = plan(
+        &head_docs,
+        &earlier(Some(&record), &[]),
+        &touched_since_earlier(touched),
+    );
+    for step in [
+        Step::DocsSiteBuild,
+        Step::DocsSiteLinks,
+        Step::DocsSiteAxe,
+        Step::DocsSamplesChanged,
+    ] {
+        assert!(
+            matches!(action(&docs_plan, step), Action::Run { .. }),
+            "{form:?} {step:?} must rerun when Job::Docs changed, got {:?}",
+            action(&docs_plan, step)
+        );
+    }
 }

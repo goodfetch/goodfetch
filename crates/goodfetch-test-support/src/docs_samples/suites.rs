@@ -5,7 +5,7 @@
     reason = "synchronous integration-test helpers running CLI/MCP/rustdoc fixtures"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,6 +24,26 @@ use super::{
     DOCS_ORIGIN_PLACEHOLDER, DocsSamplesError, RunnerCountReport, SampleCheck, read_manifest,
     run_trycmd_file, select_samples, write_runner_count,
 };
+
+/// Reads an optional JSON array of changed extracted sample files from
+/// `GOODFETCH_DOCS_SAMPLES_FILTER` (`N5`, #4344).
+fn read_samples_filter_from_env() -> Result<Option<BTreeSet<String>>, DocsSamplesError> {
+    let Some(raw_path) = std::env::var_os("GOODFETCH_DOCS_SAMPLES_FILTER") else {
+        return Ok(None);
+    };
+    if raw_path.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(raw_path);
+    let text = std::fs::read_to_string(&path).map_err(|source| DocsSamplesError::Io {
+        context: "reading",
+        path: path.clone(),
+        source,
+    })?;
+    let files: Vec<String> =
+        serde_json::from_str(&text).map_err(|source| DocsSamplesError::Json { path, source })?;
+    Ok(Some(files.into_iter().collect()))
+}
 
 fn env_pairs(env: &TestEnv) -> Vec<(String, String)> {
     env.env_os()
@@ -178,18 +198,21 @@ pub fn run_trycmd_docs_samples(
     bins.insert(binary_name.to_owned(), binary_path.to_path_buf());
     let child_env = env_pairs(&env);
 
-    let fixture_res = run_trycmd_proving_ground_fixture(
-        &env,
-        &pg,
-        &origin,
-        binary_name,
-        binary_path,
-        &bins,
-        &child_env,
-    );
-    if let Err(err) = fixture_res {
-        let _ = daemon.stop(&env);
-        return Err(err);
+    let filter = read_samples_filter_from_env()?;
+    if filter.is_none() {
+        let fixture_res = run_trycmd_proving_ground_fixture(
+            &env,
+            &pg,
+            &origin,
+            binary_name,
+            binary_path,
+            &bins,
+            &child_env,
+        );
+        if let Err(err) = fixture_res {
+            let _ = daemon.stop(&env);
+            return Err(err);
+        }
     }
 
     let manifest_dir = repo_root.join("target/docs-samples");
@@ -198,7 +221,22 @@ pub fn run_trycmd_docs_samples(
     let mut executed = 0usize;
     if manifest_path.exists() {
         let manifest = read_manifest(&manifest_path)?;
-        let samples = select_samples(&manifest, "trycmd", product, SampleCheck::Run);
+        let samples: Vec<_> = select_samples(&manifest, "trycmd", product, SampleCheck::Run)
+            .into_iter()
+            .filter(|sample| {
+                filter.as_ref().is_none_or(|allowed| {
+                    sample
+                        .file
+                        .as_deref()
+                        .is_some_and(|file| allowed.contains(file))
+                })
+            })
+            .collect();
+        if filter.is_some() && samples.is_empty() {
+            batch_errors.push(format!(
+                "GOODFETCH_DOCS_SAMPLES_FILTER matched zero trycmd samples for {product}"
+            ));
+        }
         for (idx, sample) in samples.iter().enumerate() {
             let Some(rel) = sample.file.as_deref() else {
                 batch_errors.push(format!(
@@ -218,7 +256,7 @@ pub fn run_trycmd_docs_samples(
                 Err(err) => batch_errors.push(format!("{rel}: {err}")),
             }
         }
-        if batch_errors.is_empty() {
+        if filter.is_none() && batch_errors.is_empty() {
             write_runner_count(
                 &manifest_dir.join(format!("counts/trycmd-{product}.json")),
                 &RunnerCountReport {
@@ -395,20 +433,23 @@ pub fn run_rmcp_docs_samples(
             message: format!("building tokio runtime: {err}"),
         })?;
 
-    let obs_before = observation_count(&pg)?;
-    rt.block_on(with_strict_mcp_client(&env, binary_path, |client| {
-        let folder = env.folder().to_path_buf();
-        let origin_owned = origin.clone();
-        async move { run_rmcp_fixture_session(client, &folder, &origin_owned).await }
-    }))?;
+    let filter = read_samples_filter_from_env()?;
+    if filter.is_none() {
+        let obs_before = observation_count(&pg)?;
+        rt.block_on(with_strict_mcp_client(&env, binary_path, |client| {
+            let folder = env.folder().to_path_buf();
+            let origin_owned = origin.clone();
+            async move { run_rmcp_fixture_session(client, &folder, &origin_owned).await }
+        }))?;
 
-    let obs_after = observation_count(&pg)?;
-    if obs_after <= obs_before {
-        return Err(DocsSamplesError::Setup {
-            message: format!(
-                "rmcp fixture did not reach local Proving ground (observations {obs_before} -> {obs_after})"
-            ),
-        });
+        let obs_after = observation_count(&pg)?;
+        if obs_after <= obs_before {
+            return Err(DocsSamplesError::Setup {
+                message: format!(
+                    "rmcp fixture did not reach local Proving ground (observations {obs_before} -> {obs_after})"
+                ),
+            });
+        }
     }
 
     let manifest_dir = repo_root.join("target/docs-samples");
@@ -417,8 +458,23 @@ pub fn run_rmcp_docs_samples(
         return Ok(());
     }
     let manifest = read_manifest(&manifest_path)?;
-    let samples = select_samples(&manifest, "rmcp", product, SampleCheck::Run);
+    let samples: Vec<_> = select_samples(&manifest, "rmcp", product, SampleCheck::Run)
+        .into_iter()
+        .filter(|sample| {
+            filter.as_ref().is_none_or(|allowed| {
+                sample
+                    .file
+                    .as_deref()
+                    .is_some_and(|file| allowed.contains(file))
+            })
+        })
+        .collect();
     let mut batch_errors = Vec::new();
+    if filter.is_some() && samples.is_empty() {
+        batch_errors.push(format!(
+            "GOODFETCH_DOCS_SAMPLES_FILTER matched zero rmcp samples for {product}"
+        ));
+    }
     let mut executed = 0usize;
     for (idx, sample) in samples.iter().enumerate() {
         let Some(rel) = sample.file.as_deref() else {
@@ -455,14 +511,17 @@ pub fn run_rmcp_docs_samples(
             details: batch_errors.join("\n---\n"),
         });
     }
-    write_runner_count(
-        &manifest_dir.join(format!("counts/rmcp-{product}.json")),
-        &RunnerCountReport {
-            runner: "rmcp".to_owned(),
-            product: product.to_owned(),
-            count: executed,
-        },
-    )
+    if filter.is_none() {
+        write_runner_count(
+            &manifest_dir.join(format!("counts/rmcp-{product}.json")),
+            &RunnerCountReport {
+                runner: "rmcp".to_owned(),
+                product: product.to_owned(),
+                count: executed,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Runs a standalone `rustdoc --test` fixture against a real local Proving

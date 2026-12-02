@@ -285,6 +285,19 @@ export function writeRunnerCount(outputPath: string, report: RunnerCountReport):
   writeFileSync(outputPath, `${JSON.stringify(report, null, 2)}\n`);
 }
 
+/** Reads an optional JSON array of changed extracted sample files from `GOODFETCH_DOCS_SAMPLES_FILTER`. */
+export function readSamplesFilterFromEnv(): ReadonlySet<string> | null {
+  const filterPath = process.env["GOODFETCH_DOCS_SAMPLES_FILTER"];
+  if (filterPath === undefined || filterPath === "") {
+    return null;
+  }
+  const parsed: unknown = JSON.parse(readFileSync(filterPath, "utf8"));
+  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
+    throw new Error(`${filterPath}: expected a JSON array of sample file paths`);
+  }
+  return new Set(parsed);
+}
+
 /**
  * Registers the Vitest integration suite for a Product's extracted TypeScript
  * docs samples, including a fixture check against a real local Proving ground
@@ -294,13 +307,18 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
   const { product, repoRoot } = options;
   const manifestDir = join(repoRoot, "target/docs-samples");
   const manifestPath = join(manifestDir, "manifest.json");
-  const samples = existsSync(manifestPath)
+  const filterSet = readSamplesFilterFromEnv();
+  const allSamples = existsSync(manifestPath)
     ? selectDocsSamples(readDocsManifest(manifestPath), {
         runner: "vitest",
         product,
         check: "run",
       })
     : [];
+  const samples =
+    filterSet === null
+      ? allSamples
+      : allSamples.filter((entry) => entry.file !== null && filterSet.has(entry.file));
   const label = product === "collie" ? "Collie" : "Foxhound";
   const pkgName = product === "collie" ? "@goodfetch/collie" : "@goodfetch/foxhound";
 
@@ -311,7 +329,7 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
     let executed = 0;
 
     afterAll(() => {
-      if (existsSync(manifestPath)) {
+      if (filterSet === null && existsSync(manifestPath)) {
         writeRunnerCount(join(manifestDir, `counts/vitest-${product}.json`), {
           runner: "vitest",
           product,
@@ -320,56 +338,58 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
       }
     });
 
-    test("fixture sample passes against local Proving ground and fails when expected output changes", async ({
-      testEnv,
-      provingGround,
-    }) => {
-      const origin = provingGroundDocsOrigin(provingGround.address);
-      const env = productEnv(testEnv, product);
-      const fixturePath = join(testEnv.folder, `fixture-${product}.ts`);
+    if (filterSet === null) {
+      test("fixture sample passes against local Proving ground and fails when expected output changes", async ({
+        testEnv,
+        provingGround,
+      }) => {
+        const origin = provingGroundDocsOrigin(provingGround.address);
+        const env = productEnv(testEnv, product);
+        const fixturePath = join(testEnv.folder, `fixture-${product}.ts`);
 
-      writeFileSync(
-        fixturePath,
-        [
-          'import { notStrictEqual } from "node:assert";',
-          `import { ${label} } from "${pkgName}";`,
-          "if (import.meta.main) {",
-          `  await using sdk = await ${label}.connect();`,
-          "  const run = await sdk.start();",
-          "  const page = await run.newPage();",
-          `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
-          '  const title = String(await page.evaluate("() => document.title"));',
-          "  await run.finish();",
-          '  notStrictEqual(title, "");',
-          "  console.log(title);",
-          "}",
-          "",
-        ].join("\n"),
-      );
-      const result = await runTypeScriptSample(fixturePath, { origin, repoRoot, env });
-      expect(result.stdout.trim()).not.toBe("");
+        writeFileSync(
+          fixturePath,
+          [
+            'import { notStrictEqual } from "node:assert";',
+            `import { ${label} } from "${pkgName}";`,
+            "if (import.meta.main) {",
+            `  await using sdk = await ${label}.connect();`,
+            "  const run = await sdk.start();",
+            "  const page = await run.newPage();",
+            `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
+            '  const title = String(await page.evaluate("() => document.title"));',
+            "  await run.finish();",
+            '  notStrictEqual(title, "");',
+            "  console.log(title);",
+            "}",
+            "",
+          ].join("\n"),
+        );
+        const result = await runTypeScriptSample(fixturePath, { origin, repoRoot, env });
+        expect(result.stdout.trim()).not.toBe("");
 
-      writeFileSync(
-        fixturePath,
-        [
-          'import { strictEqual } from "node:assert";',
-          `import { ${label} } from "${pkgName}";`,
-          "if (import.meta.main) {",
-          `  await using sdk = await ${label}.connect();`,
-          "  const run = await sdk.start();",
-          "  const page = await run.newPage();",
-          `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
-          '  const title = String(await page.evaluate("() => document.title"));',
-          "  await run.finish();",
-          '  strictEqual(title, "impossible-mutated-title");',
-          "}",
-          "",
-        ].join("\n"),
-      );
-      await expect(runTypeScriptSample(fixturePath, { origin, repoRoot, env })).rejects.toThrow(
-        /AssertionError|exited with/,
-      );
-    });
+        writeFileSync(
+          fixturePath,
+          [
+            'import { strictEqual } from "node:assert";',
+            `import { ${label} } from "${pkgName}";`,
+            "if (import.meta.main) {",
+            `  await using sdk = await ${label}.connect();`,
+            "  const run = await sdk.start();",
+            "  const page = await run.newPage();",
+            `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
+            '  const title = String(await page.evaluate("() => document.title"));',
+            "  await run.finish();",
+            '  strictEqual(title, "impossible-mutated-title");',
+            "}",
+            "",
+          ].join("\n"),
+        );
+        await expect(runTypeScriptSample(fixturePath, { origin, repoRoot, env })).rejects.toThrow(
+          /AssertionError|exited with/,
+        );
+      });
+    }
 
     for (const sample of samples) {
       test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround }) => {

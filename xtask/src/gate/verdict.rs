@@ -15,11 +15,11 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 
 use super::docs_axe::{self, SiteEntry};
-use super::plan::{GateRun, Outcome, short, unit};
+use super::plan::{GateRun, Layer, Outcome, short, unit};
 use super::runs::{self, Key};
-use super::steps::{self, Form, Step};
+use super::steps::{self, Form, Reach, Step};
 use super::{evidence, head_members};
-use crate::affected::WorkspaceMembers;
+use crate::affected::{Job, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::junit::{self, Ending};
 use crate::known_failures::{self, Entry as KnownFailure};
@@ -68,12 +68,19 @@ pub(super) fn verify(
         )?;
         let product_version = crate::product_version::read(root)
             .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+        let base =
+            super::plan_base(root, Layer::Merge, &head).unwrap_or_else(|_| record.base.clone());
+        let docs_selected =
+            super::change_selects_docs(root, &members_read, &base, &head).unwrap_or(true);
         let mut earlier = Earlier::new(root, records, key);
         for step in Step::ALL.into_iter().filter(|step| {
             steps::runs_in_version(*step, form, &product_version)
                 && step.covered_by().is_none_or(|covering| {
                     !steps::runs_in_version(covering, form, &product_version)
                 })
+                && !(matches!(form, Form::Docs | Form::Quick)
+                    && matches!(step.reach(), Reach::Job(Job::Docs))
+                    && !docs_selected)
         }) {
             let units: Vec<Option<&str>> = if step.per_member() {
                 members.iter().map(String::as_str).map(Some).collect()

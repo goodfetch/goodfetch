@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING
 import pytest
 from goodfetch_test_support.docs_samples import (
     DocsSample,
+    filter_samples,
     lint_python_samples,
     proving_ground_docs_origin,
     read_manifest,
+    read_samples_filter_from_env,
     run_python_sample,
     select_samples,
     typecheck_foxhound_samples,
@@ -29,11 +31,13 @@ pytestmark = pytest.mark.xdist_group("docs-samples-foxhound")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
+SAMPLES_FILTER = read_samples_filter_from_env()
 ALL_SAMPLES: list[DocsSample] = (
     read_manifest(MANIFEST_PATH) if MANIFEST_PATH.exists() else []
 )
-RUN_SAMPLES: list[DocsSample] = select_samples(
-    ALL_SAMPLES, runner="pytest", product="foxhound", check="run"
+RUN_SAMPLES: list[DocsSample] = filter_samples(
+    select_samples(ALL_SAMPLES, runner="pytest", product="foxhound", check="run"),
+    SAMPLES_FILTER,
 )
 STATIC_SAMPLES: list[DocsSample] = select_samples(
     ALL_SAMPLES, runner="pytest", product="foxhound", check="static"
@@ -63,7 +67,7 @@ def executed_samples() -> Iterator[set[str]]:
     """Counts executed Foxhound Python docs samples and writes the runner report."""
     executed: set[str] = set()
     yield executed
-    if MANIFEST_PATH.exists():
+    if SAMPLES_FILTER is None and MANIFEST_PATH.exists():
         write_runner_count(
             MANIFEST_DIR / "counts" / "pytest-foxhound.json",
             runner="pytest",

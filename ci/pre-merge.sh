@@ -125,7 +125,7 @@ went_red() {
 ran_test_step=0
 mark_test_step() {
   case $1 in
-    quick | pre-merge | t2-suite | stress | smoke-journeys | linux | visual | features-tests | kennel | simulation)
+    quick | pre-merge | t2-suite | stress | smoke-journeys | linux | visual | features-tests | kennel | simulation | docs-site-links | docs-site-axe | docs-samples-changed)
       ran_test_step=1
       ;;
   esac
@@ -171,11 +171,10 @@ case "$all" in
 esac
 form=${all:-changed}
 # The forms the plan reads and the record keeps: the full gate's,
-# preflight's units of it, `t2` (no-new-red ratchet mode, D2), and the quick
-# gate's and a batch's, whose hosted-owned units a hosted run on the tree
-# already holds (ADR 0135's amendment of 2026-11-22).
+# preflight's units of it, `t2` (no-new-red ratchet mode, D2), `quick`,
+# `batch`, and `docs` (`N5`, spec #4339 / #4344; ADR 0135).
 planning=""
-[[ $form != all && $form != t2 && $form != preflight && $form != quick && $form != batch ]] || planning=yes
+[[ $form != all && $form != t2 && $form != preflight && $form != quick && $form != batch && $form != docs ]] || planning=yes
 # The layer the record names for each result this run gives (`xtask gate
 # record --by`): `preflight` for that form, else `GOODFETCH_GATE_LAYER`'s,
 # which the backstop and the hosted jobs set, and `merge` by default. A
@@ -225,7 +224,7 @@ fi
 records=""
 if [[ -n $planning ]]; then
   narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_AXE_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_LINKS_SEPARATE|GOODFETCH_DOCS_AXE_SEED|GOODFETCH_DOCS_AXE_PAGES_FILE|GOODFETCH_DOCS_SAMPLES_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
@@ -248,28 +247,6 @@ order=$(output_value steps "$listing")
 read -ra steps <<<"$order"
 
 rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
-# The docs form runs its steps one after the other on the host, recording
-# nothing, with stage-level fail-fast between pre-filter and quick-and-lint.
-if [[ $form == docs ]]; then
-  trap 'just _skips-report' EXIT
-  echo "The docs gate: the change is documents alone, so only the checks that read its commits, the bar and documents run; the code lints and every suite do not (xtask affected's gate=docs, ADR 0135)."
-  current_stage=""
-  for step in "${steps[@]}"; do
-    stage=$(output_value "$step.stage" "$listing")
-    if [[ -n $current_stage && $stage != "$current_stage" && $fail_fast != 0 && ${#red[@]} -gt 0 ]]; then
-      halted_reason="halted after stage $current_stage before $stage"
-      echo "Gate stage $current_stage: halted before $stage (stage fail-fast; ${#red[@]} red step(s))" >&2
-      conclude
-    fi
-    current_stage=$stage
-    arguments=$(output_value "$step.just" "$listing")
-    read -ra command <<<"$arguments"
-    status=0
-    timed "$step" just "${command[@]}" || status=$?
-    [[ $status -eq 0 ]] || went_red "$step" "$status"
-  done
-  conclude
-fi
 beside_names=()
 beside_pids=()
 # Starts a step beside the host's, its command after its name, its lines
@@ -376,6 +353,7 @@ planned=""
 perf_base=""
 if [[ -n $planning ]]; then
   [[ $form != preflight ]] || echo "Preflight: the full gate's units only the gate host runs, the counted rows and the stress run, recorded by the layer preflight in $records, so the full gate on the same tree reuses them (ADR 0135)."
+  [[ $form != docs ]] || echo "The docs gate: the change is documents alone, running planned, recorded commit checks, document lints, and (when Job::Docs is selected) docs-site build, offline links, incremental N4 accessibility check, and changed docs-samples (xtask affected's gate=docs, ADR 0135)."
   [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom and the Simulation do not run (xtask affected's gate=quick, ADR 0135)."
   if [[ $form == t2 ]]; then
     if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
@@ -581,6 +559,7 @@ clear_evidence() {
     stress) rm -rf target/stress-selection.tsv target/stress-red-commands.tsv target/junit/repeat-* ;;
     smoke-journeys) rm -rf target/smoke-junit target/non-junit-failure.txt ;;
     t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
+    docs-site-links) rm -f target/junit/playwright-docs-links.xml ;;
     docs-site-axe) rm -f target/junit/playwright-docs-axe.xml ;;
   esac
 }
@@ -660,7 +639,7 @@ suite_and_audit() {
   suite_nextest_status=0
   suite_audit_failed=0
   if [[ -f target/docs-site/build/sitemap.xml ]]; then
-    docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1)
+    docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
   fi
   if [[ $suite_step == t2-suite ]]; then
     env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just "${suite[@]}" || status=$?
@@ -761,7 +740,7 @@ pre_merge_suite_chunked() {
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log" docs_env=()
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ -f target/docs-site/build/sitemap.xml ]]; then
-      docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1)
+      docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
     fi
     if [[ $step_name == t2-suite ]]; then
       timed "$step_name" run_logged "$non_rust_log" env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
@@ -977,7 +956,7 @@ run_step() {
   planned_action=$(action "$step")
   case $planned_action in
     reuse) reused "$step" ;;
-    covered | left) not_run "$step" ;;
+    covered | left | not-reached) not_run "$step" ;;
     red) red_elsewhere "$step" ;;
     part) run_part "$step" ;;
     run)
@@ -990,7 +969,7 @@ run_step() {
       fi
       ;;
     *)
-      echo "error: the plan's action for $step is $planned_action, not run, part, reuse, covered, left or red" >&2
+      echo "error: the plan's action for $step is $planned_action, not run, part, reuse, covered, left, not-reached or red" >&2
       exit 1
       ;;
   esac
@@ -1002,7 +981,7 @@ start_beside() {
   planned_action=$(action "$1")
   case $planned_action in
     reuse) reused "$1" ;;
-    covered | left) not_run "$1" ;;
+    covered | left | not-reached) not_run "$1" ;;
     red) red_elsewhere "$1" ;;
     *)
       mark_test_step "$1"

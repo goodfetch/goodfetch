@@ -862,6 +862,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
     let release_differs = release::differing(options.layer, root, &members_read, &shuffled)?;
+    let docs_selected = change_selects_docs(root, &members_read, &base, &head)?;
     let lint = lint_reads(environment, options);
     let lint_holds = || lint.hold();
     let gated = Head {
@@ -879,6 +880,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
             repository: &options.head_repository,
         },
         release_differs: &release_differs,
+        change_selects_docs: docs_selected,
     };
     let key = resolve_key(environment, options.key.as_deref(), true)?;
     let hosted = hosted_records_for_plan(environment, options, &head)?;
@@ -976,12 +978,33 @@ fn plan_target_dir(
 /// on the layer `release` the head itself, since the Release suite tests a
 /// commit of `main` on its own, with no change to compare and no
 /// `origin/main` in its checkout.
-fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
+pub(super) fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
     if layer == Layer::Release {
         return Ok(head.to_owned());
     }
-    let base = git::line(root, &["merge-base", BASE_BRANCH, "HEAD"])?;
+    let base = git::line(root, &["merge-base", BASE_BRANCH, head])?;
     Ok(git::commit(root, &base)?)
+}
+
+/// Whether the change from `base` to `head` selects `Job::Docs` (`N5`, spec
+/// `#4339` / `#4344`): determines whether `Form::Docs` and `Form::Quick` run
+/// docs-site build, offline links, incremental `N4` axe, and changed
+/// `docs-samples`, or take the non-site Markdown fast path.
+pub(super) fn change_selects_docs(
+    root: &Path,
+    members: &WorkspaceMembers,
+    base: &str,
+    head: &str,
+) -> Result<bool> {
+    if base == head {
+        return Ok(false);
+    }
+    let range = Range::Commits {
+        base: base.to_owned(),
+        head: head.to_owned(),
+    };
+    let paths = affected::changed_paths(root, &range)?;
+    Ok(members.select(&paths).selects(Job::Docs))
 }
 
 /// The fingerprint the plan's records carry: the hosted one on the hosted
@@ -1408,6 +1431,7 @@ fn render(
             Action::Covered { by } => ("covered", "-".to_owned(), plan::covered_why(*by)),
             Action::Left { owner, by } => ("left", "-".to_owned(), plan::left_why(*owner, *by)),
             Action::Red { why } => ("red", "-".to_owned(), why.clone()),
+            Action::NotReached { why } => ("not-reached", "-".to_owned(), why.clone()),
         };
         if step.counts_passes() {
             let kept = earned.keys().cloned().collect();
@@ -1479,6 +1503,7 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
             Action::Red { why } => {
                 format!("red, not run again here: {why}, so the gate is red (ADR 0064)")
             }
+            Action::NotReached { why } => format!("not run: {why}"),
         };
         let _ = writeln!(text, "  {}: {line}", step.name());
         for (member, passes) in earned {

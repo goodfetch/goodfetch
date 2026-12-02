@@ -49,6 +49,9 @@ const docsSitePrebuilt = process.env["GOODFETCH_DOCS_SITE_PREBUILT"] === "1";
 const docsAxeSeparate =
   process.env["GOODFETCH_DOCS_AXE_SEPARATE"] === "1" &&
   process.env["GOODFETCH_TEST_SUITE"] !== "release";
+const docsLinksSeparate =
+  process.env["GOODFETCH_DOCS_LINKS_SEPARATE"] === "1" &&
+  process.env["GOODFETCH_TEST_SUITE"] !== "release";
 const DOCS_SITE_AXE_GREP = /every page of next passes axe/;
 const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webkit")[]) =>
   browserNames.map((browserName) => ({
@@ -56,7 +59,9 @@ const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webk
     testMatch: docsSiteTests,
     testIgnore:
       browserName === "chromium"
-        ? [PLAYWRIGHT_VISUAL_TESTS]
+        ? docsLinksSeparate
+          ? [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks]
+          : [PLAYWRIGHT_VISUAL_TESTS]
         : [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks],
     ...(browserName === "chromium" && docsAxeSeparate ? { grepInvert: DOCS_SITE_AXE_GREP } : {}),
     dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],

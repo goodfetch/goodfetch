@@ -9,9 +9,11 @@ import pytest
 from goodfetch_test_support.docs_samples import (
     DOCS_ORIGIN_PLACEHOLDER,
     DocsSample,
+    filter_samples,
     lint_python_samples,
     proving_ground_docs_origin,
     read_manifest,
+    read_samples_filter_from_env,
     run_python_sample,
     select_samples,
     write_runner_count,
@@ -28,9 +30,13 @@ pytestmark = pytest.mark.xdist_group("docs-samples-collie")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
+SAMPLES_FILTER = read_samples_filter_from_env()
 SAMPLES: list[DocsSample] = (
-    select_samples(
-        read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
+    filter_samples(
+        select_samples(
+            read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
+        ),
+        SAMPLES_FILTER,
     )
     if MANIFEST_PATH.exists()
     else []
@@ -54,7 +60,7 @@ def executed_samples() -> Iterator[set[str]]:
     """Counts executed Collie Python docs samples and writes the runner report."""
     executed: set[str] = set()
     yield executed
-    if MANIFEST_PATH.exists():
+    if SAMPLES_FILTER is None and MANIFEST_PATH.exists():
         write_runner_count(
             MANIFEST_DIR / "counts" / "pytest-collie.json",
             runner="pytest",

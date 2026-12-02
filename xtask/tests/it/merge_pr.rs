@@ -2705,3 +2705,73 @@ fn merge_pr_fails_closed_when_shared_quiet_share_lock_is_held() {
     );
     assert!(!gate_lock(&workspace).exists());
 }
+
+/// `N5` (#4344): `ci/merge-pr.sh` runs `just _gate-verify docs <head>` before
+/// merging a `gate=docs` PR, refuses to merge when verification fails, and
+/// includes verified reused origins in the merge commit message when it passes.
+#[test]
+fn merge_pr_verifies_docs_gate_verdict_and_reports_reused_origins() {
+    // 1. Failing `_gate-verify` on `gate=docs` refuses the merge.
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("gate"), "docs").unwrap();
+    std::fs::write(stand_in.join("verdict-fails"), "").unwrap();
+
+    let red = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        red.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        red.stdout,
+        red.stderr
+    );
+    assert!(
+        red.calls
+            .iter()
+            .any(|call| call == &format!("just _gate-verify docs {head}")),
+        "expected `_gate-verify docs {head}` call: {:?}",
+        red.calls
+    );
+    assert!(
+        !red.calls.iter().any(|call| call.starts_with("gh pr merge")),
+        "failed docs verdict must refuse merge: {:?}",
+        red.calls
+    );
+
+    // 2. Passing `_gate-verify` on `gate=docs` with reused origins reports them in merge body.
+    std::fs::remove_file(stand_in.join("verdict-fails")).unwrap();
+    std::fs::write(stand_in.join("verdict-origins"), "origin\tdeadbeef01\n").unwrap();
+
+    let green = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        green.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        green.stdout,
+        green.stderr
+    );
+    assert!(
+        green
+            .calls
+            .iter()
+            .any(|call| call == &format!("just _gate-verify docs {head}")),
+        "expected `_gate-verify docs {head}` call: {:?}",
+        green.calls
+    );
+    assert!(
+        green
+            .calls
+            .iter()
+            .any(|call| call.starts_with("gh pr merge") && call.contains("deadbeef01")),
+        "docs merge commit must report verified reused origins: {:?}",
+        green.calls
+    );
+}

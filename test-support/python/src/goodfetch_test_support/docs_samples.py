@@ -7,10 +7,8 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
+from typing import Literal, cast
 
 DOCS_ORIGIN_PLACEHOLDER = "__GOODFETCH_DOCS_ORIGIN__"
 DOCS_ONLINE_ORIGIN = "https://proving-ground.goodfetch.dev"
@@ -235,6 +233,35 @@ def run_python_sample(
         )
         raise RuntimeError(msg)
     return result
+
+
+def read_samples_filter_from_env() -> frozenset[str] | None:
+    """Reads an optional JSON sample filter from ``GOODFETCH_DOCS_SAMPLES_FILTER``."""
+    raw_path = os.environ.get("GOODFETCH_DOCS_SAMPLES_FILTER")
+    if not raw_path:
+        return None
+    filter_path = Path(raw_path)
+    parsed: object = json.loads(filter_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", parsed)
+    ):
+        msg = f"{filter_path}: expected a JSON array of sample file paths"
+        raise ValueError(msg)
+    return frozenset(cast("list[str]", parsed))
+
+
+def filter_samples(
+    samples: list[DocsSample],
+    selected_files: frozenset[str] | None,
+) -> list[DocsSample]:
+    """Filters ``samples`` to those whose ``file`` is in ``selected_files`` when set."""
+    if selected_files is None:
+        return samples
+    return [
+        entry
+        for entry in samples
+        if entry.file is not None and entry.file in selected_files
+    ]
 
 
 def write_runner_count(

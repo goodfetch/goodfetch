@@ -876,7 +876,7 @@ fi
 # of every required step holds a signed green result on `head` or reused from
 # an earlier signed run on an ancestor with that ancestor's tree. The merge
 # commit names every earlier run it reused, not only the nearest.
-if [[ $gate == all || $gate == quick || $gate == t2 ]]; then
+if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just _gate-verify "$gate" "$head"; else just _gate-verify "$gate" "$head"; fi); then
     verdict_epoch=$(date -u +%s)
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2

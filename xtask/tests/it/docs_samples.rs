@@ -608,3 +608,173 @@ fn migration_guide_included_before_program_is_not_extracted_as_sample() {
         Vec::<Value>::new()
     );
 }
+
+fn init_git_docs_repo() -> (Workspace, String) {
+    let workspace = Workspace::from_fixture("docs-samples");
+    workspace.git(&["init", "--quiet", "--initial-branch=main"]);
+    workspace.git(&["config", "user.name", "Test User"]);
+    workspace.git(&["config", "user.email", "test@example.test"]);
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Base docs"]);
+    let base = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    (workspace, base)
+}
+
+fn output_val<'a>(stdout: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}=");
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing `{key}=` in stdout:\n{stdout}"))
+}
+
+/// Prose-only edits (even when inserting lines above existing runnable blocks
+/// and shifting their line numbers) and edits to non-runnable (`text` /
+/// `no_run`) blocks must yield zero changed runnable samples so zero language
+/// sample runners are invoked (`N5`, #4344).
+#[test]
+fn changed_invokes_zero_runners_for_prose_and_non_runnable_edits() {
+    let (workspace, base) = init_git_docs_repo();
+    let original = workspace.read_text("docs/guide.mdx");
+    let updated = original.replacen(
+        "# Guide\n",
+        "# Guide\n\nExtra prose line 1.\nExtra prose line 2.\n\n```text\nplain output\n```\n\n```ts no_run\nconst notRun = 1;\n```\n",
+        1,
+    );
+    assert_ne!(updated, original);
+    workspace.write("docs/guide.mdx", updated.as_bytes());
+    workspace.write("README.md", b"# Top-level README prose edit\n");
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Prose and non-runnable edits"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let filter_path = workspace.path().join("target/changed-filter.json");
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "0");
+    assert_eq!(output_val(&outcome.stdout, "runners"), "");
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert!(files.is_empty(), "expected empty filter, got {files:?}");
+}
+
+/// Modifying a single runnable code sample triggers only that changed sample's
+/// language runner and lists only its extracted file in the filter (`N5`, #4344).
+#[rstest]
+#[case::typescript(
+    "await {{connection}}.connect();\nawait engine.page.goto(\"https://proving-ground.goodfetch.dev/catalog\");",
+    "await {{connection}}.connect();\nawait engine.page.goto(\"https://proving-ground.goodfetch.dev/changed-ts\");",
+    "vitest",
+    "typescript/collie/docs/guide/line_7.ts"
+)]
+#[case::python(
+    "engine = {{connection}}.connect()\nengine.page.goto(\"https://proving-ground.goodfetch.dev/catalog\")",
+    "engine = {{connection}}.connect()\nengine.page.goto(\"https://proving-ground.goodfetch.dev/changed-py\")",
+    "pytest",
+    "python/collie/docs/guide/line_18.py"
+)]
+#[case::rust(
+    "let catalog = \"https://proving-ground.goodfetch.dev/catalog\";",
+    "let catalog = \"https://proving-ground.goodfetch.dev/changed-rs\";",
+    "rustdoc",
+    "rust/collie/docs/guide.md"
+)]
+#[case::console(
+    "$ {{executable}} fetch https://proving-ground.goodfetch.dev/catalog",
+    "$ {{executable}} fetch https://proving-ground.goodfetch.dev/changed-cli",
+    "trycmd",
+    "trycmd/collie/docs/guide/line_30.trycmd"
+)]
+#[case::mcp(
+    "\"https://proving-ground.goodfetch.dev/catalog\"",
+    "\"https://proving-ground.goodfetch.dev/changed-mcp\"",
+    "rmcp",
+    "mcp/collie/docs/guide/line_35.json"
+)]
+fn changed_selects_only_modified_runnable_samples_language_runner(
+    #[case] find: &str,
+    #[case] replace: &str,
+    #[case] expected_runner: &str,
+    #[case] expected_file: &str,
+) {
+    let (workspace, base) = init_git_docs_repo();
+    let original = workspace.read_text("docs/guide.mdx");
+    // For MCP the catalog URL appears in multiple blocks; replace only the last occurrence (MCP block).
+    let updated = if expected_runner == "rmcp" {
+        let idx = original.rfind(find).expect("find MCP block URL");
+        let mut s = original.clone();
+        s.replace_range(idx..idx + find.len(), replace);
+        s
+    } else {
+        original.replacen(find, replace, 1)
+    };
+    assert_ne!(updated, original, "replacement did not match");
+    workspace.write("docs/guide.mdx", updated.as_bytes());
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Edit single runnable sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stderr);
+
+    let filter_path = workspace.path().join("target/changed-filter.json");
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    assert_eq!(output_val(&outcome.stdout, "runners"), expected_runner);
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert_eq!(files, vec![expected_file.to_owned()]);
+    if expected_runner == "rustdoc" {
+        let rustdoc_collie = output_val(&outcome.stdout, "rustdoc_collie");
+        assert!(
+            !rustdoc_collie.is_empty(),
+            "expected rustdoc module ident:\n{}",
+            outcome.stdout
+        );
+        let include_rs = workspace.read_text("target/docs-samples/rust/collie/include.rs");
+        assert!(
+            include_rs.contains(&format!("pub mod {rustdoc_collie} {{}}")),
+            "expected {rustdoc_collie} in include.rs:\n{include_rs}"
+        );
+    }
+}
+
+/// Adding a brand-new docs page with a runnable sample selects it cleanly even
+/// though the file did not exist at the base commit (`N5`, #4344).
+#[test]
+fn changed_selects_runnable_sample_in_newly_added_page() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/new-page.md",
+        b"---\nproducts: [collie]\n---\n\n# New Page\n\n```python\nfrom goodfetch_collie import Collie\nprint(Collie)\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Add new docs page"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let outcome = workspace.xtask(&["docs-samples", "changed", "--base", &base, "--head", &head]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    assert_eq!(output_val(&outcome.stdout, "runners"), "pytest");
+    assert_eq!(output_val(&outcome.stdout, "pytest_collie"), "1");
+    assert_eq!(output_val(&outcome.stdout, "vitest_collie"), "0");
+}

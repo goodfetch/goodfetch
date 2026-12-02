@@ -794,7 +794,7 @@ impl Engine {
         let instance = EngineInstance::new(format!("{:016x}", dependencies.entropy.next_u64()));
         let events = Events::start(
             self.events,
-            instance,
+            instance.clone(),
             owner,
             self.metrics.counted_work().clone(),
         );
@@ -848,6 +848,7 @@ impl Engine {
             forwarder,
             dependencies,
             install,
+            instance,
             events.clone(),
             governor,
             owner,
@@ -869,6 +870,7 @@ impl Engine {
         forwarder: Arc<ToOwner>,
         dependencies: Dependencies,
         install: Option<InstallDatabase>,
+        instance: EngineInstance,
         events: Events,
         governor: Governor,
         owner: &TaskOwner,
@@ -906,6 +908,7 @@ impl Engine {
                 politeness: dependencies.politeness,
                 politeness_tables: self.politeness_tables.clone(),
                 entropy: dependencies.entropy,
+                instance,
                 events,
                 metrics: self.metrics.clone(),
                 governor,

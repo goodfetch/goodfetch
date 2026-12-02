@@ -79,7 +79,8 @@ use goodfetch_protocol::checkpoint::{
     RunCheckpointing, RunMigrating, RunStatePosition, RunStopping,
 };
 use goodfetch_protocol::connection::{
-    ENGINE_PANICKED, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy, Surface,
+    ENGINE_PANICKED, EngineInstance, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy,
+    Surface,
 };
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::governor::RUN_SHARE;
@@ -291,6 +292,8 @@ pub(crate) struct RunsSetup {
     pub(crate) politeness_tables: Vec<PolitenessTables>,
     /// The engine's entropy, from which Run IDs draw.
     pub(crate) entropy: Entropy,
+    /// This engine instance's identifier, used to scope Limit client IDs.
+    pub(crate) instance: EngineInstance,
     /// The engine's event stream, which each axis change reaches.
     pub(crate) events: Events,
     /// The engine's Product, which a Run must not need more than for the
@@ -2110,7 +2113,7 @@ impl Runs {
             work: setup.metrics.counted_work().clone(),
             clock: setup.engine.clock(),
             product: setup.product,
-            instance: setup.events.instance().as_str().to_owned(),
+            instance: setup.instance.as_str().to_owned(),
             daemon: matches!(setup.reached_at, Some(RunOwner::Daemon(_)))
                 .then(|| setup.version.line().to_string()),
         };

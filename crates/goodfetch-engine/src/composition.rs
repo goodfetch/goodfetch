@@ -428,6 +428,11 @@ impl CallContext {
 
     /// Resolves when the call is cancelled: a handler that waits watches it at
     /// each cancellation point.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: delegates to [`CancellationToken::cancelled`], which
+    /// preserves cancellation state if dropped before completion.
     pub async fn cancelled(&self) {
         self.token.cancelled().await;
     }

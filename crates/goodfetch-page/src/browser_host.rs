@@ -536,7 +536,7 @@ impl BrowserHostLink {
     }
 
     /// When this link is a `Personal` Browser host currently `Offline`, waits
-    /// for `HostBack` bounded by `offline_wait_bound` and `cancel`.
+    /// for `HostBack` bounded by `offline_wait_bound` and `context`.
     async fn wait_if_offline(&self, context: &CallContext) -> Result<(), CallError> {
         if self.tracker.kind() != HostKind::Personal {
             return Ok(());

@@ -26,9 +26,9 @@ use anyhow::{Context as _, Result};
 
 use super::budget::DEFAULT_MIN_FREE_GB;
 use super::dag::{
-    DagNode, FailureClass, FatalGateError, KeyValues, PlanHeader, RawExecutionResult,
-    SchedulerConfig, StepAction, StepExecutionRequest, StepExecutor, StepOutcome, StepVerdict,
-    build_dag, parse_listing, schedule_dag,
+    DagNode, FailureClass, FatalGateError, KeyValues, NON_RUST_OVERLAP_MIN_CORES, PlanHeader,
+    RawExecutionResult, SchedulerConfig, StepAction, StepExecutionRequest, StepExecutor,
+    StepOutcome, StepVerdict, build_dag, build_non_rust_dag, parse_listing, schedule_dag,
 };
 use super::host;
 use super::steps::{Form, Kind, Stage};
@@ -161,6 +161,7 @@ impl ActiveProcessGroups {
     }
 }
 
+#[derive(Clone)]
 struct ProcessStepExecutor {
     root: PathBuf,
     form: Form,
@@ -171,10 +172,12 @@ struct ProcessStepExecutor {
     fail_fast: bool,
     observe_t2: bool,
     t2_chunk_size: usize,
+    budget_cores: usize,
+    budget_memory_gib: u64,
     timing_file: Option<PathBuf>,
     min_free_gb: u64,
-    active_groups: ActiveProcessGroups,
-    output_lock: Mutex<()>,
+    active_groups: Arc<ActiveProcessGroups>,
+    output_lock: Arc<Mutex<()>>,
 }
 
 impl ProcessStepExecutor {
@@ -391,6 +394,7 @@ impl ProcessStepExecutor {
         step: &str,
         status: i32,
         log_file: Option<&Path>,
+        explicit_junit: Option<&Path>,
     ) -> Option<String> {
         if !self.fail_fast {
             return None;
@@ -428,9 +432,16 @@ impl ProcessStepExecutor {
                 args.push(xml.display().to_string());
             }
         }
-        for xml in sorted_xml_files(&target.join("junit")) {
-            args.push("--junit".to_owned());
-            args.push(xml.display().to_string());
+        if let Some(explicit) = explicit_junit {
+            if explicit.is_file() {
+                args.push("--junit".to_owned());
+                args.push(explicit.display().to_string());
+            }
+        } else {
+            for xml in sorted_xml_files(&target.join("junit")) {
+                args.push("--junit".to_owned());
+                args.push(xml.display().to_string());
+            }
         }
 
         let tripped = self
@@ -522,7 +533,7 @@ impl ProcessStepExecutor {
             status = self.evaluate_t2_ratchet(step_name, status, None)?;
         }
         let breaker_reason = (status != 0 && self.fail_fast)
-            .then(|| self.check_t2_circuit_breaker(step_name, status, log_opt))
+            .then(|| self.check_t2_circuit_breaker(step_name, status, log_opt, None))
             .flatten();
         let halted = breaker_reason.is_some();
         let evidence = suite_record_evidence(
@@ -539,6 +550,7 @@ impl ProcessStepExecutor {
             elapsed_secs: elapsed,
             failure_class: classify_failure(raw_exit, status, halted),
             log_path: log_opt.map(Path::to_path_buf),
+            junit_path: None,
             halted,
             breaker_reason,
             record_evidence: evidence,
@@ -611,19 +623,24 @@ impl ProcessStepExecutor {
         };
 
         let start = Instant::now();
-        let (mut overall, suite_nextest_status, mut halted, mut breaker_reason) = self
-            .run_rust_chunks(
-                step_name,
-                suite_name,
-                junit_rel,
-                rust_crates,
-                extra_env,
-                &t2_junit_dir,
-            )?;
+        let RustChunksOutcome {
+            mut overall,
+            suite_nextest_status,
+            mut halted,
+            mut breaker_reason,
+            doctests_failed,
+        } = self.run_rust_chunks(
+            step_name,
+            suite_name,
+            junit_rel,
+            rust_crates,
+            extra_env,
+            &t2_junit_dir,
+        )?;
 
-        if !halted {
+        if !halted && !self.interrupted() {
             let (nr_status, nr_breaker) =
-                self.run_non_rust_chunk(step_name, suite_name, extra_env)?;
+                self.run_non_rust_dag(step_name, suite_name, extra_env, doctests_failed)?;
             if nr_status != 0 && overall == 0 {
                 overall = nr_status;
             }
@@ -668,6 +685,7 @@ impl ProcessStepExecutor {
             elapsed_secs: start.elapsed().as_secs(),
             failure_class: classify_failure(raw_exit, overall, halted),
             log_path: None,
+            junit_path: None,
             halted,
             breaker_reason,
             record_evidence: evidence,
@@ -684,15 +702,19 @@ impl ProcessStepExecutor {
         rust_crates: &[String],
         extra_env: &[(&str, &str)],
         t2_junit_dir: &Path,
-    ) -> Result<(i32, i32, bool, Option<String>), FatalGateError> {
+    ) -> Result<RustChunksOutcome, FatalGateError> {
         let target = self.root.join("target");
         let mut overall = 0;
         let mut suite_nextest_status = 0;
         let mut halted = false;
         let mut breaker_reason = None;
+        let mut doctests_failed = false;
+
+        let mut rust_env: Vec<(&str, &str)> = extra_env.to_vec();
+        rust_env.push(("GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK", "1"));
 
         for (idx, chunk) in rust_crates.chunks(self.t2_chunk_size).enumerate() {
-            if halted {
+            if halted || self.interrupted() {
                 continue;
             }
             let chunk_num = idx + 1;
@@ -703,7 +725,13 @@ impl ProcessStepExecutor {
             let mut args = vec!["test".to_owned(), suite_name.to_owned()];
             args.extend(chunk.iter().cloned());
             let (mut chunk_status, _) =
-                self.run_timed(step_name, None, &args, extra_env, Some(&chunk_log))?;
+                self.run_timed(step_name, None, &args, &rust_env, Some(&chunk_log))?;
+
+            if std::fs::read_to_string(target.join("non-junit-failure.txt"))
+                .is_ok_and(|text| text.lines().any(|line| line.starts_with("doctests:")))
+            {
+                doctests_failed = true;
+            }
 
             let chunk_xml = t2_junit_dir.join(format!("chunk-{chunk_num}.xml"));
             if self.root.join(junit_rel).is_file() {
@@ -721,43 +749,209 @@ impl ProcessStepExecutor {
                     suite_nextest_status = chunk_status;
                 }
                 if let Some(reason) =
-                    self.check_t2_circuit_breaker(step_name, chunk_status, Some(&chunk_log))
+                    self.check_t2_circuit_breaker(step_name, chunk_status, Some(&chunk_log), None)
                 {
                     breaker_reason = Some(reason);
                     halted = true;
                 }
             }
         }
-        Ok((overall, suite_nextest_status, halted, breaker_reason))
+        Ok(RustChunksOutcome {
+            overall,
+            suite_nextest_status,
+            halted,
+            breaker_reason,
+            doctests_failed,
+        })
     }
 
-    fn run_non_rust_chunk(
+    fn run_non_rust_dag(
         &self,
         step_name: &str,
         suite_name: &str,
         extra_env: &[(&str, &str)],
+        doctests_failed: bool,
     ) -> Result<(i32, Option<String>), FatalGateError> {
         let target = self.root.join("target");
-        let non_rust_log = target.join(format!("t2-logs/{step_name}-non-rust.log"));
         for xml in sorted_xml_files(&target.join("junit")) {
             let _ = std::fs::remove_file(xml);
         }
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
-        let args = vec![
-            "test".to_owned(),
-            suite_name.to_owned(),
-            "--shuffled-all".to_owned(),
-            "--non-rust-only".to_owned(),
-        ];
-        let (mut status, _) =
-            self.run_timed(step_name, None, &args, extra_env, Some(&non_rust_log))?;
-        if step_name == "t2-suite" {
-            status = self.evaluate_t2_ratchet(step_name, status, Some(&target.join("junit")))?;
+
+        if suite_name != "quick" {
+            let mut tool_args = vec!["_test-tools".to_owned()];
+            if let Ok(engine) = std::env::var("GOODFETCH_TEST_ENGINE")
+                && !engine.is_empty()
+            {
+                tool_args.push("--engine".to_owned());
+                tool_args.push(engine);
+            }
+            let tools_log = target.join(format!("t2-logs/{step_name}-test-tools.log"));
+            let (tools_status, _) = self.run_timed(
+                &format!("{step_name}-test-tools"),
+                None,
+                &tool_args,
+                &[],
+                Some(&tools_log),
+            )?;
+            if self.interrupted() || tools_status != 0 {
+                return Ok((tools_status, None));
+            }
         }
-        let breaker = (status != 0)
-            .then(|| self.check_t2_circuit_breaker(step_name, status, Some(&non_rust_log)))
-            .flatten();
+
+        let nodes = build_non_rust_dag(
+            suite_name,
+            self.budget_cores,
+            self.budget_memory_gib,
+            None,
+            doctests_failed,
+        );
+        let sub_config = SchedulerConfig {
+            total_cpu: self.budget_cores,
+            total_memory_gib: self.budget_memory_gib,
+            fail_fast: self.fail_fast,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
+            parent: self.clone(),
+            step_name: step_name.to_owned(),
+            extra_env: extra_env
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        });
+        let summary = schedule_dag(&nodes, &sub_config, &sub_exec)?;
+        if summary.interrupted_signal.is_some() {
+            return Ok((143, None));
+        }
+        let status = summary.first_red_status.unwrap_or(0);
+        let breaker = summary
+            .outcomes
+            .iter()
+            .find_map(|o| o.halted.then(|| o.reason.clone()).flatten());
         Ok((status, breaker))
+    }
+}
+
+struct RustChunksOutcome {
+    overall: i32,
+    suite_nextest_status: i32,
+    halted: bool,
+    breaker_reason: Option<String>,
+    doctests_failed: bool,
+}
+
+struct NonRustSubExecutor {
+    parent: ProcessStepExecutor,
+    step_name: String,
+    extra_env: Vec<(String, String)>,
+}
+
+impl StepExecutor for NonRustSubExecutor {
+    fn execute(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let unit = request.node.name.as_str();
+        let label = format!("{}-{unit}", self.step_name);
+        let log_path = self.parent.root.join(format!("target/t2-logs/{label}.log"));
+        let junit_abs = request
+            .node
+            .junit_path
+            .as_ref()
+            .map(|rel| self.parent.root.join(rel));
+        let prefix = (self.parent.budget_cores >= NON_RUST_OVERLAP_MIN_CORES
+            && unit != "docs-samples-check")
+            .then_some(unit);
+
+        let mut env_owned = self.extra_env.clone();
+        env_owned.extend(request.node.env_overrides.iter().cloned());
+        let env_pairs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let (raw_status, elapsed) = self.parent.run_timed(
+            &label,
+            prefix,
+            &request.node.just,
+            &env_pairs,
+            Some(&log_path),
+        )?;
+        if self.parent.interrupted() {
+            return Ok(interrupted_result(
+                raw_status,
+                elapsed,
+                Some(&log_path),
+                unit != "docs-samples-check",
+            ));
+        }
+
+        let mut status = raw_status;
+        if unit == "docs-samples-check" {
+            if raw_status != 0 {
+                let target = self.parent.root.join("target");
+                let _ = std::fs::create_dir_all(&target);
+                if let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(target.join("non-junit-failure.txt"))
+                {
+                    let _ = writeln!(file, "docs-samples-check:{raw_status}");
+                }
+                if self.step_name == "t2-suite" && self.parent.observe_t2 {
+                    output::error(&format!(
+                        "note[observe-t2] gate step {label} exited {raw_status} during --observe-t2 ramp (non-blocking)"
+                    ));
+                    status = 0;
+                }
+            }
+        } else if self.step_name == "t2-suite" {
+            status = self
+                .parent
+                .evaluate_t2_ratchet(&label, status, junit_abs.as_deref())?;
+        }
+
+        let breaker_reason = (status != 0)
+            .then(|| {
+                self.parent.check_t2_circuit_breaker(
+                    &label,
+                    status,
+                    Some(&log_path),
+                    junit_abs.as_deref(),
+                )
+            })
+            .flatten();
+        let halted = breaker_reason.is_some();
+
+        Ok(RawExecutionResult {
+            raw_exit_status: raw_status,
+            effective_status: status,
+            elapsed_secs: elapsed,
+            failure_class: classify_failure(raw_status, status, halted),
+            log_path: Some(log_path),
+            junit_path: request.node.junit_path.clone(),
+            halted,
+            breaker_reason,
+            record_evidence: Vec::new(),
+            ran_test_step: unit != "docs-samples-check",
+            interrupted: false,
+        })
+    }
+
+    fn terminate_active(&self) {
+        self.parent.active_groups.terminate_all();
+    }
+
+    fn stop_signal(&self) -> Option<i32> {
+        let sig = STOP_SIGNAL.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+
+    fn on_non_executed(&self, outcome: &StepOutcome) {
+        self.parent.on_non_executed(outcome);
     }
 }
 
@@ -808,7 +1002,7 @@ impl StepExecutor for ProcessStepExecutor {
         }
 
         let breaker_reason = (status != 0 && node.stage == Stage::T2Integration && self.fail_fast)
-            .then(|| self.check_t2_circuit_breaker(step, status, log_opt))
+            .then(|| self.check_t2_circuit_breaker(step, status, log_opt, None))
             .flatten();
         let evidence = if status != 0 && step == "stress" {
             stress_record_evidence(&self.root, started_epoch)
@@ -823,6 +1017,7 @@ impl StepExecutor for ProcessStepExecutor {
             elapsed_secs: elapsed,
             failure_class: classify_failure(raw_status, status, halted),
             log_path: log_opt.map(Path::to_path_buf),
+            junit_path: None,
             halted,
             breaker_reason,
             record_evidence: evidence,
@@ -1162,6 +1357,7 @@ fn interrupted_result(
         elapsed_secs: elapsed,
         failure_class: FailureClass::None,
         log_path: log_opt.map(Path::to_path_buf),
+        junit_path: None,
         halted: false,
         breaker_reason: None,
         record_evidence: Vec::new(),
@@ -1264,10 +1460,12 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         fail_fast: arguments.fail_fast,
         observe_t2: arguments.observe_t2,
         t2_chunk_size: arguments.t2_chunk_size,
+        budget_cores: arguments.budget_cores,
+        budget_memory_gib: arguments.budget_memory_gib,
         timing_file: arguments.timing_file.clone(),
         min_free_gb: arguments.min_free_gb,
-        active_groups: ActiveProcessGroups::new(),
-        output_lock: Mutex::new(()),
+        active_groups: Arc::new(ActiveProcessGroups::new()),
+        output_lock: Arc::new(Mutex::new(())),
     });
 
     let config = SchedulerConfig {

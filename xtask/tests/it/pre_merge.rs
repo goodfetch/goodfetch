@@ -2859,7 +2859,13 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
     let rust_chunk_calls: Vec<&String> = run
         .calls
         .iter()
-        .filter(|c| c.starts_with("test t2 ") && !c.contains("--non-rust-only"))
+        .filter(|c| {
+            c.starts_with("test t2 ")
+                && !c.contains("--non-rust-only")
+                && !c.contains("--vitest-only")
+                && !c.contains("--playwright-only")
+                && !c.contains("--pytest-only")
+        })
         .collect();
     assert_eq!(
         rust_chunk_calls,
@@ -2871,15 +2877,23 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         run.calls
     );
 
-    let non_rust_calls: Vec<&String> = run
-        .calls
-        .iter()
-        .filter(|c| c.as_str() == "test t2 --shuffled-all --non-rust-only")
-        .collect();
-    assert_eq!(
-        non_rust_calls.len(),
-        1,
-        "non-Rust suites (including Playwright docs-site) must run exactly once: {:?}",
+    for expected in [
+        "_test-tools",
+        "test t2 --shuffled-all --vitest-only",
+        "test t2 --shuffled-all --playwright-only",
+        "test t2 --shuffled-all --pytest-only",
+        "_docs-samples-check",
+    ] {
+        let count = run.calls.iter().filter(|c| c.as_str() == expected).count();
+        assert_eq!(
+            count, 1,
+            "expected `{expected}` to run exactly once in split non-Rust DAG: {:?}",
+            run.calls
+        );
+    }
+    assert!(
+        !run.calls.iter().any(|c| c.contains("--non-rust-only")),
+        "chunked T2 suite must split non-Rust runners instead of calling --non-rust-only: {:?}",
         run.calls
     );
 }
@@ -3029,5 +3043,575 @@ fn pre_merge_elastic_sizing_preserves_launch_budget_across_cgroup_and_mirrors_sl
     assert_eq!(
         std::fs::read_to_string(&fx.budget_file).unwrap().trim(),
         "20"
+    );
+}
+
+fn install_overlap_probe_hook(stand_in: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let grants_log = stand_in.join("non-rust-grants.log");
+    let active_dir = stand_in.join("active-runners");
+    let overlap_flag = stand_in.join("overlap-observed");
+    let pw_overlap_flag = stand_in.join("pw-overlap-observed");
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        r#"case "$*" in
+  *"--vitest-only"*|*"--playwright-only"*|*"--pytest-only"*)
+    mkdir -p "{active_dir}"
+    tag="unknown"
+    case "$*" in
+      *"--vitest-only"*) tag="vitest" ;;
+      *"--playwright-only"*) tag="playwright" ;;
+      *"--pytest-only"*) tag="pytest" ;;
+    esac
+    echo "$tag|pw=${{GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS:-}}|vt=${{GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}}|py=${{GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}}|ready=${{GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-}}|skip_docs=${{GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-}}" >>"{grants_log}"
+    touch "{active_dir}/$tag"
+    sleep 0.12
+    active_count=$(ls -1 "{active_dir}" | wc -l | tr -d ' ')
+    if [ "$active_count" -gt 1 ]; then
+      echo "$tag:$active_count" >>"{overlap_flag}"
+      if [ -f "{active_dir}/playwright" ]; then
+        echo "$tag:$active_count" >>"{pw_overlap_flag}"
+      fi
+    fi
+    sleep 0.12
+    rm -f "{active_dir}/$tag"
+    ;;
+esac
+"#,
+        active_dir = active_dir.display(),
+        grants_log = grants_log.display(),
+        overlap_flag = overlap_flag.display(),
+        pw_overlap_flag = pw_overlap_flag.display(),
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+    (grants_log, overlap_flag, pw_overlap_flag)
+}
+
+fn run_split_non_rust_overlap_probe(
+    cores: usize,
+    expect_overlap: bool,
+    expected_pw: usize,
+    expected_vitest: usize,
+    expected_pytest: usize,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c website";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+    let (grants_log, overlap_flag, pw_overlap_flag) = install_overlap_probe_hook(&stand_in);
+
+    let cores_str = cores.to_string();
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+            ("GOODFETCH_GATE_CORES", &cores_str),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "64"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "cores={cores} stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    let grants_text = std::fs::read_to_string(&grants_log).unwrap_or_default();
+    assert!(
+        grants_text.contains(&format!("playwright|pw={expected_pw}|"))
+            && grants_text.contains("|ready=1|skip_docs=1"),
+        "missing expected playwright grant at {cores} cores:\n{grants_text}"
+    );
+    assert!(
+        grants_text.contains("vitest|pw=")
+            && grants_text.contains(&format!("|vt={expected_vitest}|")),
+        "missing expected vitest grant at {cores} cores:\n{grants_text}"
+    );
+    assert!(
+        grants_text.contains("pytest|pw=")
+            && grants_text.contains(&format!("|py={expected_pytest}|")),
+        "missing expected pytest grant at {cores} cores:\n{grants_text}"
+    );
+
+    if expect_overlap {
+        assert!(
+            pw_overlap_flag.is_file(),
+            "expected Playwright to overlap with Vitest/pytest at {cores} cores:\ncalls={:?}\nstdout:{}\nstderr:{}",
+            run.calls,
+            run.stdout,
+            run.stderr
+        );
+    } else {
+        assert!(
+            !overlap_flag.is_file(),
+            "non-Rust runners must stay strictly serial at {cores} cores:\n{}",
+            std::fs::read_to_string(&overlap_flag).unwrap_or_default()
+        );
+        let nr_seq: Vec<&str> = run
+            .calls
+            .iter()
+            .filter_map(|c| match c.as_str() {
+                "test t2 --shuffled-all --vitest-only" => Some("vitest"),
+                "test t2 --shuffled-all --playwright-only" => Some("playwright"),
+                "test t2 --shuffled-all --pytest-only" => Some("pytest"),
+                "_docs-samples-check" => Some("docs-samples-check"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            nr_seq,
+            vec!["vitest", "playwright", "pytest", "docs-samples-check"],
+            "unexpected serial non-Rust order at {cores} cores"
+        );
+    }
+}
+
+#[rstest]
+#[case::overlap_24(24, true, 12, 12, 12)]
+#[case::serial_12(12, false, 6, 8, 8)]
+#[case::serial_19(19, false, 9, 12, 12)]
+fn t2_split_non_rust_dag_overlaps_at_24_cores_and_serializes_at_12_and_19_cores(
+    #[case] cores: usize,
+    #[case] expect_overlap: bool,
+    #[case] expected_pw: usize,
+    #[case] expected_vitest: usize,
+    #[case] expected_pytest: usize,
+) {
+    run_split_non_rust_overlap_probe(
+        cores,
+        expect_overlap,
+        expected_pw,
+        expected_vitest,
+        expected_pytest,
+    );
+}
+
+#[rstest]
+#[case::vitest("--vitest-only", "vitest.xml", "vitest::boom")]
+#[case::playwright("--playwright-only", "playwright.xml", "playwright::boom")]
+#[case::pytest("--pytest-only", "pytest.xml", "pytest::boom")]
+fn t2_split_non_rust_single_unit_failure_is_isolated_with_junit_and_not_masked(
+    #[case] failing_flag: &str,
+    #[case] failing_xml: &str,
+    #[case] failing_case: &str,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("ci/known-failures.toml", b"");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c website";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        r#"case "$*" in
+  *"--vitest-only"*)
+    mkdir -p target/junit
+    if [ "{failing_flag}" = "--vitest-only" ]; then
+      printf '<?xml version="1.0"?><testsuites><testsuite name="vitest" tests="1" failures="1"><testcase classname="vitest" name="{failing_case}"><failure message="red"/></testcase></testsuite></testsuites>\n' >target/junit/vitest.xml
+      exit 1
+    else
+      printf '<?xml version="1.0"?><testsuites><testsuite name="vitest" tests="1" failures="0"><testcase classname="vitest" name="ok"/></testsuite></testsuites>\n' >target/junit/vitest.xml
+      exit 0
+    fi
+    ;;
+  *"--playwright-only"*)
+    mkdir -p target/junit
+    if [ "{failing_flag}" = "--playwright-only" ]; then
+      printf '<?xml version="1.0"?><testsuites><testsuite name="playwright" tests="1" failures="1"><testcase classname="playwright" name="{failing_case}"><failure message="red"/></testcase></testsuite></testsuites>\n' >target/junit/playwright.xml
+      exit 1
+    else
+      printf '<?xml version="1.0"?><testsuites><testsuite name="playwright" tests="1" failures="0"><testcase classname="playwright" name="ok"/></testsuite></testsuites>\n' >target/junit/playwright.xml
+      exit 0
+    fi
+    ;;
+  *"--pytest-only"*)
+    mkdir -p target/junit
+    if [ "{failing_flag}" = "--pytest-only" ]; then
+      printf '<?xml version="1.0"?><testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="pytest" name="{failing_case}"><failure message="red"/></testcase></testsuite></testsuites>\n' >target/junit/pytest.xml
+      exit 1
+    else
+      printf '<?xml version="1.0"?><testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="pytest" name="ok"/></testsuite></testsuites>\n' >target/junit/pytest.xml
+      exit 0
+    fi
+    ;;
+esac
+"#
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+            ("GOODFETCH_GATE_CORES", "24"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "64"),
+        ],
+    );
+    assert_ne!(
+        run.code,
+        Some(0),
+        "single failing non-Rust unit ({failing_flag}) must not be masked by passing siblings:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("error[new-failure]") && run.stderr.contains(failing_case),
+        "expected error[new-failure] naming `{failing_case}`:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        workspace
+            .path()
+            .join("target/red-steps/t2-suite/junit")
+            .join(failing_xml)
+            .is_file(),
+        "isolated JUnit evidence `{failing_xml}` must be preserved in target/red-steps/t2-suite/junit/"
+    );
+    if failing_flag == "--vitest-only" {
+        assert!(
+            !run.calls.iter().any(|c| c == "_docs-samples-check"),
+            "_docs-samples-check must be skipped when Vitest fails: {:?}",
+            run.calls
+        );
+    } else {
+        assert!(
+            run.calls.iter().any(|c| c == "_docs-samples-check"),
+            "_docs-samples-check should still run when doctests and Vitest passed: {:?}",
+            run.calls
+        );
+    }
+}
+
+#[test]
+fn t2_split_non_rust_docs_samples_check_skips_when_rust_doctests_fail() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("ci/known-failures.toml", b"");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c website";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"if [ "$*" = "test t2 crate-a crate-b" ]; then
+  mkdir -p target
+  echo "doctests:101" >>target/non-junit-failure.txt
+  exit 101
+fi
+"#;
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+            ("GOODFETCH_GATE_CORES", "24"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "64"),
+        ],
+    );
+    assert_ne!(run.code, Some(0), "doctest failure must keep gate red");
+    assert!(
+        !run.calls.iter().any(|c| c == "_docs-samples-check"),
+        "_docs-samples-check must be skipped after Rust doctest failure: {:?}",
+        run.calls
+    );
+}
+
+struct SignedLedgerFixture {
+    workspace: Workspace,
+    head1: String,
+    _external_tmp: tempfile::TempDir,
+    records: PathBuf,
+    key: PathBuf,
+    plan_dump: PathBuf,
+    stand_in: PathBuf,
+}
+
+fn setup_signed_ledger_workspace() -> SignedLedgerFixture {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"2\"\nmembers = [\"crates/crate-a\", \"crates/crate-b\", \"crates/crate-c\"]\n",
+    );
+    for name in ["crate-a", "crate-b", "crate-c"] {
+        workspace.write(
+            &format!("crates/{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+                .as_bytes(),
+        );
+        workspace.write(
+            &format!("crates/{name}/src/lib.rs"),
+            b"pub fn ok() -> bool { true }\n",
+        );
+    }
+    workspace.write("pnpm-workspace.yaml", b"packages:\n  - \"website\"\n");
+    workspace.write(
+        "website/package.json",
+        b"{\"name\":\"@goodfetch/website\"}\n",
+    );
+    workspace.write(
+        "pyproject.toml",
+        b"[tool.uv.workspace]\nmembers = [\"pypkg\"]\n",
+    );
+    workspace.write(
+        "pypkg/pyproject.toml",
+        b"[project]\nname = \"pypkg\"\nversion = \"0.1.0\"\n",
+    );
+    workspace.write(
+        ".gitignore",
+        b"/target\n/stand-in\n/runner-temp\n/records\n/gate-records\n/gate.key\n",
+    );
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "--message", "base"]);
+    workspace.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let head1 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let external_tmp = tempfile::TempDir::new().unwrap();
+    let records = external_tmp.path().join("gate-records");
+    let key = external_tmp.path().join("gate.key");
+    let plan_dump = external_tmp.path().join("last-plan.txt");
+    std::fs::create_dir_all(&records).unwrap();
+
+    let stand_in = stand_in_just(&workspace);
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let real_gate_hook = format!(
+        r#"if [ "$1" = _gate-plan ]; then
+  "{xtask}" gate plan --records "{records}" --key "{key}" --now "${{TEST_GATE_NOW:-1700000000}}" --form "$2" --layer "$3" --head-repository "" --runner-image "" --environment "" | tee "{plan_dump}"
+  exit $?
+fi
+if [ "$1" = _gate-record ]; then
+  by="$2"; head="$3"; step="$4"; status="$5"; shift 5
+  exec "{xtask}" gate record --records "{records}" --key "{key}" --by "$by" --head "$head" --now "${{TEST_GATE_NOW:-1700000000}}" --step "$step" --status "$status" "$@"
+fi
+"#,
+        xtask = env!("CARGO_BIN_EXE_xtask"),
+        records = records.display(),
+        key = key.display(),
+        plan_dump = plan_dump.display(),
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{real_gate_hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    SignedLedgerFixture {
+        workspace,
+        head1,
+        _external_tmp: external_tmp,
+        records,
+        key,
+        plan_dump,
+        stand_in,
+    }
+}
+
+fn write_crate_dep_info(workspace: &Workspace) {
+    for (crate_name, dep_stem) in [
+        ("crate-a", "crate_a"),
+        ("crate-b", "crate_b"),
+        ("crate-c", "crate_c"),
+    ] {
+        let src = workspace
+            .path()
+            .join(format!("crates/{crate_name}/src/lib.rs"));
+        workspace.write(
+            &format!("target/debug/deps/lib{dep_stem}-0000000000000001.d"),
+            format!(
+                "target/debug/deps/lib{dep_stem}-0000000000000001.rlib: {}\n",
+                src.display()
+            )
+            .as_bytes(),
+        );
+        workspace.write(
+            &format!("target/debug/deps/{dep_stem}-0000000000000001.d"),
+            format!(
+                "target/debug/deps/{dep_stem}-0000000000000001: {}\n",
+                src.display()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+fn verify_signed_t2(fx: &SignedLedgerFixture, head: &str) -> String {
+    let out = fx.workspace.xtask(&[
+        "gate",
+        "verify",
+        "--records",
+        fx.records.to_str().unwrap(),
+        "--key",
+        fx.key.to_str().unwrap(),
+        "--form",
+        "t2",
+        "--head",
+        head,
+    ]);
+    assert_eq!(
+        out.code, 0,
+        "xtask gate verify failed on {head}:\nstdout:{}\nstderr:{}",
+        out.stdout, out.stderr
+    );
+    out.stdout
+}
+
+#[test]
+fn split_non_rust_dag_preserves_signed_ledger_plan_record_verify_and_incremental_reuse() {
+    let fx = setup_signed_ledger_workspace();
+
+    let run1 = pre_merge_with_env(
+        &fx.workspace,
+        &fx.stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+            ("GOODFETCH_GATE_CORES", "24"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "64"),
+            ("GOODFETCH_GATE_RECORDS", fx.records.to_str().unwrap()),
+            ("GOODFETCH_GATE_KEY", fx.key.to_str().unwrap()),
+            ("CARGO", env!("CARGO")),
+        ],
+    );
+    assert_eq!(
+        run1.code,
+        Some(0),
+        "first T2 gate run failed:\nstdout:{}\nstderr:{}",
+        run1.stdout,
+        run1.stderr
+    );
+    for expected in [
+        "test t2 --shuffled-all --vitest-only",
+        "test t2 --shuffled-all --playwright-only",
+        "test t2 --shuffled-all --pytest-only",
+        "_docs-samples-check",
+    ] {
+        assert!(
+            run1.calls.iter().any(|c| c == expected),
+            "expected split non-Rust call `{expected}`: {:?}",
+            run1.calls
+        );
+    }
+    let _ = verify_signed_t2(&fx, &fx.head1);
+
+    // Commit a Rust change touching only `crate-a`, supply Cargo dep-info, and
+    // verify incremental reuse across a changed core budget (24c -> 12c).
+    write_crate_dep_info(&fx.workspace);
+    fx.workspace.write(
+        "crates/crate-a/src/lib.rs",
+        b"pub fn ok() -> bool { !false }\n",
+    );
+    fx.workspace.git(&["add", "crates/crate-a/src/lib.rs"]);
+    fx.workspace.git(&[
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--message",
+        "touch crate-a",
+    ]);
+    let head2 = fx.workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let run2 = pre_merge_with_env(
+        &fx.workspace,
+        &fx.stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+            ("GOODFETCH_GATE_CORES", "12"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "45"),
+            ("GOODFETCH_GATE_RECORDS", fx.records.to_str().unwrap()),
+            ("GOODFETCH_GATE_KEY", fx.key.to_str().unwrap()),
+            ("CARGO", env!("CARGO")),
+            ("TEST_GATE_NOW", "1700000060"),
+        ],
+    );
+    assert_eq!(
+        run2.code,
+        Some(0),
+        "second incremental T2 gate run failed:\nstdout:{}\nstderr:{}",
+        run2.stdout,
+        run2.stderr
+    );
+    let plan2_text = std::fs::read_to_string(&fx.plan_dump).unwrap();
+    assert!(
+        plan2_text.contains(&format!("previous={}", fx.head1))
+            && plan2_text.contains(&format!("head={head2}"))
+            && plan2_text.contains("t2-suite.action=part"),
+        "expected incremental part plan on head2:\n{plan2_text}"
+    );
+    let t2_members_line = plan2_text
+        .lines()
+        .find(|l| l.starts_with("t2-suite.members="))
+        .expect("t2-suite.members line");
+    assert!(
+        t2_members_line.contains("crate-a")
+            && !t2_members_line.contains("crate-b")
+            && !t2_members_line.contains("crate-c"),
+        "expected crate-b and crate-c to be incrementally reused while crate-a reruns: {t2_members_line}"
+    );
+
+    let verify2_out = verify_signed_t2(&fx, &head2);
+    assert!(
+        verify2_out.contains(&format!("origin\t{}", fx.head1)),
+        "expected verify on head2 to attest reuse from head1:\n{verify2_out}"
     );
 }

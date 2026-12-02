@@ -17,7 +17,14 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
+use super::budget::derive_runner_grants;
 use super::steps::{Kind, Stage, Step};
+
+/// Minimum allocated core budget required before Vitest and/or pytest are
+/// permitted to overlap with Playwright (`S4`, owner decision `P15`, spec
+/// `#4312` / `#4333`). Below this threshold the three non-Rust runners execute
+/// strictly serially at their full per-runner grants.
+pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 20;
 
 /// Exclusive lock tokens guarding shared mutable workspaces or whole-host
 /// execution barriers.
@@ -27,6 +34,10 @@ pub(crate) enum ExclusiveToken {
     /// (`cross-compile`, `quick`, `pre-merge`, `t2-suite`, `stress`, `kennel`,
     /// etc.) so sibling steps never race on shared executables or artifacts.
     SharedCargoTarget,
+    /// Serializes Vitest, Playwright, and pytest whenever `budget_cores` is
+    /// below [`NON_RUST_OVERLAP_MIN_CORES`] so Playwright never contends with
+    /// sibling runners for CPU or memory on constrained hosts.
+    NonRustSerial,
     /// Whole-host exclusive execution barrier (`windows` under Wine, `Kind::After`),
     /// which starts only after every other step has completed and been recorded.
     ExclusiveHost,
@@ -163,6 +174,7 @@ pub(crate) struct StepOutcome {
     pub(crate) elapsed_secs: u64,
     pub(crate) failure_class: FailureClass,
     pub(crate) log_path: Option<PathBuf>,
+    pub(crate) junit_path: Option<PathBuf>,
     pub(crate) halted: bool,
     pub(crate) reason: Option<String>,
 }
@@ -184,6 +196,10 @@ pub(crate) struct DagNode {
     pub(crate) stage: Stage,
     pub(crate) just: Vec<String>,
     pub(crate) depends_on: Vec<String>,
+    pub(crate) skip_if_failed: Vec<String>,
+    pub(crate) pre_skipped_reason: Option<String>,
+    pub(crate) env_overrides: Vec<(String, String)>,
+    pub(crate) junit_path: Option<PathBuf>,
     pub(crate) demand: ResourceDemand,
 }
 
@@ -288,10 +304,242 @@ pub(crate) fn build_dag(
             stage: entry.stage,
             just: entry.just.clone(),
             depends_on,
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
             demand: step_demand(&entry.name, entry.kind, total_cpu, total_memory_gib),
         });
     }
     nodes
+}
+
+/// Per-runner worker and memory-token allocation for the three split non-Rust
+/// suite units (`vitest`, `playwright`, `pytest`; `S4`, spec `#4312` / `#4333`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonRustGrants {
+    pub(crate) overlap: bool,
+    pub(crate) playwright_workers: usize,
+    pub(crate) docs_page_concurrency: usize,
+    pub(crate) docs_axe_concurrency: usize,
+    pub(crate) vitest_workers: usize,
+    pub(crate) pytest_workers: usize,
+    pub(crate) playwright_memory_gib: u64,
+    pub(crate) vitest_memory_gib: u64,
+    pub(crate) pytest_memory_gib: u64,
+}
+
+/// Computes bounded worker grants and memory-token demands for the split
+/// non-Rust DAG units:
+/// - Below [`NON_RUST_OVERLAP_MIN_CORES`], runners serialize and each receives
+///   its full [`derive_runner_grants`] worker count.
+/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], Playwright keeps its full
+///   grant while Vitest and pytest cap at `min(full, budget_cores - pw)` so
+///   concurrent Playwright + sibling grants never exceed `budget_cores`.
+pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64) -> NonRustGrants {
+    let cores = budget_cores.max(1);
+    let mem = budget_memory_gib.max(1);
+    let full = derive_runner_grants(cores, mem);
+    let overlap = cores >= NON_RUST_OVERLAP_MIN_CORES;
+    let playwright_workers = full.playwright_workers;
+    let (vitest_workers, pytest_workers) = if overlap {
+        let sibling_headroom = cores.saturating_sub(playwright_workers).max(2);
+        (
+            full.vitest_workers.min(sibling_headroom),
+            full.pytest_workers.min(sibling_headroom),
+        )
+    } else {
+        (full.vitest_workers, full.pytest_workers)
+    };
+    let playwright_memory_gib = u64::try_from(playwright_workers)
+        .unwrap_or(16)
+        .max(4)
+        .min(mem);
+    let vitest_memory_gib = u64::try_from(vitest_workers.div_ceil(2))
+        .unwrap_or(6)
+        .max(2)
+        .min(mem);
+    let pytest_memory_gib = u64::try_from(pytest_workers.div_ceil(2))
+        .unwrap_or(6)
+        .max(2)
+        .min(mem);
+
+    NonRustGrants {
+        overlap,
+        playwright_workers,
+        docs_page_concurrency: full.docs_page_concurrency,
+        docs_axe_concurrency: full.docs_axe_concurrency,
+        vitest_workers,
+        pytest_workers,
+        playwright_memory_gib,
+        vitest_memory_gib,
+        pytest_memory_gib,
+    }
+}
+
+struct RunnerNodeSpec<'a> {
+    name: &'a str,
+    suite_name: &'a str,
+    flag: &'a str,
+    depends_on: Vec<String>,
+    extra_env: Vec<(&'static str, String)>,
+    cpu_tokens: usize,
+    memory_gib_tokens: u64,
+    exclusive: Option<ExclusiveToken>,
+}
+
+fn non_rust_runner_node(spec: RunnerNodeSpec<'_>) -> DagNode {
+    let mut env_overrides = vec![
+        (
+            "GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        ),
+    ];
+    env_overrides.extend(
+        spec.extra_env
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+    );
+    DagNode {
+        name: spec.name.to_owned(),
+        kind: Kind::Step,
+        stage: Stage::T2Integration,
+        just: vec![
+            "test".to_owned(),
+            spec.suite_name.to_owned(),
+            "--shuffled-all".to_owned(),
+            spec.flag.to_owned(),
+        ],
+        depends_on: spec.depends_on,
+        skip_if_failed: Vec::new(),
+        pre_skipped_reason: None,
+        env_overrides,
+        junit_path: Some(PathBuf::from(format!("target/junit/{}.xml", spec.name))),
+        demand: ResourceDemand {
+            cpu_tokens: spec.cpu_tokens,
+            memory_gib_tokens: spec.memory_gib_tokens,
+            exclusive: spec.exclusive,
+        },
+    }
+}
+
+/// Builds the split non-Rust suite DAG (`vitest`, `playwright`, `pytest`, and
+/// post-runner `docs-samples-check`; `S4`, spec `#4312` / `#4333`).
+///
+/// When `budget_cores >= NON_RUST_OVERLAP_MIN_CORES`, Playwright, Vitest, and
+/// pytest have no mutual serial edges and overlap under [`TokenPool`] CPU and
+/// memory token caps (Playwright is ordered first so it always starts at `t=0`
+/// alongside Vitest/pytest). Below `20` cores, the three runners carry
+/// [`ExclusiveToken::NonRustSerial`] and serial dependency edges
+/// (`vitest -> playwright -> pytest`) at their full per-runner grants.
+pub(crate) fn build_non_rust_dag(
+    suite_name: &str,
+    budget_cores: usize,
+    budget_memory_gib: u64,
+    rust_doctests_dep: Option<&str>,
+    doctests_failed: bool,
+) -> Vec<DagNode> {
+    let grants = derive_non_rust_grants(budget_cores, budget_memory_gib);
+    let exclusive = (!grants.overlap).then_some(ExclusiveToken::NonRustSerial);
+    let base_dep: Vec<String> = rust_doctests_dep.into_iter().map(str::to_owned).collect();
+
+    let vitest = non_rust_runner_node(RunnerNodeSpec {
+        name: "vitest",
+        suite_name,
+        flag: "--vitest-only",
+        depends_on: base_dep.clone(),
+        extra_env: vec![(
+            "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS",
+            grants.vitest_workers.to_string(),
+        )],
+        cpu_tokens: grants.vitest_workers,
+        memory_gib_tokens: grants.vitest_memory_gib,
+        exclusive,
+    });
+
+    let mut playwright_deps = base_dep.clone();
+    if !grants.overlap {
+        playwright_deps.push("vitest".to_owned());
+    }
+    let playwright = non_rust_runner_node(RunnerNodeSpec {
+        name: "playwright",
+        suite_name,
+        flag: "--playwright-only",
+        depends_on: playwright_deps,
+        extra_env: vec![
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS",
+                grants.playwright_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY",
+                grants.docs_page_concurrency.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY",
+                grants.docs_axe_concurrency.to_string(),
+            ),
+        ],
+        cpu_tokens: grants.playwright_workers,
+        memory_gib_tokens: grants.playwright_memory_gib,
+        exclusive,
+    });
+
+    let mut pytest_deps = base_dep.clone();
+    if !grants.overlap {
+        pytest_deps.push("playwright".to_owned());
+    }
+    let pytest = non_rust_runner_node(RunnerNodeSpec {
+        name: "pytest",
+        suite_name,
+        flag: "--pytest-only",
+        depends_on: pytest_deps,
+        extra_env: vec![(
+            "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS",
+            grants.pytest_workers.to_string(),
+        )],
+        cpu_tokens: grants.pytest_workers,
+        memory_gib_tokens: grants.pytest_memory_gib,
+        exclusive,
+    });
+
+    let mut docs_deps = base_dep;
+    docs_deps.extend([
+        "vitest".to_owned(),
+        "playwright".to_owned(),
+        "pytest".to_owned(),
+    ]);
+    let mut docs_skip_if_failed = vec!["vitest".to_owned()];
+    if let Some(dep) = rust_doctests_dep {
+        docs_skip_if_failed.push(dep.to_owned());
+    }
+    let docs_samples_check = DagNode {
+        name: "docs-samples-check".to_owned(),
+        kind: Kind::Step,
+        stage: Stage::T2Integration,
+        just: vec!["_docs-samples-check".to_owned()],
+        depends_on: docs_deps,
+        skip_if_failed: docs_skip_if_failed,
+        pre_skipped_reason: doctests_failed
+            .then(|| "skipped because doctests did not pass".to_owned()),
+        env_overrides: Vec::new(),
+        junit_path: None,
+        demand: ResourceDemand {
+            cpu_tokens: 1,
+            memory_gib_tokens: 1,
+            exclusive: None,
+        },
+    };
+
+    if grants.overlap {
+        vec![playwright, vitest, pytest, docs_samples_check]
+    } else {
+        vec![vitest, playwright, pytest, docs_samples_check]
+    }
 }
 
 /// Key-value text reader matching `ci/output-value.sh`: requires every queried
@@ -400,6 +648,7 @@ pub(crate) struct RawExecutionResult {
     pub(crate) elapsed_secs: u64,
     pub(crate) failure_class: FailureClass,
     pub(crate) log_path: Option<PathBuf>,
+    pub(crate) junit_path: Option<PathBuf>,
     pub(crate) halted: bool,
     pub(crate) breaker_reason: Option<String>,
     pub(crate) record_evidence: Vec<String>,
@@ -732,6 +981,43 @@ impl<'a> SchedulerState<'a> {
             if !deps_done {
                 continue;
             }
+            if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
+                self.record_non_executed(
+                    i,
+                    StepAction::Skipped,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    Some(reason),
+                );
+                admitted_any = true;
+                continue;
+            }
+            if let Some(failed_dep) = self.nodes[i].skip_if_failed.iter().find(|dep| {
+                self.name_to_idx.get(dep.as_str()).is_some_and(|&dep_idx| {
+                    self.outcomes[dep_idx].as_ref().is_some_and(|outcome| {
+                        matches!(
+                            outcome.verdict,
+                            StepVerdict::Failed
+                                | StepVerdict::Halted
+                                | StepVerdict::RedElsewhere
+                                | StepVerdict::Skipped
+                        )
+                    })
+                })
+            }) {
+                let reason = format!("skipped because {failed_dep} did not pass");
+                self.record_non_executed(
+                    i,
+                    StepAction::Skipped,
+                    StepVerdict::Skipped,
+                    FailureClass::None,
+                    false,
+                    Some(reason),
+                );
+                admitted_any = true;
+                continue;
+            }
             if let Some(only) = &self.config.only
                 && self.nodes[i].name != *only
             {
@@ -832,6 +1118,7 @@ impl<'a> SchedulerState<'a> {
                     elapsed_secs: 0,
                     failure_class: FailureClass::RedElsewhere,
                     log_path: None,
+                    junit_path: self.nodes[idx].junit_path.clone(),
                     halted: false,
                     reason: why,
                 };
@@ -863,6 +1150,7 @@ impl<'a> SchedulerState<'a> {
             elapsed_secs: 0,
             failure_class,
             log_path: None,
+            junit_path: self.nodes[idx].junit_path.clone(),
             halted,
             reason,
         };
@@ -911,6 +1199,7 @@ impl<'a> SchedulerState<'a> {
                     elapsed_secs: 0,
                     failure_class: FailureClass::None,
                     log_path: None,
+                    junit_path: node.junit_path.clone(),
                     halted: true,
                     reason: self.halted_reason.clone(),
                 });
@@ -953,6 +1242,7 @@ fn outcome_from_execution(node: &DagNode, exec_res: RawExecutionResult) -> StepO
         elapsed_secs: exec_res.elapsed_secs,
         failure_class: exec_res.failure_class,
         log_path: exec_res.log_path,
+        junit_path: exec_res.junit_path.or_else(|| node.junit_path.clone()),
         halted: exec_res.halted,
         reason: exec_res.breaker_reason,
     }
@@ -1078,10 +1368,16 @@ mod tests {
         active_shared_target: AtomicUsize,
         peak_shared_target: AtomicUsize,
         active_total: AtomicUsize,
+        peak_total: AtomicUsize,
+        playwright_active: AtomicUsize,
+        vitest_active: AtomicUsize,
         windows_overlap_detected: AtomicBool,
+        playwright_overlap_detected: AtomicBool,
+        docs_check_vitest_overlap_detected: AtomicBool,
         started_order: Mutex<Vec<String>>,
         completed: Mutex<Vec<String>>,
         recorded: Mutex<Vec<String>>,
+        envs: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     }
 
     impl FakeExecutor {
@@ -1097,10 +1393,16 @@ mod tests {
                 active_shared_target: AtomicUsize::new(0),
                 peak_shared_target: AtomicUsize::new(0),
                 active_total: AtomicUsize::new(0),
+                peak_total: AtomicUsize::new(0),
+                playwright_active: AtomicUsize::new(0),
+                vitest_active: AtomicUsize::new(0),
                 windows_overlap_detected: AtomicBool::new(false),
+                playwright_overlap_detected: AtomicBool::new(false),
+                docs_check_vitest_overlap_detected: AtomicBool::new(false),
                 started_order: Mutex::new(Vec::new()),
                 completed: Mutex::new(Vec::new()),
                 recorded: Mutex::new(Vec::new()),
+                envs: Mutex::new(BTreeMap::new()),
             }
         }
     }
@@ -1126,9 +1428,33 @@ mod tests {
                 self.peak_shared_target.fetch_max(st, Ordering::SeqCst);
             }
             let tot = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_total.fetch_max(tot, Ordering::SeqCst);
             if demand.exclusive == Some(ExclusiveToken::ExclusiveHost) && tot > 1 {
                 self.windows_overlap_detected.store(true, Ordering::SeqCst);
             }
+            if request.node.name == "playwright" {
+                self.playwright_active.fetch_add(1, Ordering::SeqCst);
+                if tot > 1 {
+                    self.playwright_overlap_detected
+                        .store(true, Ordering::SeqCst);
+                }
+            } else if self.playwright_active.load(Ordering::SeqCst) > 0 {
+                self.playwright_overlap_detected
+                    .store(true, Ordering::SeqCst);
+            }
+            if request.node.name == "vitest" {
+                self.vitest_active.fetch_add(1, Ordering::SeqCst);
+            }
+            if request.node.name == "docs-samples-check"
+                && self.vitest_active.load(Ordering::SeqCst) > 0
+            {
+                self.docs_check_vitest_overlap_detected
+                    .store(true, Ordering::SeqCst);
+            }
+            self.envs.lock().unwrap().insert(
+                request.node.name.clone(),
+                request.node.env_overrides.iter().cloned().collect(),
+            );
             self.started_order
                 .lock()
                 .unwrap()
@@ -1136,6 +1462,12 @@ mod tests {
 
             std::thread::sleep(Duration::from_millis(self.delay_ms));
 
+            if request.node.name == "vitest" {
+                self.vitest_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            if request.node.name == "playwright" {
+                self.playwright_active.fetch_sub(1, Ordering::SeqCst);
+            }
             self.active_total.fetch_sub(1, Ordering::SeqCst);
             if demand.exclusive == Some(ExclusiveToken::SharedCargoTarget) {
                 self.active_shared_target.fetch_sub(1, Ordering::SeqCst);
@@ -1172,6 +1504,7 @@ mod tests {
                     "target/t2-logs/{}.log",
                     request.node.name
                 ))),
+                junit_path: request.node.junit_path.clone(),
                 halted: breaker.is_some(),
                 breaker_reason: breaker,
                 record_evidence: Vec::new(),
@@ -1515,5 +1848,288 @@ smoke-journeys.action=run\n";
         }));
         pool.release(big);
         assert_eq!(pool.used(), (0, 0, 0));
+    }
+
+    #[test]
+    fn non_rust_dag_overlaps_with_playwright_at_twenty_or_more_cores_within_budget() {
+        for (cores, mem, expected_pw, expected_vitest, expected_pytest) in [
+            (20usize, 45u64, 10usize, 10usize, 10usize),
+            (24, 64, 12, 12, 12),
+            (28, 107, 14, 12, 12),
+        ] {
+            let nodes = super::build_non_rust_dag("t2", cores, mem, None, false);
+            let fake = Arc::new(FakeExecutor::new(25));
+            let config = SchedulerConfig {
+                total_cpu: cores,
+                total_memory_gib: mem,
+                fail_fast: true,
+                only: None,
+                plan: None,
+                plan_header: PlanHeader::default(),
+            };
+            let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+            let summary = schedule_dag(&nodes, &config, &exec).expect("non-rust dag succeeds");
+            assert_eq!(summary.red, [], "cores={cores} mem={mem}");
+            assert!(
+                fake.playwright_overlap_detected.load(Ordering::SeqCst),
+                "expected Vitest and/or pytest to overlap with Playwright at {cores} cores"
+            );
+            assert!(
+                fake.peak_cpu.load(Ordering::SeqCst) <= cores,
+                "peak cpu {} exceeded {cores}",
+                fake.peak_cpu.load(Ordering::SeqCst)
+            );
+            assert!(
+                fake.peak_mem.load(Ordering::SeqCst) <= usize::try_from(mem).unwrap(),
+                "peak mem {} exceeded {mem}",
+                fake.peak_mem.load(Ordering::SeqCst)
+            );
+            let env_by_node = fake.envs.lock().unwrap();
+            assert_eq!(
+                env_by_node["playwright"]["GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS"],
+                expected_pw.to_string()
+            );
+            assert_eq!(
+                env_by_node["vitest"]["GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"],
+                expected_vitest.to_string()
+            );
+            assert_eq!(
+                env_by_node["pytest"]["GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"],
+                expected_pytest.to_string()
+            );
+        }
+
+        // Tight RAM container at >= 20 cores must still respect memory token budget.
+        let low_ram_nodes = super::build_non_rust_dag("t2", 24, 12, None, false);
+        let low_ram_fake = Arc::new(FakeExecutor::new(15));
+        let low_ram_cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 12,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let low_ram_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&low_ram_fake) as Arc<dyn StepExecutor>;
+        let low_ram_summary =
+            schedule_dag(&low_ram_nodes, &low_ram_cfg, &low_ram_exec).expect("low-ram dag runs");
+        assert_eq!(low_ram_summary.red, []);
+        assert!(
+            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
+            "low-RAM peak mem {} exceeded 12 GiB",
+            low_ram_fake.peak_mem.load(Ordering::SeqCst)
+        );
+        assert!(
+            !low_ram_fake
+                .playwright_overlap_detected
+                .load(Ordering::SeqCst),
+            "Playwright must not overlap when combined memory tokens exceed 12 GiB"
+        );
+    }
+
+    #[test]
+    fn non_rust_dag_serializes_at_full_grants_below_twenty_cores() {
+        for (cores, expected_pw, expected_vitest, expected_pytest) in
+            [(12usize, 6usize, 8usize, 8usize), (19, 9, 12, 12)]
+        {
+            let nodes = super::build_non_rust_dag("t2", cores, 45, None, false);
+            let fake = Arc::new(FakeExecutor::new(15));
+            let config = SchedulerConfig {
+                total_cpu: cores,
+                total_memory_gib: 45,
+                fail_fast: true,
+                only: None,
+                plan: None,
+                plan_header: PlanHeader::default(),
+            };
+            let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+            let summary = schedule_dag(&nodes, &config, &exec).expect("serial dag succeeds");
+            assert_eq!(summary.red, [], "cores={cores}");
+            assert_eq!(
+                fake.peak_total.load(Ordering::SeqCst),
+                1,
+                "non-Rust units must run strictly serially at {cores} cores"
+            );
+            assert!(
+                !fake.playwright_overlap_detected.load(Ordering::SeqCst),
+                "Playwright must never overlap below 20 cores ({cores})"
+            );
+            assert_eq!(
+                *fake.started_order.lock().unwrap(),
+                vec!["vitest", "playwright", "pytest", "docs-samples-check"],
+                "unexpected serial execution order at {cores} cores"
+            );
+            let env_by_node = fake.envs.lock().unwrap();
+            assert_eq!(
+                env_by_node["playwright"]["GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS"],
+                expected_pw.to_string()
+            );
+            assert_eq!(
+                env_by_node["vitest"]["GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"],
+                expected_vitest.to_string()
+            );
+            assert_eq!(
+                env_by_node["pytest"]["GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"],
+                expected_pytest.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn non_rust_single_unit_failure_is_isolated_with_junit_and_never_masked() {
+        for cores in [12usize, 24] {
+            for (failing, exit_code, expected_junit) in [
+                ("vitest", 1, "target/junit/vitest.xml"),
+                ("playwright", 2, "target/junit/playwright.xml"),
+                ("pytest", 3, "target/junit/pytest.xml"),
+            ] {
+                let nodes = super::build_non_rust_dag("t2", cores, 64, None, false);
+                let mut fake = FakeExecutor::new(10);
+                fake.fail_steps.insert(failing.to_owned(), exit_code);
+                let fake = Arc::new(fake);
+                let config = SchedulerConfig {
+                    total_cpu: cores,
+                    total_memory_gib: 64,
+                    fail_fast: true,
+                    only: None,
+                    plan: None,
+                    plan_header: PlanHeader::default(),
+                };
+                let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+                let summary = schedule_dag(&nodes, &config, &exec).expect("dag finishes");
+                assert_eq!(
+                    summary.red,
+                    vec![(failing.to_owned(), exit_code)],
+                    "cores={cores} failing={failing}"
+                );
+                assert_eq!(summary.first_red_status, Some(exit_code));
+                let by_name: BTreeMap<&str, &StepOutcome> = summary
+                    .outcomes
+                    .iter()
+                    .map(|o| (o.step.as_str(), o))
+                    .collect();
+                let failed = by_name[failing];
+                assert_eq!(failed.verdict, StepVerdict::Failed);
+                assert_eq!(failed.failure_class, FailureClass::StepFailed);
+                assert_eq!(failed.raw_exit_status, Some(exit_code));
+                assert_eq!(
+                    failed.junit_path.as_deref(),
+                    Some(std::path::Path::new(expected_junit))
+                );
+                for sibling in ["vitest", "playwright", "pytest"] {
+                    if sibling != failing {
+                        assert_eq!(
+                            by_name[sibling].verdict,
+                            StepVerdict::Passed,
+                            "sibling {sibling} must still report Passed independently"
+                        );
+                        assert_ne!(
+                            by_name[sibling].junit_path, failed.junit_path,
+                            "sibling JUnit path must remain isolated"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn docs_samples_check_runs_strictly_after_doctests_and_vitest_and_skips_on_failure() {
+        let make_nodes = |doctests_failed: bool| {
+            let mut nodes = vec![DagNode {
+                name: "rust-doctests".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["test".to_owned(), "t2".to_owned(), "crate-a".to_owned()],
+                depends_on: Vec::new(),
+                skip_if_failed: Vec::new(),
+                pre_skipped_reason: None,
+                env_overrides: Vec::new(),
+                junit_path: None,
+                demand: ResourceDemand {
+                    cpu_tokens: 8,
+                    memory_gib_tokens: 4,
+                    exclusive: Some(ExclusiveToken::SharedCargoTarget),
+                },
+            }];
+            nodes.extend(super::build_non_rust_dag(
+                "t2",
+                24,
+                64,
+                Some("rust-doctests"),
+                doctests_failed,
+            ));
+            nodes
+        };
+
+        // Green path: docs-samples-check runs after rust-doctests, vitest, playwright, pytest,
+        // and never overlaps with vitest.
+        let fake = Arc::new(FakeExecutor::new(15));
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
+        let summary = schedule_dag(&make_nodes(false), &cfg, &exec).expect("dag succeeds");
+        assert_eq!(summary.red, []);
+        assert!(
+            !fake
+                .docs_check_vitest_overlap_detected
+                .load(Ordering::SeqCst),
+            "docs-samples-check must never run concurrently with Vitest"
+        );
+        let completed = fake.completed.lock().unwrap();
+        let pos = |name: &str| completed.iter().position(|s| s == name).unwrap();
+        assert!(pos("rust-doctests") < pos("docs-samples-check"));
+        assert!(pos("vitest") < pos("docs-samples-check"));
+        assert!(pos("playwright") < pos("docs-samples-check"));
+        assert!(pos("pytest") < pos("docs-samples-check"));
+
+        // Vitest failure skips docs-samples-check.
+        let mut vitest_red = FakeExecutor::new(5);
+        vitest_red.fail_steps.insert("vitest".to_owned(), 1);
+        let vitest_red = Arc::new(vitest_red);
+        let vitest_exec: Arc<dyn StepExecutor> = Arc::clone(&vitest_red) as Arc<dyn StepExecutor>;
+        let vr_summary =
+            schedule_dag(&make_nodes(false), &cfg, &vitest_exec).expect("dag finishes");
+        let vr_check = vr_summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "docs-samples-check")
+            .unwrap();
+        assert_eq!(vr_check.verdict, StepVerdict::Skipped);
+        assert!(
+            !vitest_red
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "docs-samples-check")
+        );
+
+        // Doctest failure skips docs-samples-check.
+        let doctest_red = Arc::new(FakeExecutor::new(5));
+        let doctest_exec: Arc<dyn StepExecutor> = Arc::clone(&doctest_red) as Arc<dyn StepExecutor>;
+        let dr_summary =
+            schedule_dag(&make_nodes(true), &cfg, &doctest_exec).expect("dag finishes");
+        let dr_check = dr_summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "docs-samples-check")
+            .unwrap();
+        assert_eq!(dr_check.verdict, StepVerdict::Skipped);
+        assert!(
+            !doctest_red
+                .started_order
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "docs-samples-check")
+        );
     }
 }

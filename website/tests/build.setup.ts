@@ -13,6 +13,14 @@ setup("build the docs site", () => {
     cwd: root,
     stdio: "inherit",
   });
+  // Inside a split non-Rust gate DAG (`S4`, spec #4312 / #4333), Vitest and
+  // pytest may run concurrently with Playwright while reading/writing
+  // `target/docs-samples/`, and the dedicated `docs-samples-check` DAG node
+  // runs after all runners finish; skip destructive extraction and inline
+  // checks here so sibling runners never race on `target/docs-samples/`.
+  if (process.env["GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK"] === "1") {
+    return;
+  }
   execFileSync("cargo", ["run", "--quiet", "--bin", "xtask", "--", "docs-samples", "extract"], {
     cwd: root,
     stdio: "inherit",

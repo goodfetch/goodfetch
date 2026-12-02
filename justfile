@@ -732,11 +732,21 @@ test suite *packages:
     # is the full run's; the crates given narrow nextest alone.
     # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
     # pytest once after chunked Rust crate batches finish.
+    # `--vitest-only`, `--playwright-only`, `--pytest-only` (`S4`, spec #4312 /
+    # #4333): isolate a single non-Rust runner so the xtask DAG scheduler can
+    # overlap or serialize them under resource tokens without wiping Rust
+    # exercise records or racing on `_test-tools` / `docs-samples check`.
     shuffled_all=false
     non_rust_only=false
+    vitest_only=false
+    playwright_only=false
+    pytest_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
       elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
+      elif [[ "$package" == --vitest-only ]]; then vitest_only=true
+      elif [[ "$package" == --playwright-only ]]; then playwright_only=true
+      elif [[ "$package" == --pytest-only ]]; then pytest_only=true
       elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
       elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
       # A test file that no package owns, as the incremental gate passes
@@ -762,6 +772,16 @@ test suite *packages:
     fi
     if $non_rust_only; then
       rust=false
+    fi
+    if $vitest_only || $playwright_only || $pytest_only; then
+      rust=false
+      typescript=false
+      vitest_given=false
+      playwright_given=false
+      python=false
+      if $vitest_only; then typescript=true; vitest_given=true; fi
+      if $playwright_only; then typescript=true; playwright_given=true; fi
+      if $pytest_only; then python=true; fi
     fi
     # Vitest takes the package folders and its own files; Playwright the
     # folders and its own files.
@@ -833,8 +853,12 @@ test suite *packages:
           tool_args=(--tool collie --tool proving_ground --tool test_env --tool scripted_engine --tool scripted_plugin)
         fi
       fi
-      {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
-      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      if [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
+        export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      else
+        {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
+        export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      fi
       if [[ -n "${GOODFETCH_TEST_ENGINE:-}" ]]; then
         echo "Engine: $GOODFETCH_TEST_ENGINE, for both Products"
       fi
@@ -958,8 +982,11 @@ test suite *packages:
       pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
         # `just features-audit` reads (ADR 0072) with the run's JUnit file;
-        # a run starts with neither.
-        {{ just_executable() }} _clear-exercise-records
+        # a Rust run starts with neither. Non-Rust-only runs leave Rust
+        # records and JUnit files intact so concurrent runners never race.
+        if $rust; then
+          {{ just_executable() }} _clear-exercise-records
+        fi
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
         nextest_profile=ci
         [[ "{{ suite }}" != t2 ]] || nextest_profile=t2
@@ -1136,20 +1163,12 @@ test suite *packages:
           uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
-        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
-          docs_check_args=()
-          if [[ -f "target/docs-site/language-check.json" ]]; then
-            docs_check_args+=(--language-check target/docs-site/language-check.json)
-          fi
-          for count_file in target/docs-samples/counts/*.json; do
-            if [[ -f "$count_file" ]]; then
-              docs_check_args+=(--runner-counts "$count_file")
-            fi
-          done
-          if [[ ${#docs_check_args[@]} -gt 0 ]]; then
-            cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
-              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
-          fi
+        if [[ "${GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-0}" != 1 ]] \
+          && ! $vitest_only && ! $playwright_only && ! $pytest_only \
+          && [[ -f "target/docs-samples/manifest.json" ]] \
+          && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
+          {{ just_executable() }} _docs-samples-check \
+            || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
           printf -v named '%s, ' "${failed_runners[@]}"
@@ -2465,6 +2484,25 @@ _test-tools *arguments:
 # Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
     rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
+
+# Verifies extracted docs code samples against language-check and every runner
+# count file left by doctests, Vitest, and pytest (`S4`, spec #4312 / #4333).
+_docs-samples-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -f "target/docs-samples/manifest.json" ]] || exit 0
+    docs_check_args=()
+    if [[ -f "target/docs-site/language-check.json" ]]; then
+      docs_check_args+=(--language-check target/docs-site/language-check.json)
+    fi
+    for count_file in target/docs-samples/counts/*.json; do
+      if [[ -f "$count_file" ]]; then
+        docs_check_args+=(--runner-counts "$count_file")
+      fi
+    done
+    if [[ ${#docs_check_args[@]} -gt 0 ]]; then
+      cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}"
+    fi
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":

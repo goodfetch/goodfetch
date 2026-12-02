@@ -311,7 +311,7 @@ pub(super) fn render_host_explain(
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 41] = [
+const LAUNCHER_VARIABLES: [&str; 47] = [
     "GOODFETCH_EVIDENCE_CHUNK",
     "GOODFETCH_EVIDENCE_DIR",
     "GOODFETCH_EVIDENCE_STEP",
@@ -336,6 +336,9 @@ const LAUNCHER_VARIABLES: [&str; 41] = [
     "GOODFETCH_GATE_LAYER",
     "GOODFETCH_GATE_SLOT_RUN_DIR",
     "GOODFETCH_GATE_T2_CHUNK_SIZE",
+    "GOODFETCH_GATE_TARGET_CACHE_DIR",
+    "GOODFETCH_GATE_TARGET_SLOTS",
+    "GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB",
     "GOODFETCH_GATE_TIMINGS",
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_PYTEST_WORKERS",
@@ -347,6 +350,9 @@ const LAUNCHER_VARIABLES: [&str; 41] = [
     "GOODFETCH_T3_MEMORY_HIGH_GB",
     "GOODFETCH_T3_MODE",
     "GOODFETCH_T3_STATE",
+    "GOODFETCH_WINDOWS_SCCACHE",
+    "GOODFETCH_WINDOWS_SCCACHE_DIR",
+    "GOODFETCH_WINDOWS_SCCACHE_SIZE",
     "GOODFETCH_GATE_HOSTED_RECORDS",
     "GOODFETCH_GATE_REPOSITORY",
     "GOODFETCH_GATE_ONLY",
@@ -374,6 +380,10 @@ const STEP_RUNNER_VARIABLES: [&str; 3] = [
 /// never invalidates incremental gate-record reuse. Exact-match semantics stay
 /// unchanged for every variable outside this prefix.
 pub(super) const RESERVED_RUNTIME_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_";
+
+/// Fingerprint-invariant prefix for merge-gate target-slot pool configuration
+/// (`TC1`, spec `#4360` / `#4365`).
+const TARGET_POOL_PREFIX: &str = "GOODFETCH_GATE_TARGET_";
 
 /// Sub-prefix for launcher-internal orchestration variables stripped from child
 /// environments before step execution so older gated commits hash to the exact
@@ -428,6 +438,7 @@ pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
         .filter(|line| {
             let name = line.split_once('=').map_or(*line, |(name, _)| name);
             !name.starts_with(RESERVED_RUNTIME_PREFIX)
+                && !name.starts_with(TARGET_POOL_PREFIX)
                 && !LAUNCHER_VARIABLES.contains(&name)
                 && !STEP_RUNNER_VARIABLES.contains(&name)
                 && !CONCURRENCY_VARIABLES.contains(&name)
@@ -803,3 +814,59 @@ const TOOLS: [&[&str]; 6] = [
 /// combinations (cargo-hack), the fuzz-target check (cargo-fuzz) and the
 /// proofs (cargo-audit, cargo-insta, and the others' again).
 const CARGO_TOOLS: [&str; 7] = ["deny", "shear", "hakari", "hack", "fuzz", "audit", "insta"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_pool_and_windows_sccache_vars_are_excluded_from_step_variables() {
+        let base = "CARGO_INCREMENTAL=0\nRUSTC_WRAPPER=/worktree/ci/compiler-cache/sccache";
+        let with_pool_and_win = concat!(
+            "CARGO_INCREMENTAL=0\n",
+            "GOODFETCH_GATE_TARGET_CACHE_DIR=/custom/targets\n",
+            "GOODFETCH_GATE_TARGET_SLOTS=3\n",
+            "GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB=55\n",
+            "GOODFETCH_GATE_TARGET_CUSTOM=1\n",
+            "GOODFETCH_WINDOWS_SCCACHE=1\n",
+            "GOODFETCH_WINDOWS_SCCACHE_DIR=/custom/sccache-win\n",
+            "GOODFETCH_WINDOWS_SCCACHE_SIZE=15G\n",
+            "RUSTC_WRAPPER=/worktree/ci/compiler-cache/sccache",
+        );
+
+        assert_eq!(
+            step_variables(base, Path::new("/worktree")),
+            step_variables(with_pool_and_win, Path::new("/worktree")),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_variables_script_excludes_target_pool_and_windows_sccache_vars() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let run_script = |extra: &[(&str, &str)]| -> String {
+            let mut cmd = Process::new("bash");
+            cmd.arg(repo_root.join("ci/gate-variables.sh"))
+                .current_dir(repo_root);
+            for &(k, v) in extra {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("run ci/gate-variables.sh");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let baseline = run_script(&[]);
+        let with_excluded = run_script(&[
+            ("GOODFETCH_GATE_TARGET_CACHE_DIR", "/tmp/pool"),
+            ("GOODFETCH_GATE_TARGET_SLOTS", "2"),
+            ("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "55"),
+            ("GOODFETCH_WINDOWS_SCCACHE", "1"),
+            ("GOODFETCH_WINDOWS_SCCACHE_DIR", "/tmp/win-sccache"),
+            ("GOODFETCH_WINDOWS_SCCACHE_SIZE", "15G"),
+        ]);
+        assert_eq!(baseline, with_excluded);
+    }
+}

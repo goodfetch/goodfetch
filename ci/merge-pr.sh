@@ -770,6 +770,7 @@ gate="prepare"
 # to the head it gates (ci/gate-worktree.sh).
 # shellcheck source=ci/gate-worktree.sh
 source "$(dirname "$0")/gate-worktree.sh"
+gate_target_slot_key="pr-$number"
 # shellcheck source=ci/output-value.sh
 source "$(dirname "$0")/output-value.sh"
 # shellcheck source=ci/gate-host.sh
@@ -857,7 +858,8 @@ keep_failed_gate() {
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
 # checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
-gate_check_free_disk "$worktree/target" "The gate's target/"
+gate_disk_probe=${GOODFETCH_GATE_TARGET_CACHE_DIR:-$worktree/target}
+gate_check_free_disk "$gate_disk_probe" "The gate's target/"
 
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate

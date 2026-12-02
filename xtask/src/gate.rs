@@ -87,6 +87,7 @@ mod shadow;
 mod shards;
 mod steps;
 pub(crate) mod t3;
+mod target_pool;
 mod verdict;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,6 +288,12 @@ pub(crate) enum Command {
     DocsAxe {
         #[command(subcommand)]
         command: DocsAxeCommand,
+    },
+    /// Bounded-disk per-PR LRU merge-gate target-slot pool with `O(1)` atomic
+    /// canonical swap and Git-blob-OID-verified `mtime` restoration (`TC1`/`TC2`, spec `#4360`).
+    TargetPool {
+        #[command(subcommand)]
+        command: target_pool::Command,
     },
 }
 
@@ -645,6 +652,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::T3 { command } => return t3::run(command, environment),
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
+        Command::TargetPool { command } => return target_pool::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
 }

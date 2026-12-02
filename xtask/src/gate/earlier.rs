@@ -93,6 +93,17 @@ fn ancestor_chain(
                 nearest_of_any = Some((candidate.clone(), record));
             }
         }
+        if let Some((rk, why)) = same_distance_unreadable {
+            if nearest_key.is_none() {
+                nearest_key = Some(rk.clone());
+            }
+            chain.push(LocalAncestor::Unreadable { head: rk.head, why });
+            return Ok(AncestorChain {
+                chain,
+                nearest_key,
+                other_hosts,
+            });
+        }
         if !same_distance_matches.is_empty() {
             for (rk, record) in same_distance_matches {
                 let closed = record.closed;
@@ -110,17 +121,6 @@ fn ancestor_chain(
                     });
                 }
             }
-        }
-        if let Some((rk, why)) = same_distance_unreadable {
-            if nearest_key.is_none() {
-                nearest_key = Some(rk.clone());
-            }
-            chain.push(LocalAncestor::Unreadable { head: rk.head, why });
-            return Ok(AncestorChain {
-                chain,
-                nearest_key,
-                other_hosts,
-            });
         }
         if chain.is_empty() {
             other_hosts.extend(same_distance_others);

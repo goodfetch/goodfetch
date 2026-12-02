@@ -2896,3 +2896,190 @@ fn shadow_errors_emit_diagnostics_without_failing_green_or_masking_red() {
         "shadow error must never mask a red gate verdict"
     );
 }
+
+/// K1 (`R3`, #4346): Re-planning an already-recorded commit `h1` with a
+/// narrower form (`quick` or `quick --full`) must preserve `fail` and unclosed
+/// barriers on `h1` rather than overwriting them with `not-run` and allowing
+/// descendant `h2` (`all`) to walk past `h1` and resurrect `h0`'s older green.
+#[test]
+fn same_head_narrower_replan_preserves_fail_and_unclosed_barriers() {
+    // Case A: h0(All: perf=pass, closed) -> h1(All: perf=fail, closed) -> h1(Quick, closed) -> h2(All)
+    {
+        let (workspace, _folder, records) = gated_repository(&[]);
+
+        let p0 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+        assert_eq!(p0.code, 0, "{}", p0.stderr);
+        let (_, h0, a0) = parse_plan_actions(&p0);
+        record_all_planned(&workspace, &records, &h0, &a0, &[]);
+
+        workspace.write("docs/note-1.md", b"# Note 1\n");
+        commit_all(&workspace, "Doc edit for h1");
+        let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "all", "--full"]);
+        assert_eq!(p1.code, 0, "{}", p1.stderr);
+        let (_, h1, a1) = parse_plan_actions(&p1);
+        record_all_planned(&workspace, &records, &h1, &a1, &["perf"]);
+
+        // Re-plan h1 with narrower Form::Quick (which does not run `perf`) and close it.
+        let p1_q = plan_raw(&workspace, &records, "CI=", &["--form", "quick"]);
+        assert_eq!(p1_q.code, 0, "{}", p1_q.stderr);
+        let (_, _, a1_q) = parse_plan_actions(&p1_q);
+        let quick_only: BTreeMap<String, String> = a1_q
+            .into_iter()
+            .filter(|(step, _)| step == "lint")
+            .collect();
+        record_all_planned(&workspace, &records, &h1, &quick_only, &[]);
+
+        workspace.write("docs/note-2.md", b"# Note 2\n");
+        commit_all(&workspace, "Doc edit for h2");
+        let p2 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+        assert_eq!(p2.code, 0, "{}", p2.stderr);
+        let (_, _, a2) = parse_plan_actions(&p2);
+        assert_eq!(
+            a2.get("perf").map(String::as_str),
+            Some("run"),
+            "perf must rerun on h2 after h1 recorded perf=fail then replanned quick: {a2:?}"
+        );
+    }
+
+    // Case B: h0(All: perf=pass, closed) -> h1(All: unclosed) -> h1(Quick --full, closed) -> h2(All)
+    {
+        let (workspace, _folder, records) = gated_repository(&[]);
+
+        let p0 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+        assert_eq!(p0.code, 0, "{}", p0.stderr);
+        let (_, h0, a0) = parse_plan_actions(&p0);
+        record_all_planned(&workspace, &records, &h0, &a0, &[]);
+
+        workspace.write("docs/note-1.md", b"# Note 1\n");
+        commit_all(&workspace, "Doc edit for h1 unclosed");
+        let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "all", "--full"]);
+        assert_eq!(p1.code, 0, "{}", p1.stderr);
+        let (_, h1, _) = parse_plan_actions(&p1);
+        // Leave h1 unclosed (perf never recorded).
+
+        let p1_qf = plan_raw(&workspace, &records, "CI=", &["--form", "quick", "--full"]);
+        assert_eq!(p1_qf.code, 0, "{}", p1_qf.stderr);
+        let (_, _, a1_qf) = parse_plan_actions(&p1_qf);
+        let quick_only: BTreeMap<String, String> = a1_qf
+            .into_iter()
+            .filter(|(step, _)| step == "lint")
+            .collect();
+        record_all_planned(&workspace, &records, &h1, &quick_only, &[]);
+
+        workspace.write("docs/note-2.md", b"# Note 2\n");
+        commit_all(&workspace, "Doc edit for h2 after unclosed h1");
+        let p2 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+        assert_eq!(p2.code, 0, "{}", p2.stderr);
+        let (_, _, a2) = parse_plan_actions(&p2);
+        assert_eq!(
+            a2.get("perf").map(String::as_str),
+            Some("run"),
+            "perf must rerun on h2 after unclosed h1 was replanned quick --full: {a2:?}"
+        );
+    }
+}
+
+/// K2 (`R3`, #4346): When a closed legacy `<h0>.tsv` and a tampered
+/// `<h0>--<host_tag>.tsv` coexist on the same ancestor `h0`, descendant `h1`
+/// must fail closed and rerun instead of reusing the legacy record.
+#[test]
+fn same_distance_unreadable_record_blocks_reuse_of_sibling_legacy_record() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+
+    let p0 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(p0.code, 0, "{}", p0.stderr);
+    let (_, h0, a0) = parse_plan_actions(&p0);
+    let tag = value(&p0, "host.tag");
+    record_all_planned(&workspace, &records, &h0, &a0, &[]);
+
+    let keyed_file = records.join(format!("{h0}--{tag}.tsv"));
+    let legacy_file = records.join(format!("{h0}.tsv"));
+    std::fs::copy(&keyed_file, &legacy_file).unwrap();
+    // Tamper the keyed record so its signature fails verification.
+    let mut tampered = std::fs::read_to_string(&keyed_file).unwrap();
+    tampered.push_str("perf\tpass\t0000\t0000\t0\tmerge\tdeadbeef\n");
+    std::fs::write(&keyed_file, tampered).unwrap();
+
+    workspace.write("docs/sibling-tamper.md", b"# Tamper test\n");
+    commit_all(&workspace, "Doc edit after tampered sibling");
+    let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(p1.code, 0, "{}", p1.stderr);
+    let (_, _, a1) = parse_plan_actions(&p1);
+    assert_eq!(
+        a1.get("perf").map(String::as_str),
+        Some("run"),
+        "tampered same-host record must block reuse of sibling legacy record: {a1:?}"
+    );
+}
+
+/// K3 (`R3`, #4346): `xtask gate verify` must reject carried units whose
+/// origin record lacks the signed `closed\tcomplete` marker.
+#[test]
+fn verify_rejects_carried_unit_whose_origin_record_is_unclosed() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+
+    let p0 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(p0.code, 0, "{}", p0.stderr);
+    let (_, h0, a0) = parse_plan_actions(&p0);
+    let tag = value(&p0, "host.tag");
+    record_all_planned(&workspace, &records, &h0, &a0, &[]);
+
+    workspace.write("docs/carry-origin-unclosed.md", b"# Carry\n");
+    commit_all(&workspace, "Doc edit carrying perf from h0");
+    let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(p1.code, 0, "{}", p1.stderr);
+    let (_, h1, a1) = parse_plan_actions(&p1);
+    assert_eq!(a1.get("perf").map(String::as_str), Some("reuse"));
+    record_all_planned(&workspace, &records, &h1, &a1, &[]);
+
+    // Strip `closed\tcomplete` from h0's record file.
+    let h0_file = records.join(format!("{h0}--{tag}.tsv"));
+    let original = std::fs::read_to_string(&h0_file).unwrap();
+    let mut stripped = original
+        .lines()
+        .filter(|line| !line.starts_with("closed\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stripped.push('\n');
+    std::fs::write(&h0_file, stripped).unwrap();
+
+    let verdict = verify(&workspace, &records, &h1, "all");
+    assert_ne!(verdict.code, 0, "verify must fail when origin is unclosed");
+    assert!(
+        verdict.stderr.contains("is unclosed"),
+        "expected 'is unclosed' in verify stderr, got:\n{}",
+        verdict.stderr
+    );
+}
+
+/// K5 (`R3`, #4346): `xtask gate close` must fail closed (non-zero exit) when
+/// `<head>--<tag>.plan` is missing.
+#[test]
+fn gate_close_fails_closed_when_plan_file_is_missing() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+
+    let p0 = plan_raw(&workspace, &records, "CI=", &["--form", "quick"]);
+    assert_eq!(p0.code, 0, "{}", p0.stderr);
+    let (_, h0, _) = parse_plan_actions(&p0);
+    let tag = value(&p0, "host.tag");
+    std::fs::remove_file(records.join(format!("{h0}--{tag}.plan"))).unwrap();
+
+    let close_out = workspace.xtask(&[
+        "gate",
+        "close",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        &h0,
+    ]);
+    assert_ne!(
+        close_out.code, 0,
+        "gate close must exit non-zero when plan file is missing:\nstdout:{}\nstderr:{}",
+        close_out.stdout, close_out.stderr
+    );
+    assert!(
+        close_out.stderr.contains("no plan for"),
+        "expected missing-plan error message, got:\n{}",
+        close_out.stderr
+    );
+}

@@ -1980,3 +1980,21 @@ fn dot_just_files_strip_hash_comments_in_reader_scan() {
         "uncommented path in .just file must widen selection"
     );
 }
+
+/// K4 (`R4`, #4347): Scripts executed directly by live `xtask` tests
+/// (`ci/t3-run.sh`, `ci/mutants.sh`, `ci/backstop-green.sh`) must select
+/// `gate=full` rather than `gate=quick`, while `ci/just/dev.just` stays
+/// `gate=quick`.
+#[test]
+fn xtask_tested_ci_scripts_select_full_while_dev_just_stays_quick() {
+    for script in ["ci/t3-run.sh", "ci/mutants.sh", "ci/backstop-green.sh"] {
+        let out = select_paths(&[script]);
+        assert_eq!(
+            value(&out, "gate"),
+            "full",
+            "editing {script} must select gate=full:\n{out}"
+        );
+    }
+    let dev = select_paths(&["ci/just/dev.just"]);
+    assert_eq!(value(&dev, "gate"), "quick", "{dev}");
+}

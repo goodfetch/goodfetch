@@ -249,7 +249,6 @@ pub(crate) struct DeclaredKeyInputs<'a> {
     pub(crate) narrowed_blobs: Vec<(&'a str, &'a str)>,
     pub(crate) source_blobs: Vec<(&'a str, &'a str)>,
     pub(crate) dep_info_digests: Vec<(&'a str, String)>,
-    pub(crate) extra_declared_blobs: Vec<(&'a str, &'a str)>,
 }
 
 /// Computes the deterministic SHA-256 [`ShadowKey`] from `inputs`.
@@ -312,8 +311,6 @@ pub(crate) fn compute_key(inputs: &DeclaredKeyInputs<'_>) -> ShadowKey {
     for (path, digest) in dep_info {
         hash_kv(&mut hasher, "dep_info", path, digest);
     }
-
-    hash_sorted_pairs(&mut hasher, "extra", &inputs.extra_declared_blobs);
 
     ShadowKey(format!("{:x}", hasher.finalize()))
 }
@@ -384,7 +381,8 @@ pub(crate) fn compute_plan(ctx: &PlanShadowContext<'_>) -> Result<ShadowPlan> {
     let member_sources = precompute_member_sources(ctx, &snapshot);
     let member_dep_info = precompute_member_dep_info(ctx, &snapshot);
     let crate_sources = collect_crate_sources(ctx.workspace, &snapshot);
-    let all_crate_dep_info = collect_all_crate_dep_info(ctx.workspace, ctx.rust_inputs, &snapshot);
+    let all_crate_dep_info =
+        collect_all_crate_dep_info(ctx.workspace, ctx.rust_inputs, ctx.root, &snapshot);
 
     let mut keys = BTreeMap::new();
     for step in Step::ALL {
@@ -408,7 +406,6 @@ pub(crate) fn compute_plan(ctx: &PlanShadowContext<'_>) -> Result<ShadowPlan> {
                     narrowed_blobs,
                     source_blobs,
                     dep_info_digests,
-                    extra_declared_blobs: Vec::new(),
                 });
                 keys.insert(unit(step, Some(member)), key);
             }
@@ -418,7 +415,7 @@ pub(crate) fn compute_plan(ctx: &PlanShadowContext<'_>) -> Result<ShadowPlan> {
                 Reach::Crates => (crate_sources.clone(), all_crate_dep_info.clone()),
                 Reach::Job(job) => (
                     collect_job_sources(ctx.workspace, job, &snapshot),
-                    collect_job_dep_info(ctx.workspace, job, ctx.rust_inputs, &snapshot),
+                    collect_job_dep_info(ctx.workspace, job, ctx.rust_inputs, ctx.root, &snapshot),
                 ),
                 Reach::Always | Reach::Tree | Reach::Members => (Vec::new(), Vec::new()),
             };
@@ -437,7 +434,6 @@ pub(crate) fn compute_plan(ctx: &PlanShadowContext<'_>) -> Result<ShadowPlan> {
                 narrowed_blobs,
                 source_blobs,
                 dep_info_digests,
-                extra_declared_blobs: Vec::new(),
             });
             keys.insert(unit(step, None), key);
         }
@@ -570,47 +566,51 @@ fn precompute_member_dep_info<'a>(
     by_member
 }
 
-fn collect_all_crate_dep_info<'a>(
-    workspace: &WorkspaceMembers,
+fn collect_crate_dep_info_for_names<'a>(
+    crates: impl IntoIterator<Item = String>,
     rust_inputs: Option<&'a RustInputs>,
+    root: &Path,
     snapshot: &TreeSnapshot,
 ) -> Vec<(&'a str, String)> {
     let Some(rust) = rust_inputs else {
         return Vec::new();
     };
     let mut dep_paths: BTreeSet<&str> = BTreeSet::new();
-    for (name, kind) in workspace.all() {
-        if kind == Kind::Crate {
-            if let Some(inputs) = rust.crate_inputs(&name) {
-                dep_paths.extend(inputs.iter().map(String::as_str));
-            }
-            if let Some(inputs) = rust.test_inputs(&name) {
-                dep_paths.extend(inputs.iter().map(String::as_str));
-            }
+    for name in crates {
+        if let Some(inputs) = rust.crate_inputs(&name) {
+            dep_paths.extend(inputs.iter().map(String::as_str));
+        }
+        if let Some(inputs) = rust.test_inputs(&name) {
+            dep_paths.extend(inputs.iter().map(String::as_str));
         }
     }
-    dep_paths
-        .into_iter()
-        .map(|path| {
-            let digest = snapshot
-                .blob(path)
-                .map_or_else(|| "missing".to_owned(), |oid| format!("blob:{oid}"));
-            (path, digest)
-        })
-        .collect()
+    resolve_dep_info_paths(dep_paths, root, snapshot)
+}
+
+fn collect_all_crate_dep_info<'a>(
+    workspace: &WorkspaceMembers,
+    rust_inputs: Option<&'a RustInputs>,
+    root: &Path,
+    snapshot: &TreeSnapshot,
+) -> Vec<(&'a str, String)> {
+    let crates = workspace
+        .all()
+        .filter_map(|(name, kind)| (kind == Kind::Crate).then_some(name));
+    collect_crate_dep_info_for_names(crates, rust_inputs, root, snapshot)
 }
 
 fn collect_job_dep_info<'a>(
     workspace: &WorkspaceMembers,
     job: crate::affected::Job,
     rust_inputs: Option<&'a RustInputs>,
+    root: &Path,
     snapshot: &TreeSnapshot,
 ) -> Vec<(&'a str, String)> {
-    use crate::affected::Job;
-    if !matches!(job, Job::Perf | Job::Miri | Job::Loom | Job::PreMerge) {
+    let crates = workspace.job_dependency_crates(job);
+    if crates.is_empty() {
         return Vec::new();
     }
-    collect_all_crate_dep_info(workspace, rust_inputs, snapshot)
+    collect_crate_dep_info_for_names(crates, rust_inputs, root, snapshot)
 }
 
 /// Root folder for isolated shadow artifacts under `records`.
@@ -1015,7 +1015,6 @@ mod tests {
                 "crates/goodfetch-engine/limits.txt",
                 "blob:limits-1".to_owned(),
             )],
-            extra_declared_blobs: Vec::new(),
         }
     }
 
@@ -1207,14 +1206,14 @@ mod tests {
         // changes between "ok" and "broken", eliminating the shadow false hit!
         let mut declared_ok = base_declared(&host, "shared-1");
         declared_ok
-            .extra_declared_blobs
-            .push(("runtime-flag.txt", "oid-ok"));
+            .dep_info_digests
+            .push(("runtime-flag.txt", "blob:oid-ok".to_owned()));
         let key_declared_ok = compute_key(&declared_ok);
 
         let mut declared_broken = base_declared(&host, "shared-1");
         declared_broken
-            .extra_declared_blobs
-            .push(("runtime-flag.txt", "oid-broken"));
+            .dep_info_digests
+            .push(("runtime-flag.txt", "blob:oid-broken".to_owned()));
         let key_declared_broken = compute_key(&declared_broken);
         assert_ne!(key_declared_ok, key_declared_broken);
 
@@ -1247,5 +1246,91 @@ mod tests {
         let s5 = record_and_compare(records, &id_e, 500, &[(unit_name, Status::Fail)]).unwrap();
         assert_eq!((s5.hits, s5.misses, s5.false_hits), (0, 1, 0));
         assert_eq!(s5.disagreements, Vec::new());
+    }
+
+    #[test]
+    fn perf_job_inputs_include_testing_md_and_mutating_it_changes_perf_shadow_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("invariant: xtask lives inside repo root");
+        let members = WorkspaceMembers::read(std::ffi::OsStr::new("cargo"), root)
+            .expect("load workspace members");
+        let perf_paths = members.job_input_paths(crate::affected::Job::Perf);
+        assert!(
+            perf_paths.contains(crate::register::TESTING_FILE),
+            "Job::Perf input paths must include TESTING.md: {perf_paths:?}"
+        );
+
+        let snap1 = TreeSnapshot::from_entries(BTreeMap::from([(
+            "TESTING.md".to_owned(),
+            "oid-testing-1".to_owned(),
+        )]));
+        let snap2 = TreeSnapshot::from_entries(BTreeMap::from([(
+            "TESTING.md".to_owned(),
+            "oid-testing-2".to_owned(),
+        )]));
+        let host = sample_host_inputs();
+        for step in [Step::Counts, Step::CountsFast, Step::Perf] {
+            let mut k1_in = base_declared(&host, "shared-1");
+            k1_in.step = step;
+            k1_in.member = None;
+            k1_in.source_blobs = collect_job_sources(&members, crate::affected::Job::Perf, &snap1);
+            let mut k2_in = base_declared(&host, "shared-1");
+            k2_in.step = step;
+            k2_in.member = None;
+            k2_in.source_blobs = collect_job_sources(&members, crate::affected::Job::Perf, &snap2);
+            assert_ne!(
+                compute_key(&k1_in),
+                compute_key(&k2_in),
+                "mutating TESTING.md must change shadow key for {}",
+                step.name()
+            );
+        }
+    }
+
+    #[test]
+    fn dep_info_resolves_untracked_files_consistently_and_scopes_job_crates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("invariant: xtask lives inside repo root");
+        let members = WorkspaceMembers::read(std::ffi::OsStr::new("cargo"), root)
+            .expect("load workspace members");
+        let temp = tempfile::tempdir().unwrap();
+        let gen_rel = "xtask/generated-dep.txt";
+        let gen_abs = temp.path().join(gen_rel);
+        std::fs::create_dir_all(gen_abs.parent().unwrap()).unwrap();
+        std::fs::write(&gen_abs, b"generated-v1").unwrap();
+
+        let rust_inputs = RustInputs::from_crate_inputs(BTreeMap::from([(
+            "xtask".to_owned(),
+            BTreeSet::from([gen_rel.to_owned()]),
+        )]));
+        let empty_snap = TreeSnapshot::from_entries(BTreeMap::new());
+
+        // Untracked dep-info resolves via filesystem fallback consistently for
+        // Reach::Crates (same as Reach::Members).
+        let all_deps =
+            collect_all_crate_dep_info(&members, Some(&rust_inputs), temp.path(), &empty_snap);
+        assert!(
+            all_deps
+                .iter()
+                .any(|(p, d)| *p == gen_rel && d.starts_with("file:")),
+            "expected file:<sha256> digest for untracked dep-info, got {all_deps:?}"
+        );
+
+        // Unrelated crate (xtask) dep-info must NOT pollute Job::Miri,
+        // Job::Loom, or Job::Perf shadow keys.
+        for job in [
+            crate::affected::Job::Miri,
+            crate::affected::Job::Loom,
+            crate::affected::Job::Perf,
+        ] {
+            let job_deps =
+                collect_job_dep_info(&members, job, Some(&rust_inputs), temp.path(), &empty_snap);
+            assert!(
+                !job_deps.iter().any(|(p, _)| *p == gen_rel),
+                "unrelated xtask dep-info must not enter {job:?} shadow key: {job_deps:?}"
+            );
+        }
     }
 }

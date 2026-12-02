@@ -667,7 +667,7 @@ fn parse_file_directives(text: &str) -> FileDirectives {
             continue;
         }
         if trimmed.starts_with('[') {
-            if trimmed.contains("export") {
+            if has_export_attribute(trimmed) {
                 directives.exports.push(trimmed.to_owned());
             }
             continue;
@@ -681,14 +681,7 @@ fn parse_file_directives(text: &str) -> FileDirectives {
         }
         if multiline_delimiter.is_some() {
             // Still record export/set if it opens a multiline string on the same line.
-            if let Some(rest) = trimmed.strip_prefix("export")
-                && rest.starts_with([' ', '\t'])
-            {
-                directives.exports.push(trimmed.to_owned());
-                if let Some(name) = assignment_name(rest.trim_start()) {
-                    directives.exported_names.insert(name.to_owned());
-                }
-            }
+            record_set_or_export(trimmed, &mut directives);
             continue;
         }
 
@@ -713,20 +706,7 @@ fn parse_file_directives(text: &str) -> FileDirectives {
             }
         }
 
-        if let Some(rest) = trimmed.strip_prefix("set")
-            && rest.starts_with([' ', '\t'])
-        {
-            directives.settings.push(trimmed.to_owned());
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("export")
-            && rest.starts_with([' ', '\t'])
-        {
-            directives.exports.push(trimmed.to_owned());
-            if let Some(name) = assignment_name(rest.trim_start()) {
-                directives.exported_names.insert(name.to_owned());
-            }
+        if record_set_or_export(trimmed, &mut directives) {
             continue;
         }
 
@@ -742,6 +722,82 @@ fn parse_file_directives(text: &str) -> FileDirectives {
     }
 
     directives
+}
+
+/// Records a top-level `set` or `export` directive if `trimmed` begins with one.
+#[cfg(test)]
+fn record_set_or_export(trimmed: &str, directives: &mut FileDirectives) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("set")
+        && rest.starts_with([' ', '\t'])
+    {
+        directives.settings.push(trimmed.to_owned());
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("export")
+        && rest.starts_with([' ', '\t'])
+    {
+        directives.exports.push(trimmed.to_owned());
+        if let Some(name) = assignment_name(rest.trim_start()) {
+            directives.exported_names.insert(name.to_owned());
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether a Just `[...]` attribute line contains the exact `export` attribute
+/// token outside quoted strings and parenthesised attribute arguments.
+#[cfg(test)]
+fn has_export_attribute(line: &str) -> bool {
+    let inner = line.strip_prefix('[').unwrap_or(line);
+    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut paren_depth: usize = 0;
+    let mut token = String::new();
+    let flush = |tok: &mut String| {
+        let matched = tok == "export";
+        tok.clear();
+        matched
+    };
+    for ch in inner.chars() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                if flush(&mut token) {
+                    return true;
+                }
+                in_quote = Some(ch);
+            }
+            '(' => {
+                if flush(&mut token) {
+                    return true;
+                }
+                paren_depth += 1;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            c if paren_depth == 0 && (c.is_ascii_alphanumeric() || c == '_' || c == '-') => {
+                token.push(c);
+            }
+            _ => {
+                if flush(&mut token) {
+                    return true;
+                }
+            }
+        }
+    }
+    flush(&mut token)
 }
 
 #[cfg(test)]
@@ -1060,5 +1116,63 @@ import 'ci/just/dev.just'
 
         std::fs::write(dir.path().join("justfile"), "broken := [\n").expect("write invalid");
         assert!(Justfile::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn hygiene_flags_non_root_multiline_set_and_exact_export_attribute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+
+        // 1. Non-root multiline `set shell := ["""\nsh\n""", "-c"]` must be flagged.
+        std::fs::write(
+            dir.path().join("ci/just/multi.just"),
+            "set shell := [\"\"\"\nsh\n\"\"\", \"-c\"]\nfoo:\n    echo hi\n",
+        )
+        .expect("write multi.just");
+        std::fs::write(
+            dir.path().join("justfile"),
+            "default:\n    @just --list\nimport 'ci/just/multi.just'\n",
+        )
+        .expect("write justfile");
+        let loaded = Justfile::load(dir.path()).expect("load multi");
+        let violations = loaded.hygiene_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("non-root setting")),
+            "expected non-root multiline set violation, got {violations:?}"
+        );
+
+        // 2. Benign `[doc("export metrics")]` must be accepted.
+        std::fs::write(
+            dir.path().join("ci/just/multi.just"),
+            "[doc(\"export metrics\")]\nfoo:\n    echo hi\n",
+        )
+        .expect("write doc attr");
+        let loaded = Justfile::load(dir.path()).expect("load doc attr");
+        assert_eq!(
+            loaded.hygiene_violations(),
+            Vec::<String>::new(),
+            "[doc(\"export metrics\")] must not be flagged as export"
+        );
+
+        // 3. Exact `[export]` and `[private, export]` attributes must be flagged
+        //    by `parse_file_directives`, while `[doc("export metrics")]` is not.
+        let doc_directives =
+            parse_file_directives("[doc(\"export metrics\")]\nfoo:\n    echo hi\n");
+        assert!(
+            doc_directives.exports.is_empty(),
+            "[doc(\"export metrics\")] must not record an export: {:?}",
+            doc_directives.exports
+        );
+        let export_directives = parse_file_directives("[export]\nFOO := \"1\"\n");
+        assert_eq!(export_directives.exports, vec!["[export]"]);
+        let multi_attr = parse_file_directives("[private, export]\nFOO := \"1\"\n");
+        assert_eq!(multi_attr.exports, vec!["[private, export]"]);
+
+        assert!(!has_export_attribute("[doc(\"export metrics\")]"));
+        assert!(!has_export_attribute("[doc('export')]"));
+        assert!(!has_export_attribute("[no-export]"));
+        assert!(has_export_attribute("[export]"));
+        assert!(has_export_attribute("[private, export]"));
+        assert!(has_export_attribute("[doc(\"export\"), export]"));
     }
 }

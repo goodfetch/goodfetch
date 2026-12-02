@@ -49,11 +49,7 @@ pub(crate) fn close(arguments: &CloseArguments, environment: &Environment) -> Re
     let id = runs::resolve_key(&records, &arguments.head, arguments.host_tag.as_deref())?;
     let plan_file = runs::plan_file_for(&records, &id);
     if !plan_file.is_file() {
-        output::error(&format!(
-            "Gate: no plan for {}, so run is not closed",
-            arguments.head
-        ));
-        return Ok(());
+        bail!("no plan for {}: run is not closed", arguments.head);
     }
     let checked_out = git::commit(root, "HEAD")?;
     let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;

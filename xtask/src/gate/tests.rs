@@ -1559,6 +1559,46 @@ fn domain_justfile_narrowing_invalidates_only_mapped_steps() {
     }
 }
 
+/// K4 (`R4`, #4347): Editing `ci/t3-run.sh`, `ci/mutants.sh`, or
+/// `ci/backstop-green.sh` must invalidate `xtask` (`PreMerge` part) and
+/// `Step::Linux` in `gate plan`, while reusing unrelated steps like `Visual`.
+#[test]
+fn xtask_tested_ci_scripts_rerun_xtask_and_linux_in_gate_plan() {
+    let record = full_green_run();
+    for script in ["ci/t3-run.sh", "ci/mutants.sh", "ci/backstop-green.sh"] {
+        let paths = [RepoPath::new(script)];
+        let entry = narrowed(&paths[0]).expect("script must be in NARROWED");
+        assert_eq!(entry.member, Some("xtask"));
+        assert!(entry.steps.contains(&Step::Linux));
+
+        let touched = Touched {
+            gate_input: gate_input(&paths).map(|p| p.as_str().to_owned()),
+            steps: entry.steps.iter().copied().collect(),
+            members: entry.member.into_iter().map(str::to_owned).collect(),
+            ..Touched::default()
+        };
+        let plan = planned(Some(&record), &touched_since_earlier(touched));
+        assert!(
+            matches!(action(&plan, Step::Linux), Action::Run { .. }),
+            "expected linux to rerun on {script}, got {:?}",
+            action(&plan, Step::Linux)
+        );
+        assert!(
+            matches!(
+                action(&plan, Step::PreMerge),
+                Action::Part { members, .. } if members.contains("xtask")
+            ),
+            "expected pre-merge to rerun xtask on {script}, got {:?}",
+            action(&plan, Step::PreMerge)
+        );
+        assert!(
+            matches!(action(&plan, Step::Visual), Action::Reuse { .. }),
+            "expected visual to be reused on {script}, got {:?}",
+            action(&plan, Step::Visual)
+        );
+    }
+}
+
 /// `R6` (#4348): `ci/egress/endpoints.toml` narrows to `Lint` + `Linux` +
 /// `xtask` tests, reusing unrelated crates, non-Rust packages (in `T2`),
 /// formal checks, and performance steps.

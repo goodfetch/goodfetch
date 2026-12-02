@@ -298,12 +298,50 @@ impl WorkspaceMembers {
         folders
     }
 
+    /// Workspace crates whose Rust sources and dep-info reach a
+    /// `Reach::Job(job)` gate step (`R5`).
+    pub(crate) fn job_dependency_crates(&self, job: Job) -> std::collections::BTreeSet<String> {
+        let mut crates = std::collections::BTreeSet::new();
+        match job {
+            Job::Perf => {
+                for krate in self
+                    .workspace
+                    .crates
+                    .iter()
+                    .filter(|k| !k.benches.is_empty())
+                {
+                    crates.extend(self.transitive_dependency_crates(&krate.name));
+                }
+            }
+            Job::Miri => {
+                for krate in &self.workspace.miri_crates {
+                    crates.extend(self.transitive_dependency_crates(krate));
+                }
+            }
+            Job::Loom => {
+                for krate in &self.workspace.loom_crates {
+                    crates.extend(self.transitive_dependency_crates(krate));
+                }
+            }
+            Job::PreMerge => {
+                for (name, kind) in self.all() {
+                    if kind == Kind::Crate {
+                        crates.insert(name);
+                    }
+                }
+            }
+            Job::Docs | Job::Visual | Job::Tlc | Job::Kennel | Job::Sinks | Job::Evaluation => {}
+        }
+        crates
+    }
+
     /// Declared repository paths/folders that reach a `Reach::Job(job)` gate
     /// step (`R5`).
     pub(crate) fn job_input_paths(&self, job: Job) -> std::collections::BTreeSet<String> {
         let mut paths = std::collections::BTreeSet::new();
         match job {
             Job::Perf => {
+                paths.insert(crate::register::TESTING_FILE.to_owned());
                 for krate in self
                     .workspace
                     .crates
@@ -324,12 +362,7 @@ impl WorkspaceMembers {
                 }
             }
             Job::Visual => {
-                for input in [
-                    "playwright.config.ts",
-                    "vitest.config.ts",
-                    "ci/visual",
-                    "ci/vm/visual.sh",
-                ] {
+                for input in path_rules::VISUAL_INPUTS {
                     paths.insert(input.to_owned());
                 }
                 for test in &self.workspace.visual_tests {

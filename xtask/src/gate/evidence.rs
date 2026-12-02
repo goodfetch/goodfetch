@@ -210,6 +210,17 @@ impl RustInputs {
         self.by_crate.get(krate)
     }
 
+    #[cfg(test)]
+    pub(super) fn from_crate_inputs(by_crate: BTreeMap<String, BTreeSet<String>>) -> Self {
+        Self {
+            by_crate,
+            by_tests: BTreeMap::new(),
+            test_targets: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            target: PathBuf::new(),
+        }
+    }
+
     /// Repository paths read solely by `krate`'s integration `test` targets.
     pub(crate) fn test_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
         self.by_tests.get(krate)

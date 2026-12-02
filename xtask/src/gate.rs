@@ -1238,7 +1238,14 @@ fn emit_and_write_plan(
     if dry_run {
         return Ok(());
     }
-    let carried_run = carried(meta, members, host_details.fingerprint.clone(), planned);
+    let prior = read_same_head_prior(records, &record_key, key);
+    let carried_run = carried(
+        meta,
+        members,
+        host_details.fingerprint.clone(),
+        planned,
+        &prior,
+    );
     write(
         records,
         &record_key,
@@ -1343,6 +1350,40 @@ fn plan_host(
     })
 }
 
+enum SameHeadPrior {
+    None,
+    Unreadable,
+    Existing(GateRun),
+}
+
+fn read_same_head_prior(
+    records: &Path,
+    record_key: &runs::RecordKey,
+    key: &runs::Key,
+) -> SameHeadPrior {
+    if !runs::file_for(records, record_key).exists() {
+        return SameHeadPrior::None;
+    }
+    match runs::read_keyed(records, record_key, key) {
+        Ok(run) => SameHeadPrior::Existing(run),
+        Err(_) => SameHeadPrior::Unreadable,
+    }
+}
+
+fn omitted_unit_outcome(prior: &SameHeadPrior, key: &str, not_run: &Outcome) -> Option<Outcome> {
+    match prior {
+        SameHeadPrior::None => Some(not_run.clone()),
+        SameHeadPrior::Unreadable => None,
+        SameHeadPrior::Existing(prev) => match prev.units.get(key) {
+            Some(o) => match o.status {
+                Status::Fail | Status::Waived => Some(o.clone()),
+                Status::Pass | Status::NotRun => prev.closed.then(|| not_run.clone()),
+            },
+            None => None,
+        },
+    }
+}
+
 /// The initial run the plan writes: the units it carries from earlier runs,
 /// explicit `not-run` rows for units intentionally omitted by this form or
 /// plan (`R3`, owner decision `P19`), and the evidence they earned. The run
@@ -1353,6 +1394,7 @@ fn carried(
     members: &BTreeSet<String>,
     host: String,
     planned: &[Planned],
+    prior: &SameHeadPrior,
 ) -> GateRun {
     let mut units: BTreeMap<String, Outcome> = planned
         .iter()
@@ -1382,16 +1424,18 @@ fn carried(
                 let omitted_member = (!runs_in_form && !matches!(action, Action::Red { .. }))
                     || omitted_by_action
                     || matches!(action, Action::Part { members: to_run, .. } if !to_run.contains(member));
-                if omitted_member {
-                    units.insert(key, not_run.clone());
+                if omitted_member && let Some(outcome) = omitted_unit_outcome(prior, &key, &not_run)
+                {
+                    units.insert(key, outcome);
                 }
             }
         } else {
             let key = unit(*step, None);
             if !units.contains_key(&key)
                 && ((!runs_in_form && !matches!(action, Action::Red { .. })) || omitted_by_action)
+                && let Some(outcome) = omitted_unit_outcome(prior, &key, &not_run)
             {
-                units.insert(key, not_run.clone());
+                units.insert(key, outcome);
             }
         }
     }

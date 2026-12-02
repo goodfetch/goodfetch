@@ -22,7 +22,7 @@ const PROMPT_SEGMENTS: [&str; 2] = ["prompts", "request-snapshots"];
 /// What the visual job reads besides its tests and the code they exercise:
 /// the runner configs that define the `visual` projects, the pinned
 /// Playwright image and the scripts that run it (ADR 0073).
-const VISUAL_INPUTS: [&str; 4] = [
+pub(super) const VISUAL_INPUTS: [&str; 4] = [
     "playwright.config.ts",
     "vitest.config.ts",
     "ci/visual",

@@ -560,6 +560,9 @@ impl<'a> Earlier<'a> {
                 .map_err(|error| format!("{error:#}"))
         });
         let record = record.as_ref().map_err(Clone::clone)?;
+        if !record.closed {
+            return Err(format!("the record of {} is unclosed", short(origin)));
+        }
         if record.units.get(unit) != Some(outcome) {
             return Err(format!(
                 "its record does not hold that green result of {unit}"

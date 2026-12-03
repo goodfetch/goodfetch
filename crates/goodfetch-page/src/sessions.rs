@@ -562,6 +562,12 @@ const BORROWED: Attributes = Attributes {
     owner: Owner::Program,
 };
 
+/// A Session a program opened on a Profile directory used in place (ADR 0056).
+const IN_PLACE_PROFILE: Attributes = Attributes {
+    source: Source::InPlaceProfileDirectory,
+    owner: Owner::Program,
+};
+
 /// A fresh Session a crawl's Session pool opened, in a browser the engine
 /// launched.
 const POOL: Attributes = Attributes {
@@ -572,6 +578,13 @@ const POOL: Attributes = Attributes {
 /// A Session a crawl's Session pool opened on a Borrowed browser.
 const POOL_BORROWED: Attributes = Attributes {
     source: Source::Borrowed,
+    owner: Owner::Pool,
+};
+
+/// A Session a crawl's Session pool opened on a Profile directory used in
+/// place (ADR 0056): never rotated or retired by the pool.
+const POOL_IN_PLACE_PROFILE: Attributes = Attributes {
+    source: Source::InPlaceProfileDirectory,
     owner: Owner::Pool,
 };
 
@@ -1456,7 +1469,13 @@ impl Sessions {
         )
         .await?;
         let http_credentials = http_credentials_of(&run, &settings);
-        let attributes = if borrowed.is_some() { BORROWED } else { FRESH };
+        let attributes = if borrowed.is_some() {
+            BORROWED
+        } else if opened.profile().is_some() {
+            IN_PLACE_PROFILE
+        } else {
+            FRESH
+        };
         let effective_locale = emulation.locale.clone();
         let effective_timezone = emulation
             .timezone_id
@@ -1867,11 +1886,13 @@ impl Sessions {
             )
             .await?;
         }
-        let attributes = match (&opener, borrowed.is_some()) {
-            (Opener::Default, false) => FRESH,
-            (Opener::Default, true) => BORROWED,
-            (Opener::Pool { .. }, false) => POOL,
-            (Opener::Pool { .. }, true) => POOL_BORROWED,
+        let attributes = match (&opener, borrowed.is_some(), source.profile().is_some()) {
+            (Opener::Default, true, _) => BORROWED,
+            (Opener::Default, false, true) => IN_PLACE_PROFILE,
+            (Opener::Default, false, false) => FRESH,
+            (Opener::Pool { .. }, true, _) => POOL_BORROWED,
+            (Opener::Pool { .. }, false, true) => POOL_IN_PLACE_PROFILE,
+            (Opener::Pool { .. }, false, false) => POOL,
         };
         let session = session_id(run.identity.id(), position);
         // The Run may have stopped while its record was written: a Session
@@ -2804,21 +2825,6 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionId, CallError> {
         let run = live(run_id, context).await?;
-        let named = named_source(&run, pooled.source.clone(), context);
-        let own = self
-            .handler_pages
-            .session_settings(run_id, &pooled.id, opening);
-        let (identity, emulation) = session_plans(&own, &run.identity, named.as_ref(), context)?;
-        let source = opening_source(
-            &run,
-            &own,
-            named,
-            &self.launcher,
-            &self.pins,
-            &self.approvals,
-            context,
-        )
-        .await?;
         self.reach(&run, context).await?;
         let cell = Arc::clone(
             reached(&mut *self.state.lock().await, &run.identity)?
@@ -2827,7 +2833,23 @@ impl Sessions {
                 .or_default(),
         );
         let position = *cell
-            .get_or_try_init(|| {
+            .get_or_try_init(|| async {
+                let named = named_source(&run, pooled.source.clone(), context);
+                let own = self
+                    .handler_pages
+                    .session_settings(run_id, &pooled.id, opening);
+                let (identity, emulation) =
+                    session_plans(&own, &run.identity, named.as_ref(), context)?;
+                let source = opening_source(
+                    &run,
+                    &own,
+                    named,
+                    &self.launcher,
+                    &self.pins,
+                    &self.approvals,
+                    context,
+                )
+                .await?;
                 self.open_held_with_settings(
                     &run,
                     &source,
@@ -2840,6 +2862,7 @@ impl Sessions {
                     },
                     context,
                 )
+                .await
             })
             .await?;
         Ok(session_id(run.identity.id(), position))
@@ -2864,6 +2887,15 @@ impl Sessions {
             .session(session)
             .map(|open| (Arc::clone(&open.run), open.settings.clone()))
             .ok_or_else(|| self.closed_session(session))
+    }
+
+    /// Whether the open Session `session` runs on a Profile directory used in
+    /// place or a Borrowed browser, exempting it from Session pool rotation and
+    /// retirement (ADR 0056).
+    pub(crate) fn is_exempt_from_pool_rotation(&self, session: &SessionId) -> bool {
+        self.index
+            .session(session)
+            .is_some_and(|open| open.is_profile_directory || open.borrowed_source.is_some())
     }
 
     /// The side of the interception the open Session `session` holds.

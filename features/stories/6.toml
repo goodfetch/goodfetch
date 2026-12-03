@@ -1010,6 +1010,15 @@ status = "active"
 product = "foxhound"
 
 [[story]]
+id = 254
+title = "As a user, I want a Session on a Profile directory used in place or on a Borrowed browser never rotated or retired, raising a Human pause on a failure that would do so while other Sessions of the same crawl still rotate, so that my own browser is never swapped out (ADR 0056)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
 id = 255
 title = "As a user, I want the pool's Sessions persisted in run state and revalidated on the first page after a resume, so that a resumed crawl keeps its logins (ADRs 0002, 0006)."
 milestone = "M1 Core"

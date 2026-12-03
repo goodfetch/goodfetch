@@ -276,3 +276,90 @@ fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
         error.message()
     );
 }
+
+/// Covers: story:6-254
+#[test]
+fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let labels = BTreeMap::from([
+        (
+            "profile".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": {
+                            "kind": "profile_directory",
+                            "path": "/tmp/profile",
+                            "browser": "chromium",
+                            "domains": ["example.com"],
+                        }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "borrowed".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": "ws://127.0.0.1:9222/devtools/browser/1",
+                        }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "fresh".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": { "source": null }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "saved".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": { "kind": "saved_identity", "name": "alice" }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+    ]);
+
+    let pools = LabelPools::of(&labels).unwrap();
+    let run_running = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["example.com".to_owned()],
+        path: None,
+    };
+    assert_eq!(
+        pools.exempt_pools(Some(&run_running)),
+        BTreeSet::from([
+            PoolKey::Run,
+            PoolKey::Label("profile".to_owned()),
+            PoolKey::Label("borrowed".to_owned()),
+        ])
+    );
+    assert_eq!(
+        pools.exempt_pools(None),
+        BTreeSet::from([
+            PoolKey::Label("profile".to_owned()),
+            PoolKey::Label("borrowed".to_owned()),
+        ])
+    );
+}

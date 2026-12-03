@@ -390,7 +390,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 let _ =
                     send_ws_result(&mut ended.ws_tx, &id, session_id.as_deref(), json!({})).await;
             }
-            let _ = ended.ws_tx.send(Message::Close(None)).await;
+            let _ = ended.ws_tx.close().await;
             drop(ended);
         } else if !task_shutdown.is_cancelled() {
             task_shutdown.cancel();

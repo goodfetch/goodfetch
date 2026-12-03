@@ -1965,6 +1965,7 @@ impl Session<'_> {
         };
         let meta = self.trace_for(preamble.meta.as_ref());
         let span = trace::server_span(operation.name, &id, &preamble.ids, meta);
+        let closing = self.closing.clone().filter(|_| operation.cancellable);
         // Only a raw call's answer is wrapped (ADR 0099): a generated
         // call's goes on as it was, and adds no work.
         let answer = if preamble.raw {
@@ -1980,6 +1981,7 @@ impl Session<'_> {
                 connection: Arc::clone(&self.connection),
                 runs_of_calls: Arc::clone(&self.dispatch.runs_of_calls),
                 cancelled: operation.cancellable.then(|| token.clone()),
+                closing: closing.clone(),
             }
             .recorded(answer)
         } else {
@@ -1999,7 +2001,6 @@ impl Session<'_> {
             },
         );
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
-        let closing = self.closing.clone().filter(|_| operation.cancellable);
         let form = preamble.form.unwrap_or_else(|| self.form());
         // Each call keeps its own task (the audit's E1-4, kept by #1898):
         // the Connection goes on reading while a handler waits, a
@@ -2009,7 +2010,7 @@ impl Session<'_> {
             let line = await_call(
                 answer,
                 operation.name,
-                operation.cancellable,
+                operation.cancellable && !preamble.raw,
                 &id,
                 &token,
                 closing.as_ref(),

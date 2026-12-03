@@ -46,7 +46,8 @@ enum LendEntry {
 enum CloseTransition {
     Owner {
         open: Arc<OpenLend>,
-        done: watch::Sender<bool>,
+        done_tx: watch::Sender<bool>,
+        done_rx: watch::Receiver<bool>,
     },
     Wait(watch::Receiver<bool>),
     Absent,
@@ -100,12 +101,15 @@ impl ActiveLends {
                 LendEntry::Closing(done) => CloseTransition::Wait(done.clone()),
                 LendEntry::Open(_) => {
                     let (done_tx, done_rx) = watch::channel(false);
-                    let LendEntry::Open(open) = occupied.insert(LendEntry::Closing(done_rx)) else {
+                    let LendEntry::Open(open) =
+                        occupied.insert(LendEntry::Closing(done_rx.clone()))
+                    else {
                         return CloseTransition::Absent;
                     };
                     CloseTransition::Owner {
                         open,
-                        done: done_tx,
+                        done_tx,
+                        done_rx,
                     }
                 }
             },
@@ -289,42 +293,51 @@ impl Pages {
 
     /// Ends an active lend, revokes its token, waits for CDP teardown,
     /// re-applies Session state, releases external-reader/pool guards, and
-    /// returns the Session to `Open`. Concurrent callers wait for the active
-    /// teardown to finish before returning.
+    /// returns the Session to `Open`. Teardown runs on the page's tracked task
+    /// owner so cancelling `cdp_endpoint.close` cannot abort teardown
+    /// mid-flight; both the initiator and concurrent callers wait for teardown
+    /// to finish before returning.
     async fn close_lend(&self, id: &CdpEndpointId, reason: &str) -> CdpEndpointClosed {
-        let (open, guard) = match self.lends.begin_close(id) {
+        let mut done_rx = match self.lends.begin_close(id) {
             CloseTransition::Absent => return CdpEndpointClosed {},
-            CloseTransition::Wait(mut done) => {
-                let _ = done.wait_for(|finished| *finished).await;
-                return CdpEndpointClosed {};
-            }
-            CloseTransition::Owner { open, done } => (
+            CloseTransition::Wait(done) => done,
+            CloseTransition::Owner {
                 open,
-                CloseGuard {
+                done_tx,
+                done_rx,
+            } => {
+                let guard = CloseGuard {
                     lends: self.lends.clone(),
                     id: id.clone(),
-                    done,
-                },
-            ),
+                    done: done_tx,
+                };
+                let sessions = self.sessions.clone();
+                let reason = reason.to_owned();
+                open.endpoint.shutdown();
+                let tasks = open.page.owner.tasks().clone();
+                tasks.spawn(async move {
+                    open.endpoint.wait_cleanup_done().await;
+                    sessions
+                        .end_lend(&open.page.session, &open.page_id, &open.page.driver)
+                        .await;
+                    trace::provenance(
+                        &open.page.run.trace,
+                        json!({
+                            "action": "lent_page_ended",
+                            "page_id": open.page_id,
+                            "session_id": open.page.session,
+                            "cdp_endpoint_id": open.id,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                    drop(open);
+                    drop(guard);
+                });
+                done_rx
+            }
         };
-        open.endpoint.shutdown();
-        open.endpoint.wait_cleanup_done().await;
-        self.sessions
-            .end_lend(&open.page.session, &open.page_id, &open.page.driver)
-            .await;
-        trace::provenance(
-            &open.page.run.trace,
-            json!({
-                "action": "lent_page_ended",
-                "page_id": open.page_id,
-                "session_id": open.page.session,
-                "cdp_endpoint_id": open.id,
-                "reason": reason,
-            }),
-        )
-        .await;
-        drop(open);
-        drop(guard);
+        let _ = done_rx.wait_for(|finished| *finished).await;
         CdpEndpointClosed {}
     }
 }

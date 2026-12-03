@@ -543,3 +543,84 @@ fn raw_calls_are_flushed_to_trace_before_replying() {
         call(&mut client, 4, "run.finish", json!({ "run_id": RUN })).await;
     });
 }
+
+/// A cancellable call that stays in flight until cancelled.
+const CANCELLABLE_WAIT: Operation = Operation {
+    name: "test.cancellable_wait",
+    description: "Waits until cancelled.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+/// A cancelled cancellable raw call flushes its line to `trace/calls.jsonl`
+/// before its `call_cancelled` RPC error reply returns (ADR 0099).
+/// Covers: story:11-181
+#[test]
+fn cancelled_cancellable_raw_call_flushes_trace_before_replying() {
+    let env = TestEnv::new();
+    let entered = Arc::new(Notify::new());
+    let entered_in_handler = Arc::clone(&entered);
+    let contribution = pages().with_handler(Handler::new(
+        &CANCELLABLE_WAIT,
+        move |_: Value, _: CallContext| {
+            let entered = Arc::clone(&entered_in_handler);
+            async move {
+                entered.notify_one();
+                std::future::pending::<Result<Value, CallError>>().await
+            }
+        },
+    ));
+    let engine = engine_with(Product::Collie, Some(contribution));
+    let calls_path = run_folder(&env, RUN).join(RUN_TRACE_CALLS);
+
+    attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        call(&mut client, 1, "run.start", json!({ "run_id": RUN })).await;
+
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "test.cancellable_wait",
+                "params": raw(&json!({ "run_id": RUN })),
+            })])
+            .await;
+        entered.notified().await;
+
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel",
+                "params": { "id": 2 },
+            })])
+            .await;
+        let reply = client.next().await.expect("cancelled raw call replies");
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("call_cancelled"),
+            "{reply}"
+        );
+        assert_eq!(
+            raw_call_lines(&calls_path),
+            [json!({
+                "operation": "test.cancellable_wait",
+                "raw": true,
+                "ended": { "failed": "call_cancelled" },
+            })],
+            "cancelled cancellable raw call must flush trace/calls.jsonl before replying"
+        );
+
+        call(&mut client, 3, "run.finish", json!({ "run_id": RUN })).await;
+    });
+}

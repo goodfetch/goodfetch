@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::cancelled_by_client;
 use crate::call_error::CallError;
-use crate::composition::{Answered, ConnectionContext, GuardAnswer, RunOfCall};
+use crate::composition::{Answered, Closing, ConnectionContext, GuardAnswer, RunOfCall};
 use crate::run_trace::RawCallLine;
 use crate::runs;
 use crate::trace::{self, RawMark};
@@ -49,6 +49,8 @@ pub(super) struct RawCall {
     /// Its cancellation, when its operation is cancellable: a cancelled
     /// raw call is written as one.
     pub(super) cancelled: Option<CancellationToken>,
+    /// Connection-closing error resolver when the call is cancelled by shutdown.
+    pub(super) closing: Option<Closing>,
 }
 
 impl RawCall {
@@ -87,7 +89,11 @@ impl RawCall {
                 Some(token) => tokio::select! {
                     biased;
                     answered = handler => answered,
-                    () = token.cancelled() => Err(cancelled_by_client()),
+                    () = token.cancelled() => Err(self
+                        .closing
+                        .as_ref()
+                        .and_then(Closing::error)
+                        .unwrap_or_else(cancelled_by_client)),
                 },
                 None => handler.await,
             };

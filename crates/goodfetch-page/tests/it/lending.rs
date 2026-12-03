@@ -735,7 +735,16 @@ fn re_lend_immediately_after_websocket_close_succeeds() {
                 .await
                 .expect("authenticated lending connection succeeds");
             ws.close(None).await.unwrap();
-            while ws.next().await.is_some() {}
+            let close_frame = ws.next().await;
+            assert!(
+                matches!(close_frame, Some(Ok(Message::Close(_)))),
+                "server must reply with a clean RFC 6455 Close frame: {close_frame:?}"
+            );
+            let eof = ws.next().await;
+            assert!(
+                eof.is_none(),
+                "WebSocket stream must end cleanly after Close frame: {eof:?}"
+            );
             drop(ws);
 
             // Session reservation must already be released when the server finishes

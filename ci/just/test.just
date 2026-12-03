@@ -686,12 +686,31 @@ test suite *packages:
     resume_playwright_args=()
     resume_playwright_replaces_targets=false
     if [[ -n "${GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE" ]]; then
+      prev_takes_val=false
       while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
         [[ -n "$resume_line" ]] || continue
         resume_playwright_args+=("$resume_line")
-        if [[ "$resume_line" == --test-list=* || "$resume_line" != -* ]]; then
-          resume_playwright_replaces_targets=true
+        if $prev_takes_val; then
+          prev_takes_val=false
+          continue
         fi
+        case "$resume_line" in
+          --test-list)
+            resume_playwright_replaces_targets=true
+            prev_takes_val=true
+            ;;
+          --test-list=*)
+            resume_playwright_replaces_targets=true
+            ;;
+          --grep | -g | --grep-invert | --project | --config)
+            prev_takes_val=true
+            ;;
+          -*)
+            ;;
+          *)
+            resume_playwright_replaces_targets=true
+            ;;
+        esac
       done < "$GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE"
     fi
     resume_pytest_args=()

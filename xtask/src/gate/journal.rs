@@ -809,16 +809,33 @@ fn make_nextest_batch(
     }
 }
 
+fn escape_nextest_filterset_literal(value: &str) -> Result<String> {
+    ensure!(
+        !value.is_empty() && !value.chars().any(char::is_control),
+        "invalid nextest filterset identifier `{value}`"
+    );
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '(' | ')' | '|' | '&' | '~' | '/' | '=') || ch.is_whitespace() {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+/// Formats one canonical nextest test ID (`<binary_id> <test_name>`) as an
+/// exact nextest filterset clause with metacharacters escaped.
+pub(crate) fn format_nextest_exact_clause(raw: &str) -> Result<String> {
+    let parsed = TestId::parse(Runner::Nextest, raw)?;
+    let binary = escape_nextest_filterset_literal(parsed.nextest_binary())?;
+    let name = escape_nextest_filterset_literal(parsed.nextest_name())?;
+    Ok(format!("(binary_id(={binary}) & test(={name}))"))
+}
+
 fn nextest_clauses(ids: &[String]) -> Result<Vec<String>> {
     ids.iter()
-        .map(|raw| {
-            let parsed = TestId::parse(Runner::Nextest, raw)?;
-            Ok(format!(
-                "(binary_id(={}) & test(={}))",
-                parsed.nextest_binary(),
-                parsed.nextest_name()
-            ))
-        })
+        .map(|raw| format_nextest_exact_clause(raw))
         .collect()
 }
 

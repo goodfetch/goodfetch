@@ -75,6 +75,8 @@ pub(super) struct SessionParams<'a> {
     pub(super) policy: SubblockCachePolicy,
     pub(super) explicit_order_seed: Option<&'a str>,
     pub(super) vitest_t2_tags_filter: Option<&'a str>,
+    pub(super) docs_samples_expected_products: Option<&'a str>,
+    pub(super) ci: bool,
     pub(super) variables_bytes: usize,
 }
 
@@ -149,6 +151,8 @@ pub(super) struct SubblockSession {
     precomputed: PrecomputedKeyData,
     order_seed: String,
     vitest_t2_tags_filter: Option<String>,
+    docs_samples_expected_products: Option<String>,
+    ci: bool,
     variables_bytes: usize,
 }
 
@@ -348,8 +352,16 @@ impl SubblockSession {
             precomputed,
             order_seed,
             vitest_t2_tags_filter: params.vitest_t2_tags_filter.map(str::to_owned),
+            docs_samples_expected_products: params
+                .docs_samples_expected_products
+                .map(str::to_owned),
+            ci: params.ci,
             variables_bytes: params.variables_bytes,
         }))
+    }
+
+    fn cargo_profile(&self) -> &'static str {
+        if self.ci { "ci-test" } else { "test" }
     }
 
     /// Reloads Cargo dep-info (`RustInputs`) and precomputed lookup tables
@@ -405,11 +417,7 @@ impl SubblockSession {
         nextest_profile: Option<&str>,
     ) -> SubblockSpec {
         let docs_samples_expected_products = matches!(kind, SubblockKind::Rustdoc { .. })
-            .then(|| {
-                std::env::var("GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
+            .then(|| self.docs_samples_expected_products.clone())
             .flatten();
         let is_website_playwright = matches!(
             &kind,
@@ -422,7 +430,7 @@ impl SubblockSession {
             suite,
             layer: self.layer,
             nextest_profile: nextest_profile.map(str::to_owned),
-            cargo_profile: Some("test".to_owned()),
+            cargo_profile: Some(self.cargo_profile().to_owned()),
             vitest_t2_tags_filter: (step == "t2-suite" || suite == SubblockSuite::T2)
                 .then(|| self.vitest_t2_tags_filter.clone())
                 .flatten(),
@@ -1034,7 +1042,7 @@ impl SubblockSession {
             "pre-merge"
         };
         let options = ListingOptions {
-            cargo_profile: Some("test"),
+            cargo_profile: Some(self.cargo_profile()),
             nextest_profile,
             quick: step == "quick",
             test_suite: Some(test_suite),
@@ -1502,7 +1510,7 @@ impl SubblockSession {
                 krate,
                 "--doc",
                 "--profile",
-                "test",
+                self.cargo_profile(),
                 "--",
                 "--list",
             ])

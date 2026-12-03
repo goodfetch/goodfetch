@@ -645,7 +645,7 @@ fn spec_static_steps(head: &str) -> [String; 10] {
         "cargo run --quiet --bin xtask -- wording".to_owned(),
         "cargo run --quiet --bin xtask -- register check".to_owned(),
         "cargo run --quiet --bin xtask -- no-retry".to_owned(),
-        "cargo run --quiet --bin xtask -- test-tiers".to_owned(),
+        "cargo run --quiet --bin xtask -- test-tiers --rust-only".to_owned(),
     ]
 }
 

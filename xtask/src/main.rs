@@ -565,7 +565,11 @@ enum Command {
     /// tier classification (`hermetic`, `browser`, `container`, `heavy`) or
     /// belongs to more than one tier in `.config/nextest.toml`, or when any
     /// required suite profile (`t2`, `smoke`, `t3`) is missing (#4207).
-    TestTiers,
+    TestTiers {
+        /// Check only Rust nextest/doctest tiers, skipping Vitest workspace listing.
+        #[arg(long)]
+        rust_only: bool,
+    },
     /// Builds the commit's executables that tests run with the tests' own
     /// Cargo profile and writes the test tool manifest of their paths, which
     /// `just test` puts in `GOODFETCH_TEST_TOOLS` (ADRs 0062 and 0094), and
@@ -942,7 +946,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
         Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
         Command::TestSlice(arguments) => test_slice::run(&arguments, environment),
-        Command::TestTiers => Ok(check::report(&test_tiers::check(root, cargo)?)),
+        Command::TestTiers { rust_only } => {
+            Ok(check::report(&test_tiers::check(root, cargo, rust_only)?))
+        }
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),

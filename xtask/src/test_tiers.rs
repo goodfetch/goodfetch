@@ -166,7 +166,7 @@ pub(crate) fn tier_filter_expr(root: &Path, tier: CostTier) -> Result<String> {
 /// zero unknown entries, and verifies that every non-unit Vitest test carries
 /// exactly one canonical cost tag (`hermetic`, `browser`, `container`,
 /// `registry`) under `strictTags: true`.
-pub(crate) fn check(root: &Path, cargo: &OsStr) -> Result<Vec<Finding>> {
+pub(crate) fn check(root: &Path, cargo: &OsStr, rust_only: bool) -> Result<Vec<Finding>> {
     let config_path = root.join(NEXTEST_CONFIG);
     let nextest_toml = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
@@ -175,7 +175,9 @@ pub(crate) fn check(root: &Path, cargo: &OsStr) -> Result<Vec<Finding>> {
     let smoke_ids = discover_smoke_journey_ids(root)?;
     let mut findings =
         check_workspace_with_smoke(&nextest_toml, &workspace_modules, smoke_ids.as_ref())?;
-    findings.extend(check_vitest_workspace(root)?);
+    if !rust_only {
+        findings.extend(check_vitest_workspace(root)?);
+    }
     findings.extend(check_doctest_crates(root, &packages)?);
     Ok(findings)
 }

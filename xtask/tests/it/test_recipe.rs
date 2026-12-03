@@ -1771,6 +1771,12 @@ fn unreferenced_snapshots_strips_pwd_prefix_to_match_repo_relative_refs() {
     );
 }
 
+fn write_resume_arg_file(target: &Path, name: &str, contents: &str) -> std::path::PathBuf {
+    let path = target.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
 #[test]
 fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1781,20 +1787,25 @@ fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
     let workspace = create_fixture_workspace(&repository);
     let stand_in = workspace.path().join("stand-in");
     std::fs::create_dir_all(&stand_in).unwrap();
+    let target = workspace.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
 
-    let vitest_args = workspace.path().join("target/vitest.resume");
-    let playwright_args = workspace.path().join("target/pw.resume");
-    let pytest_args = workspace.path().join("target/pytest.resume");
-    let rustdoc_args = workspace.path().join("target/rustdoc.resume");
-    std::fs::create_dir_all(workspace.path().join("target")).unwrap();
-    std::fs::write(&vitest_args, "sdks/typescript/collie/src/foo.test.ts:12\n").unwrap();
-    std::fs::write(&playwright_args, "--grep\n^(?:smoke)$\n").unwrap();
-    std::fs::write(
-        &pytest_args,
+    let vitest_args = write_resume_arg_file(
+        &target,
+        "vitest.resume",
+        "sdks/typescript/collie/src/foo.test.ts:12\n",
+    );
+    let playwright_args = write_resume_arg_file(&target, "pw.resume", "--grep\n^(?:smoke)$\n");
+    let pytest_args = write_resume_arg_file(
+        &target,
+        "pytest.resume",
         "sdks/python/collie/tests/test_unit.py::test_flaky\n",
-    )
-    .unwrap();
-    std::fs::write(&rustdoc_args, "--exact\nsrc/lib.rs - ok (line 1)\n").unwrap();
+    );
+    let rustdoc_args = write_resume_arg_file(
+        &target,
+        "rustdoc.resume",
+        "--exact\nsrc/lib.rs - ok (line 1)\n",
+    );
 
     let vitest_run = test_recipe_with(
         "t2",
@@ -1826,12 +1837,14 @@ fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
         )],
     );
     assert_eq!(playwright_run.code, Some(0), "{}", playwright_run.output);
+    let pw_ok = playwright_run.pnpm_calls.iter().any(|c| {
+        c.contains("playwright test")
+            && c.contains("--grep ^(?:smoke)$")
+            && c.contains("sdks/typescript/collie")
+    });
     assert!(
-        playwright_run
-            .pnpm_calls
-            .iter()
-            .any(|c| c.contains("playwright test") && c.contains("--grep ^(?:smoke)$")),
-        "expected playwright resume args in pnpm calls: {:?}",
+        pw_ok,
+        "expected playwright resume args + package target: {:?}",
         playwright_run.pnpm_calls
     );
 
@@ -1853,6 +1866,10 @@ fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
         pytest_run.uv_calls
     );
 
+    assert_rustdoc_resume_args_wire(&workspace, &stand_in, &rustdoc_args);
+}
+
+fn assert_rustdoc_resume_args_wire(workspace: &Workspace, stand_in: &Path, rustdoc_args: &Path) {
     let doc_cargo_log = workspace.path().join("target/doc-cargo.log");
     write_executable(
         &stand_in.join("cargo"),
@@ -1861,7 +1878,7 @@ fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
             log = doc_cargo_log.display()
         ),
     );
-    let mut doc_cmd = workspace.just(&stand_in);
+    let mut doc_cmd = workspace.just(stand_in);
     doc_cmd.args(["_test-doctests", "goodfetch-collie"]).env(
         "GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE",
         rustdoc_args.to_str().unwrap(),

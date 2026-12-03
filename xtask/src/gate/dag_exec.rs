@@ -32,14 +32,15 @@ use super::dag::{
     build_non_rust_dag, parse_listing, schedule_dag_with_pool,
 };
 use super::host;
-use super::journal::{AttemptSideFragments, JournalRunner};
+use super::journal::{AttemptSideFragments, JournalRunner, TestOutcome};
 use super::nextest_plan;
 use super::plan::{Layer, StepScopeKind};
 use super::steps::{Form, Kind, Stage};
 use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{
-    IsolatedRetryPlan, L2Plan, ReusedTimestamps, SessionParams, SideDestinations, SubblockSession,
-    materialize_filter_invocations, non_rust_kind, parse_smoke_selection_by_runner,
+    ISOLATED_RETRY_MAX_NEW_FAILURES, IsolatedRetryPlan, L2Plan, ReusedTimestamps, SessionParams,
+    SideDestinations, SubblockSession, materialize_filter_invocations, non_rust_kind,
+    parse_rustdoc_outcomes_for_crate, parse_smoke_selection_by_runner,
     parse_stress_selection_by_group, stage_single_runner_evidence_with_status, subblock_suite_for,
 };
 use super::subblock_key::{StressTier, SubblockKind};
@@ -228,6 +229,7 @@ struct ProcessStepExecutor {
     t2_smoke_evidence: Arc<Mutex<Option<String>>>,
     docs_site_build_reused: bool,
     vitest_t2_tags_filter: Option<String>,
+    stress_tier: Option<String>,
     head_oid: Option<String>,
     subblock: Arc<Mutex<Option<SubblockSession>>>,
 }
@@ -1732,6 +1734,9 @@ impl ProcessStepExecutor {
                 Ok(None) | Err(_) => return Ok(None),
             }
         };
+        if !try_reserve_retry_budget_for_plans(&state.isolated_retry_budget, &retries) {
+            return Ok(None);
+        }
         let target = self.root.join("target");
         let mut all_passed = true;
         for (krate, plan) in &retries {
@@ -1903,15 +1908,12 @@ impl ProcessStepExecutor {
                     )?
                     .unwrap_or(false)
             {
-                // Promote only clean sibling crates; retried crates stay blocked from L1.
-                for krate in fresh_crates {
-                    if !state
-                        .retried_subblocks
-                        .contains(&format!("rustdoc:{krate}"))
-                    {
-                        l1_state.ran_rustdoc_crates.push(krate);
-                    }
-                }
+                // Promote only clean sibling crates; retried crates or crates with any Fail stay blocked from L1.
+                l1_state.ran_rustdoc_crates.extend(clean_rustdoc_siblings(
+                    fresh_crates,
+                    &log_text,
+                    &state.retried_subblocks,
+                ));
                 return Ok(());
             }
             record_doctest_failure(&target, doc_status, state);
@@ -2745,6 +2747,7 @@ impl ProcessStepExecutor {
                 docs_site_prebuilt,
                 paths,
                 Arc::clone(&l1_state.ran_non_rust),
+                Arc::clone(&state.isolated_retry_budget),
             )?;
             return Ok(state.merge_non_rust(nr, self.is_dirty_halted()));
         }
@@ -3367,6 +3370,9 @@ impl ProcessStepExecutor {
         ) else {
             return Ok(Some(current));
         };
+        if !try_reserve_retry_budget(&state.isolated_retry_budget, retry_plan.new_failures.len()) {
+            return Ok(Some(current));
+        }
         state.retried_subblocks.insert(format!("nextest:{krate}"));
         let test_list = retry_plan.new_failures.join(", ");
         output::error(&format!(
@@ -3484,6 +3490,14 @@ impl ProcessStepExecutor {
                 Ok(None) | Err(_) => return Ok(false),
             }
         };
+        let total_new: usize = retry_plan
+            .retries
+            .iter()
+            .map(|(_, p)| p.new_failures.len())
+            .sum();
+        if !try_reserve_retry_budget(&state.isolated_retry_budget, total_new) {
+            return Ok(false);
+        }
 
         // Replace the raw attempt-1 chunk dir with clean sibling dirs + merged retry dirs
         // so inventory, ratchet, circuit breaker, and results ingest read only canonical evidence.
@@ -3853,6 +3867,7 @@ impl ProcessStepExecutor {
         docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
+        isolated_retry_budget: Arc<AtomicUsize>,
     ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
         for xml in sorted_xml_files(&target.join("junit")) {
@@ -3897,6 +3912,7 @@ impl ProcessStepExecutor {
             scope: scope.clone(),
             ran_non_rust,
             retried_subblocks: Arc::new(Mutex::new(BTreeSet::new())),
+            isolated_retry_budget,
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
         let summary = schedule_dag_with_pool(
@@ -4280,7 +4296,41 @@ struct ChunkedPaths<'a> {
     step_evidence_dirs: &'a Arc<Mutex<Vec<String>>>,
 }
 
-#[derive(Default)]
+fn clean_rustdoc_siblings(
+    crates: Vec<String>,
+    log_text: &str,
+    retried_subblocks: &BTreeSet<String>,
+) -> Vec<String> {
+    crates
+        .into_iter()
+        .filter(|krate| {
+            !retried_subblocks.contains(&format!("rustdoc:{krate}"))
+                && !parse_rustdoc_outcomes_for_crate(log_text, krate)
+                    .iter()
+                    .any(|o| o.outcome == TestOutcome::Fail)
+        })
+        .collect()
+}
+
+fn try_reserve_retry_budget(budget: &AtomicUsize, needed: usize) -> bool {
+    if needed == 0 {
+        return false;
+    }
+    budget
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            remaining.checked_sub(needed)
+        })
+        .is_ok()
+}
+
+fn try_reserve_retry_budget_for_plans<K>(
+    budget: &AtomicUsize,
+    plans: &[(K, IsolatedRetryPlan)],
+) -> bool {
+    let total_new: usize = plans.iter().map(|(_, p)| p.new_failures.len()).sum();
+    try_reserve_retry_budget(budget, total_new)
+}
+
 struct ChunkedSuiteState {
     overall: i32,
     raw_overall: i32,
@@ -4291,6 +4341,24 @@ struct ChunkedSuiteState {
     breaker_reason: Option<String>,
     doctests_failed: bool,
     retried_subblocks: BTreeSet<String>,
+    isolated_retry_budget: Arc<AtomicUsize>,
+}
+
+impl Default for ChunkedSuiteState {
+    fn default() -> Self {
+        Self {
+            overall: 0,
+            raw_overall: 0,
+            suite_nextest_status: 0,
+            suite_compile_failed: false,
+            halt_kind: HaltKind::default(),
+            any_waived: false,
+            breaker_reason: None,
+            doctests_failed: false,
+            retried_subblocks: BTreeSet::new(),
+            isolated_retry_budget: Arc::new(AtomicUsize::new(ISOLATED_RETRY_MAX_NEW_FAILURES)),
+        }
+    }
 }
 
 impl ChunkedSuiteState {
@@ -4374,6 +4442,7 @@ struct NonRustSubExecutor {
     scope: NonRustScope,
     ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
     retried_subblocks: Arc<Mutex<BTreeSet<String>>>,
+    isolated_retry_budget: Arc<AtomicUsize>,
 }
 
 enum NonRustL1Record {
@@ -4977,6 +5046,9 @@ impl NonRustSubExecutor {
         ) else {
             return Ok(Some((current_rc, false)));
         };
+        if !try_reserve_retry_budget(&self.isolated_retry_budget, retry_plan.new_failures.len()) {
+            return Ok(Some((current_rc, false)));
+        }
         self.mark_retried(runner, pkg_opt);
         let jrunner = JournalRunner::from(runner);
         let pkg_display = pkg_opt.unwrap_or("::unowned");
@@ -5094,6 +5166,10 @@ impl NonRustSubExecutor {
         {
             return Ok(None);
         }
+        match crate::junit::manifest::read_manifest(&self.parent.root.join(ev_dir)) {
+            Ok(manifest) if manifest.non_test_failures.is_empty() => {}
+            _ => return Ok(None),
+        }
         let (label, log_path, junit_abs, prefix) = io;
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
         let filter_root = self.parent.root.join("target/t2-l2-filters");
@@ -5123,6 +5199,14 @@ impl NonRustSubExecutor {
                 Ok(None) | Err(_) => return Ok(None),
             }
         };
+        let total_new: usize = retry_plan
+            .retries
+            .iter()
+            .map(|(_, p)| p.new_failures.len())
+            .sum();
+        if !try_reserve_retry_budget(&self.isolated_retry_budget, total_new) {
+            return Ok(None);
+        }
 
         // Replace raw attempt-1 evidence dir with clean sibling dirs + merged retry dirs.
         if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
@@ -5275,37 +5359,17 @@ impl NonRustSubExecutor {
         let merged_ev_rel = self
             .parent
             .next_evidence_dir_rel(&self.step_name, Some(&merged_slug));
-        let report = {
-            let guard = self.parent.subblock.lock().map_err(|_| FatalGateError {
-                exit_code: 1,
-                message: "sub-block session lock poisoned".to_owned(),
-            })?;
-            let Some(session) = guard.as_ref() else {
-                return Ok(None);
-            };
-            session
-                .merge_subblock_journal(
-                    &plan.jkey,
-                    &plan.content_key,
-                    jrunner,
-                    &self.parent.root.join(&merged_ev_rel),
-                    Some(&merged_slug),
-                    Some(&merged_slug),
-                    None,
-                    None,
-                    Some(&docs_counts_dir),
-                )
-                .map_err(|err| FatalGateError {
-                    exit_code: 1,
-                    message: format!(
-                        "failed merging isolated retry {} journal: {err:#}",
-                        runner.name()
-                    ),
-                })?
+        let Some(report) = self.merge_non_rust_journal_evidence(
+            runner,
+            &plan.jkey,
+            &plan.content_key,
+            &merged_slug,
+            &merged_ev_rel,
+            &docs_counts_dir,
+        )?
+        else {
+            return Ok(None);
         };
-        if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
-            dirs.push(merged_ev_rel.clone());
-        }
         let merged_rc = if retry_rc == 0 && report.failures == 0 && report.errors == 0 {
             0
         } else if retry_rc != 0 {
@@ -7195,12 +7259,15 @@ impl ProcessStepExecutor {
         &self,
         request: &StepExecutionRequest,
     ) -> Result<RawExecutionResult, FatalGateError> {
-        let tier =
-            if std::env::var("GOODFETCH_STRESS_TIER").is_ok_and(|v| v.eq_ignore_ascii_case("t3")) {
-                StressTier::T3
-            } else {
-                StressTier::T2
-            };
+        let tier = if self
+            .stress_tier
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("t3"))
+        {
+            StressTier::T3
+        } else {
+            StressTier::T2
+        };
         let Some(selection_text) = self.select_stress_tests(request, tier) else {
             return self.execute_standard_step(request);
         };
@@ -8150,6 +8217,8 @@ fn open_subblock_session(
         policy,
         explicit_order_seed: environment.order_seed.as_deref(),
         vitest_t2_tags_filter,
+        docs_samples_expected_products: environment.docs_samples_expected_products.as_deref(),
+        ci: environment.ci,
         variables_bytes: environment.variables_bytes,
     })?;
     Ok((cache_env, session))
@@ -8216,6 +8285,7 @@ fn build_process_executor(
         t2_smoke_evidence: Arc::new(Mutex::new(None)),
         docs_site_build_reused,
         vitest_t2_tags_filter,
+        stress_tier: environment.stress_tier.clone(),
         head_oid,
         subblock: Arc::new(Mutex::new(subblock_session)),
     }))

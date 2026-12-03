@@ -37,7 +37,7 @@ records=""
 target_dir="target"
 
 case "${GOODFETCH_GATE_NO_RESUME:-}" in
-  "" | 0 | false | FALSE) ;;
+  "" | 0 | false | FALSE | no | NO) ;;
   *) no_resume=true ;;
 esac
 
@@ -591,7 +591,9 @@ run_swarm_dst_proptest() {
 }
 
 run_heavy_stress() {
-  local base=${last_green:-HEAD~1}
+  local raw_base=${last_green:-HEAD~1}
+  local base
+  base=$(git rev-parse --verify "${raw_base}^{commit}" 2>/dev/null || printf '%s' "$raw_base")
   local dest="$t3_junit_dir/heavy-stress"
   local plan_out="" action="run" reason=""
   if plan_out=$(t3_phase_plan "heavy-stress" "$dest" "$base"); then

@@ -185,14 +185,8 @@ pub(crate) struct CheckCheckpointQuery<'a> {
 
 /// Returns whether `--no-resume` or a truthy `GOODFETCH_GATE_NO_RESUME`
 /// environment variable disables resumption.
-pub(crate) fn no_resume_enabled(flag: bool) -> bool {
-    if flag {
-        return true;
-    }
-    std::env::var("GOODFETCH_GATE_NO_RESUME").is_ok_and(|raw| {
-        let trimmed = raw.trim();
-        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
-    })
+pub(crate) fn no_resume_enabled(flag: bool, environment: &Environment) -> bool {
+    flag || environment.gate_cache.no_resume
 }
 
 /// Same-commit signed checkpoint store rooted at `<records>/t3-checkpoints/`.
@@ -734,7 +728,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
 
 fn run_check(args: &CheckArguments, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
-    let no_resume = no_resume_enabled(args.no_resume);
+    let no_resume = no_resume_enabled(args.no_resume, environment);
     if no_resume {
         output::line(
             "hit=false\nreason=--no-resume / GOODFETCH_GATE_NO_RESUME bypasses T3 phase checkpoint",
@@ -789,7 +783,7 @@ fn run_check(args: &CheckArguments, environment: &Environment) -> Result<ExitCod
 
 fn run_record(args: &RecordArguments, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
-    let no_resume = no_resume_enabled(args.no_resume);
+    let no_resume = no_resume_enabled(args.no_resume, environment);
     if no_resume {
         output::line(
             "recorded=false\nreason=--no-resume / GOODFETCH_GATE_NO_RESUME disables checkpoint recording",

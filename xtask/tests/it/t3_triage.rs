@@ -457,12 +457,24 @@ fn t3_deterministic_phase_plan_and_record_resumes_l1_l2_and_audits_fail_to_pass(
         &["--now", "1800000180", "--restore-junit", &junit_3_s],
     );
     assert!(plan3.stdout.contains("action=reuse") && plan3.stdout.contains("reused=2"));
-    assert!(std::fs::read_dir(&junit_3).unwrap().any(|e| {
-        e.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("audit-")
-    }));
+    let raw_attempts_dir = junit_3.join("raw-attempts");
+    assert!(
+        raw_attempts_dir.is_dir()
+            && std::fs::read_dir(&raw_attempts_dir)
+                .unwrap()
+                .any(|slug_entry| {
+                    let slug_path = slug_entry.unwrap().path();
+                    slug_path.is_dir()
+                        && std::fs::read_dir(&slug_path).unwrap().any(|f| {
+                            f.unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("nextest-attempt-")
+                        })
+                }),
+        "expected raw-attempts/<slug>/nextest-attempt-*.xml under {}",
+        junit_3.display()
+    );
 
     // --no-resume forces fresh execution.
     let no_resume = run_cli("phase-plan", &["--now", "1800000180", "--no-resume"]);

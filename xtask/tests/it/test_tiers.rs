@@ -187,6 +187,37 @@ default-filter = "all()"
 }
 
 #[test]
+fn test_tiers_rust_only_succeeds_without_node_modules_even_with_vitest_config() {
+    let nextest = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^alpha::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^alpha::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest, "mod alpha;\n");
+    workspace.write("vitest.config.ts", b"export default {};\n");
+    assert!(!workspace.path().join("node_modules").exists());
+
+    let outcome = workspace.xtask(&["test-tiers", "--rust-only"]);
+
+    assert_eq!(
+        outcome.code, 0,
+        "xtask test-tiers --rust-only should skip Vitest without node_modules:\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+}
+
+#[test]
 fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

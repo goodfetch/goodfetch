@@ -1053,17 +1053,26 @@ fn resolve_part_members(
         members.extend(listed.split_whitespace().map(str::to_owned));
     } else {
         let unowned = plan.require("unowned").map_err(FatalGateError::from)?;
-        for member in listed.split_whitespace() {
-            if member == ":unowned" {
-                if unowned != "-" {
-                    members.extend(unowned.split_whitespace().map(str::to_owned));
-                }
-            } else {
-                members.push(member.to_owned());
-            }
-        }
+        members = expand_plan_members(listed, unowned);
     }
     Ok((StepAction::Part, members, None))
+}
+
+fn expand_plan_members(listed: &str, unowned: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    for member in listed.split_whitespace() {
+        if member == "-" {
+            continue;
+        }
+        if member == ":unowned" {
+            if unowned != "-" {
+                members.extend(unowned.split_whitespace().map(str::to_owned));
+            }
+        } else {
+            members.push(member.to_owned());
+        }
+    }
+    members
 }
 
 fn parse_plan_words(raw: &str) -> Vec<String> {
@@ -1178,8 +1187,11 @@ impl<'a> SchedulerState<'a> {
         let all_plan_members = config
             .plan
             .as_ref()
-            .and_then(|plan| plan.optional("members"))
-            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .and_then(|plan| {
+                let raw = plan.optional("members")?;
+                let unowned = plan.optional("unowned").unwrap_or("-");
+                Some(expand_plan_members(raw, unowned))
+            })
             .unwrap_or_default();
         let name_to_idx = nodes
             .iter()
@@ -3294,6 +3306,21 @@ smoke-journeys.action=run\n";
         assert!(
             t2_pos < loom_pos,
             "t2-suite must be admitted before loom does; started order: {started:?}"
+        );
+    }
+
+    #[test]
+    fn expand_plan_members_replaces_synthetic_unowned_placeholder() {
+        assert_eq!(
+            super::expand_plan_members(":unowned xtask goodfetch-engine", "-"),
+            vec!["xtask".to_owned(), "goodfetch-engine".to_owned()]
+        );
+        assert_eq!(
+            super::expand_plan_members(":unowned xtask", "conformance/mcp/tests/a.test.ts"),
+            vec![
+                "conformance/mcp/tests/a.test.ts".to_owned(),
+                "xtask".to_owned()
+            ]
         );
     }
 }

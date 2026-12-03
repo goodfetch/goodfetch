@@ -6664,7 +6664,7 @@ impl ProcessStepExecutor {
         let mut part = QuickPartition::default();
         let sides = SideDestinations::default();
         for member in planned_members {
-            if member == "-" {
+            if member == "-" || member == ":unowned" {
                 continue;
             }
             let kind = if self.is_rust_crate(member) {
@@ -6673,10 +6673,14 @@ impl ProcessStepExecutor {
                 }
             } else if member.starts_with("pytest:")
                 || self.root.join(member).join("pyproject.toml").is_file()
+                || Path::new(member)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
             {
-                SubblockKind::Pytest {
-                    package: Some(member.clone()),
-                }
+                let package = (!self.root.join(member).is_file()).then(|| member.clone());
+                SubblockKind::Pytest { package }
+            } else if self.root.join(member).is_file() {
+                SubblockKind::Vitest { package: None }
             } else {
                 SubblockKind::Vitest {
                     package: Some(member.clone()),

@@ -1,8 +1,9 @@
-// The pointer and input recorder probe page (ADR 0035; spec #599, #1018):
-// records every mouse move, click, wheel event and key press with its
-// coordinates, timing and `isTrusted`, so a test can tell a human-like curved
-// path, wheel scroll and key-by-key typing from direct synthetic input.
-const recorded = { moves: [], clicks: [], wheels: [], keys: [] };
+// The pointer and input recorder probe page (ADR 0035; spec #599, #1018, #1022):
+// records every mouse move, click, wheel event, per-field keydown and input
+// count with coordinates, timing and `isTrusted`, so tests can tell human-like
+// curved paths, wheel scrolls and key-by-key typing with corrected slips from
+// direct synthetic input, and confirm Secret fills reach a field exactly once.
+const recorded = { moves: [], clicks: [], wheels: [], keys: [], fieldKeys: {}, inputs: {} };
 window.pointerRecorder = recorded;
 const summary = document.querySelector("#summary");
 const publish = () => {
@@ -40,11 +41,34 @@ for (const id of ["target", "far"]) {
     publish();
   });
 }
-document.querySelector("#field")?.addEventListener("keydown", (event) => {
-  recorded.keys.push({
-    key: event.key,
-    trusted: event.isTrusted,
+for (const id of [
+  "field",
+  "num",
+  "email",
+  "password",
+  "search",
+  "tel",
+  "url",
+  "textarea",
+  "editable",
+  "date",
+]) {
+  const element = document.querySelector(`#${id}`);
+  if (!element) continue;
+  recorded.fieldKeys[id] = [];
+  recorded.inputs[id] = 0;
+  element.addEventListener("keydown", (event) => {
+    const entry = {
+      key: event.key,
+      trusted: event.isTrusted,
+    };
+    if (id === "field") recorded.keys.push(entry);
+    recorded.fieldKeys[id].push(entry);
+    publish();
   });
-  publish();
-});
+  element.addEventListener("input", () => {
+    recorded.inputs[id] += 1;
+    publish();
+  });
+}
 publish();

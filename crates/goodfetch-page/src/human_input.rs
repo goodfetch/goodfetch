@@ -38,6 +38,8 @@ pub(crate) use self::recordings::Recordings;
 #[cfg(test)]
 pub(crate) use self::recordings::RecordingsError;
 pub use self::recordings::{CURSORY_NAME, cursory_pin};
+#[cfg(test)]
+pub(crate) use self::typing::KEYSTROKES_PER_CHAR;
 pub(crate) use self::typing::{KeyKind, Keystroke};
 
 /// The Provenance action of a `stealth` Session's human-like input choice.
@@ -248,6 +250,10 @@ impl PageHumanInput {
         self.0.lock().await.typing(text, budget)
     }
 
+    pub(crate) async fn typing_placeholder(&self, placeholder: &str, budget: Duration) -> Duration {
+        self.0.lock().await.typing_placeholder(placeholder, budget)
+    }
+
     pub(crate) async fn press_and_hold(
         &self,
         to: Point,
@@ -337,6 +343,13 @@ impl HumanInput {
     /// `budget`.
     pub(crate) fn typing(&mut self, text: &str, budget: Duration) -> Vec<Keystroke> {
         typing::plan(&mut self.entropy, text, budget)
+    }
+
+    /// The human-like pacing delay for a Secret placeholder, computed strictly
+    /// from `placeholder` (never the Secret value, ADR 0092, #1022) and
+    /// bounded by `budget`.
+    pub(crate) fn typing_placeholder(&mut self, placeholder: &str, budget: Duration) -> Duration {
+        typing::plan_placeholder_delay(&mut self.entropy, placeholder, budget)
     }
 
     /// A press-and-hold on `to` held for `hold` inside `viewport`, its

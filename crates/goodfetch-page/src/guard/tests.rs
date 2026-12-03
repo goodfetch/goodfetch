@@ -5,7 +5,8 @@
     reason = "unit tests seed Entropy directly (ADR 0059)"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -26,6 +27,7 @@ use super::check::{CHECK, Seen};
 use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
+use crate::code_sources::CodeSources;
 use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
 use crate::human_input::{PageHumanInput, Point, Shapes, Viewport};
@@ -34,6 +36,7 @@ use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started;
 use crate::page_owner::{PageOwner, tests as page_owner_tests};
 use crate::page_reads::Turn;
+use crate::placeholders::BoundSecret;
 
 /// Every step `check.js` waits on reads as the guard's `Step` of that
 /// name, so a step renamed in the script fails here rather than leave the
@@ -81,6 +84,25 @@ fn press_and_hold_checks_pointer_readiness_and_routes_human_input_counts() {
     assert_eq!(hold.kind(), "pointer");
     assert_eq!(hold.commands(false), Row::ActionClickCommands);
     assert_eq!(hold.commands(true), Row::ActionHumanInputCommands);
+}
+
+/// Human-like `Fill` and `PressSequentially` route their commands to
+/// `C3.commands.human_typing` when human-like input is on while keeping
+/// plain `C3.commands.fill` when off (ADR 0140, #1022).
+///
+/// Covers: story:8-44
+#[test]
+fn fill_and_press_sequentially_route_to_human_typing_c3_row() {
+    let fill = Action::Fill("hello".to_owned());
+    let sequential = Action::PressSequentially("world".to_owned());
+
+    assert_eq!(fill.kind(), "fill");
+    assert_eq!(fill.commands(false), Row::ActionFillCommands);
+    assert_eq!(fill.commands(true), Row::ActionHumanTypingCommands);
+
+    assert_eq!(sequential.kind(), "press_sequentially");
+    assert_eq!(sequential.commands(false), Row::ActionFillCommands);
+    assert_eq!(sequential.commands(true), Row::ActionHumanTypingCommands);
 }
 
 /// Drives `human::press_and_hold` over a scripted CDP connection, returning
@@ -514,4 +536,349 @@ fn guard_act_preserves_last_step_when_later_slice_hangs() {
         "expected covering element preserved on later hang: {}",
         error.message()
     );
+}
+
+struct TypingActTrace {
+    outcome: Result<Acted, CallError>,
+    key_downs: Vec<String>,
+    inserted_texts: Vec<String>,
+    verify_expected: Vec<String>,
+    verify_source_sends: usize,
+    elapsed: Duration,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "scripted CDP harness for human-like fill, pressSequentially, and secret typing tests"
+)]
+async fn run_typing_act_scripted(
+    action: Action,
+    timeout: Duration,
+    input: Option<PageHumanInput>,
+    focused_reply: Value,
+    verify_result: bool,
+    live: &LiveRun,
+) -> TypingActTrace {
+    let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+    let (driver, mut played, mut connection) = played_page();
+    let page_id = PageId("page-1".to_owned());
+    let session_id = SessionId("s-1".to_owned());
+    let cell = Arc::new(watch::Sender::new(page_id.clone()));
+    let parts = page_owner_tests::parts(
+        (&cell, &driver, live),
+        &Dialogs::default(),
+        (
+            started(cell.subscribe(), &driver, live),
+            hold_serving(&cell.subscribe(), &session_side()),
+        ),
+    );
+    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+    let owner = PageOwner::start(
+        (&session_tasks, session_tasks.child()),
+        &tracing::Span::none(),
+        (parts, GestureOrder::new().0),
+        CallError::new(
+            &CLOSED,
+            "the page is closed",
+            &json!({ "page_id": page_id }),
+        ),
+        &Metrics::default(),
+    );
+    let request = Request {
+        operation: "locator.fill",
+        locator: crate::locator::LocatorRef::plain("#field"),
+        handle: None,
+        action,
+        window: Window {
+            limit: SettingLimit {
+                key: "timeout.action".to_owned(),
+                value: json!(u64::try_from(timeout.as_millis()).expect("timeout fits u64")),
+                layer: SettingsLayer::Run,
+                origin: None,
+            },
+            duration: timeout,
+            spent: Duration::ZERO,
+            progress: Some(live.run.progress.clone()),
+        },
+        form: Form::Catalog,
+        hiding: owner
+            .hiding()
+            .hidden(&live.run.trace, (&page_id, &session_id)),
+        owner: &owner,
+        sent: SentMark {
+            window: &live.run.send_window,
+            lease: None,
+        },
+        human_input: input,
+    };
+
+    let start = clock.now();
+    let mut key_downs = Vec::new();
+    let mut inserted_texts = Vec::new();
+    let mut verify_expected = Vec::new();
+    let mut verify_source_sends = 0usize;
+
+    let outcome = {
+        let running = act(&driver, request, &clock);
+        tokio::pin!(running);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut running => break res,
+                () = &mut connection => panic!("scripted page connection ended early"),
+                command = played.command() => {
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.createIsolatedWorld" => {
+                            played
+                                .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                .await;
+                        }
+                        "Runtime.evaluate" => {
+                            played
+                                .send(&[replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                )])
+                                .await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = command["params"]["functionDeclaration"]
+                                .as_str()
+                                .unwrap_or_default();
+                            if decl.contains("function verifyFill(") {
+                                verify_source_sends += 1;
+                            }
+                            if decl.contains("this.check(") {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "value": focused_reply } }),
+                                    )])
+                                    .await;
+                            } else if decl.contains("this.verifyFill(") {
+                                assert_eq!(command["params"]["objectId"], json!("guard-1"));
+                                if let Some(expected) = command["params"]["arguments"][0]["value"].as_str() {
+                                    verify_expected.push(expected.to_owned());
+                                }
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "boolean", "value": verify_result } }),
+                                    )])
+                                    .await;
+                            } else {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                        "Input.dispatchKeyEvent" => {
+                            if matches!(
+                                command["params"]["type"].as_str(),
+                                Some("keyDown" | "rawKeyDown")
+                            ) && let Some(key) = command["params"]["key"].as_str()
+                            {
+                                key_downs.push(key.to_owned());
+                            }
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                        "Input.insertText" => {
+                            if let Some(text) = command["params"]["text"].as_str() {
+                                inserted_texts.push(text.to_owned());
+                            }
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                        _ => {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let elapsed = clock.now().saturating_duration_since(start);
+    session_tasks.cancel();
+    session_tasks.stop().await;
+    drop((owner, driver, played));
+    connection.await;
+    TypingActTrace {
+        outcome,
+        key_downs,
+        inserted_texts,
+        verify_expected,
+        verify_source_sends,
+        elapsed,
+    }
+}
+
+/// Human-like `Fill` and `PressSequentially` type key by key with corrected
+/// neighbouring-key slips, invoke `verifyFill` by kept guard bundle handle
+/// (zero source resends), restore the exact requested value if `verifyFill`
+/// reports a mismatch, and finish inside a short `timeout.action` deadline
+/// (ADR 0035, ADR 0140, #1022).
+///
+/// Covers: story:8-44
+#[test]
+fn human_fill_and_press_sequentially_recheck_via_guard_bundle_within_short_deadline() {
+    let runtime = goodfetch_test_support::runtime();
+    let env = TestEnv::new();
+    runtime.block_on(async {
+        let (live, engine) = LiveRun::start(&env).await;
+        let ((), ()) = tokio::join!(engine, async move {
+            let text = "the quick brown fox jumps over the lazy dog 1234567890";
+            let short_timeout = Duration::from_millis(250);
+            let slipping_seed = (0..100_u64)
+                .find(|&seed| {
+                    crate::human_input::HumanInput::new(
+                        Entropy::seeded(seed),
+                        Arc::new(Shapes::GhostCursor),
+                    )
+                    .typing(text, short_timeout)
+                    .iter()
+                    .any(|step| matches!(step.kind, crate::human_input::KeyKind::Backspace))
+                })
+                .expect("a seed in 0..100 slips on text");
+
+            // 1. Human-like `Fill`: slips corrected, verified by handle, inside short deadline.
+            let fill_input = PageHumanInput::new(
+                Entropy::seeded(slipping_seed),
+                Arc::new(Shapes::GhostCursor),
+            );
+            let fill_trace = run_typing_act_scripted(
+                Action::Fill(text.to_owned()),
+                short_timeout,
+                Some(fill_input),
+                json!({ "state": "focused", "frame_url": "https://access.test/pointer" }),
+                true,
+                &live,
+            )
+            .await;
+            assert!(fill_trace.outcome.is_ok(), "{:?}", fill_trace.outcome);
+            assert!(
+                fill_trace.key_downs.iter().any(|key| key == "Backspace"),
+                "expected at least one corrected slip in keydowns: {:?}",
+                fill_trace.key_downs
+            );
+            assert_eq!(fill_trace.verify_expected, vec![text.to_owned()]);
+            assert_eq!(fill_trace.verify_source_sends, 0);
+            assert_eq!(fill_trace.inserted_texts, Vec::<String>::new());
+            assert!(
+                fill_trace.elapsed <= short_timeout,
+                "typing exceeded deadline: {:?} > {:?}",
+                fill_trace.elapsed,
+                short_timeout
+            );
+
+            // 2. Human-like `PressSequentially` appends to `before`, and if
+            // `verifyFill` reports a mismatch, restores `before + text`.
+            let seq_input = PageHumanInput::new(Entropy::seeded(3), Arc::new(Shapes::GhostCursor));
+            let seq_trace = run_typing_act_scripted(
+                Action::PressSequentially("world 42".to_owned()),
+                short_timeout,
+                Some(seq_input),
+                json!({
+                    "state": "focused",
+                    "frame_url": "https://access.test/pointer",
+                    "before": "hello ",
+                }),
+                false,
+                &live,
+            )
+            .await;
+            assert!(seq_trace.outcome.is_ok(), "{:?}", seq_trace.outcome);
+            assert_eq!(seq_trace.verify_expected, vec!["hello world 42".to_owned()]);
+            assert_eq!(seq_trace.verify_source_sends, 0);
+            assert_eq!(seq_trace.inserted_texts, vec!["hello world 42".to_owned()]);
+            assert!(seq_trace.elapsed <= short_timeout);
+
+            drop(live);
+        });
+    });
+}
+
+/// A Secret placeholder typed through human-like `FillSecret` or
+/// `PressSequentiallySecret` reaches the field via `Input.insertText` exactly
+/// once, never passes the secret into `verifyFill`, and consumes identical
+/// typing-model entropy regardless of the secret value — proving the typing
+/// model sees only the placeholder (ADR 0092, #1022).
+///
+/// Covers: story:8-44
+#[test]
+fn human_fill_secret_reaches_field_once_and_typing_model_never_sees_secret_value() {
+    let runtime = goodfetch_test_support::runtime();
+    let secret_a = "short";
+    let secret_b = "MuchLongerSecretValueWithDigits987654321!";
+
+    let run_one = |secret_value: &'static str, sequential: bool| {
+        let env = TestEnv::new();
+        runtime.block_on(async move {
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "secrets".to_owned(),
+                json!({
+                    "placeholders": {
+                        "site_pw": {
+                            "reference": "env:TEST_PW",
+                            "domains": ["access.test"]
+                        }
+                    }
+                }),
+            );
+            let mut vars = BTreeMap::new();
+            vars.insert(OsString::from("TEST_PW"), OsString::from(secret_value));
+            let (live, engine) = LiveRun::start_with_settings_and_env(&env, settings, vars).await;
+            let ((), result) = tokio::join!(engine, async move {
+                let bound = BoundSecret::bind(
+                    (&live.run.identity, &live.run.engine, &live.run.keys),
+                    live.run
+                        .identity
+                        .settings()
+                        .map(goodfetch_engine::settings::RunSettings::resolved),
+                    "site_pw",
+                    &CodeSources::default(),
+                )
+                .expect("site_pw binds");
+                assert_eq!(bound.placeholder(), "site_pw");
+                let action = if sequential {
+                    Action::PressSequentiallySecret(Box::new(bound))
+                } else {
+                    Action::FillSecret(Box::new(bound))
+                };
+                let input = PageHumanInput::new(Entropy::seeded(77), Arc::new(Shapes::GhostCursor));
+                let trace = run_typing_act_scripted(
+                    action,
+                    Duration::from_millis(500),
+                    Some(input.clone()),
+                    json!({
+                        "state": "focused",
+                        "password": true,
+                        "frame_url": "https://access.test/pointer",
+                    }),
+                    true,
+                    &live,
+                )
+                .await;
+                let probe = input.typing("after", Duration::from_secs(1)).await;
+                drop(live);
+                (trace, probe)
+            });
+            result
+        })
+    };
+
+    for sequential in [false, true] {
+        let (trace_a, probe_a) = run_one(secret_a, sequential);
+        let (trace_b, probe_b) = run_one(secret_b, sequential);
+
+        assert!(trace_a.outcome.is_ok(), "{:?}", trace_a.outcome);
+        assert!(trace_b.outcome.is_ok(), "{:?}", trace_b.outcome);
+        assert_eq!(trace_a.inserted_texts, vec![secret_a.to_owned()]);
+        assert_eq!(trace_b.inserted_texts, vec![secret_b.to_owned()]);
+        assert_eq!(trace_a.key_downs, Vec::<String>::new());
+        assert_eq!(trace_b.key_downs, Vec::<String>::new());
+        assert_eq!(trace_a.verify_expected, Vec::<String>::new());
+        assert_eq!(trace_b.verify_expected, Vec::<String>::new());
+        assert_eq!(
+            probe_a, probe_b,
+            "typing model entropy must depend solely on the placeholder, never the Secret value"
+        );
+    }
 }

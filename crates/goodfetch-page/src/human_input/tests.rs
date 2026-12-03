@@ -16,8 +16,8 @@ use serde_json::json;
 
 use super::recordings::{CURSORY_FILE, cursory_pin, replacement_path};
 use super::{
-    EVENTS_PER_GESTURE, HumanInput, KeyKind, Keystroke, Point, Recordings, RecordingsError, Shapes,
-    Viewport,
+    EVENTS_PER_GESTURE, HumanInput, KEYSTROKES_PER_CHAR, KeyKind, Keystroke, Point, Recordings,
+    RecordingsError, Shapes, Viewport,
 };
 
 /// Replays a typing plan into a buffer, applying `Backspace` to the last
@@ -154,9 +154,10 @@ proptest! {
     }
 
     /// For every seed, typing produces the requested text verbatim after
-    /// any slipped-key corrections, within the guard's deadline.
+    /// any slipped-key corrections, stays within [`KEYSTROKES_PER_CHAR`]
+    /// keystrokes per character, and fits within the guard's deadline.
     ///
-    /// Covers: story:8-42
+    /// Covers: story:8-42, story:8-44
     #[test]
     fn typing_reproduces_the_exact_text_within_the_deadline(
         seed: u64,
@@ -166,7 +167,8 @@ proptest! {
         let budget = Duration::from_millis(budget);
         let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false)).typing(&text, budget);
 
-        prop_assert_eq!(replay(&strokes), text);
+        prop_assert_eq!(replay(&strokes), text.as_str());
+        prop_assert!(strokes.len() <= text.chars().count() * KEYSTROKES_PER_CHAR);
         prop_assert!(strokes.iter().map(|step| step.after).sum::<Duration>() <= budget);
     }
 
@@ -211,7 +213,7 @@ proptest! {
 /// Typing occasionally makes a neighbouring-key slip and corrects it with
 /// `Backspace` before producing the requested text.
 ///
-/// Covers: story:8-42
+/// Covers: story:8-42, story:8-44
 #[test]
 fn typing_makes_and_corrects_neighbouring_key_slips() {
     let text = "the quick brown fox jumps over the lazy dog 1234567890";
@@ -230,6 +232,32 @@ fn typing_makes_and_corrects_neighbouring_key_slips() {
     assert!(
         saw_slip,
         "expected at least one corrected slip across 20 seeds"
+    );
+}
+
+/// Placeholder typing pacing takes only the placeholder name, never a Secret
+/// value, stays within `budget`, and depends solely on the seed and
+/// placeholder name.
+///
+/// Covers: story:8-44
+#[test]
+fn typing_placeholder_paces_from_placeholder_name_alone_within_budget() {
+    let budget = Duration::from_millis(250);
+    let mut first = HumanInput::new(Entropy::seeded(77), shapes(false));
+    let mut second = HumanInput::new(Entropy::seeded(77), shapes(false));
+
+    let delay_a = first.typing_placeholder("site_pw", budget);
+    let delay_b = second.typing_placeholder("site_pw", budget);
+
+    assert_eq!(delay_a, delay_b);
+    assert!(delay_a > Duration::ZERO && delay_a <= budget);
+    assert_eq!(
+        first.typing("verify", Duration::from_secs(1)),
+        second.typing("verify", Duration::from_secs(1))
+    );
+    assert_eq!(
+        first.typing_placeholder("site_pw", Duration::ZERO),
+        Duration::ZERO
     );
 }
 

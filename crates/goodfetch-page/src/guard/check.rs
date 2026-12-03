@@ -139,6 +139,10 @@ pub(crate) enum Seen {
         /// its bound domains against the target frame's origin (ADR 0092).
         #[serde(default)]
         frame_url: String,
+        /// For `press_sequentially`, the field's text before typing begins so
+        /// the guard's re-check verifies `before + text` verbatim (#1022).
+        #[serde(default)]
+        before: Option<String>,
     },
     /// A scroll's target, the last match, is visible and was scrolled to
     /// the top of the view.

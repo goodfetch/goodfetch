@@ -8,7 +8,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::{Landed, landed};
+use super::{CALL_VERIFY_FILL, GUARD_BUNDLE, Landed, landed};
 use crate::cdp::keys;
 use crate::errors::Unanswered;
 use crate::human_input::{KeyKind, PageHumanInput, Point, Viewport};
@@ -23,11 +23,18 @@ const HUMAN_MOTION_CAP: Duration = Duration::from_secs(2);
 /// `check.js`'s 10 s interception-arm expiry.
 const HUMAN_HOLD_CAP: Duration = Duration::from_secs(9);
 
-/// Verifies the focused field holds the exact requested value after typing.
-const VERIFY_FILL: &str = include_str!("verify_fill.js");
+/// Share of the remaining action deadline budgeted to human-like typing
+/// pauses, keeping headroom for CDP keystroke round trips and `verifyFill`.
+const HUMAN_TYPING_BUDGET_SHARE: f64 = 0.75;
+
+/// Computes the pacing budget for human-like typing within `end` on `clock`.
+pub(super) fn typing_budget(clock: &Clock, end: tokio::time::Instant) -> Duration {
+    end.saturating_duration_since(clock.now())
+        .mul_f64(HUMAN_TYPING_BUDGET_SHARE)
+}
 
 /// Sleeps `delay` bounded by `end` on `clock`.
-async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
+pub(super) async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
     let wait = delay.min(end.saturating_duration_since(clock.now()));
     if !wait.is_zero() {
         clock.sleep(wait).await;
@@ -112,17 +119,18 @@ pub(super) async fn press_and_hold(
     landed(turn).await
 }
 
-/// Types `value` into the focused field key by key with human-like pacing
-/// and corrected neighbouring-key slips, then re-checks that the field holds
-/// `value` verbatim.
+/// Types `typed` into the focused field key by key with human-like pacing
+/// and corrected neighbouring-key slips, then re-checks via the kept guard
+/// bundle that the field holds `expected` verbatim (restoring `expected` if
+/// the page altered or dropped a stroke).
 pub(super) async fn fill(
     turn: &mut Turn,
     input: &PageHumanInput,
-    value: &str,
+    (typed, expected): (&str, &str),
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<(), CallError> {
-    let budget = end.saturating_duration_since(clock.now());
-    let strokes = input.typing(value, budget).await;
+    let budget = typing_budget(clock, end);
+    let strokes = input.typing(typed, budget).await;
     for stroke in strokes {
         pace(clock, end, stroke.after).await;
         match stroke.kind {
@@ -147,9 +155,29 @@ pub(super) async fn fill(
             }
         }
     }
-    match turn.call_if_readable::<_, bool>(VERIFY_FILL, &value).await {
-        Ok(Some(false)) => turn.insert_text(value).await,
+    match turn
+        .call_guard::<_, bool>(&GUARD_BUNDLE, CALL_VERIFY_FILL, &expected, false)
+        .await
+    {
+        Ok(Some(false)) => turn.insert_text(expected).await,
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }
+}
+
+/// Sends `text` key by key directly without human-like pacing or slips, for
+/// non-stealth `pressSequentially`.
+pub(super) async fn type_direct(turn: &mut Turn, text: &str) -> Result<(), CallError> {
+    for ch in text.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            let single = ch.to_string();
+            let key = keys::events(&single).map_err(|unknown| {
+                CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+            })?;
+            turn.press_keys(&key).await?;
+        } else {
+            turn.insert_text(&ch.to_string()).await?;
+        }
+    }
+    Ok(())
 }

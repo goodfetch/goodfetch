@@ -288,13 +288,13 @@ pub(crate) fn respond(
     })
 }
 
-/// The pointer and input recorder probe page (ADR 0035; spec #599, #1018).
+/// The pointer and input recorder probe page (ADR 0035; spec #599, #1018, #1022).
 fn pointer_page(seed: u64) -> Reply {
     Reply::html(page(
         seed,
         "pointer",
         &format!(
-            "<div style=\"margin-top:220px;margin-left:380px\">\n<button type=\"button\" id=\"target\" style=\"width:120px;height:48px\">Target</button>\n</div>\n<div style=\"margin-top:24px;margin-left:380px\">\n<input id=\"field\" type=\"text\" autocomplete=\"off\">\n<input id=\"num\" type=\"number\" autocomplete=\"off\">\n</div>\n<div style=\"margin-top:1400px;margin-left:380px\">\n<button type=\"button\" id=\"far\" style=\"width:120px;height:48px\">Far target</button>\n</div>\n<pre id=\"summary\"></pre>\n<script>\n{POINTER_SCRIPT}</script>\n"
+            "<div style=\"margin-top:220px;margin-left:380px\">\n<button type=\"button\" id=\"target\" style=\"width:120px;height:48px\">Target</button>\n</div>\n<div style=\"margin-top:24px;margin-left:380px\">\n<input id=\"field\" type=\"text\" autocomplete=\"off\">\n<input id=\"num\" type=\"number\" autocomplete=\"off\">\n<input id=\"email\" type=\"email\" autocomplete=\"off\">\n<input id=\"password\" type=\"password\" autocomplete=\"off\">\n<input id=\"search\" type=\"search\" autocomplete=\"off\">\n<input id=\"tel\" type=\"tel\" autocomplete=\"off\">\n<input id=\"url\" type=\"url\" autocomplete=\"off\">\n<textarea id=\"textarea\" autocomplete=\"off\"></textarea>\n<div id=\"editable\" contenteditable=\"true\" style=\"min-height:24px;border:1px solid #888\"></div>\n<input id=\"date\" type=\"date\">\n</div>\n<div style=\"margin-top:1400px;margin-left:380px\">\n<button type=\"button\" id=\"far\" style=\"width:120px;height:48px\">Far target</button>\n</div>\n<pre id=\"summary\"></pre>\n<script>\n{POINTER_SCRIPT}</script>\n"
         ),
     ))
 }

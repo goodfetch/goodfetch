@@ -67,11 +67,14 @@ const DISARM: &str = include_str!("guard/disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 const SET_VALUE: &str = include_str!("guard/set_value.js");
 
+/// The re-check of a focused editable field after human-like typing (#1022).
+const VERIFY_FILL: &str = include_str!("guard/verify_fill.js");
+
 /// One-time installer expression evaluated once per guard world context
 /// (`Runtime.evaluate`, `returnByValue: false`), returning a remote-object
-/// bundle holding `check`, `disarm`, `setValue`, and `settled` so no action
-/// check, disarm, picked fill, or press resends script source (ADR 0140's
-/// C3, #1893, cases C3-1..C3-5).
+/// bundle holding `check`, `disarm`, `setValue`, `verifyFill`, and `settled`
+/// so no action check, disarm, picked fill, typing re-check, or press resends
+/// script source (ADR 0140's C3, #1893, #1022, cases C3-1..C3-5).
 static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
     let resolve = locator::RESOLVE_JS;
     format!(
@@ -80,10 +83,12 @@ static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
          {CHECK}\n\
          {DISARM}\n\
          {SET_VALUE}\n\
+         {VERIFY_FILL}\n\
          return {{\n\
            check(arg) {{ return check(arg, resolveLocator); }},\n\
            disarm() {{ return disarm(); }},\n\
            setValue(value) {{ return setValue(value); }},\n\
+           verifyFill(expected) {{ return verifyFill(expected); }},\n\
            settled() {{}},\n\
          }};\n\
          }})()"
@@ -103,6 +108,7 @@ static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
 const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 const CALL_DISARM: &str = "function(){return this.disarm()}";
 const CALL_SET_VALUE: &str = "function(value){return this.setValue(value)}";
+const CALL_VERIFY_FILL: &str = "function(expected){return this.verifyFill(expected)}";
 const CALL_SETTLED: &str = "function(){return this.settled()}";
 
 /// The longest one check waits in the page before it answers, so that a
@@ -124,6 +130,26 @@ pub(crate) enum Action {
     /// Replaces its text with a Secret placeholder's value, resolved only
     /// after checking the target frame's origin and browser trust (ADR 0092).
     FillSecret(Box<BoundSecret>),
+    /// Appends text key by key without clearing existing content (ADR 0085,
+    /// #1022).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired for locator.press_sequentially in #3278; exercised in guard::tests"
+        )
+    )]
+    PressSequentially(String),
+    /// Appends a Secret placeholder's value without clearing existing content,
+    /// keeping the Secret value out of the typing model (ADR 0092, #1022).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired for locator.press_sequentially in #3278; exercised in guard::tests"
+        )
+    )]
+    PressSequentiallySecret(Box<BoundSecret>),
     /// Sends this key press to it.
     Press(KeyPress),
     /// Presses and holds its centre with the left button for this duration.
@@ -158,22 +184,34 @@ impl Action {
         match self {
             Self::Click | Self::PressAndHold(_) => "pointer",
             Self::Fill(_) | Self::FillSecret(_) => "fill",
+            Self::PressSequentially(_) | Self::PressSequentiallySecret(_) => "press_sequentially",
             Self::Press(_) => "text",
             Self::Scroll => "scroll",
         }
     }
 
     /// The row its attempt's commands count on: `C3.commands` of its kind
-    /// (ADR 0140), with human-like gestures (`Click`, `Fill`, `PressAndHold`)
-    /// counted on their own action kind while direct `Press` and `Scroll`
-    /// keep their standard rows.
+    /// (ADR 0140), with human-like pointer/scroll/hold gestures counted on
+    /// `C3.commands.human_input` (#1018) and human-like `fill` /
+    /// `pressSequentially` counted on `C3.commands.human_typing` (#1022),
+    /// while direct `Press` and `Scroll` keep their standard rows.
     const fn commands(&self, human_input: bool) -> Row {
-        if human_input && !matches!(self, Self::Scroll | Self::Press(_)) {
-            return Row::ActionHumanInputCommands;
+        if human_input {
+            match self {
+                Self::Click | Self::PressAndHold(_) => return Row::ActionHumanInputCommands,
+                Self::Fill(_)
+                | Self::FillSecret(_)
+                | Self::PressSequentially(_)
+                | Self::PressSequentiallySecret(_) => return Row::ActionHumanTypingCommands,
+                Self::Press(_) | Self::Scroll => {}
+            }
         }
         match self {
             Self::Click | Self::PressAndHold(_) => Row::ActionClickCommands,
-            Self::Fill(_) | Self::FillSecret(_) => Row::ActionFillCommands,
+            Self::Fill(_)
+            | Self::FillSecret(_)
+            | Self::PressSequentially(_)
+            | Self::PressSequentiallySecret(_) => Row::ActionFillCommands,
             Self::Press(_) => Row::ActionPressCommands,
             Self::Scroll => Row::ActionScrollCollectCommands,
         }
@@ -659,6 +697,7 @@ async fn attempt(
                 set_value,
                 password,
                 ref frame_url,
+                ref before,
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
@@ -671,7 +710,7 @@ async fn attempt(
                         &mut turn,
                         &request,
                         (set_value, password),
-                        frame_url,
+                        (frame_url, before.as_deref()),
                         (clock, step_end),
                     )))
                     .await?
@@ -741,13 +780,14 @@ enum FocusedOutcome {
     Settle(Box<crate::cdp::driver::GestureWatch>),
 }
 
-/// Runs a ready `Fill`, `FillSecret`, or `Press` action on a focused field.
+/// Runs a ready `Fill`, `FillSecret`, `PressSequentially`,
+/// `PressSequentiallySecret`, or `Press` action on a focused field.
 async fn perform_focused(
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
     (set_value, password): (bool, bool),
-    frame_url: &str,
+    (frame_url, before): (&str, Option<&str>),
     timing: (&Clock, tokio::time::Instant),
 ) -> Result<FocusedOutcome, CallError> {
     match &request.action {
@@ -755,23 +795,34 @@ async fn perform_focused(
             perform_fill(turn, request, value, (set_value, password), timing).await
         }
         Action::FillSecret(bound) => {
-            bound.admit(page, frame_url)?;
-            match bound.resolve(frame_url).await? {
-                ResolvedSecret::Value(value) => {
-                    perform_fill(
-                        turn,
-                        request,
-                        value.expose_secret(),
-                        (set_value, password),
-                        timing,
-                    )
-                    .await
-                }
-                ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
-                    password_filled: false,
-                    needs_human_pause: Some(pending),
-                })),
-            }
+            perform_secret_typing(
+                page,
+                turn,
+                request,
+                bound,
+                (set_value, password),
+                false,
+                frame_url,
+                timing,
+            )
+            .await
+        }
+        Action::PressSequentially(value) => {
+            perform_press_sequentially(turn, request, value, before, (set_value, password), timing)
+                .await
+        }
+        Action::PressSequentiallySecret(bound) => {
+            perform_secret_typing(
+                page,
+                turn,
+                request,
+                bound,
+                (set_value, password),
+                true,
+                frame_url,
+                timing,
+            )
+            .await
         }
         Action::Press(events) => {
             request.sent.mark(request.operation).await?;
@@ -805,9 +856,99 @@ async fn perform_fill(
     }
     match &request.human_input {
         Some(input) if !value.is_empty() => {
-            human::fill(turn, input, value, timing).await?;
+            human::fill(turn, input, (value, value), timing).await?;
         }
         _ => fill(turn, value).await?,
+    }
+    Ok(FocusedOutcome::Done(Acted {
+        password_filled: password,
+        needs_human_pause: None,
+    }))
+}
+
+/// Completes a focused `pressSequentially`, appending `value` key by key and
+/// re-checking `before + value` under human-like typing (#1022).
+async fn perform_press_sequentially(
+    turn: &mut Turn,
+    request: &Request<'_>,
+    value: &str,
+    before: Option<&str>,
+    (set_value, password): (bool, bool),
+    timing: (&Clock, tokio::time::Instant),
+) -> Result<FocusedOutcome, CallError> {
+    request.sent.mark(request.operation).await?;
+    if set_value {
+        if set_picked(turn, value).await? {
+            return Ok(FocusedOutcome::Done(Acted::default()));
+        }
+        return Ok(FocusedOutcome::Retry);
+    }
+    if !value.is_empty() {
+        match &request.human_input {
+            Some(input) => {
+                let expected = format!("{}{value}", before.unwrap_or_default());
+                human::fill(turn, input, (value, &expected), timing).await?;
+            }
+            None => human::type_direct(turn, value).await?,
+        }
+    }
+    Ok(FocusedOutcome::Done(Acted {
+        password_filled: password,
+        needs_human_pause: None,
+    }))
+}
+
+/// Completes a Secret placeholder fill or `pressSequentially` (ADR 0092, #1022):
+/// computes any human-like pacing strictly from the placeholder name *before*
+/// resolving the Secret so the typing model never sees the value, then inserts
+/// the resolved Secret into the field once without passing it to `verifyFill`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares guard turn, page driver, secret binding, flags, frame URL, and clock deadline across FillSecret and PressSequentiallySecret"
+)]
+async fn perform_secret_typing(
+    page: &PageDriver,
+    turn: &mut Turn,
+    request: &Request<'_>,
+    bound: &BoundSecret,
+    (set_value, password): (bool, bool),
+    append: bool,
+    frame_url: &str,
+    (clock, end): (&Clock, tokio::time::Instant),
+) -> Result<FocusedOutcome, CallError> {
+    bound.admit(page, frame_url)?;
+    let delay = match &request.human_input {
+        Some(input) if !set_value => {
+            input
+                .typing_placeholder(bound.placeholder(), human::typing_budget(clock, end))
+                .await
+        }
+        _ => Duration::ZERO,
+    };
+    let value = match bound.resolve(frame_url).await? {
+        ResolvedSecret::Value(value) => value,
+        ResolvedSecret::NeedsHumanPause(pending) => {
+            return Ok(FocusedOutcome::Done(Acted {
+                password_filled: false,
+                needs_human_pause: Some(pending),
+            }));
+        }
+    };
+    request.sent.mark(request.operation).await?;
+    let secret = value.expose_secret();
+    if set_value {
+        if set_picked(turn, secret).await? {
+            return Ok(FocusedOutcome::Done(Acted::default()));
+        }
+        return Ok(FocusedOutcome::Retry);
+    }
+    human::pace(clock, end, delay).await;
+    if append {
+        if !secret.is_empty() {
+            turn.insert_text(secret).await?;
+        }
+    } else {
+        fill(turn, secret).await?;
     }
     Ok(FocusedOutcome::Done(Acted {
         password_filled: password,
@@ -863,9 +1004,12 @@ async fn perform_pointer(
                 Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
             })
         }
-        Action::Fill(_) | Action::FillSecret(_) | Action::Press(_) | Action::Scroll => {
-            Err(mismatched(&"armed"))
-        }
+        Action::Fill(_)
+        | Action::FillSecret(_)
+        | Action::PressSequentially(_)
+        | Action::PressSequentiallySecret(_)
+        | Action::Press(_)
+        | Action::Scroll => Err(mismatched(&"armed")),
     }
 }
 

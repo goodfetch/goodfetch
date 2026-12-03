@@ -18,10 +18,10 @@
 use std::fs;
 use std::path::Path;
 
-use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_protocol::home::{RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PROVENANCE};
 use goodfetch_protocol::page::PageId;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache};
 use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
@@ -234,8 +234,9 @@ fn stealth_human_input_curves_types_scrolls_and_warns_when_recordings_absent() {
     let keys = after_fill["summary"]["keys"].as_array().unwrap();
     assert_eq!(after_fill["field"], json!("hello\tworld 42"));
     assert_eq!(after_fill["num"], json!("12345678901234567890"));
+    // `\t` is inserted via `Input.insertText` rather than a keydown event.
     assert!(
-        keys.len() >= "hello world 42".len(),
+        keys.len() >= "hello\tworld 42".len() - 1,
         "expected key-by-key typing, got {} keys",
         keys.len()
     );
@@ -414,4 +415,235 @@ fn collie_executable_carries_no_cursory_recording_bytes() {
             .exists(),
         "Cursory's recordings must be downloaded at runtime, never checked into source"
     );
+}
+
+/// In a `stealth` Session with `stealth.human_input` on and short
+/// `timeout.action` configured via settings, human-like typing makes
+/// neighbouring-key slips and corrects them before the guard's re-check so
+/// every probe form field type holds the exact requested value verbatim, with
+/// trusted native key events and no elapsed-time assertions (ADR 0035, #1022).
+///
+/// Covers: story:8-44, setting:stealth.human_input
+#[test]
+fn stealth_human_typing_corrects_slips_across_every_probe_form_field_type() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut settings = stealth_settings(true);
+    settings.insert("timeout".to_owned(), json!({ "action": 1_500 }));
+    let mut engine = started_with(&env, &cache, &proving_ground, "typing", &settings, |_| {});
+
+    let session = session_of(&engine.ask(2, "run.new_session", &json!({ "run_id": "typing" })));
+    let page = page_in(&mut engine, 3, &session).page_id;
+    let url = proving_ground.url("access.test", "/pointer");
+    let loaded = engine.ask(4, "page.goto", &json!({ "page_id": page, "url": url }));
+    assert!(loaded.get("result").is_some(), "{loaded}");
+
+    let cases: [(&str, &str); 10] = [
+        ("field", "quick brown fox 42"),
+        ("email", "user42@example.test"),
+        ("num", "1234567890123456"),
+        ("password", "alpha alpha alpha"),
+        ("search", "typing slip query"),
+        ("tel", "+1-555-019-2837"),
+        ("url", "https://access.test/p?q=42"),
+        ("textarea", "line one\nline two 99"),
+        ("editable", "editable typing 12345"),
+        ("date", "2026-10-24"),
+    ];
+
+    for (offset, (id, value)) in cases.iter().enumerate() {
+        let req_id = 10 + i64::try_from(offset).unwrap();
+        let filled = engine.ask(
+            req_id,
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page, "selector": format!("#{id}") },
+                "value": value,
+            }),
+        );
+        assert!(
+            filled.get("result").is_some(),
+            "fill failed on #{id}: {filled}"
+        );
+    }
+
+    let snapshot = engine.ask(
+        30,
+        "page.evaluate",
+        &json!({
+            "page_id": page,
+            "function": "() => ({ summary: JSON.parse(document.querySelector('#summary').textContent), values: { field: document.querySelector('#field').value, email: document.querySelector('#email').value, num: document.querySelector('#num').value, password: document.querySelector('#password').value, search: document.querySelector('#search').value, tel: document.querySelector('#tel').value, url: document.querySelector('#url').value, textarea: document.querySelector('#textarea').value, editable: document.querySelector('#editable').textContent, date: document.querySelector('#date').value } })",
+        }),
+    );
+    assert!(snapshot.get("result").is_some(), "{snapshot}");
+    let values = &snapshot["result"]["value"]["values"];
+    let field_keys = &snapshot["result"]["value"]["summary"]["fieldKeys"];
+
+    let mut total_backspaces = 0usize;
+    for (id, expected) in cases {
+        assert_eq!(
+            values[id],
+            json!(expected),
+            "field #{id} value mismatch after guard re-check"
+        );
+        if id != "date" {
+            let keys = field_keys[id].as_array().expect("recorded fieldKeys array");
+            assert!(
+                !keys.is_empty(),
+                "expected key-by-key events on typed field #{id}"
+            );
+            assert!(
+                keys.iter().all(|step| step["trusted"] == json!(true)),
+                "every keydown on #{id} must be trusted"
+            );
+            total_backspaces += keys
+                .iter()
+                .filter(|step| step["key"] == json!("Backspace"))
+                .count();
+        }
+    }
+    assert!(
+        total_backspaces >= 1,
+        "expected at least one neighbouring-key slip corrected with Backspace across probe fields"
+    );
+
+    let finished = engine.ask(31, "run.finish", &json!({ "run_id": "typing" }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    let _ = engine.finish();
+}
+
+/// Asserts that `canaries` appear neither in `replies_bytes` nor in any file
+/// inside `trace_dir`.
+fn assert_no_canary_leaks(canaries: &Canaries, replies_bytes: &[u8], trace_dir: &Path) {
+    let mut trace_files = Vec::new();
+    for entry in fs::read_dir(trace_dir).expect("read trace dir") {
+        let path = entry.expect("trace entry").path();
+        if path.is_file() {
+            trace_files.push(path);
+        }
+    }
+    let mut outputs = vec![Output::Bytes {
+        name: "replies",
+        bytes: replies_bytes,
+    }];
+    outputs.extend(trace_files.iter().map(|path| Output::Path(path)));
+    let leaks: Vec<String> = canaries
+        .leaks(&outputs)
+        .expect("scan canaries")
+        .into_iter()
+        .map(|hit| format!("{:?} in {}", hit.encoding, hit.output))
+        .collect();
+    assert_eq!(
+        leaks,
+        Vec::<String>::new(),
+        "Secret canary leaked into replies or Run trace"
+    );
+}
+
+/// In a `stealth` Session with `stealth.human_input` on, a Secret placeholder
+/// filled through `locator.fill` reaches `#password` exactly once, runs zero
+/// key-by-key slips on the Secret value, and never appears in replies or the
+/// Run trace (ADR 0092, #1022).
+///
+/// Covers: story:8-44, setting:stealth.human_input
+#[test]
+fn stealth_human_typing_secret_placeholder_reaches_field_once_without_leaking_to_trace() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let password = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+
+    let mut settings = stealth_settings(true);
+    settings.insert(
+        "browser".to_owned(),
+        json!({
+            "access_mode": "stealth",
+            "headless": true,
+            "cdp_command_log": true,
+        }),
+    );
+    settings.insert("timeout".to_owned(), json!({ "action": 10_000 }));
+    settings.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "site_pw": {
+                    "reference": "env:LOGIN_PW",
+                    "domains": ["access.test"],
+                }
+            }
+        }),
+    );
+
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "secret-typing",
+        &settings,
+        |cmd| {
+            cmd.env("LOGIN_PW", &password);
+        },
+    );
+
+    let session =
+        session_of(&engine.ask(2, "run.new_session", &json!({ "run_id": "secret-typing" })));
+    let page = page_in(&mut engine, 3, &session).page_id;
+    let url = proving_ground.url("access.test", "/pointer");
+    let loaded = engine.ask(4, "page.goto", &json!({ "page_id": page, "url": url }));
+    assert!(loaded.get("result").is_some(), "{loaded}");
+
+    let filled = engine.ask(
+        5,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page, "selector": "#password" },
+            "value": "",
+            "secret": "site_pw",
+        }),
+    );
+    assert!(filled.get("result").is_some(), "{filled}");
+
+    let observed = engine.ask(
+        6,
+        "page.evaluate",
+        &json!({
+            "page_id": page,
+            "function": "() => ({ raw: document.querySelector('#password').value, codes: Array.from(document.querySelector('#password').value).map(c => c.charCodeAt(0)), summary: JSON.parse(document.querySelector('#summary').textContent) })",
+        }),
+    );
+    assert!(observed.get("result").is_some(), "{observed}");
+    let value = &observed["result"]["value"];
+    assert_eq!(value["raw"], json!("%site_pw%"));
+    let expected_codes: Vec<u16> = password.encode_utf16().collect();
+    assert_eq!(value["codes"], json!(expected_codes));
+    assert_eq!(
+        value["summary"]["inputs"]["password"],
+        json!(1),
+        "Secret placeholder must reach the field exactly once"
+    );
+    assert_eq!(
+        value["summary"]["fieldKeys"]["password"],
+        json!([]),
+        "Secret value must never be typed key-by-key through the typing model"
+    );
+
+    let finished = engine.ask(7, "run.finish", &json!({ "run_id": "secret-typing" }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    let (rest, _) = engine.finish();
+
+    let layout = HomeLayout::of(env.home());
+    let cdp_log_path = layout.run_trace("secret-typing", RUN_TRACE_CDP_COMMANDS);
+    let cdp_log = fs::read_to_string(&cdp_log_path).expect("CDP command log written");
+    assert!(
+        cdp_log.contains("Input.insertText"),
+        "expected Input.insertText in Run trace CDP command log"
+    );
+
+    let replies_bytes = serde_json::to_vec(&json!([loaded, filled, observed, finished, rest]))
+        .expect("serialize replies");
+    let trace_dir = cdp_log_path.parent().expect("trace directory");
+    assert_no_canary_leaks(&canaries, &replies_bytes, trace_dir);
 }

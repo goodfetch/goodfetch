@@ -1366,7 +1366,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 17] = [
+const NOT_RUN_YET: [NotRunYet; 18] = [
     NotRunYet {
         name: "F5.messages_no_hook",
         family: "B1",
@@ -1471,6 +1471,12 @@ const NOT_RUN_YET: [NotRunYet; 17] = [
         name: "C3.commands.human_input",
         family: "B2",
         builder: "#1018",
+        capped: false,
+    },
+    NotRunYet {
+        name: "C3.commands.human_typing",
+        family: "B2",
+        builder: "#1022",
         capped: false,
     },
 ];

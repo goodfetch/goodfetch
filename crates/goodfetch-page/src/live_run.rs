@@ -100,11 +100,22 @@ impl LiveRun {
         env: &TestEnv,
         settings: serde_json::Map<String, Value>,
     ) -> (Self, Served) {
+        Self::start_with_settings_and_env(env, settings, BTreeMap::new()).await
+    }
+
+    /// Same as [`Self::start_with_settings`], also supplying `environment`
+    /// variables for `env:` Secret references.
+    pub(crate) async fn start_with_settings_and_env(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+        environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> (Self, Served) {
         let (handed, taken) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let holding: Arc<Mutex<Option<Holding>>> = Arc::new(Mutex::new(Some((handed, released))));
         let engine = engine(holding);
-        let dependencies = dependencies(env);
+        let mut dependencies = dependencies(env);
+        dependencies.environment.extend(environment);
         let (asking, asked) = mpsc::unbounded_channel();
         let (replies, mut replying) = mpsc::unbounded_channel::<Value>();
         let mut served: Served = Box::pin(async move {

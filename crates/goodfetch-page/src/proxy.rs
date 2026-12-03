@@ -570,6 +570,22 @@ impl SessionProxy {
         }))
     }
 
+    /// Builds the provider [`Wanted`] for `opening`, applying any explicit
+    /// proxy kind and Saved identity sticky binding for `name`.
+    fn provider_ask(settings: &Resolved, opening: &Opening<'_>, name: &str) -> Wanted {
+        let mut ask = wanted(settings);
+        if let Some(kind) = opening.proxy_kind {
+            ask.kind = Some(kind);
+        }
+        if let Some(saved) = opening.saved_proxy
+            && saved.provider.as_deref() == Some(name)
+        {
+            ask.sticky_session.clone_from(&saved.sticky_session);
+            ask.preferred_server.clone_from(&saved.server);
+        }
+        ask
+    }
+
     /// The proxy the Proxy provider `name` gives the Session `opening`
     /// names, as `settings` ask: its password resolved now, and the relay
     /// that charges its bytes opened now.
@@ -584,16 +600,7 @@ impl SessionProxy {
         }
         let (configuration, driver) = configured_driver(settings, name)?;
         let hosted = driver.is_hosted();
-        let mut ask = wanted(settings);
-        if let Some(kind) = opening.proxy_kind {
-            ask.kind = Some(kind);
-        }
-        if let Some(saved) = opening.saved_proxy
-            && saved.provider.as_deref() == Some(name)
-        {
-            ask.sticky_session.clone_from(&saved.sticky_session);
-            ask.preferred_server.clone_from(&saved.server);
-        }
+        let ask = Self::provider_ask(settings, opening, name);
         let chosen = driver
             .choose(&ask, &opening.session.0, opening.ordinal)
             .map_err(|refusal| refused(settings, &refusal))?;

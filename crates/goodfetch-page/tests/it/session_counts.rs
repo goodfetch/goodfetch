@@ -1205,9 +1205,9 @@ fn a_planted_unit_adds_one_an_opening_command_a_command() {
 
 /// In a `stealth` Session with `stealth.human_input` off, `C3.commands`'
 /// standard click, fill and press figures are unchanged and human-like
-/// input counts zero commands (ADR 0140, #1018).
+/// input and typing count zero commands (ADR 0140, #1018, #1022).
 ///
-/// Covers: story:8-42, setting:stealth.human_input
+/// Covers: story:8-42, story:8-44, setting:stealth.human_input
 #[test]
 fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
     let settings = Map::from_iter([
@@ -1230,19 +1230,22 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionFillCommands,
             Row::ActionPressCommands,
             Row::ActionHumanInputCommands,
+            Row::ActionHumanTypingCommands,
         ]
         .map(|row| counted.count(row)),
-        [15, 12, 12, 0]
+        [15, 12, 12, 0, 0]
     );
 }
 
 /// In a `stealth` Session with `stealth.human_input` on, the engine's
-/// human-like clicks and fills count on human-like input's own
-/// `C3.commands` action kind, bounded by `EVENTS_PER_GESTURE` per gesture,
-/// while direct `Action::Press` keeps its standard `C3.commands.press` row
-/// (ADR 0140, #1018).
+/// human-like clicks count on `C3.commands.human_input` (bounded by
+/// `EVENTS_PER_GESTURE` per gesture), human-like fills count on
+/// `C3.commands.human_typing` (bounded per character typed), plain
+/// `C3.commands.click` and `C3.commands.fill` count zero, and direct
+/// `Action::Press` keeps its standard `C3.commands.press` row (ADR 0140,
+/// #1018, #1022).
 ///
-/// Covers: story:8-42, setting:stealth.human_input
+/// Covers: story:8-42, story:8-44, setting:stealth.human_input
 #[test]
 fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -1269,12 +1272,21 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
         .map(|row| counted.count(row)),
         [0, 0, 12]
     );
-    let human = counted.count(Row::ActionHumanInputCommands);
-    // Three clicks (<= 100 moves + press/release + check + disarm each) and
-    // six 5-char fills (<= 3 keystrokes * 2 events + check + verify each).
+    let human_input = counted.count(Row::ActionHumanInputCommands);
+    let human_typing = counted.count(Row::ActionHumanTypingCommands);
+    // Three clicks (<= 100 moves + press/release + check + disarm each).
     assert!(
-        human > 21 && human <= 3 * 105 + 6 * 36,
-        "unexpected human-like input C3.commands count: {human}"
+        human_input > 15 && human_input <= 3 * 105,
+        "unexpected human-like input C3.commands count: {human_input}"
+    );
+    // Six 5-char fills (each: 1 check + 5..=15 keystrokes * 2 events + 1 verifyFill).
+    assert!(
+        (6 * 12..=6 * 32).contains(&human_typing),
+        "unexpected human-like typing C3.commands count: {human_typing}"
+    );
+    assert_eq!(
+        counted.guard_source_sends, counted.guard_installs,
+        "verifyFill must run by kept guard bundle handle with zero source resends"
     );
     #[expect(
         clippy::disallowed_methods,

@@ -11,6 +11,12 @@ use goodfetch_engine::entropy::Entropy;
 
 use super::{below, between, millis, scale_delays, unit};
 
+/// The most keystrokes human-like typing emits for one character (a
+/// neighbouring-key slip, `Backspace`, and the intended character): the
+/// per-character bound of human-like typing's own action kind on
+/// `C3.commands.human_typing` (ADR 0140, #1022).
+pub(crate) const KEYSTROKES_PER_CHAR: usize = 3;
+
 /// The pause between two intended keystrokes, in milliseconds.
 const KEY_PAUSE: (f64, f64) = (35.0, 125.0);
 
@@ -75,8 +81,25 @@ pub(super) fn plan(entropy: &mut Entropy, text: &str, budget: Duration) -> Vec<K
             });
         }
     }
+    debug_assert!(strokes.len() <= text.chars().count() * KEYSTROKES_PER_CHAR);
     scale_delays(&mut strokes, |step| &mut step.after, budget);
     strokes
+}
+
+/// Plans the total human-like pacing delay for a Secret placeholder using
+/// only the placeholder name — never the resolved Secret value (ADR 0092,
+/// #1022) — bounded by `budget`.
+pub(super) fn plan_placeholder_delay(
+    entropy: &mut Entropy,
+    placeholder: &str,
+    budget: Duration,
+) -> Duration {
+    let count = placeholder.chars().count().max(1);
+    let mut delays: Vec<Duration> = (0..count)
+        .map(|_| millis(between(entropy, KEY_PAUSE)))
+        .collect();
+    scale_delays(&mut delays, |step| step, budget);
+    delays.into_iter().sum()
 }
 
 /// Draws a QWERTY neighbouring key when `ch` slips, or `None` when typed

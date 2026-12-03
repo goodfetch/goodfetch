@@ -2,6 +2,10 @@
 //! Saved identity seed, major-version refresh via `refresh_version_fields`,
 //! Access mode & proxy mismatch refusals (`saved_identity_mismatch`), and
 //! Lent-page Provenance marking (stories 8-52, 8-53, 8-54, 8-57).
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
 
 use goodfetch_identity_profile::{
     BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentitySeed, generate,
@@ -92,12 +96,6 @@ fn new_browser_major_refreshes_only_version_fields_and_keeps_rest_fixed() {
     assert_eq!(updated_hints.model, saved_hints.model);
 
     // HTTP profile updates user-agent and sec-ch-ua, leaving every other header intact.
-    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-        headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
     assert_eq!(
         header(&updated.http.headers, "user-agent"),
         Some(updated.user_agent.as_str())
@@ -143,6 +141,13 @@ fn new_browser_major_refreshes_only_version_fields_and_keeps_rest_fixed() {
     assert_eq!(updated.navigator.languages, saved.navigator.languages);
 }
 
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
 fn binding(
     server: Option<&str>,
     provider: Option<&str>,
@@ -163,7 +168,9 @@ fn binding(
 #[test]
 fn saved_identity_mismatch_is_non_retryable_program_error_with_expected_and_actual() {
     assert_eq!(SAVED_IDENTITY_MISMATCH.group, ErrorGroup::Program);
-    assert!(!SAVED_IDENTITY_MISMATCH.retryable);
+    const {
+        assert!(!SAVED_IDENTITY_MISMATCH.retryable);
+    }
 
     let err = check_access_mode("portal", "stealth", AccessMode::Standard).unwrap_err();
     assert_eq!(err.code(), "saved_identity_mismatch");

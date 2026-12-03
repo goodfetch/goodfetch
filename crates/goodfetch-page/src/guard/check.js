@@ -151,17 +151,22 @@ async function check(
     const element = found[0];
     if (!shown(element)) return waiting("visible", `${describe(element)} is not visible`);
     if (disabled(element)) return waiting("enabled", `${describe(element)} is disabled`);
-    if (action === "fill" && !editable(element))
+    if ((action === "fill" || action === "press_sequentially") && !editable(element))
       return waiting("editable", `${describe(element)} is not editable`);
     if (action !== "pointer") {
       element.focus();
       const frame_url = location.href;
-      if (action === "fill" && element.localName === "input" && PICKED.includes(element.type)) {
+      if (
+        (action === "fill" || action === "press_sequentially") &&
+        element.localName === "input" &&
+        PICKED.includes(element.type)
+      ) {
         world[Symbol.for("goodfetch.guard.fill")] = element;
         return { state: "focused", set_value: true, frame_url };
       }
       if (action === "fill") {
         const password = element.localName === "input" && element.type === "password";
+        world[Symbol.for("goodfetch.guard.fill")] = element;
         if (element.isContentEditable) {
           const range = document.createRange();
           range.selectNodeContents(element);
@@ -172,6 +177,31 @@ async function check(
           element.select();
         }
         return { state: "focused", password, frame_url };
+      }
+      if (action === "press_sequentially") {
+        const password = element.localName === "input" && element.type === "password";
+        world[Symbol.for("goodfetch.guard.fill")] = element;
+        let before = "";
+        if (element.isContentEditable) {
+          before = element.textContent ?? "";
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          range.collapse(false);
+          const selection = getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          before = "value" in element ? String(element.value) : "";
+          const selectableRange =
+            element.localName === "textarea" ||
+            (element.localName === "input" &&
+              ["", "password", "search", "tel", "text", "url"].includes(element.type));
+          if (selectableRange && typeof element.setSelectionRange === "function") {
+            const endOffset = before.length;
+            element.setSelectionRange(endOffset, endOffset);
+          }
+        }
+        return { state: "focused", password, frame_url, before };
       }
       return { state: "focused", frame_url };
     }

@@ -484,6 +484,16 @@ impl BoundSecret {
         })
     }
 
+    /// The Secret placeholder name (without `%` delimiters) this binding
+    /// resolves, passed to the typing model for pacing without ever exposing
+    /// the resolved Secret value (ADR 0092, #1022).
+    pub(crate) fn placeholder(&self) -> &str {
+        match &self.target {
+            SecretTarget::Reference(bound) => &bound.placeholder,
+            SecretTarget::CodeSource { placeholder, .. } => placeholder,
+        }
+    }
+
     /// Checks whether the target frame at `frame_url` on `page` may receive
     /// this Secret, before resolving its value: refuses with
     /// `secret_input_refused` when other code may read `page` or when

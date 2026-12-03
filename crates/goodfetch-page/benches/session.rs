@@ -331,13 +331,14 @@ const READ_FIELDS: &str = include_str!("../src/fields/read.js");
 /// The rows C3's actions count, read over the actions alone: each of the
 /// program's reads is a wait, whose checks count on these rows too, and are
 /// C2's outcome, not an action's.
-const ACTION_ROWS: [Row; 7] = [
+const ACTION_ROWS: [Row; 8] = [
     Row::ActionScriptSends,
     Row::ActionCheckCommands,
     Row::ActionClickCommands,
     Row::ActionFillCommands,
     Row::ActionPressCommands,
     Row::ActionHumanInputCommands,
+    Row::ActionHumanTypingCommands,
     Row::ActionOwnerRoundTrips,
 ];
 
@@ -393,6 +394,7 @@ const SERVICE_WORKER_TRACKER: &str = "http://192.0.2.1/js/adobe-analytics.js";
 const CHECK_MARKER: &str = "async function check(";
 const DISARM_MARKER: &str = "function disarm(";
 const SET_VALUE_MARKER: &str = "function setValue(";
+const VERIFY_FILL_MARKER: &str = "function verifyFill(";
 
 /// The element each action of the program acts on, which the browser's
 /// answers make ready at once.
@@ -1621,6 +1623,12 @@ fn call_function_on(
             if function.contains("this.setValue(") {
                 return Ok((value(json!({ "set": true, "gone": false })), Vec::new()));
             }
+            if function.contains("this.verifyFill(") {
+                return Ok((
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                    Vec::new(),
+                ));
+            }
             return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
         }
         gone_walker(page, object_id)?;
@@ -2135,6 +2143,7 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
         if expression.contains(CHECK_MARKER)
             || expression.contains(DISARM_MARKER)
             || expression.contains(SET_VALUE_MARKER)
+            || expression.contains(VERIFY_FILL_MARKER)
         {
             reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
             if params["returnByValue"] == json!(false) {
@@ -2150,6 +2159,7 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
         if function.contains(CHECK_MARKER)
             || function.contains(DISARM_MARKER)
             || function.contains(SET_VALUE_MARKER)
+            || function.contains(VERIFY_FILL_MARKER)
         {
             reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
         }

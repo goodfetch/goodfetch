@@ -992,6 +992,24 @@ status = "active"
 product = "foxhound"
 
 [[story]]
+id = 252
+title = "As a crawl developer, I want `session.pool.sources` to rotate accounts across a list of Saved identities or other Session sources, set only where `session.source` may be (never by a Recipe or a Plugin, ADR 0056), so that a logged-in crawl spreads its pages over several accounts (ADR 0006's account rotation) **(shape)**."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 253
+title = "As a crawl developer, I want a Label that sets what a Session holds to get a pool of its own, so that one crawl mixes anonymous and logged-in pages (ADR 0093)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
 id = 255
 title = "As a user, I want the pool's Sessions persisted in run state and revalidated on the first page after a resume, so that a resumed crawl keeps its logins (ADRs 0002, 0006)."
 milestone = "M1 Core"

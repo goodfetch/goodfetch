@@ -1691,4 +1691,68 @@ fn the_four_stopping_causes_never_escalate_rotate_or_retire(#[case] effect: Effe
     );
 }
 
+/// Browser Sessions receive contiguous 0-based `source_ordinal`s for
+/// `session.pool.sources` rotation, skipping transport-only Sessions and
+/// preserving ordinals across run-state reopen (#1081).
+///
+/// Covers: story:6-252
+#[test]
+fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
+    let file = run_file();
+    let mut pool = SessionPool::open(&file, Entropy::seeded(42)).unwrap();
+    let eager = PoolSettings {
+        max_size: 4,
+        growth: Growth::Eager,
+        ..ONE
+    };
+    let b1 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    let t1 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Transport,
+        &eager,
+        start(),
+    );
+    let b2 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    assert_eq!(
+        (
+            pool.source_ordinal(&b1.id),
+            pool.source_ordinal(&t1.id),
+            pool.source_ordinal(&b2.id),
+        ),
+        (Some(0), None, Some(1))
+    );
+    pool.changes().write(&file).unwrap();
+
+    let mut resumed = SessionPool::open(&file, Entropy::seeded(42)).unwrap();
+    let b3 = resumed.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    assert_eq!(
+        (
+            resumed.source_ordinal(&b1.id),
+            resumed.source_ordinal(&t1.id),
+            resumed.source_ordinal(&b2.id),
+            resumed.source_ordinal(&b3.id),
+        ),
+        (Some(0), None, Some(1), Some(2))
+    );
+}
+
 mod on_demand;

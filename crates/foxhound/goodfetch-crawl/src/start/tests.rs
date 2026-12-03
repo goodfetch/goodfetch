@@ -1904,7 +1904,15 @@ fn shop() -> Value {
     json!({ "kind": "saved_identity", "name": "shop" })
 }
 
-/// A pool whose Sessions hold a login, from a `session.source` (#2418),
+fn shop_pool() -> Value {
+    json!([
+        { "kind": "saved_identity", "name": "shop-a" },
+        { "kind": "saved_identity", "name": "shop-b" },
+    ])
+}
+
+/// A pool whose Sessions hold a login, from a `session.source` (#2418) or
+/// `session.pool.sources` (#1081),
 /// never sends from a Session's own transport, so an explicit
 /// `fetch.http_from: transport` where its Sessions open, the Run's for the
 /// Run's pool and a Label's own for its requests, conflicts with the
@@ -1914,17 +1922,27 @@ fn shop() -> Value {
 /// `settings` or the Label's, a scope's `settings` option (ADRs 0083 and
 /// 0093).
 ///
-/// Covers: setting:fetch.http_from, setting:session.source, error:setting_locked
+/// Covers: setting:fetch.http_from, setting:session.source, setting:session.pool.sources, error:setting_locked
 #[rstest::rstest]
 #[case::a_labels_own_login_pool(
     json!({}),
     json!({ "account": { "settings": { "session": { "source": shop() }, "fetch": { "http_from": "transport" } } } }),
     json!({ "key": "session.source", "value": shop(), "layer": "run", "origin": "settings" })
 )]
+#[case::a_labels_own_pool_sources(
+    json!({}),
+    json!({ "account": { "settings": { "session": { "pool": { "sources": shop_pool() } }, "fetch": { "http_from": "transport" } } } }),
+    json!({ "key": "session.pool.sources", "value": shop_pool(), "layer": "run", "origin": "settings" })
+)]
 #[case::the_runs_login_pool(
     json!({ "session": { "source": shop() }, "fetch": { "http_from": "transport" } }),
     json!({}),
     json!({ "key": "session.source", "value": shop(), "layer": "run", "origin": "settings" })
+)]
+#[case::the_runs_pool_sources(
+    json!({ "session": { "pool": { "sources": shop_pool() } }, "fetch": { "http_from": "transport" } }),
+    json!({}),
+    json!({ "key": "session.pool.sources", "value": shop_pool(), "layer": "run", "origin": "settings" })
 )]
 #[case::a_label_on_the_runs_login_pool(
     json!({ "session": { "source": shop() } }),

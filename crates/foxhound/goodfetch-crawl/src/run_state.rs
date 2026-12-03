@@ -1422,7 +1422,7 @@ impl RunState {
     ) -> DrawnSession {
         let in_browser = PooledSession {
             id: session.id.clone(),
-            source: pools.source(key),
+            source: pools.source_at(key, self.pool.source_ordinal(&session.id)),
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,

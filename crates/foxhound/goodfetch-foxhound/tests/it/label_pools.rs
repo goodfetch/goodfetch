@@ -296,3 +296,137 @@ fn contexts(env: &TestEnv, run_id: &str) -> Vec<&'static str> {
         )
         .collect()
 }
+
+/// Imports a Saved identity named `name` carrying `cookie` on [`HOST`]
+/// through `identity.import` on `engine`.
+fn import_saved_identity(engine: &mut Attached, id: &str, name: &str, cookie: &str) {
+    let imported = engine.ask(
+        id,
+        "identity.import",
+        &json!({
+            "name": name,
+            "source": {
+                "kind": "cookie_header",
+                "header": cookie,
+                "domain": HOST,
+            },
+        }),
+    );
+    assert!(imported.get("error").is_none(), "{imported}");
+    assert_eq!(imported["result"]["name"], json!(name), "{imported}");
+}
+
+/// Account rotation over two Saved identities (`session.pool.sources`,
+/// ADRs 0006 and 0056; #1081): with `growth: eager` and room for two
+/// browser Sessions beside the Run pool's site-file transport Session
+/// (`#2422`), each newly opened browser Session draws from the next Saved
+/// identity in turn, spreading requests across both accounts.
+///
+/// Covers: story:6-252, setting:session.pool.sources
+#[test]
+fn account_rotation_over_two_saved_identities_spreads_requests_across_both() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    import_saved_identity(&mut engine, "import-alice", "alice", "who=alice");
+    import_saved_identity(&mut engine, "import-bob", "bob", "who=bob");
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["session"]["pool"] = json!({
+        "max_size": 3,
+        "growth": "eager",
+        "sources": [
+            { "kind": "saved_identity", "name": "alice" },
+            { "kind": "saved_identity", "name": "bob" },
+        ],
+    });
+    let set = |_: &str, _: usize| None;
+    let mut seen = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "account-rotation",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "account"),
+            seed(&proving_ground, "/corpus/article?n=2", "account"),
+            seed(&proving_ground, "/corpus/article?n=3", "account"),
+            seed(&proving_ground, "/corpus/article?n=4", "account"),
+        ],
+        &json!({ "account": {} }),
+        &run_settings,
+        &mut handler(&mut seen, &set),
+    );
+    assert!(engine.finished());
+
+    let observed_cookies: std::collections::BTreeSet<&str> = seen
+        .iter()
+        .filter_map(|served| served.cookies.as_str())
+        .collect();
+    let observed_sessions: std::collections::BTreeSet<&str> =
+        seen.iter().map(|served| served.session.as_str()).collect();
+    assert_eq!(
+        (
+            seen.len(),
+            observed_cookies,
+            observed_sessions.len(),
+            &finished["result"]["lifecycle"],
+        ),
+        (4, ["who=alice", "who=bob"].into(), 2, &json!("finished"),),
+        "{seen:?}"
+    );
+}
+
+/// A crawl mixing a logged-in Label (with its own Saved identity via
+/// `session.pool.sources`) and an anonymous Label keeps them in separate
+/// pools so anonymous pages never receive the logged-in cookies (#1081).
+///
+/// Covers: story:6-253, setting:session.pool.sources
+#[test]
+fn an_anonymous_label_and_a_logged_in_label_do_not_share_sessions() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    import_saved_identity(&mut engine, "import-alice", "alice", "who=alice");
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["session"]["pool"]["max_size"] = json!(2);
+    let set = |_: &str, _: usize| None;
+    let mut seen = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "mixed-anon-login",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "logged_in"),
+            seed(&proving_ground, "/corpus/article?n=2", "anonymous"),
+            seed(&proving_ground, "/corpus/article?n=3", "logged_in"),
+            seed(&proving_ground, "/corpus/article?n=4", "anonymous"),
+        ],
+        &json!({
+            "logged_in": {
+                "settings": {
+                    "session": {
+                        "pool": {
+                            "sources": [{ "kind": "saved_identity", "name": "alice" }]
+                        }
+                    }
+                }
+            },
+            "anonymous": {},
+        }),
+        &run_settings,
+        &mut handler(&mut seen, &set),
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        (seen, &finished["result"]["lifecycle"]),
+        (
+            vec![
+                served("logged_in", "logged_in.session-1", "browser", "who=alice"),
+                served("anonymous", "session-2", "browser", ""),
+                served("logged_in", "logged_in.session-1", "browser", "who=alice"),
+                served("anonymous", "session-2", "browser", ""),
+            ],
+            &json!("finished")
+        )
+    );
+}

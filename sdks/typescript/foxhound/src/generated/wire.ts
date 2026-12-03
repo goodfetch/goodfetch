@@ -7,6 +7,7 @@ import type { FoxhoundOperationTypes } from "./operations.ts";
 /** The names of the types Foxhound's table holds. */
 export type FoxhoundWireType =
   | CollieWireType
+  | "AttemptEndedDetails"
   | "CertificateExceptionMark"
   | "CrawlConcurrency"
   | "CrawlDeclaration"
@@ -108,6 +109,7 @@ export type FoxhoundWireType =
 export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof FoxhoundEventPayloads & string, FoxhoundWireType> = {
   types: {
     ...collieWire.types,
+    "AttemptEndedDetails": { fields: { "crawl_request_id": "crawlRequestId" } },
     "CertificateExceptionMark": { fields: { "spki_sha256": "spkiSha256" } },
     "CrawlConcurrency": { fields: { "allowance_set_by": "allowanceSetBy", "handler_concurrency": "handlerConcurrency", "handler_concurrency_layer": "handlerConcurrencyLayer", "open_pages": "openPages", "page_allowance": "pageAllowance" } },
     "CrawlDeclaration": { fields: { "labels": ["labels", { items: { type: "DeclaredLabel" } }], "seeds": ["seeds", { items: { type: "Seed" } }] } },

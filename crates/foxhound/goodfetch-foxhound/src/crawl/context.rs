@@ -44,15 +44,18 @@ pub(super) fn retry_requested(message: &str) -> Error {
 }
 
 /// The `attempt_ended` of a call on an attempt that already ended.
-fn attempt_ended(attempt: &Attempt) -> Error {
+fn attempt_ended(attempt: &Attempt, reason: &'static str) -> Error {
     Error::of_sdk(
         &ATTEMPT_ENDED,
         &format!(
-            "the attempt {} of the crawl request `{}` already ended",
+            "the attempt {} of the crawl request `{}` already ended ({reason})",
             attempt.params.attempt, attempt.params.crawl_request.id
         ),
         "Make the call before the handler skips, retries or returns.",
-        &json!({ "crawl_request_id": &attempt.params.crawl_request.id }),
+        &json!({
+            "crawl_request_id": &attempt.params.crawl_request.id,
+            "reason": reason,
+        }),
     )
 }
 
@@ -65,6 +68,24 @@ pub(super) enum Ending {
     Skipped(String),
     /// `ctx.retry(message)`: the attempt ends with `retry_requested`.
     RetryRequested(String),
+}
+
+/// The terminal state of an attempt in the SDK once ended by `skip`, `retry`,
+/// or handler completion/failure.
+#[derive(Clone, Debug)]
+enum AttemptState {
+    Explicit(Ending),
+    Finished(&'static str),
+}
+
+impl AttemptState {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Explicit(Ending::Skipped(_)) => "skipped",
+            Self::Explicit(Ending::RetryRequested(_)) => "retry_requested",
+            Self::Finished(reason) => reason,
+        }
+    }
 }
 
 /// One attempt of a Crawl request, which its handler's context reads.
@@ -82,8 +103,8 @@ pub(super) struct Attempt {
     /// The names of the Labels the crawl declares, in order, which the
     /// serve reads once for every attempt.
     declared: Arc<[String]>,
-    /// How the handler ended the attempt itself, once it did.
-    ended: Mutex<Option<Ending>>,
+    /// Terminal state of the attempt once ended explicitly or by return/failure.
+    ended: Mutex<Option<AttemptState>>,
 }
 
 impl Attempt {
@@ -134,7 +155,19 @@ impl Attempt {
 
     /// How the handler ended the attempt itself, if it did.
     pub(super) fn ending(&self) -> Option<Ending> {
-        self.ended.lock().clone()
+        match self.ended.lock().as_ref() {
+            Some(AttemptState::Explicit(ending)) => Some(ending.clone()),
+            _ => None,
+        }
+    }
+
+    /// Marks the attempt finished once the handler returned or failed, if not
+    /// already ended by `ctx.skip` or `ctx.retry`, so any stored context or
+    /// un-awaited call fails with `attempt_ended` naming `reason` (ADR 0093).
+    pub(super) fn finish(&self, reason: &'static str) {
+        self.ended
+            .lock()
+            .get_or_insert(AttemptState::Finished(reason));
     }
 
     /// Ends the attempt as `ending` and returns the error the handler
@@ -145,16 +178,17 @@ impl Attempt {
         let mut ended = self.ended.lock();
         let error = match (&*ended, &ending) {
             (None, Ending::RetryRequested(message)) => retry_requested(message),
-            (None, Ending::Skipped(_)) | (Some(_), _) => attempt_ended(self),
+            (None, Ending::Skipped(_)) => attempt_ended(self, "skipped"),
+            (Some(existing), _) => attempt_ended(self, existing.reason()),
         };
-        ended.get_or_insert(ending);
+        ended.get_or_insert(AttemptState::Explicit(ending));
         Box::new(error)
     }
 
-    /// `attempt_ended` once the handler ended the attempt itself.
+    /// `attempt_ended` once the attempt ended.
     fn ensure_running(&self) -> Result<(), Error> {
-        match self.ending() {
-            Some(_) => Err(attempt_ended(self)),
+        match self.ended.lock().as_ref() {
+            Some(state) => Err(attempt_ended(self, state.reason())),
             None => Ok(()),
         }
     }

@@ -513,7 +513,10 @@ fn attempt_ended(crawl_request_id: &str) -> CallError {
     CallError::new(
         &ATTEMPT_ENDED,
         format!("The attempt of crawl request `{crawl_request_id}` already ended."),
-        &(),
+        &serde_json::json!({
+            "crawl_request_id": crawl_request_id,
+            "reason": "ended",
+        }),
     )
 }
 

@@ -991,33 +991,48 @@ class AsyncCrawlRun(AsyncRun):
         self._attempts.add(attempt)
         attempt.held_by = self._attempts
         ending = AttemptEnding()
+        finish_reason = "run_closed"
         with attempt.scope:
             try:
                 await self._run_handler(crawl, handler, request, attempt, ending)
-            except AttemptEndedError:
+                finish_reason = "returned"
+            except AttemptEndedError as ended_error:
+                ended_reason = (
+                    ended_error.details.get("reason")
+                    if isinstance(ended_error.details, dict)
+                    else None
+                )
+                finish_reason = (
+                    ended_reason if isinstance(ended_reason, str) else "ended"
+                )
                 if ending.kind == "skipped":
                     return {"skipped": {"message": ending.message}}
                 if ending.kind == "retry":
                     raise retry_requested_error(ending.message) from None
                 raise
             except GoodfetchError:
+                finish_reason = "handler_failed"
                 if ending.kind == "skipped":
                     return {"skipped": {"message": ending.message}}
                 if ending.kind == "retry":
                     raise retry_requested_error(ending.message) from None
                 raise
             except Exception as error:
+                finish_reason = "handler_failed"
                 if ending.kind == "skipped":
                     return {"skipped": {"message": ending.message}}
                 if ending.kind == "retry":
                     raise retry_requested_error(ending.message) from None
                 raise handler_failed(label, error) from error
+            finally:
+                ending.finish(finish_reason)
             if ending.kind == "skipped":
                 return {"skipped": {"message": ending.message}}
             if ending.kind == "retry":
                 raise retry_requested_error(ending.message)
             return {}
         # Only closing the Run cancels the attempt's scope.
+        ending.finish("run_closed")
         raise self._stopped()
 
     async def _run_handler(

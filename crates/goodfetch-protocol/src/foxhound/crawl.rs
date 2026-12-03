@@ -712,6 +712,29 @@ pub const ATTEMPT_ENDED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// What `attempt_ended` details: why the attempt ended (ADR 0093).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttemptEndedDetails {
+    /// Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,
+    /// `escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,
+    /// `run_closed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<String>,
+    /// The crawl request whose attempt ended, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: Option<String>,
+    /// The call that escalated the attempt, when `reason` is `escalated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub call: Option<String>,
+    /// The fetch tier the attempt ran on, when `reason` is `escalated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tier: Option<String>,
+}
+
 /// A call that stages an output with an attempt while a declared Effect's
 /// body runs in it (ADR 0106).
 pub const EFFECT_STAGING_REFUSED: ErrorCodeDefinition = ErrorCodeDefinition {

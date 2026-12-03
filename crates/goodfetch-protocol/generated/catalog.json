@@ -42,6 +42,9 @@
     {
       "arrived_in": "0.1",
       "description": "The call names an attempt that already ended: its handler returned, it failed or was skipped, its lease ended, or its Run stopped. Nothing it asked for was done, so a forgotten `await` never silently loses a link.",
+      "details": {
+        "$ref": "#/$defs/AttemptEndedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,

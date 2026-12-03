@@ -2623,6 +2623,33 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1033
+title = "As a developer, I want a context to belong to one attempt, a later call on it (an un-awaited `enqueue`, a stored context) to fail `attempt_ended` naming why the attempt ended, and Python's `AttemptEndedError` to derive from `BaseException` so that `except Exception:` lets it through, so that a stale context never writes into a later attempt (ADR 0093; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1034
+title = "As a developer, I want `ctx.skip(message)` and `ctx.retry(message)` to unwind (TypeScript `never`, Python `NoReturn`, Rust `return Err(ctx.skip(…))`), ending the request `skipped` with reason `handler` or `retry_requested` counted against `crawl.retry.max` (2), so that ending a request early reads as control flow (ADRs 0093, 0109; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1035
+title = "As a developer, I want my handler's own exception to end the attempt as `handler_failed` with `exceptionType`, `exceptionMessage` and `stack`, retried only under `crawl.retry.handler_failed`, and a `GoodfetchError` it raises to keep its code and retryable flag, so that retry follows the Error code (ADRs 0079, 0093; RT-05; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

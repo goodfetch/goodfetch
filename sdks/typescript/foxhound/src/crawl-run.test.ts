@@ -13,6 +13,7 @@ import {
   ResponsesNotKeptError,
   RetryRequestedError,
   seed,
+  type CrawlContext,
   type CrawlRun,
   type CrawlRunProgress,
   type CrawlRunReport,
@@ -23,6 +24,11 @@ import { connectOver } from "./testing.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function endedReasonOf(error: unknown): string | undefined {
+  if (!(error instanceof AttemptEndedError)) return undefined;
+  return typeof error.details?.reason === "string" ? error.details.reason : undefined;
 }
 
 describe("a crawl's Run", () => {
@@ -766,6 +772,260 @@ describe("a crawl's Run", () => {
         expect(err.typedDetails?.label).toBe("not_keeping");
         expect(err.fix).toContain("fetch.kept_responses.urls");
       }
+    },
+  );
+
+  test(
+    "fails stale contexts and un-awaited enqueues with attempt_ended reason, unwinds skip/retry, and preserves GoodfetchError vs handler_failed",
+    { tags: ["story:11-1033", "story:11-1034", "story:11-1035"] },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let emit: ((chunk: Uint8Array) => void) | undefined;
+      let closeReadable: (() => void) | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          emit = (chunk) => controller.enqueue(chunk);
+          closeReadable = () => controller.close();
+        },
+      });
+      const send = (message: Record<string, unknown>): void => {
+        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+      const replies = new Map<string, Record<string, unknown>>();
+      const enqueueCalls: string[] = [];
+      let resolveHandled: (() => void) | undefined;
+      const allHandled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline === -1) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            const id = parsed.id;
+            const method = parsed.method;
+            if (typeof method === "string" && id !== undefined) {
+              if (method === "hello") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocol_version: "0.1",
+                    product: "foxhound",
+                    product_version: "0.1.0",
+                    engine_instance: "01J0000000000000000000000",
+                    resolved_settings: [],
+                  },
+                });
+              } else if (method === "crawl.start") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1477",
+                    lifecycle: "running",
+                    started_as: "new",
+                    needs: "foxhound",
+                    seeds: [{ added: true, id: "1", url: "https://shop.test/store" }],
+                  },
+                });
+                const dispatch = (
+                  srvId: string,
+                  reqId: string,
+                  url: string,
+                  label: string,
+                  epoch: number,
+                ): void => {
+                  send({
+                    jsonrpc: "2.0",
+                    id: srvId,
+                    method: "crawl_request.handle",
+                    params: {
+                      run_id: "run-1477",
+                      crawl_request: {
+                        id: reqId,
+                        url,
+                        label,
+                        method: "GET",
+                        depth: 0,
+                      },
+                      attempt: 1,
+                      lease_epoch: epoch,
+                      page_id: `page-${reqId}`,
+                      session: { id: "s1", pool: "run" },
+                      tier: "http",
+                    },
+                  });
+                };
+                dispatch("srv-store", "req-store", "https://shop.test/store", "page", 1);
+              } else if (method === "crawl_request.enqueue") {
+                if (isRecord(parsed.params) && typeof parsed.params.crawl_request_id === "string") {
+                  enqueueCalls.push(parsed.params.crawl_request_id);
+                }
+                // Deliberately hold reply until aborted by handler return to test
+                // un-awaited `ctx.enqueue(...)` failing with `attempt_ended`.
+              } else if (method === "run.close" || method === "connection.close") {
+                send({ jsonrpc: "2.0", id, result: {} });
+              }
+            } else if (typeof id === "string") {
+              replies.set(id, parsed);
+              if (id === "srv-store") {
+                for (const [srvId, reqId, url, label, epoch] of [
+                  ["srv-stale", "req-stale", "https://shop.test/stale", "page", 2],
+                  ["srv-skip", "req-skip", "https://shop.test/skip", "page", 3],
+                  ["srv-retry", "req-retry", "https://shop.test/retry", "page", 4],
+                  ["srv-bug", "req-bug", "https://shop.test/bug", "page", 5],
+                  ["srv-gf", "req-gf", "https://shop.test/gf", "page", 6],
+                ] as const) {
+                  send({
+                    jsonrpc: "2.0",
+                    id: srvId,
+                    method: "crawl_request.handle",
+                    params: {
+                      run_id: "run-1477",
+                      crawl_request: { id: reqId, url, label, method: "GET", depth: 0 },
+                      attempt: 1,
+                      lease_epoch: epoch,
+                      page_id: `page-${reqId}`,
+                      session: { id: "s1", pool: "run" },
+                      tier: "http",
+                    },
+                  });
+                }
+              }
+              if (replies.size === 6) resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const c = new Crawl();
+      const page = c.label("page");
+      let storedCtx: CrawlContext | undefined;
+      let unawaitedPromise: Promise<unknown> | undefined;
+      let staleError: unknown;
+      let postSkipError: unknown;
+      let postRetryError: unknown;
+
+      c.handle(page, async (ctx) => {
+        expectTypeOf<ReturnType<CrawlContext["skip"]>>().toBeNever();
+        expectTypeOf<ReturnType<CrawlContext["retry"]>>().toBeNever();
+
+        if (ctx.request.id === "req-store") {
+          storedCtx = ctx;
+          // Intentionally un-awaited enqueue: must reject with AttemptEndedError
+          // once the handler returns.
+          unawaitedPromise = ctx.enqueue("https://shop.test/unawaited", page);
+          return;
+        }
+        if (ctx.request.id === "req-stale") {
+          try {
+            await storedCtx?.enqueue("https://shop.test/from-stale", page);
+          } catch (err) {
+            staleError = err;
+          }
+          return;
+        }
+        if (ctx.request.id === "req-skip") {
+          try {
+            ctx.skip("not wanted");
+          } catch {
+            try {
+              await ctx.enqueue("https://shop.test/after-skip", page);
+            } catch (err) {
+              postSkipError = err;
+            }
+          }
+          return;
+        }
+        if (ctx.request.id === "req-retry") {
+          try {
+            ctx.retry("try later");
+          } catch {
+            try {
+              await ctx.enqueue("https://shop.test/after-retry", page);
+            } catch (err) {
+              postRetryError = err;
+            }
+          }
+          return;
+        }
+        if (ctx.request.id === "req-bug") {
+          const bug = new TypeError("missing sku");
+          bug.stack = "TypeError: missing sku\n    at handler (shop.ts:12:5)";
+          throw bug;
+        }
+        if (ctx.request.id === "req-gf") {
+          throw new ResponsesNotKeptError("not kept", { details: { label: "page" } });
+        }
+      });
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://shop.test/store", page)],
+        runId: "run-1477",
+      });
+      await allHandled;
+      let unawaitedError: unknown;
+      try {
+        await unawaitedPromise;
+      } catch (err) {
+        unawaitedError = err;
+      }
+      await run.close();
+      await foxhound.close();
+
+      expect(unawaitedError).toBeInstanceOf(AttemptEndedError);
+      expect(endedReasonOf(unawaitedError)).toBe("returned");
+      expect(staleError).toBeInstanceOf(AttemptEndedError);
+      expect(endedReasonOf(staleError)).toBe("returned");
+      expect(postSkipError).toBeInstanceOf(AttemptEndedError);
+      expect(endedReasonOf(postSkipError)).toBe("skipped");
+      expect(postRetryError).toBeInstanceOf(AttemptEndedError);
+      expect(endedReasonOf(postRetryError)).toBe("retry_requested");
+      // The stale context call never even reached the wire.
+      expect(enqueueCalls).toEqual(["req-store"]);
+
+      expect(replies.get("srv-skip")).toMatchObject({
+        result: { skipped: { message: "not wanted" } },
+      });
+      expect(replies.get("srv-retry")).toMatchObject({
+        error: {
+          message: expect.stringContaining("try later"),
+          data: { code: "retry_requested", retryable: true },
+        },
+      });
+      expect(replies.get("srv-bug")).toMatchObject({
+        error: {
+          data: {
+            code: "handler_failed",
+            details: {
+              exception_type: "TypeError",
+              exception_message: "missing sku",
+              exception_stack: expect.stringContaining("shop.ts:12:5"),
+            },
+          },
+        },
+      });
+      expect(replies.get("srv-gf")).toMatchObject({
+        error: {
+          data: {
+            code: "responses_not_kept",
+            retryable: false,
+          },
+        },
+      });
     },
   );
 });

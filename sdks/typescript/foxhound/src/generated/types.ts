@@ -735,6 +735,32 @@ export interface FoxhoundTypes {
   [k: string]: unknown;
 }
 /**
+ * What `attempt_ended` details: why the attempt ended (ADR 0093).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AttemptEndedDetails".
+ */
+export interface AttemptEndedDetails {
+  /**
+   * The call that escalated the attempt, when `reason` is `escalated`.
+   */
+  call?: string | null;
+  /**
+   * The crawl request whose attempt ended, when known.
+   */
+  crawlRequestId?: string | null;
+  /**
+   * Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,
+   * `escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,
+   * `run_closed`).
+   */
+  reason?: string | null;
+  /**
+   * The fetch tier the attempt ran on, when `reason` is `escalated`.
+   */
+  tier?: string | null;
+}
+/**
  * The error an attempt failed with.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema

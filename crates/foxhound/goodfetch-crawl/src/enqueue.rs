@@ -50,18 +50,27 @@ async fn enqueue(
     crawls: Crawls,
     tiers: FetchTiers,
 ) -> Result<Enqueued, CallError> {
-    let ended = || {
+    let ended = |reason: &'static str| {
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
-                "Attempt {} of crawl request `{}` of the crawl `{}` already ended, so nothing was enqueued.",
+                "Attempt {} of crawl request `{}` of the crawl `{}` already ended ({reason}), so nothing was enqueued.",
                 params.lease_epoch, params.crawl_request_id, params.run_id
             ),
-            &(),
+            &serde_json::json!({
+                "crawl_request_id": &params.crawl_request_id,
+                "reason": reason,
+            }),
         )
     };
-    let Some(LiveCrawl { run, asking, .. }) = crawls.live(&params.run_id).await else {
-        return Err(ended());
+    let Some(LiveCrawl {
+        run,
+        asking,
+        staging,
+        ..
+    }) = crawls.live(&params.run_id).await
+    else {
+        return Err(ended("run_closed"));
     };
     crate::work_items::check_request_headers(&params.headers)?;
     crate::work_items::check_request_secret_headers(&params.headers, &params.secret_headers)?;
@@ -96,7 +105,10 @@ async fn enqueue(
     match answered {
         Ok(Some(answered)) => answered,
         // The crawl ended with its attempts.
-        Ok(None) | Err(StateError::Closed) => Err(ended()),
+        Ok(None) => Err(ended(
+            staging.ended_reason(&params.crawl_request_id, params.lease_epoch),
+        )),
+        Err(StateError::Closed) => Err(ended("run_closed")),
         Err(error) => Err(CallError::new(
             &RUN_STATE_UNAVAILABLE,
             format!(

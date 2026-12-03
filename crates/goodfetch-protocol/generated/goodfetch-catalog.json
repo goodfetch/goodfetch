@@ -673,6 +673,44 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttemptEndedDetails": {
+      "description": "What `attempt_ended` details: why the attempt ended (ADR 0093).",
+      "properties": {
+        "call": {
+          "arrived_in": "0.1",
+          "description": "The call that escalated the attempt, when `reason` is `escalated`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request whose attempt ended, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,\n`escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,\n`run_closed`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "arrived_in": "0.1",
+          "description": "The fetch tier the attempt ran on, when `reason` is `escalated`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AttemptError": {
       "description": "The error an attempt failed with.",
       "properties": {
@@ -32934,6 +32972,9 @@
       {
         "arrived_in": "0.1",
         "description": "The call names an attempt that already ended: its handler returned, it failed or was skipped, its lease ended, or its Run stopped. Nothing it asked for was done, so a forgotten `await` never silently loses a link.",
+        "details": {
+          "$ref": "#/$defs/AttemptEndedDetails"
+        },
         "exit_code": null,
         "group": "program",
         "json_rpc_class": -32001,

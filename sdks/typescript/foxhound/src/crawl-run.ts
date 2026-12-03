@@ -791,14 +791,15 @@ export class CrawlRun extends Run {
       | { readonly kind: "skipped"; readonly message: string }
       | { readonly kind: "retry"; readonly message: string }
       | undefined;
-    const attemptEnded = (): AttemptEndedError =>
+    const attemptEnded = (reason: string): AttemptEndedError =>
       new AttemptEndedError(
-        `the attempt ${String(request.attempt)} of the crawl request \`${request.crawlRequest.id}\` already ended`,
+        `the attempt ${String(request.attempt)} of the crawl request \`${request.crawlRequest.id}\` already ended (${reason})`,
         {
           fix: "Make the call before the handler skips, retries or returns.",
-          details: { crawlRequestId: request.crawlRequest.id },
+          details: { crawl_request_id: request.crawlRequest.id, reason },
         },
       );
+    let endReason: string | undefined;
     const end = (
       next:
         | { readonly kind: "skipped"; readonly message: string }
@@ -806,11 +807,14 @@ export class CrawlRun extends Run {
     ): never => {
       const first = ending === undefined;
       ending ??= next;
-      const ended = attemptEnded();
+      const reason = endReason ?? (next.kind === "skipped" ? "skipped" : "retry_requested");
+      endReason ??= reason;
+      const ended = attemptEnded(reason);
       if (!attempt.signal.aborted) attempt.abort(ended);
       if (first && next.kind === "retry") throw retryRequested(next.message);
       throw ended;
     };
+    let finishReason: string = "returned";
     try {
       const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
       await handler(
@@ -823,11 +827,17 @@ export class CrawlRun extends Run {
         ),
       );
     } catch (error) {
+      finishReason =
+        error instanceof AttemptEndedError && typeof error.details?.reason === "string"
+          ? error.details.reason
+          : "handler_failed";
       if (ending?.kind === "skipped") return { skipped: { message: ending.message } };
       if (ending?.kind === "retry") throw retryRequested(ending.message);
       if (error instanceof GoodfetchError) throw error;
       throw handlerFailed(label, error);
     } finally {
+      endReason ??= finishReason;
+      if (!attempt.signal.aborted) attempt.abort(attemptEnded(endReason));
       this.#attempts.delete(attempt);
     }
     if (ending?.kind === "skipped") return { skipped: { message: ending.message } };

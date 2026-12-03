@@ -36,14 +36,14 @@ use std::time::Duration;
 use goodfetch_collie::Page as ColliePage;
 use goodfetch_foxhound::settings::crawl::handler;
 use goodfetch_foxhound::settings::{
-    Settings, crawl as crawl_settings, fetch, politeness, site_preferences,
+    Settings, crawl as crawl_settings, fetch, politeness, site_preferences, timeout,
 };
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
     FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed, SkipReason, error_code,
 };
 use goodfetch_protocol::connection::DaemonEndpoint;
-use goodfetch_protocol::foxhound::crawl::ResponsesNotKeptDetails;
+use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
 use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
 use goodfetch_protocol::foxhound::outcomes::Ending;
 use goodfetch_protocol::home::DaemonFile;
@@ -1108,4 +1108,684 @@ fn kept_responses_reads_page_json_and_refuses_label_without_urls() {
     );
     assert_eq!(kept[0].1, 1);
     assert_eq!(not_keeping_errors.lock().unwrap().len(), 2);
+}
+
+/// Extracts the `reason` string from an `attempt_ended` error's details.
+fn attempt_ended_reason(err: &Error) -> Option<String> {
+    err.details::<AttemptEndedDetails>()
+        .and_then(|details| details.reason)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AttemptItem {
+    tag: String,
+    attempt: u32,
+}
+
+/// A context belongs to one attempt: `ctx.skip(message)` and `ctx.retry(message)`
+/// discard staged outputs, swallowing their error changes nothing, post-end and
+/// post-return calls on a stored context fail `attempt_ended` naming why
+/// (`details.reason`), and `retry_requested` draws on `crawl.retry.max` (2) before
+/// ending `failed` (ADR 0093, ADR 0109; ticket #1477).
+///
+/// Covers: story:11-1033, story:11-1034
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises skip, retry, stale context across attempts and verifies committed records and outcomes in one live crawl"
+)]
+#[test]
+fn attempt_endings_skip_retry_and_stale_context_discard_staged_outputs() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let base = site.url("sitemap-seed.test", "/books/1");
+
+    let mut crawl = Crawl::new();
+    let page = crawl
+        .label(
+            LabelDeclaration::<String>::new("page")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let items = crawl
+        .dataset(DatasetDeclaration::<AttemptItem>::new("items"))
+        .unwrap();
+
+    let stored_ctx: Arc<Mutex<Option<CrawlContext<String>>>> = Arc::new(Mutex::new(None));
+    let seen_reasons: Arc<Mutex<BTreeMap<&'static str, String>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let retry_attempts = Arc::new(Mutex::new(0_u32));
+
+    let label_h = page.clone();
+    let items_h = items.clone();
+    let stored_h = Arc::clone(&stored_ctx);
+    let reasons_h = Arc::clone(&seen_reasons);
+    let retry_h = Arc::clone(&retry_attempts);
+    let base_h = base.clone();
+    crawl
+        .handle(&page, move |ctx: CrawlContext<String>| {
+            let label = label_h.clone();
+            let items = items_h.clone();
+            let stored = Arc::clone(&stored_h);
+            let reasons = Arc::clone(&reasons_h);
+            let retry_count = Arc::clone(&retry_h);
+            let base = base_h.clone();
+            async move {
+                match ctx.payload().as_str() {
+                    "skip-case" => {
+                        ctx.push(
+                            &items,
+                            &AttemptItem {
+                                tag: "from-skip".to_owned(),
+                                attempt: ctx.attempt(),
+                            },
+                        )
+                        .await?;
+                        ctx.enqueue(format!("{base}never-from-skip"), &label, "never".to_owned())
+                            .await?;
+                        // Swallow the returned skip error: decision still stands,
+                        // and any later call on `ctx` fails `attempt_ended` naming `skipped`.
+                        let _swallowed = ctx.skip("out of stock");
+                        let err = ctx
+                            .enqueue(format!("{base}after-skip"), &label, "after".to_owned())
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err.code(), error_code::ATTEMPT_ENDED, "{err}");
+                        let reason = attempt_ended_reason(&err).unwrap_or_default();
+                        reasons.lock().unwrap().insert("after_skip", reason);
+                        Ok(())
+                    }
+                    "retry-case" => {
+                        *retry_count.lock().unwrap() += 1;
+                        ctx.push(
+                            &items,
+                            &AttemptItem {
+                                tag: "from-retry".to_owned(),
+                                attempt: ctx.attempt(),
+                            },
+                        )
+                        .await?;
+                        if ctx.attempt() == 1 {
+                            let _swallowed = ctx.retry("rate limited");
+                            let err = ctx
+                                .push(
+                                    &items,
+                                    &AttemptItem {
+                                        tag: "after-retry".to_owned(),
+                                        attempt: ctx.attempt(),
+                                    },
+                                )
+                                .await
+                                .unwrap_err();
+                            assert_eq!(err.code(), error_code::ATTEMPT_ENDED, "{err}");
+                            let reason = attempt_ended_reason(&err).unwrap_or_default();
+                            reasons.lock().unwrap().insert("after_retry", reason);
+                            return Ok(());
+                        }
+                        Err(ctx.retry("rate limited"))
+                    }
+                    "store-case" => {
+                        ctx.push(
+                            &items,
+                            &AttemptItem {
+                                tag: "stored-winner".to_owned(),
+                                attempt: ctx.attempt(),
+                            },
+                        )
+                        .await?;
+                        // Store the context across attempts; once this handler
+                        // returns, using it must fail `attempt_ended` (`returned`).
+                        *stored.lock().unwrap() = Some(ctx);
+                        Ok(())
+                    }
+                    "use-stale-case" => {
+                        let stale = stored
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("store-case must run before use-stale-case");
+                        let push_err = stale
+                            .push(
+                                &items,
+                                &AttemptItem {
+                                    tag: "from-stale".to_owned(),
+                                    attempt: 99,
+                                },
+                            )
+                            .await
+                            .unwrap_err();
+                        assert_eq!(push_err.code(), error_code::ATTEMPT_ENDED, "{push_err}");
+                        let push_reason = attempt_ended_reason(&push_err).unwrap_or_default();
+                        reasons.lock().unwrap().insert("stale_push", push_reason);
+
+                        let enq_err = stale
+                            .enqueue(format!("{base}from-stale"), &label, "never".to_owned())
+                            .await
+                            .unwrap_err();
+                        assert_eq!(enq_err.code(), error_code::ATTEMPT_ENDED, "{enq_err}");
+                        let enq_reason = attempt_ended_reason(&enq_err).unwrap_or_default();
+                        reasons.lock().unwrap().insert("stale_enqueue", enq_reason);
+
+                        ctx.push(
+                            &items,
+                            &AttemptItem {
+                                tag: "fresh-winner".to_owned(),
+                                attempt: ctx.attempt(),
+                            },
+                        )
+                        .await?;
+                        Ok(())
+                    }
+                    other => panic!("unexpected payload reached handler: {other}"),
+                }
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    let (committed, outcomes) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(format!("{base}?case=skip"), &page, "skip-case".to_owned())
+                        .priority(40),
+                    Seed::new(format!("{base}?case=retry"), &page, "retry-case".to_owned())
+                        .priority(30),
+                    Seed::new(format!("{base}?case=store"), &page, "store-case".to_owned())
+                        .priority(20),
+                    Seed::new(
+                        format!("{base}?case=stale"),
+                        &page,
+                        "use-stale-case".to_owned(),
+                    )
+                    .priority(10),
+                ],
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+
+        let mut records = Vec::new();
+        let mut stream = run.records(&items);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let mut outcomes = Vec::new();
+        let mut out_stream = run.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        foxhound.close().await.unwrap();
+        (records, outcomes)
+    });
+
+    // Retry count draws on built-in crawl.retry.max = 2 -> 3 total attempts.
+    assert_eq!(*retry_attempts.lock().unwrap(), 3);
+
+    let reasons = seen_reasons.lock().unwrap();
+    assert_eq!(
+        reasons.get("after_skip").map(String::as_str),
+        Some("skipped")
+    );
+    assert_eq!(
+        reasons.get("after_retry").map(String::as_str),
+        Some("retry_requested")
+    );
+    assert_eq!(
+        reasons.get("stale_push").map(String::as_str),
+        Some("returned")
+    );
+    assert_eq!(
+        reasons.get("stale_enqueue").map(String::as_str),
+        Some("returned")
+    );
+
+    // Only the two committed attempts wrote Records; skip/retry/stale wrote none.
+    assert_eq!(
+        committed,
+        vec![
+            AttemptItem {
+                tag: "stored-winner".to_owned(),
+                attempt: 1,
+            },
+            AttemptItem {
+                tag: "fresh-winner".to_owned(),
+                attempt: 1,
+            },
+        ]
+    );
+
+    let mut by_url = BTreeMap::new();
+    for outcome in outcomes {
+        by_url.insert(outcome.request.url.clone(), outcome);
+    }
+    let skip_outcome = by_url
+        .get(&format!("{base}?case=skip"))
+        .expect("skip outcome");
+    match &skip_outcome.ending {
+        Ending::Skipped { reason, message } => {
+            assert_eq!(*reason, SkipReason::Handler);
+            assert_eq!(message.as_deref(), Some("out of stock"));
+        }
+        other => panic!("expected skipped/handler, got {other:?}"),
+    }
+    let retry_outcome = by_url
+        .get(&format!("{base}?case=retry"))
+        .expect("retry outcome");
+    assert_eq!(retry_outcome.attempts, 3);
+    match &retry_outcome.ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::RETRY_REQUESTED.as_str());
+            assert!(
+                error.message.contains("rate limited"),
+                "expected retry message, got {}",
+                error.message
+            );
+        }
+        other => panic!("expected failed/retry_requested, got {other:?}"),
+    }
+}
+
+/// A handler's own error ends `handler_failed` with exception details, is retried
+/// only under `crawl.retry.handler_failed`, and a Goodfetch `Error` it returns
+/// keeps its own code and retryable flag (ADRs 0079, 0093, 0109; ticket #1477).
+///
+/// Covers: story:11-1035
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs live crawls with crawl.retry.handler_failed off and on for plain errors and retryable/non-retryable GoodfetchErrors"
+)]
+#[test]
+fn handler_failed_respects_retry_setting_and_preserves_goodfetch_error() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let base = site.url("sitemap-seed.test", "/books/1");
+
+    let mut crawl = Crawl::new();
+    let bug_no_retry = crawl
+        .label(
+            LabelDeclaration::<()>::new("bug_no_retry")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let bug_with_retry = crawl
+        .label(
+            LabelDeclaration::<()>::new("bug_with_retry")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let non_retryable_gf = crawl
+        .label(
+            LabelDeclaration::<()>::new("non_retryable_gf")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let retryable_gf = crawl
+        .label(
+            LabelDeclaration::<()>::new("retryable_gf")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let items = crawl
+        .dataset(DatasetDeclaration::<AttemptItem>::new("items"))
+        .unwrap();
+
+    crawl
+        .handle(&bug_no_retry, |_ctx: CrawlContext<()>| async move {
+            Err(Box::new(std::io::Error::other("missing price"))
+                as goodfetch_collie_client::BoxError)
+        })
+        .unwrap();
+
+    let items_retry = items.clone();
+    crawl
+        .handle(&bug_with_retry, move |ctx: CrawlContext<()>| {
+            let items = items_retry.clone();
+            async move {
+                ctx.push(
+                    &items,
+                    &AttemptItem {
+                        tag: format!("bug-attempt-{}", ctx.attempt()),
+                        attempt: ctx.attempt(),
+                    },
+                )
+                .await?;
+                if ctx.attempt() == 1 {
+                    return Err(Box::new(std::io::Error::other("transient bug"))
+                        as goodfetch_collie_client::BoxError);
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Even with `crawl.retry.handler_failed: true`, a non-retryable GoodfetchError
+    // (`responses_not_kept`) keeps its own code and `retryable: false` -> 1 attempt.
+    crawl
+        .handle(&non_retryable_gf, |ctx: CrawlContext<()>| async move {
+            let _ = ctx.kept_responses(None).await?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Even with `crawl.retry.handler_failed: false`, a retryable GoodfetchError
+    // (`navigation_failed`) keeps its code and `retryable: true` -> retried once.
+    let items_gf = items.clone();
+    crawl
+        .handle(&retryable_gf, move |ctx: CrawlContext<()>| {
+            let items = items_gf.clone();
+            async move {
+                if ctx.attempt() == 1 {
+                    let err = Error::of_sdk(
+                        &goodfetch_protocol::page::NAVIGATION_FAILED,
+                        "upstream reset",
+                        "Retry the navigation.",
+                        &json!({}),
+                    );
+                    assert!(err.retryable(), "navigation_failed must be retryable");
+                    return Err(Box::new(err) as goodfetch_collie_client::BoxError);
+                }
+                ctx.push(
+                    &items,
+                    &AttemptItem {
+                        tag: "gf-retry-winner".to_owned(),
+                        attempt: ctx.attempt(),
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    let (committed, outcomes) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        let mut outcomes = Vec::new();
+
+        // Run 1: `crawl.retry.handler_failed: false` (default)
+        let run_off = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(format!("{base}?case=bug-no-retry"), &bug_no_retry, ()),
+                    Seed::new(format!("{base}?case=gf-retry"), &retryable_gf, ()),
+                ],
+            )
+            .settings(
+                Settings::new()
+                    .set(crawl_settings::retry::MAX, 1_u64)
+                    .set(crawl_settings::retry::HANDLER_FAILED, false),
+            )
+            .await
+            .unwrap();
+        let report_off = crawl.serve(&run_off).await.unwrap();
+        assert_eq!(report_off.report.lifecycle, Lifecycle::Finished);
+        let mut stream = run_off.records(&items);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let mut out_stream = run_off.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+
+        // Run 2: `crawl.retry.handler_failed: true`
+        let run_on = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(format!("{base}?case=bug-retry"), &bug_with_retry, ()),
+                    Seed::new(format!("{base}?case=gf-noretry"), &non_retryable_gf, ()),
+                ],
+            )
+            .settings(
+                Settings::new()
+                    .set(crawl_settings::retry::MAX, 1_u64)
+                    .set(crawl_settings::retry::HANDLER_FAILED, true),
+            )
+            .await
+            .unwrap();
+        let report_on = crawl.serve(&run_on).await.unwrap();
+        assert_eq!(report_on.report.lifecycle, Lifecycle::Finished);
+        let mut stream = run_on.records(&items);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let mut out_stream = run_on.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+
+        foxhound.close().await.unwrap();
+        (records, outcomes)
+    });
+
+    let mut by_label = BTreeMap::new();
+    for outcome in outcomes {
+        by_label.insert(outcome.request.label.clone(), outcome);
+    }
+
+    let bug_without_retry = by_label.get("bug_no_retry").expect("bug_no_retry outcome");
+    assert_eq!(
+        bug_without_retry.attempts, 1,
+        "handler_failed must not retry by default"
+    );
+    match &bug_without_retry.ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::HANDLER_FAILED.as_str());
+            assert_eq!(
+                error.details.get("exception_type").and_then(Value::as_str),
+                Some("BoxError")
+            );
+            assert!(
+                error
+                    .details
+                    .get("exception_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains("missing price")
+            );
+            assert!(error.details.contains_key("exception_stack"));
+        }
+        other => panic!("expected failed/handler_failed, got {other:?}"),
+    }
+
+    let bug_retried = by_label
+        .get("bug_with_retry")
+        .expect("bug_with_retry outcome");
+    assert_eq!(bug_retried.attempts, 2);
+    assert!(matches!(bug_retried.ending, Ending::Succeeded { .. }));
+
+    let non_retryable_outcome = by_label
+        .get("non_retryable_gf")
+        .expect("non_retryable_gf outcome");
+    assert_eq!(
+        non_retryable_outcome.attempts, 1,
+        "non-retryable GoodfetchError must not retry even when crawl.retry.handler_failed is true"
+    );
+    match &non_retryable_outcome.ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::RESPONSES_NOT_KEPT.as_str());
+        }
+        other => panic!("expected failed/responses_not_kept, got {other:?}"),
+    }
+
+    let retryable_outcome = by_label.get("retryable_gf").expect("retryable_gf outcome");
+    assert_eq!(
+        retryable_outcome.attempts, 2,
+        "retryable GoodfetchError must retry even when crawl.retry.handler_failed is false"
+    );
+    assert!(matches!(retryable_outcome.ending, Ending::Succeeded { .. }));
+
+    // Only attempt 2's Records committed; attempt 1's failed push was discarded.
+    assert!(committed.contains(&AttemptItem {
+        tag: "bug-attempt-2".to_owned(),
+        attempt: 2,
+    }));
+    assert!(!committed.iter().any(|item| item.tag == "bug-attempt-1"));
+    assert!(committed.contains(&AttemptItem {
+        tag: "gf-retry-winner".to_owned(),
+        attempt: 2,
+    }));
+}
+
+type LatePushError = Arc<Mutex<Option<(String, Option<String>)>>>;
+
+/// A handler past `timeout.handler` loses its lease: its late push fails
+/// `attempt_ended` naming `lease_lost`, its late return commits nothing (refused
+/// `lease_lost`, its staged Records discarded), and the retried attempt's commit
+/// is the one that counts (#217's case through `CrawlContext`; ticket #1477).
+///
+/// Covers: story:11-1033, story:11-1035
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs a live timeout-and-retry crawl verifying staged record discard, late push refusal, and winning retry commit"
+)]
+#[test]
+fn handler_past_timeout_ends_attempt_and_retried_commit_counts() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let base = site.url("sitemap-seed.test", "/books/1");
+
+    let mut crawl = Crawl::new();
+    let slow = crawl
+        .label(
+            LabelDeclaration::<()>::new("slow")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let items = crawl
+        .dataset(DatasetDeclaration::<AttemptItem>::new("items"))
+        .unwrap();
+
+    let late_error: LatePushError = Arc::new(Mutex::new(None));
+    let attempt_2_started = Arc::new(tokio::sync::Notify::new());
+    let attempt_1_finished = Arc::new(tokio::sync::Notify::new());
+    let items_h = items.clone();
+    let late_h = Arc::clone(&late_error);
+    let a2_started = Arc::clone(&attempt_2_started);
+    let a1_finished = Arc::clone(&attempt_1_finished);
+    crawl
+        .handle(&slow, move |ctx: CrawlContext<()>| {
+            let items = items_h.clone();
+            let late_err = Arc::clone(&late_h);
+            let a2_started = Arc::clone(&a2_started);
+            let a1_finished = Arc::clone(&a1_finished);
+            async move {
+                if ctx.attempt() == 1 {
+                    ctx.push(
+                        &items,
+                        &AttemptItem {
+                            tag: "attempt-1-staged".to_owned(),
+                            attempt: 1,
+                        },
+                    )
+                    .await?;
+                    // Wait until the engine expires attempt 1's lease (handler
+                    // timeout + 10 s margin) and dispatches attempt 2.
+                    a2_started.notified().await;
+                    let err = ctx
+                        .push(
+                            &items,
+                            &AttemptItem {
+                                tag: "attempt-1-late".to_owned(),
+                                attempt: 1,
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    let reason = attempt_ended_reason(&err);
+                    *late_err.lock().unwrap() = Some((err.code().as_str().to_owned(), reason));
+                    a1_finished.notify_one();
+                    // Return Ok(()) late: the engine refuses the late commit (`lease_lost`).
+                    return Ok(());
+                }
+                a2_started.notify_one();
+                a1_finished.notified().await;
+                ctx.push(
+                    &items,
+                    &AttemptItem {
+                        tag: "attempt-2-winner".to_owned(),
+                        attempt: 2,
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 2_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    let (committed, outcomes) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(format!("{base}?case=slow"), &slow, ())])
+            .settings(
+                Settings::new()
+                    .set(timeout::HANDLER, Duration::from_millis(100))
+                    .set(crawl_settings::retry::MAX, 1_u64),
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+
+        let mut records = Vec::new();
+        let mut stream = run.records(&items);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let mut outcomes = Vec::new();
+        let mut out_stream = run.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        foxhound.close().await.unwrap();
+        (records, outcomes)
+    });
+
+    assert_eq!(
+        committed,
+        vec![AttemptItem {
+            tag: "attempt-2-winner".to_owned(),
+            attempt: 2,
+        }],
+        "only the retried attempt's commit counts; timed-out attempt's records are discarded"
+    );
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].attempts, 2);
+    assert!(matches!(outcomes[0].ending, Ending::Succeeded { .. }));
+
+    let (code, reason) = late_error
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("attempt 1 must observe its late push refusal");
+    assert_eq!(code, error_code::ATTEMPT_ENDED.as_str());
+    assert_eq!(reason.as_deref(), Some("lease_lost"));
 }

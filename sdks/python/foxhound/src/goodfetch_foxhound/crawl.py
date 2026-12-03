@@ -247,10 +247,11 @@ def retry_requested_error(message: str) -> RetryRequestedError:
 
 @dataclass
 class AttemptEnding:
-    """Records a handler's own `skip` or `retry` decision for its attempt (ADR 0093)."""
+    """Records a handler's own `skip`/`retry` or return/failure end (ADR 0093)."""
 
     kind: Literal["skipped", "retry"] | None = None
     message: str = ""
+    reason: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def end(
@@ -262,31 +263,39 @@ class AttemptEnding:
     ) -> NoReturn:
         """Records `kind` if the attempt has not ended yet and unwinds the handler."""
         with self._lock:
-            first = self.kind is None
+            first = self.reason is None
             if first:
                 self.kind = kind
                 self.message = message
+                self.reason = "skipped" if kind == "skipped" else "retry_requested"
+            reason = self.reason or "ended"
         if first and kind == "retry":
             raise retry_requested_error(message)
-        raise _attempt_ended_error(attempt_number, crawl_request_id)
+        raise _attempt_ended_error(attempt_number, crawl_request_id, reason)
+
+    def finish(self, reason: str) -> None:
+        """Marks the attempt ended once the handler returned, failed, or closed."""
+        with self._lock:
+            if self.reason is None:
+                self.reason = reason
 
     def ensure_running(self, attempt_number: int, crawl_request_id: str) -> None:
-        """Raises `AttemptEndedError` once the handler ended the attempt itself."""
+        """Raises `AttemptEndedError` once the attempt has ended."""
         with self._lock:
-            ended = self.kind is not None
-        if ended:
-            raise _attempt_ended_error(attempt_number, crawl_request_id)
+            reason = self.reason
+        if reason is not None:
+            raise _attempt_ended_error(attempt_number, crawl_request_id, reason)
 
 
 def _attempt_ended_error(
-    attempt_number: int, crawl_request_id: str
+    attempt_number: int, crawl_request_id: str, reason: str
 ) -> AttemptEndedError:
     """The `attempt_ended` error of a call on an attempt that already ended."""
     return AttemptEndedError(
         f"the attempt {attempt_number} of the crawl request "
-        f"`{crawl_request_id}` already ended",
+        f"`{crawl_request_id}` already ended ({reason})",
         fix="Make the call before the handler skips, retries or returns.",
-        details={"crawl_request_id": crawl_request_id},
+        details={"crawl_request_id": crawl_request_id, "reason": reason},
     )
 
 

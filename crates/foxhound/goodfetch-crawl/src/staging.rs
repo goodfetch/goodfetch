@@ -152,6 +152,43 @@ impl Entry {
 /// The `fix` of `effect_staging_refused`.
 const STAGE_AFTER: &str = "Stage it after the `effect` declaration returns, from the output its body returned: a re-run that finds the Effect in the Effect journal does not run the body again.";
 
+/// Maximum ended-attempt reasons retained per crawl so memory stays bounded.
+const MAX_ENDED_REASONS: usize = 4096;
+
+#[derive(Default)]
+struct EndedReasons {
+    by_attempt: HashMap<AttemptKey<String>, &'static str>,
+    order: std::collections::VecDeque<AttemptKey<String>>,
+}
+
+impl EndedReasons {
+    fn record(&mut self, key: AttemptKey<String>, reason: &'static str) {
+        if let Some(existing) = self.by_attempt.get_mut(&key) {
+            // Keep a specific ending reason rather than overwriting it with a
+            // generic release/drop fallback.
+            if matches!(*existing, "released" | "ended") {
+                *existing = reason;
+            }
+            return;
+        }
+        self.by_attempt.insert(key.clone(), reason);
+        self.order.push_back(key);
+        while self.order.len() > MAX_ENDED_REASONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_attempt.remove(&oldest);
+            }
+        }
+    }
+
+    fn clear(&mut self, key: &AttemptKey<String>) {
+        self.by_attempt.remove(key);
+    }
+
+    fn get(&self, key: &AttemptKey<String>) -> &'static str {
+        self.by_attempt.get(key).copied().unwrap_or("ended")
+    }
+}
+
 /// The staging of every attempt of one crawl that holds its lease, by its
 /// work item and lease epoch, each staging at most `max` admissions
 /// (`crawl.max_staged_enqueues`), and the work items that declared an
@@ -159,6 +196,7 @@ const STAGE_AFTER: &str = "Stage it after the `effect` declaration returns, from
 #[derive(Clone)]
 pub(crate) struct Staging {
     entries: Arc<Mutex<HashMap<AttemptKey<String>, Entry>>>,
+    ended_reasons: Arc<Mutex<EndedReasons>>,
     declaring: Arc<Mutex<HashSet<String>>>,
     max: u64,
 }
@@ -335,6 +373,7 @@ impl Staging {
     pub(crate) fn bounded(max: u64) -> Self {
         Self {
             entries: Arc::default(),
+            ended_reasons: Arc::default(),
             declaring: Arc::default(),
             max,
         }
@@ -344,8 +383,18 @@ impl Staging {
         self.entries.lock()
     }
 
+    fn ended_reasons(&self) -> MutexGuard<'_, EndedReasons> {
+        self.ended_reasons.lock()
+    }
+
     fn declaring(&self) -> MutexGuard<'_, HashSet<String>> {
         self.declaring.lock()
+    }
+
+    /// Why `(work_item, lease_epoch)` ended, once it left staging.
+    pub(crate) fn ended_reason(&self, work_item: &str, lease_epoch: u64) -> &'static str {
+        self.ended_reasons()
+            .get(&AttemptKey::of(work_item, lease_epoch))
     }
 
     /// Whether `work_item` declared an Effect in one of its attempts so
@@ -360,6 +409,7 @@ impl Staging {
     pub(crate) fn open(&self, request: impl Into<Arc<CrawlRequestRef>>, lease_epoch: u64) {
         let request = request.into();
         let key = AttemptKey::of(&request.id, lease_epoch);
+        self.ended_reasons().clear(&key);
         self.entries().insert(key, Entry::new(request));
     }
 
@@ -414,8 +464,21 @@ impl Staging {
     /// and answers what it had staged; every later staging call of it
     /// fails with `attempt_ended`.
     pub(crate) fn discard(&self, work_item: &str, lease_epoch: u64) -> SoFar {
+        self.discard_with_reason(work_item, lease_epoch, "released")
+    }
+
+    /// Discards what the attempt staged with a recorded `reason` surfaced in
+    /// `attempt_ended`'s details (`{ reason }`, ADR 0093).
+    pub(crate) fn discard_with_reason(
+        &self,
+        work_item: &str,
+        lease_epoch: u64,
+        reason: &'static str,
+    ) -> SoFar {
+        let key = AttemptKey::of(work_item, lease_epoch);
+        self.ended_reasons().record(key.clone(), reason);
         self.entries()
-            .remove(&AttemptKey::of(work_item, lease_epoch))
+            .remove(&key)
             .map(|entry| SoFar {
                 enqueues: enqueues_of(&entry.staged),
                 records: entry.records,
@@ -472,8 +535,10 @@ impl Staging {
     /// Takes out what the attempt staged, to commit it; every later staging
     /// call of it fails with `attempt_ended`.
     pub(crate) fn take(&self, work_item: &str, lease_epoch: u64) -> Staged {
+        let key = AttemptKey::of(work_item, lease_epoch);
+        self.ended_reasons().record(key.clone(), "returned");
         self.entries()
-            .remove(&AttemptKey::of(work_item, lease_epoch))
+            .remove(&key)
             .map(|entry| Staged {
                 admitted: entry.admitted,
                 suspected: entry.suspected,
@@ -700,17 +765,23 @@ fn unstaged(
 }
 
 /// `attempt_ended` for a write through `attempt`, which is not staging.
-fn ended(attempt: AttemptKey<&str>) -> Unstaged {
+fn ended(attempt: AttemptKey<&str>, reason: &'static str) -> Unstaged {
     let AttemptKey {
         work_item,
         lease_epoch,
     } = attempt;
+    let Value::Object(details) = json!({
+        "crawl_request_id": work_item,
+        "reason": reason,
+    }) else {
+        unreachable!("invariant: a JSON object literal is an object")
+    };
     unstaged(
         &ATTEMPT_ENDED,
         format!(
-            "Attempt {lease_epoch} of crawl request `{work_item}` already ended, so nothing was written to the Key-value store."
+            "Attempt {lease_epoch} of crawl request `{work_item}` already ended ({reason}), so nothing was written to the Key-value store."
         ),
-        Map::new(),
+        details,
     )
 }
 
@@ -731,17 +802,22 @@ impl AttemptWrites for Staging {
         write: StagedWrite,
     ) -> Result<StagedKey, Unstaged> {
         let attempt = AttemptKey::new(crawl_request_id, lease_epoch);
-        let mut entries = self.entries();
-        let Some(entry) = entries.get_mut(&attempt.owned()) else {
-            return Err(ended(attempt));
-        };
-        if entry.effects > 0 {
-            let (message, details) = in_effect(attempt);
-            return Err(unstaged(&EFFECT_STAGING_REFUSED, message, details));
+        {
+            let mut entries = self.entries();
+            if let Some(entry) = entries.get_mut(&attempt.owned()) {
+                if entry.effects > 0 {
+                    let (message, details) = in_effect(attempt);
+                    return Err(unstaged(&EFFECT_STAGING_REFUSED, message, details));
+                }
+                let before = last_of(&entry.writes, write.key());
+                entry.writes.push(write);
+                return Ok(before);
+            }
         }
-        let before = last_of(&entry.writes, write.key());
-        entry.writes.push(write);
-        Ok(before)
+        Err(ended(
+            attempt,
+            self.ended_reason(crawl_request_id, lease_epoch),
+        ))
     }
 
     fn staged(
@@ -751,10 +827,11 @@ impl AttemptWrites for Staging {
         key: &str,
     ) -> Result<StagedKey, Unstaged> {
         let attempt = AttemptKey::new(crawl_request_id, lease_epoch);
-        self.entries()
+        let found = self
+            .entries()
             .get(&attempt.owned())
-            .map(|entry| last_of(&entry.writes, key))
-            .ok_or_else(|| ended(attempt))
+            .map(|entry| last_of(&entry.writes, key));
+        found.ok_or_else(|| ended(attempt, self.ended_reason(crawl_request_id, lease_epoch)))
     }
 
     fn begin_effect(
@@ -763,14 +840,12 @@ impl AttemptWrites for Staging {
         lease_epoch: u64,
     ) -> Result<CrawlRequestRef, Unstaged> {
         let attempt = AttemptKey::new(crawl_request_id, lease_epoch);
-        let request = self
-            .entries()
-            .get_mut(&attempt.owned())
-            .map(|entry| {
-                entry.effects += 1;
-                (*entry.request).clone()
-            })
-            .ok_or_else(|| ended(attempt))?;
+        let found = self.entries().get_mut(&attempt.owned()).map(|entry| {
+            entry.effects += 1;
+            (*entry.request).clone()
+        });
+        let request = found
+            .ok_or_else(|| ended(attempt, self.ended_reason(crawl_request_id, lease_epoch)))?;
         self.declaring().insert(crawl_request_id.to_owned());
         Ok(request)
     }

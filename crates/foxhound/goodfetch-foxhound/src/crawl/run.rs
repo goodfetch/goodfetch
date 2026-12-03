@@ -690,6 +690,11 @@ impl CrawlCall {
     ///
     /// `closed` once the connection has ended.
     pub fn finish(self, result: Result<(), BoxError>) -> Result<(), Error> {
+        self.context.attempt.finish(if result.is_ok() {
+            "returned"
+        } else {
+            "handler_failed"
+        });
         answer(self.call, self.context.attempt.ending(), result)
     }
 }

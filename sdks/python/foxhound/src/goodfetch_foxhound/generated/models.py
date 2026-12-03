@@ -102,6 +102,26 @@ class AbortedDiscoveryRequest(RootModel[AbortedDiscoveryRequest1]):
     """
 
 
+class AttemptEndedDetails(BaseModel):
+    """What `attempt_ended` details: why the attempt ended (ADR 0093)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    call: str | None = None
+    """The call that escalated the attempt, when `reason` is `escalated`."""
+    crawl_request_id: str | None = None
+    """The crawl request whose attempt ended, when known."""
+    reason: str | None = None
+    """
+    Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,
+    `escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,
+    `run_closed`).
+    """
+    tier: str | None = None
+    """The fetch tier the attempt ran on, when `reason` is `escalated`."""
+
+
 class AttemptError(BaseModel):
     """The error an attempt failed with."""
 

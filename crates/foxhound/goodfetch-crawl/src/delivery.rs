@@ -4254,6 +4254,21 @@ async fn queue_outcome(
         retried_or_failed(policy, tries, failure, why, retryable)
     };
     let mut commits = false;
+    let ended_reason = match &answer {
+        Answer::Handled(CrawlRequestHandled {
+            skipped: Some(_), ..
+        }) => "skipped",
+        Answer::Handled(_) => "returned",
+        Answer::LeaseEnded => "lease_lost",
+        Answer::ClientGone | Answer::Released => "run_closed",
+        Answer::Failed(failed) => match failed.code.as_str() {
+            "retry_requested" => "retry_requested",
+            "handler_failed" => "handler_failed",
+            "deadline_exceeded" => "handler_timeout",
+            _ => "failed",
+        },
+        _ => "ended",
+    };
     let unsuccessful = match answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(skip),
@@ -4379,6 +4394,7 @@ async fn queue_outcome(
         unsuccessful,
         ended_at: run.browser.identity.point_in_time(),
     };
+    lease.release_with_reason(ended_reason);
     queued(
         on,
         (leased, lease),

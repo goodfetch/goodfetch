@@ -1019,6 +1019,10 @@ impl LeaseCheck for EndedLease {
     }
 
     fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+        let reason = match ended {
+            LeaseEnded::Lost => "lease_lost",
+            LeaseEnded::Released => "released",
+        };
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
@@ -1028,6 +1032,7 @@ impl LeaseCheck for EndedLease {
             &json!({
                 "crawl_request_id": self.crawl_request_id,
                 "lease_epoch": self.lease_epoch,
+                "reason": reason,
             }),
         )
     }

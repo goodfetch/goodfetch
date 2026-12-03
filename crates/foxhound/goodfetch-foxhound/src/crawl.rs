@@ -396,6 +396,11 @@ impl<'a> Crawl<'a> {
                     .await;
                 let outcome = outcome
                     .unwrap_or_else(|panic| Err(Box::new(panicked(&label, &*panic)) as BoxError));
+                held.finish(if outcome.is_ok() {
+                    "returned"
+                } else {
+                    "handler_failed"
+                });
                 (outcome, held.ending())
             }
             Err(error) => (Err(Box::new(error) as BoxError), None),

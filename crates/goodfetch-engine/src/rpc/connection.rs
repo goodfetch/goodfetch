@@ -903,6 +903,7 @@ fn open_context(
         let _ = connection.behind_gateway.set(false);
         let _ = connection.settings.set(Map::new());
         let _ = connection.registered.set(Map::new());
+        let _ = connection.sdk_handlers.set(BTreeMap::new());
         ConnectionState::Open
     } else {
         ConnectionState::Opening

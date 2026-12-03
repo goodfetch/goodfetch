@@ -2102,30 +2102,13 @@ fn validate_view_cells(
 }
 
 fn validate_named_machine(host: &HostIdentity) -> Result<(), PublishError> {
-    let mut missing = Vec::new();
-    if is_unnamed(&host.hardware) {
-        missing.push("hardware".to_owned());
-    }
-    if is_unnamed(&host.cpu_model) {
-        missing.push("cpu_model".to_owned());
-    }
-    if is_unnamed(&host.os) {
-        missing.push("os".to_owned());
-    }
-    if host.reproduction_command.trim().is_empty() {
-        missing.push("reproduction_command".to_owned());
-    }
+    let missing = host.missing_named_machine_fields();
     if !missing.is_empty() {
         return Err(PublishError::UnnamedMachine {
             missing_fields: missing,
         });
     }
     Ok(())
-}
-
-fn is_unnamed(value: &str) -> bool {
-    let norm = value.trim().to_ascii_lowercase();
-    norm.is_empty() || matches!(norm.as_str(), "unknown" | "unnamed" | "n/a" | "none" | "-")
 }
 
 struct VerifiedArmInfo {
@@ -2165,7 +2148,7 @@ fn verify_competitor_locks_and_digests(
 
     let mut result = BTreeMap::new();
     for arm in arms {
-        let host_version = report.host.pinned_versions.get(&arm).map(String::as_str);
+        let host_version = report.host.pinned_version(&arm);
         let trial_versions = trial_versions_by_arm.get(&arm);
 
         let info = if is_first_party_arm(&arm) {
@@ -2768,7 +2751,7 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
     let _ = writeln!(
         md,
         "- **Rerun command:** `{}`\n",
-        report.host.reproduction_command
+        report.host.reproduction_command()
     );
 
     if let Some(correction) = &report.harness_correction {

@@ -5,9 +5,8 @@
 //! - `just bench baseline-0` (Layers 1-3 orchestrator, self-checks, `release-gate` `baseline_established`,
 //!   private archival bundle, E-Divisive checkpoint JSONL, verbatim reproduction command, Innovation Brief)
 #![expect(
-    clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "synchronous integration tests write temporary fixture files and record mock backend calls under std::sync::Mutex"
+    reason = "synchronous integration tests record mock backend calls under std::sync::Mutex"
 )]
 
 use std::path::Path;

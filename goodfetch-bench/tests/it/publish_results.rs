@@ -1,9 +1,5 @@
 //! Hermetic integration tests for benchmark result and comparison report
 //! publication (ADRs 0025, 0032, 0072, 0075, 0094, 0097; tickets #2452, #179).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "synchronous integration test creates temp run folders, inspects published files, and invokes local git (STYLE.md)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

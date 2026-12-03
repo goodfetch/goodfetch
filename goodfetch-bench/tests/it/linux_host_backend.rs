@@ -1,10 +1,5 @@
 //! End-to-end Linux `HostBackend` integration tests exercising the real
 //! parent-and-child fixture executable (#4153).
-#![cfg(target_os = "linux")]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration test reads PID files and polls OS liveness synchronously"
-)]
 #![expect(
     unsafe_code,
     reason = "verifies zero surviving child PIDs via libc::kill(pid, 0)"

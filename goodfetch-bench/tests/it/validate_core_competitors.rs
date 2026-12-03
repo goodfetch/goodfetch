@@ -12,10 +12,6 @@ use goodfetch_bench::competitor::{
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "integration test probes local browser cache directories to gate optional browser tests"
-)]
 fn has_cached_chromium() -> bool {
     for env_key in ["CHROME_BIN", "GOODFETCH_CHROME_BIN"] {
         if let Some(val) = std::env::var_os(env_key)

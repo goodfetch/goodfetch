@@ -768,11 +768,110 @@ pub(super) fn free_gib(folder: &Path) -> Result<u64> {
     Ok(crate::sweep_target::free_bytes(folder)? / GIB)
 }
 
+/// Unescapes Linux `/proc/self/mountinfo` octal sequences (`\040`, `\011`, `\012`, `\134`).
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find('\\') {
+        out.push_str(&rest[..idx]);
+        rest = &rest[idx..];
+        if let Some(after) = rest.strip_prefix(r"\040") {
+            out.push(' ');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(r"\011") {
+            out.push('\t');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(r"\012") {
+            out.push('\n');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(r"\134") {
+            out.push('\\');
+            rest = after;
+        } else {
+            out.push('\\');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns `true` if `canonical_target` is a mount point or contains a nested
+/// submount (field 5) in Linux `/proc/self/mountinfo` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo_contains(content: &str, canonical_target: &Path) -> bool {
+    content.lines().any(|line| {
+        line.split(' ').nth(4).is_some_and(|field| {
+            Path::new(&unescape_mountinfo_field(field)).starts_with(canonical_target)
+        })
+    })
+}
+
+/// Returns `true` if `path` is an active Linux mount point (including same-FS bind
+/// mounts) or contains a nested submount.
+///
+/// Missing paths and symlinks themselves are not mount points and return `Ok(false)`.
+/// Non-`NotFound` metadata errors (such as stale FUSE `ENOTCONN`, `EIO`, or
+/// `PermissionDenied`) fail closed as `Err`. On non-Linux hosts this returns `Ok(false)`.
+#[cfg(target_os = "linux")]
+fn is_mount_point(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting target-pool path {}", path.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+    }
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing target pool path {}", path.display()))?;
+    let content = fs::read_to_string("/proc/self/mountinfo")
+        .context("reading /proc/self/mountinfo to check mount points")?;
+    Ok(parse_mountinfo_contains(&content, &canonical))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_mount_point(_path: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+fn ensure_not_mount_point_with(
+    path: &Path,
+    check_mount: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<()> {
+    if check_mount(path)? {
+        bail!(
+            "refusing to manage target pool path {} because it is an active mount point \
+             (which would fail with EBUSY on rename or wipe mounted data on removal); \
+             unmount it first with `sudo umount {}`",
+            path.display(),
+            path.display(),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_not_mount_point(path: &Path) -> Result<()> {
+    ensure_not_mount_point_with(path, is_mount_point)
+}
+
 /// Ensures `$worktree/target` matches `mode` and returns the canonical directory path
 /// where atomic `rename(2)` swaps place the active slot (`$worktree/target` on same-FS
 /// or `$pool/active` when symlinked across filesystems).
 fn prepare_active_path(worktree: &Path, pool_dir: &Path, mode: StorageMode) -> Result<PathBuf> {
+    prepare_active_path_with(worktree, pool_dir, mode, is_mount_point)
+}
+
+fn prepare_active_path_with(
+    worktree: &Path,
+    pool_dir: &Path,
+    mode: StorageMode,
+    mut check_mount: impl FnMut(&Path) -> Result<bool>,
+) -> Result<PathBuf> {
     let wt_target = worktree.join("target");
+    ensure_not_mount_point_with(&wt_target, &mut check_mount)?;
     match mode {
         StorageMode::SameFs => {
             if let Ok(meta) = fs::symlink_metadata(&wt_target)
@@ -786,6 +885,7 @@ fn prepare_active_path(worktree: &Path, pool_dir: &Path, mode: StorageMode) -> R
         }
         StorageMode::ExternalSymlink => {
             let active = pool_dir.join(ACTIVE_LINK_TARGET);
+            ensure_not_mount_point_with(&active, &mut check_mount)?;
             let needs_link = match fs::symlink_metadata(&wt_target) {
                 Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&wt_target) {
                     Ok(dest) if dest == active => false,
@@ -1354,22 +1454,30 @@ fn activate_miss(
 
 /// Resolves the canonical active target directory path without mutating the worktree.
 fn resolve_active_path(config: &PoolConfig) -> Result<PathBuf> {
+    let wt_target = config.worktree.join("target");
+    ensure_not_mount_point(&wt_target)?;
     if !config.worktree.exists() || !config.pool_dir.exists() {
-        return Ok(if config.force_symlink_mode {
-            config.pool_dir.join(ACTIVE_LINK_TARGET)
+        return if config.force_symlink_mode {
+            let active = config.pool_dir.join(ACTIVE_LINK_TARGET);
+            ensure_not_mount_point(&active)?;
+            Ok(active)
         } else {
-            config.worktree.join("target")
-        });
+            Ok(wt_target)
+        };
     }
     let mode = detect_storage_mode(
         &config.worktree,
         &config.pool_dir,
         config.force_symlink_mode,
     )?;
-    Ok(match mode {
-        StorageMode::SameFs => config.worktree.join("target"),
-        StorageMode::ExternalSymlink => config.pool_dir.join(ACTIVE_LINK_TARGET),
-    })
+    match mode {
+        StorageMode::SameFs => Ok(wt_target),
+        StorageMode::ExternalSymlink => {
+            let active = config.pool_dir.join(ACTIVE_LINK_TARGET);
+            ensure_not_mount_point(&active)?;
+            Ok(active)
+        }
+    }
 }
 
 fn total_slots(index: &PoolIndex) -> u32 {
@@ -2767,5 +2875,103 @@ mod tests {
         let blobs = git_tracked_regular_blobs(&wt).unwrap();
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].0, "hello.txt");
+    }
+
+    #[test]
+    fn parse_mountinfo_contains_handles_standard_bind_submount_escaped_and_prefixes() {
+        let mountinfo = "\
+24 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+512 24 8:1 /srv/cache /Users/jb/Dev/goodfetch/.claude/worktrees/merge-gate/target rw,relatime shared:1 - ext4 /dev/sda1 rw
+513 24 8:2 / /mnt/with\\040space/target rw,relatime - ext4 /dev/sdb1 rw
+514 24 8:2 / /mnt/tab\\011nl\\012and\\134slash rw,relatime - ext4 /dev/sdb1 rw
+515 24 8:2 / /foo rw,relatime - ext4 /dev/sdb1 rw
+516 24 8:2 / /a/b/sub rw,relatime - ext4 /dev/sdb1 rw
+";
+        assert!(parse_mountinfo_contains(mountinfo, Path::new("/")));
+        assert!(parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/Users/jb/Dev/goodfetch/.claude/worktrees/merge-gate/target"),
+        ));
+        assert!(parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/mnt/with space/target"),
+        ));
+        assert!(parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/mnt/tab\tnl\nand\\slash"),
+        ));
+        assert!(parse_mountinfo_contains(mountinfo, Path::new("/foo")));
+        assert!(parse_mountinfo_contains(mountinfo, Path::new("/a/b")));
+        assert!(parse_mountinfo_contains(mountinfo, Path::new("/a/b/sub")));
+        assert!(!parse_mountinfo_contains(mountinfo, Path::new("/foobar")));
+        assert!(!parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/Users/jb/Dev/goodfetch/.claude/worktrees/merge-gate/target-other"),
+        ));
+        assert!(!parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/a/b-other"),
+        ));
+        assert!(!parse_mountinfo_contains(
+            mountinfo,
+            Path::new("/mnt/with\\040space/target"),
+        ));
+    }
+
+    #[test]
+    fn prepare_active_path_refuses_mount_point_without_deleting_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        let pool = dir.path().join("pool");
+        let wt_target = wt.join("target");
+        let pool_active = pool.join(ACTIVE_LINK_TARGET);
+        fs::create_dir_all(&wt_target).unwrap();
+        fs::create_dir_all(&pool_active).unwrap();
+        let wt_sentinel = wt_target.join("sentinel.txt");
+        let pool_sentinel = pool_active.join("active-sentinel.txt");
+        fs::write(&wt_sentinel, b"do not wipe").unwrap();
+        fs::write(&pool_sentinel, b"do not wipe active").unwrap();
+
+        for mode in [StorageMode::SameFs, StorageMode::ExternalSymlink] {
+            let err = prepare_active_path_with(&wt, &pool, mode, |path| Ok(path == wt_target))
+                .expect_err("worktree target mount point must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&wt_target.display().to_string()),
+                "error must name mount point: {msg}"
+            );
+            assert!(
+                msg.contains("sudo umount"),
+                "error must advise `sudo umount`: {msg}"
+            );
+            assert!(
+                wt_sentinel.is_file(),
+                "mount-point guard must not delete anything inside target ({mode:?})"
+            );
+            assert_eq!(fs::read(&wt_sentinel).unwrap(), b"do not wipe");
+        }
+
+        let err = prepare_active_path_with(&wt, &pool, StorageMode::ExternalSymlink, |path| {
+            Ok(path == pool_active)
+        })
+        .expect_err("pool active mount point must fail closed in ExternalSymlink mode");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&pool_active.display().to_string()),
+            "error must name pool active mount point: {msg}"
+        );
+        assert!(
+            msg.contains("sudo umount"),
+            "error must advise `sudo umount`: {msg}"
+        );
+        assert!(
+            wt_sentinel.is_file(),
+            "pool active mount-point guard must not delete worktree target before failing"
+        );
+        assert!(
+            pool_sentinel.is_file(),
+            "pool active mount-point guard must not delete anything inside pool active"
+        );
+        assert_eq!(fs::read(&pool_sentinel).unwrap(), b"do not wipe active");
     }
 }

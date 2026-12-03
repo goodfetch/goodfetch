@@ -5,7 +5,7 @@ expression: "format!(\"crawl start --follow\\n{}\\nrun outcomes --follow\\n{}\\n
 crawl start --follow
 1 x sent request hello, 213 bytes
 N x received response
-1 x sent request crawl.start, 78990 bytes
+1 x sent request crawl.start, 80308 bytes
 N x sent request run.progress
 1 x sent request run.report, 76 bytes
 
@@ -16,7 +16,7 @@ run outcomes --follow
 
 run records
 1 x sent request hello, 213 bytes
-3 x received response, 1719 bytes
+3 x received response, 1710 bytes
 1 x sent request dataset.page, 119 bytes
 1 x sent request run.records, 107 bytes
 2 x sent notification $/credit, 135 bytes

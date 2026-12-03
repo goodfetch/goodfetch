@@ -305,7 +305,7 @@ pub(crate) fn build_command(
             command.args(options.extra_args);
             command.envs(options.extra_env.iter().copied());
             command.current_dir(root);
-            Ok((command, "vitest list", &[0]))
+            Ok((command, "the Vitest listing", &[0]))
         }
         Runner::Playwright => {
             let program = installed(root, "node_modules/.bin/playwright", "pnpm install")?;

@@ -1,15 +1,19 @@
 //! Immutable per-`HEAD` on-disk cache for the four test runners' listings
 //! (`GE3`, #4381).
 //!
-//! Entries live under `<root>/target/listing-cache/<head-sha>/<key-sha256>.bin`
-//! (with optional pytest marker metadata beside them as `.markers.json`) and
-//! are only read or written when `<root>` is a clean git worktree with no
-//! uncommitted or untracked changes. Every runner option, effective
-//! collection-affecting environment variable, and generated input file
-//! (`target/docs-samples/manifest.json`, optional filter/pages files) is folded
-//! into the SHA-256 key so distinct runner invocations never alias.
+//! Entries live outside the working tree under `<CARGO_TARGET_DIR>/listing-cache/<head-sha>/`
+//! (when `CARGO_TARGET_DIR` is set and outside `<root>`) or
+//! `<git-common-dir>/goodfetch-listing-cache/<head-sha>/<key-sha256>.bin`
+//! (with optional pytest marker metadata beside them as `.markers.json`) so
+//! synthetic test repositories without `/target` in `.gitignore` are never
+//! dirtied. Entries are only read or written when `<root>` is a clean git
+//! worktree with no uncommitted or untracked changes. Every runner option,
+//! effective collection-affecting environment variable, and generated input
+//! file (`target/docs-samples/manifest.json`, optional filter/pages files) is
+//! folded into the SHA-256 key so distinct runner invocations never alias.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -21,7 +25,8 @@ use crate::git;
 use super::{ListingOptions, Runner};
 
 const CACHE_SCHEMA_VERSION: &str = "goodfetch-listing-cache-v1";
-const CACHE_SUBDIR: &str = "target/listing-cache";
+const TARGET_CACHE_SUBDIR: &str = "listing-cache";
+const GIT_COMMON_CACHE_SUBDIR: &str = "goodfetch-listing-cache";
 const MAX_KEPT_HEADS: usize = 8;
 
 /// Verified clean-worktree `HEAD` cache context for a single workspace root.
@@ -53,7 +58,10 @@ impl CleanHeadCache {
             return None;
         }
         let canonical_root = std::fs::canonicalize(root).ok()?;
-        let cache_dir = root.join(CACHE_SUBDIR).join(&head_sha);
+        let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+        let cache_root =
+            resolve_cache_root_with_env(root, &canonical_root, cargo_target_dir.as_deref())?;
+        let cache_dir = cache_root.join(&head_sha);
         Some(Self {
             head_sha,
             canonical_root,
@@ -304,5 +312,142 @@ fn prune_old_heads(parent: &Path, keep_head: &str) {
     dirs.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     for (_, old_dir) in dirs.into_iter().skip(MAX_KEPT_HEADS.saturating_sub(1)) {
         let _ = std::fs::remove_dir_all(old_dir);
+    }
+}
+
+/// Resolves the root folder for the listing cache outside `root` so writing
+/// cache entries never dirties synthetic test repositories lacking `/target`
+/// in `.gitignore`.
+///
+/// Prefers `<CARGO_TARGET_DIR>/listing-cache` when `CARGO_TARGET_DIR` is set
+/// and resolves outside `root`, falling back to
+/// `<git-common-dir>/goodfetch-listing-cache`.
+fn resolve_cache_root_with_env(
+    root: &Path,
+    canonical_root: &Path,
+    cargo_target_dir: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw_target) = cargo_target_dir.filter(|v| !v.is_empty()) {
+        let target_path = resolve_path(root, Path::new(raw_target));
+        let normalized_target = canonicalize_best_effort(&target_path);
+        if !target_path.starts_with(root) && !normalized_target.starts_with(canonical_root) {
+            return Some(normalized_target.join(TARGET_CACHE_SUBDIR));
+        }
+    }
+    git_common_dir(root).map(|dir| dir.join(GIT_COMMON_CACHE_SUBDIR))
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    if let Ok(abs) = git::text(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
+        let trimmed = abs.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let rel = git::text(root, &["rev-parse", "--git-common-dir"]).ok()?;
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(resolve_path(root, Path::new(trimmed)))
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo_without_gitignore(root: &Path) {
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("running git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@goodfetch.dev"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(root.join("README.md"), b"synthetic\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+    }
+
+    #[test]
+    fn listing_cache_stays_outside_working_tree_and_never_dirties_repo_without_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_without_gitignore(root);
+        let canonical_root = std::fs::canonicalize(root).unwrap();
+
+        // No CARGO_TARGET_DIR -> uses <git-common-dir>/goodfetch-listing-cache.
+        let cache_root = resolve_cache_root_with_env(root, &canonical_root, None)
+            .expect("git common dir fallback must succeed");
+        assert!(
+            cache_root.ends_with(GIT_COMMON_CACHE_SUBDIR),
+            "unexpected cache root: {}",
+            cache_root.display()
+        );
+
+        // CARGO_TARGET_DIR inside root -> falls back to git-common-dir instead of dirtying root.
+        let inside_target = root.join("target");
+        let inside_resolved =
+            resolve_cache_root_with_env(root, &canonical_root, Some(inside_target.as_os_str()))
+                .expect("inside target must fall back to git-common-dir");
+        assert_eq!(inside_resolved, cache_root);
+
+        // CARGO_TARGET_DIR outside root -> uses <CARGO_TARGET_DIR>/listing-cache.
+        let external = tempfile::tempdir().unwrap();
+        let external_resolved =
+            resolve_cache_root_with_env(root, &canonical_root, Some(external.path().as_os_str()))
+                .expect("external CARGO_TARGET_DIR must be used");
+        assert_eq!(
+            external_resolved,
+            std::fs::canonicalize(external.path())
+                .unwrap()
+                .join(TARGET_CACHE_SUBDIR)
+        );
+
+        // Writing through CleanHeadCache::probe must leave git status completely clean.
+        let cache = CleanHeadCache::probe(root).expect("clean repo probes cache");
+        cache.write_output("sample-key", b"payload");
+        assert_eq!(
+            cache.read_output("sample-key").as_deref(),
+            Some(b"payload".as_slice())
+        );
+        let status = git::text(root, &["status", "--porcelain"]).unwrap();
+        assert!(
+            status.trim().is_empty(),
+            "writing listing cache must never dirty a synthetic repo without .gitignore:\n{status}"
+        );
     }
 }

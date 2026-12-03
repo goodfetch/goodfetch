@@ -689,7 +689,8 @@ pub(super) fn resolve_clean_head_and_tree(
     root: &Path,
     expected_head: Option<&str>,
 ) -> Result<Option<(String, String)>> {
-    let dirty = !git::bytes(root, &["status", "--porcelain"])?.is_empty();
+    let dirty =
+        !git::bytes(root, &["status", "--porcelain", "--", ".", ":(exclude)rnd"])?.is_empty();
     if dirty {
         return Ok(None);
     }
@@ -1056,5 +1057,60 @@ mod tests {
         ] {
             assert_eq!(CheckpointPhase::parse(allowed).unwrap().as_str(), allowed);
         }
+    }
+
+    #[test]
+    fn resolve_clean_head_and_tree_ignores_rnd_changes_and_rejects_other_dirty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("running git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@goodfetch.dev"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(root.join("README.md"), b"hello\n").unwrap();
+        std::fs::create_dir_all(root.join("rnd")).unwrap();
+        std::fs::write(root.join("rnd/note.txt"), b"v1\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+
+        // Clean repo succeeds.
+        assert!(
+            resolve_clean_head_and_tree(root, Some(&head))
+                .unwrap()
+                .is_some()
+        );
+
+        // Untracked and modified files under `rnd/` are ignored.
+        std::fs::write(root.join("rnd/note.txt"), b"v2\n").unwrap();
+        std::fs::write(root.join("rnd/scratch.txt"), b"untracked\n").unwrap();
+        assert!(
+            resolve_clean_head_and_tree(root, Some(&head))
+                .unwrap()
+                .is_some(),
+            "dirty files under rnd/ must not disable T3 resume"
+        );
+
+        // Any dirty file outside `rnd/` still reports dirty (`None`).
+        std::fs::write(root.join("outside.txt"), b"dirty\n").unwrap();
+        assert!(
+            resolve_clean_head_and_tree(root, Some(&head))
+                .unwrap()
+                .is_none(),
+            "dirty files outside rnd/ must still return None"
+        );
     }
 }

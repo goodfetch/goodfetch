@@ -566,16 +566,31 @@ pub(crate) fn verify_unit_graph_parity(
         });
     }
     let locked = root.join("Cargo.lock").is_file();
+    // When `root` has no committed `Cargo.lock` (e.g. synthetic test repos),
+    // direct Cargo's lockfile write into a temporary directory so probing the
+    // unit graph never dirties the working tree with an untracked `Cargo.lock`.
+    let temp_lock_dir = (!locked)
+        .then(|| tempfile::tempdir().context("creating temporary lockfile directory"))
+        .transpose()?;
+    let temp_lock_path = temp_lock_dir
+        .as_ref()
+        .map(|dir| dir.path().join("Cargo.lock").to_string_lossy().into_owned());
 
     let mut ws_args: Vec<String> = base_args.iter().map(|s| (*s).to_owned()).collect();
     if locked && !ws_args.iter().any(|arg| arg == "--locked") {
         ws_args.push("--locked".to_owned());
+    } else if let Some(lock_path) = &temp_lock_path {
+        ws_args.push("--lockfile-path".to_owned());
+        ws_args.push(lock_path.clone());
     }
     ws_args.push("--workspace".to_owned());
 
     let mut scoped_args: Vec<String> = base_args.iter().map(|s| (*s).to_owned()).collect();
     if locked && !scoped_args.iter().any(|arg| arg == "--locked") {
         scoped_args.push("--locked".to_owned());
+    } else if let Some(lock_path) = &temp_lock_path {
+        scoped_args.push("--lockfile-path".to_owned());
+        scoped_args.push(lock_path.clone());
     }
     for name in crates {
         scoped_args.push("-p".to_owned());

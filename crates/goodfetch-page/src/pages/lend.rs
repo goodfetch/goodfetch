@@ -2,7 +2,6 @@
 //! 0089 and 0099; ticket #749).
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use goodfetch_engine::governor::PageHold;
@@ -15,12 +14,11 @@ use goodfetch_protocol::page::lend::{
     CdpEndpointOpened, PAGE_LEND, PageLendParams,
 };
 use serde_json::json;
-use tokio::sync::watch;
 
 use super::{Pages, check_chromium_family, check_lease, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
-use crate::lending::{self, LendEndpoint, LendStart, OnLendEnd};
+use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
 use crate::pool::Hold;
 use crate::sessions::OpenPage;
 use crate::sync::Mutex;
@@ -35,40 +33,11 @@ pub(super) struct ActiveLends {
 #[derive(Default)]
 struct LendsState {
     next_id: u64,
-    lends: BTreeMap<CdpEndpointId, LendEntry>,
-}
-
-enum LendEntry {
-    Open(Arc<OpenLend>),
-    Closing(watch::Receiver<bool>),
-}
-
-enum CloseTransition {
-    Owner {
-        open: Arc<OpenLend>,
-        done_tx: watch::Sender<bool>,
-        done_rx: watch::Receiver<bool>,
-    },
-    Wait(watch::Receiver<bool>),
-    Absent,
-}
-
-struct CloseGuard {
-    lends: ActiveLends,
-    id: CdpEndpointId,
-    done: watch::Sender<bool>,
-}
-
-impl Drop for CloseGuard {
-    fn drop(&mut self) {
-        self.lends.finish_close(&self.id, &self.done);
-    }
+    lends: BTreeMap<CdpEndpointId, Arc<OpenLend>>,
 }
 
 struct OpenLend {
     id: CdpEndpointId,
-    page_id: PageId,
-    page: OpenPage,
     endpoint: LendEndpoint,
     /// Marks the page as readable by external code while lent so Secrets are
     /// refused and results are marked unguarded (ADRs 0089, 0092).
@@ -90,38 +59,17 @@ impl ActiveLends {
 
     fn insert(&self, open: Arc<OpenLend>) {
         let mut state = self.inner.lock();
-        state.lends.insert(open.id.clone(), LendEntry::Open(open));
+        state.lends.insert(open.id.clone(), open);
     }
 
-    fn begin_close(&self, id: &CdpEndpointId) -> CloseTransition {
-        let mut state = self.inner.lock();
-        match state.lends.entry(id.clone()) {
-            Entry::Vacant(_) => CloseTransition::Absent,
-            Entry::Occupied(mut occupied) => match occupied.get() {
-                LendEntry::Closing(done) => CloseTransition::Wait(done.clone()),
-                LendEntry::Open(_) => {
-                    let (done_tx, done_rx) = watch::channel(false);
-                    let LendEntry::Open(open) =
-                        occupied.insert(LendEntry::Closing(done_rx.clone()))
-                    else {
-                        return CloseTransition::Absent;
-                    };
-                    CloseTransition::Owner {
-                        open,
-                        done_tx,
-                        done_rx,
-                    }
-                }
-            },
-        }
+    fn handle(&self, id: &CdpEndpointId) -> Option<LendHandle> {
+        let state = self.inner.lock();
+        state.lends.get(id).map(|open| open.endpoint.handle())
     }
 
-    fn finish_close(&self, id: &CdpEndpointId, done: &watch::Sender<bool>) {
+    fn remove(&self, id: &CdpEndpointId) -> Option<Arc<OpenLend>> {
         let mut state = self.inner.lock();
-        if matches!(state.lends.get(id), Some(LendEntry::Closing(_))) {
-            state.lends.remove(id);
-        }
-        let _ = done.send(true);
+        state.lends.remove(id)
     }
 }
 
@@ -187,34 +135,17 @@ impl Pages {
         let shared_host =
             exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
 
-        let cleanup_pages = self.clone();
-        let cleanup_id = cdp_endpoint_id.clone();
-        let on_end: OnLendEnd = Arc::new(move |reason| {
-            let pages = cleanup_pages.clone();
-            let id = cleanup_id.clone();
-            Box::pin(async move {
-                pages.close_lend(&id, reason).await;
-            })
-        });
-
-        let target_closed_sessions = self.sessions.clone();
-        let target_closed_page_id = params.page_id.clone();
-        let on_lent_target_closed: Arc<
-            dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
-        > = Arc::new(move || {
-            let sessions = target_closed_sessions.clone();
-            let page_id = target_closed_page_id.clone();
-            Box::pin(async move {
-                sessions.mark_lent_page_closed(&page_id).await;
-            })
-        });
+        let finalized = Arc::new(Mutex::new(false));
+        let (on_detached, on_target_detached, on_lent_target_closed) =
+            self.lend_callbacks(&cdp_endpoint_id, &page, &params.page_id, &finalized);
 
         let endpoint = match lending::start(LendStart {
             endpoint_id: cdp_endpoint_id.0.clone(),
             page_id: params.page_id.clone(),
             page: page.clone(),
             shared_host,
-            on_end,
+            on_detached,
+            on_target_detached,
             on_lent_target_closed,
         })
         .await
@@ -222,7 +153,7 @@ impl Pages {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 self.sessions
-                    .end_lend(&page.session, &params.page_id, &page.driver)
+                    .end_lend(&page.session, &params.page_id, &page)
                     .await;
                 return Err(error);
             }
@@ -233,14 +164,14 @@ impl Pages {
         let lend_shutdown = endpoint.cancelled();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
-            page_id: params.page_id.clone(),
-            page: page.clone(),
             endpoint,
             _other_code: page.driver.attach_other_code(),
             _pool_hold: page.hold(PageHold::Held),
             _external_driver: external_driver,
         });
-        self.lends.insert(Arc::clone(&open));
+        if !*finalized.lock() {
+            self.lends.insert(Arc::clone(&open));
+        }
 
         record_lend_audit(context, &page, &params.page_id, &cdp_endpoint_id).await;
         trace::provenance(
@@ -264,6 +195,58 @@ impl Pages {
             url,
             headers,
         })
+    }
+
+    fn lend_callbacks(
+        &self,
+        cdp_endpoint_id: &CdpEndpointId,
+        page: &OpenPage,
+        page_id: &PageId,
+        finalized: &Arc<Mutex<bool>>,
+    ) -> (DetachedCallback, AsyncCallback, AsyncCallback) {
+        let cleanup_pages = self.clone();
+        let cleanup_id = cdp_endpoint_id.clone();
+        let cleanup_page = page.clone();
+        let cleanup_page_id = page_id.clone();
+        let cleanup_finalized = Arc::clone(finalized);
+        let on_detached: DetachedCallback = Arc::new(move |reason| {
+            let pages = cleanup_pages.clone();
+            let id = cleanup_id.clone();
+            let page = cleanup_page.clone();
+            let page_id = cleanup_page_id.clone();
+            let finalized = Arc::clone(&cleanup_finalized);
+            Box::pin(async move {
+                pages
+                    .finish_lend(&id, &page, &page_id, &finalized, reason)
+                    .await;
+            })
+        });
+
+        let reapply_sessions = self.sessions.clone();
+        let reapply_page = page.clone();
+        let reapply_page_id = page_id.clone();
+        let on_target_detached: AsyncCallback = Arc::new(move || {
+            let sessions = reapply_sessions.clone();
+            let page = reapply_page.clone();
+            let page_id = reapply_page_id.clone();
+            Box::pin(async move {
+                sessions
+                    .reapply_lent_page(&page.session, &page_id, &page)
+                    .await;
+            })
+        });
+
+        let target_closed_sessions = self.sessions.clone();
+        let target_closed_page_id = page_id.clone();
+        let on_lent_target_closed: AsyncCallback = Arc::new(move || {
+            let sessions = target_closed_sessions.clone();
+            let page_id = target_closed_page_id.clone();
+            Box::pin(async move {
+                sessions.mark_lent_page_closed(&page_id).await;
+            })
+        });
+
+        (on_detached, on_target_detached, on_lent_target_closed)
     }
 
     fn spawn_lend_watcher(
@@ -292,54 +275,50 @@ impl Pages {
         });
     }
 
-    /// Ends an active lend, revokes its token, waits for CDP teardown,
-    /// re-applies Session state, releases external-reader/pool guards, and
-    /// returns the Session to `Open`. Teardown runs on the page's tracked task
-    /// owner so cancelling `cdp_endpoint.close` cannot abort teardown
-    /// mid-flight; both the initiator and concurrent callers wait for teardown
-    /// to finish before returning.
-    async fn close_lend(&self, id: &CdpEndpointId, reason: &str) -> CdpEndpointClosed {
-        let mut done_rx = match self.lends.begin_close(id) {
-            CloseTransition::Absent => return CdpEndpointClosed {},
-            CloseTransition::Wait(done) => done,
-            CloseTransition::Owner {
-                open,
-                done_tx,
-                done_rx,
-            } => {
-                let guard = CloseGuard {
-                    lends: self.lends.clone(),
-                    id: id.clone(),
-                    done: done_tx,
-                };
-                let sessions = self.sessions.clone();
-                let reason = reason.to_owned();
-                open.endpoint.shutdown();
-                let tasks = open.page.owner.tasks().clone();
-                tasks.spawn(async move {
-                    open.endpoint.wait_cleanup_done().await;
-                    sessions
-                        .end_lend(&open.page.session, &open.page_id, &open.page.driver)
-                        .await;
-                    trace::provenance(
-                        &open.page.run.trace,
-                        json!({
-                            "action": "lent_page_ended",
-                            "page_id": open.page_id,
-                            "session_id": open.page.session,
-                            "cdp_endpoint_id": open.id,
-                            "reason": reason,
-                        }),
-                    )
-                    .await;
-                    drop(open);
-                    drop(guard);
-                });
-                done_rx
-            }
-        };
-        let _ = done_rx.wait_for(|finished| *finished).await;
+    /// Stops an active lend and waits until its client CDP sessions have
+    /// detached, Session state and Fingerprint overrides have been re-applied,
+    /// and Provenance has recorded the end (ADR 0089; #921).
+    async fn close_lend(&self, id: &CdpEndpointId, reason: &'static str) -> CdpEndpointClosed {
+        if let Some(handle) = self.lends.handle(id) {
+            handle.close_and_wait(reason).await;
+        }
         CdpEndpointClosed {}
+    }
+
+    /// Runs once after the lending connection has detached every client CDP
+    /// session: re-applies Session state and Fingerprint overrides, records
+    /// `lent_page_ended` in Provenance, releases external-reader/pool guards,
+    /// and returns the Session to `Open` (ADR 0089; #921).
+    async fn finish_lend(
+        &self,
+        id: &CdpEndpointId,
+        page: &OpenPage,
+        page_id: &PageId,
+        finalized: &Mutex<bool>,
+        reason: &str,
+    ) {
+        {
+            let mut done = finalized.lock();
+            if *done {
+                return;
+            }
+            *done = true;
+        }
+        let open = self.lends.remove(id);
+        self.sessions.end_lend(&page.session, page_id, page).await;
+        trace::provenance(
+            &page.run.trace,
+            json!({
+                "action": "lent_page_ended",
+                "page_id": page_id,
+                "session_id": page.session,
+                "cdp_endpoint_id": id,
+                "reason": reason,
+                "reapplied": true,
+            }),
+        )
+        .await;
+        drop(open);
     }
 }
 

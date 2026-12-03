@@ -392,7 +392,7 @@ impl Sessions {
         // The runner clicks on the page while it is taken in, before its
         // owner starts and lends it the pointer.
         let (order, pointer) = GestureOrder::new();
-        let routed = self
+        let (routed, fingerprint_script) = self
             .hold(
                 (&mut taken_in, &session, (&tasks, &starting)),
                 (&driver, &open),
@@ -447,6 +447,8 @@ impl Sessions {
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
+            fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
+            lend_teardown: super::LendTeardownGate::new(),
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
@@ -510,16 +512,18 @@ impl Sessions {
         ),
         (driver, open): (&PageDriver, &Arc<Session>),
         (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
-    ) -> Result<watch::Receiver<usize>, CallError> {
+    ) -> Result<(watch::Receiver<usize>, Option<String>), CallError> {
         let (run, settings) = (&open.run, &open.settings);
         let page = &taken_in.page.clone();
         // A `stealth` Session's page shows its Fingerprint method's values
         // before anything else reaches it (ADR 0035).
-        if let Some(fingerprint) = &open.fingerprint {
+        let fingerprint_script = if let Some(fingerprint) = &open.fingerprint {
             fingerprint
                 .mask(&CdpPage::of(driver), (run, session, page), &open.injections)
-                .await?;
-        }
+                .await?
+        } else {
+            None
+        };
         // A replaying Run's page gets its time-and-randomness init script
         // once, before any document script runs (ADRs 0105 and 0140, issue 801).
         if let Some(script) = open.interception.replay_script() {
@@ -619,7 +623,7 @@ impl Sessions {
         let mut handlers = vec![held.children, identity, consent, track_oopifs];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
-        Ok(held.routed)
+        Ok((held.routed, fingerprint_script))
     }
 
     /// Takes in `attached`, a popup (or library-created tab on a Lent page when

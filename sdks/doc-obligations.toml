@@ -49,7 +49,7 @@ members = [
 ]
 
 [[obligation]]
-text = "Whether it reaches inside a closed shadow root depends on the browser (ADR 0121)"
+text = "Whether it reaches inside a closed shadow root depends on the browser (ADR 0121): on Chromium CSS and `getBy*` also reach closed author shadow roots (never user-agent roots, never through XPath), so a locator unique on Firefox or WebKit can raise `target_not_unique` there."
 schemas = ["Locator"]
 
 [[obligation]]

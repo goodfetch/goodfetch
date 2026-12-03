@@ -239,6 +239,23 @@ fn refused_in_plain(daemon: &mut Foreground, address: SocketAddr, sent: &str) ->
     (closed, json!([refusal["listener"], refusal["reason"]]))
 }
 
+pub(crate) fn peer_refused_without_reply(stream: &mut impl std::io::Read) -> bool {
+    let mut answer = Vec::new();
+    match stream.read_to_end(&mut answer) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => {
+            answer.is_empty()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                )
+        }
+    }
+}
+
 /// The Daemon's reply to a `hello` with `token` over a WebSocket on TLS,
 /// whose handshake names the Daemon by [`SERVER_NAME`], from a page of its
 /// own `https` origin.
@@ -421,4 +438,66 @@ fn cli_reaches_a_tls_exposed_daemon_via_goodfetch_url_and_daemon_health() {
     assert_eq!(health_json["daemon"]["live"], json!(true));
 
     assert!(daemon.terminate());
+}
+
+#[test]
+fn peer_refused_without_reply_rejects_timeouts_and_non_empty_replies() {
+    struct ScriptedReader {
+        chunks: Vec<std::io::Result<Vec<u8>>>,
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.chunks.is_empty() {
+                return Ok(0);
+            }
+            match self.chunks.remove(0) {
+                Ok(bytes) => {
+                    let count = bytes.len().min(buf.len());
+                    buf[..count].copy_from_slice(&bytes[..count]);
+                    Ok(count)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    let err_reader = |kind| ScriptedReader {
+        chunks: vec![Err(std::io::Error::from(kind))],
+    };
+
+    assert!(
+        !peer_refused_without_reply(&mut err_reader(std::io::ErrorKind::TimedOut)),
+        "a read timeout must not pass as a peer refusal"
+    );
+    assert!(
+        !peer_refused_without_reply(&mut err_reader(std::io::ErrorKind::WouldBlock)),
+        "a WouldBlock timeout must not pass as a peer refusal"
+    );
+    assert!(
+        !peer_refused_without_reply(&mut ScriptedReader {
+            chunks: vec![Ok(b"HTTP/1.1 200 OK\r\n\r\n".to_vec())],
+        }),
+        "a non-empty reply must not pass as a refusal"
+    );
+    assert!(
+        !peer_refused_without_reply(&mut ScriptedReader {
+            chunks: vec![
+                Ok(b"partial".to_vec()),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ],
+        }),
+        "bytes received before reset must not pass as a refusal without reply"
+    );
+
+    assert!(peer_refused_without_reply(&mut ScriptedReader {
+        chunks: Vec::new(),
+    }));
+    for kind in [
+        std::io::ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::BrokenPipe,
+    ] {
+        assert!(peer_refused_without_reply(&mut err_reader(kind)));
+    }
 }

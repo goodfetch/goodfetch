@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -16,7 +17,6 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
-from urllib.robotparser import RobotFileParser
 
 from crawlee import ConcurrencySettings
 from crawlee.configuration import Configuration
@@ -26,12 +26,40 @@ if TYPE_CHECKING:
     from crawlee.crawlers import BeautifulSoupCrawlingContext
 
 
-async def _fetch_robots(seed_url: str) -> RobotFileParser | None:
-    """Fetch and parse `/robots.txt` for the seed origin."""
+def _parse_disallow_rules(robots_txt: str) -> list[str]:
+    """Parse `Disallow:` rules for `User-agent: *` (RFC 9309 wildcard-aware)."""
+    rules: list[str] = []
+    applies = False
+    for raw in robots_txt.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("user-agent:"):
+            applies = line[len("user-agent:") :].strip() == "*"
+        elif applies and low.startswith("disallow:"):
+            pat = line[len("disallow:") :].strip()
+            if pat:
+                rules.append(pat)
+    return rules
+
+
+def _is_disallowed(pathname: str, rules: list[str]) -> bool:
+    """Return True when `pathname` matches any RFC 9309 `Disallow:` rule."""
+    for rule in rules:
+        if "*" in rule:
+            pattern = "^" + re.escape(rule).replace(r"\*", ".*")
+            if re.search(pattern, pathname):
+                return True
+        elif pathname.startswith(rule):
+            return True
+    return False
+
+
+async def _fetch_robots(seed_url: str) -> list[str]:
+    """Fetch and parse `/robots.txt` `Disallow:` rules for the seed origin."""
     parsed = urlparse(seed_url)
     robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-    rp = RobotFileParser()
-    rp.set_url(robots_url)
     try:
         import urllib.request
 
@@ -40,11 +68,10 @@ async def _fetch_robots(seed_url: str) -> RobotFileParser | None:
                 return resp.read().decode("utf-8", errors="replace")
 
         text = await asyncio.to_thread(_read_robots)
-        rp.parse(text.splitlines())
     except OSError:
-        return None
+        return []
     else:
-        return rp
+        return _parse_disallow_rules(text)
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -56,14 +83,14 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     concurrency = max(1, int(spec.get("concurrency", 4)))
     respect_robots = bool(spec.get("respect_robots", False))
 
-    robots_cache: dict[str, RobotFileParser | None] = {}
+    robots_cache: dict[str, list[str]] = {}
     parsed_seed = urlparse(seed_url)
     seed_origin = parsed_seed.netloc
     seed_port = parsed_seed.port
 
-    async def _robots_for(url: str) -> RobotFileParser | None:
+    async def _robots_for(url: str) -> list[str]:
         if not respect_robots:
-            return None
+            return []
         origin = urlparse(url).netloc
         if origin not in robots_cache:
             robots_cache[origin] = await _fetch_robots(url)
@@ -77,7 +104,6 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="gf-crawlee-py-") as storage_dir:
         config = Configuration(
-            persist_storage=False,
             purge_on_start=True,
             storage_dir=storage_dir,
         )
@@ -120,8 +146,8 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                         continue
                 elif parsed.netloc != seed_origin:
                     continue
-                rp = await _robots_for(resolved)
-                if rp is not None and not rp.can_fetch("*", resolved):
+                rules = await _robots_for(resolved)
+                if rules and _is_disallowed(parsed.path, rules):
                     continue
                 if resolved not in seen:
                     next_urls.append(resolved)

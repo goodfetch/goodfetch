@@ -2148,6 +2148,7 @@ fn shared_line(printed: &Value, shared: &Shared) -> Value {
 /// fewer than the whole site's, as its Records or its handler count them; a
 /// cell that keeps no Record has none to count.
 fn assert_shorter(cell: &Cell, ran: &Crawl) {
+    let shorter_pages = pages_of(cell, SHORTER);
     let served = if cell.handler {
         usize::try_from(ran.crawled.handled).unwrap_or(usize::MAX)
     } else if cell.name == RECORDS_OFF_CELL {
@@ -2155,12 +2156,24 @@ fn assert_shorter(cell: &Cell, ran: &Crawl) {
     } else {
         ran.crawled.records.len()
     };
+    let expected = if cell.handler {
+        shorter_pages
+    } else {
+        shorter_pages / passes(cell.name)
+    };
     assert_eq!(
         served,
-        pages_of(cell, SHORTER),
+        expected,
         "the shorter site serves {} pages fewer",
         added_pages(cell)
     );
+    if is_continuous(cell.name) {
+        assert_eq!(
+            ran.crawled.attempts,
+            u64::try_from(shorter_pages).expect("invariant: a dozen pages"),
+            "the shorter Continuous site completes both passes"
+        );
+    }
 }
 
 /// One run [`wire_share`] reads under Callgrind, as `rest` asks: the handled

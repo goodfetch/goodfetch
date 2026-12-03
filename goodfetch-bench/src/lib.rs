@@ -9,7 +9,10 @@
 pub mod ablation;
 pub mod adapter;
 pub mod backend;
+pub mod baseline;
 pub mod bricks;
+pub mod calibrate;
+pub mod calibration;
 pub mod compare;
 pub mod competitor;
 pub mod extraction;
@@ -22,6 +25,7 @@ pub mod pgo;
 pub mod platform;
 pub mod profiler;
 pub mod proving_ground;
+pub mod publish;
 pub mod release_gate;
 pub mod runner;
 pub mod schema;
@@ -76,7 +80,8 @@ pub use schema::{
 };
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,
-    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
-    RunTermination, ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile,
+    NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
+    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
+    TransparentHugePagesState, WorkloadKind, WorkloadRun,
 };

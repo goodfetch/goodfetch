@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::calibration::load_builtin_calibration;
 use crate::stats::{
     MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
     compare_paired_blocks,
@@ -140,8 +141,24 @@ fn default_required_products() -> Vec<String> {
     vec!["collie".to_owned(), "foxhound".to_owned()]
 }
 
-const fn default_rope_delta() -> f64 {
-    0.05
+fn default_rope_delta() -> f64 {
+    load_builtin_calibration().rope_delta
+}
+
+/// Non-empty Baseline 0 establishment summary emitted when `release-gate` passes
+/// with no prior release trials (`#4179`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineEstablishedSummary {
+    /// Candidate version establishing this baseline.
+    pub candidate_version: String,
+    /// Verified Products present in the established baseline.
+    pub products: Vec<String>,
+    /// Verified ADR 0025 families present in the established baseline.
+    pub families: Vec<String>,
+    /// Number of valid, verified candidate cells in the baseline.
+    pub verified_cells: usize,
+    /// Total active candidate trial records anchored in this baseline.
+    pub total_active_trials: usize,
 }
 
 /// Complete fail-closed JSON output of `goodfetch-bench release-gate`.
@@ -163,6 +180,9 @@ pub struct ReleaseGateDecision {
     pub views: Vec<CellThreePlusOneViews>,
     /// Paired-block Standings computed across candidate vs rival / previous release arms.
     pub standings: Vec<StandingComparison>,
+    /// Populated when `decision == Pass` on an initial Baseline 0 dataset with no prior release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_established: Option<BaselineEstablishedSummary>,
 }
 
 /// Evaluates `release-gate` from a file or directory path, failing closed on any
@@ -237,6 +257,7 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
                 invalidated_cells: Vec::new(),
                 views: Vec::new(),
                 standings: Vec::new(),
+                baseline_established: None,
             };
         }
     };
@@ -270,6 +291,10 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
 
 /// Evaluates `release-gate` over an in-memory [`ReleaseGateInput`].
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "release-gate input evaluator keeps required-product/claim/trial guards, view aggregation, invalidation, standings, and baseline_established summary cohesive"
+)]
 pub fn evaluate_release_gate_input(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
@@ -332,6 +357,7 @@ pub fn evaluate_release_gate_input(
                 invalidated_cells,
                 views: Vec::new(),
                 standings: Vec::new(),
+                baseline_established: None,
             };
         }
     };
@@ -362,6 +388,17 @@ pub fn evaluate_release_gate_input(
         ReleaseGateDecisionKind::Pass
     };
 
+    let baseline_established =
+        if decision == ReleaseGateDecisionKind::Pass && input.previous_release_trials.is_empty() {
+            Some(build_baseline_established(
+                &input.candidate_version,
+                &views,
+                active_candidates.len(),
+            ))
+        } else {
+            None
+        };
+
     ReleaseGateDecision {
         schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
         decision,
@@ -371,6 +408,31 @@ pub fn evaluate_release_gate_input(
         invalidated_cells,
         views,
         standings,
+        baseline_established,
+    }
+}
+
+fn build_baseline_established(
+    candidate_version: &str,
+    views: &[CellThreePlusOneViews],
+    total_active_trials: usize,
+) -> BaselineEstablishedSummary {
+    let mut products = BTreeSet::new();
+    let mut families = BTreeSet::new();
+    let mut verified_cells = 0usize;
+    for view in views {
+        if view.invalidation.is_valid() && view.view1_raw.verified_results > 0 {
+            products.insert(view.product.clone());
+            families.insert(view.family.clone());
+            verified_cells += 1;
+        }
+    }
+    BaselineEstablishedSummary {
+        candidate_version: candidate_version.to_owned(),
+        products: products.into_iter().collect(),
+        families: families.into_iter().collect(),
+        verified_cells,
+        total_active_trials,
     }
 }
 
@@ -630,6 +692,7 @@ fn fail_closed_insufficient(
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),
+        baseline_established: None,
     }
 }
 
@@ -706,6 +769,7 @@ fn evaluate_summary_gate_value(
                 invalidated_cells: Vec::new(),
                 views: Vec::new(),
                 standings: Vec::new(),
+                baseline_established: None,
             };
         }
     };
@@ -782,6 +846,7 @@ fn evaluate_summary_gate_value(
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),
+        baseline_established: None,
     }
 }
 

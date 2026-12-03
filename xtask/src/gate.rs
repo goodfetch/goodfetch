@@ -86,6 +86,7 @@ mod runs;
 mod shadow;
 mod shards;
 mod steps;
+pub(crate) mod subblock_key;
 pub(crate) mod t3;
 mod target_pool;
 mod verdict;

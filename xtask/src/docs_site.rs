@@ -56,6 +56,10 @@ const OUTPUT: &str = "target/docs-site/source";
 /// The folder of the root's pages.
 const ROOT_PAGES: &str = "docs/root/";
 
+/// Non-page files directly under `docs/` that belong to the repository's
+/// tooling rather than the published docs site (ADR 0030).
+const UNPUBLISHED_FILES: [&str; 1] = ["docs/release-age-exclusions.toml"];
+
 /// The heading Foxhound's sidebar groups Collie's pages under.
 const COLLIE_HEADING: &str = "Goodfetch Collie";
 
@@ -147,6 +151,7 @@ fn render(environment: &Environment) -> Result<ExitCode> {
         if tree::UNPUBLISHED_DOCS_FOLDERS
             .iter()
             .any(|folder| source.starts_with(folder))
+            || UNPUBLISHED_FILES.contains(&source.as_str())
         {
             continue;
         }

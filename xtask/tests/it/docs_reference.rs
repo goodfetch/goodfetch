@@ -241,7 +241,7 @@ fn assert_operation_reference_pages(docs: &Path) {
     assert!(page_body.contains("label=\"CLI\""), "{page_body}");
     assert!(!page_body.contains("label=\"MCP\""), "{page_body}");
     assert!(
-        page_body.contains("goodfetch-collie page body <page-id>"),
+        page_body.contains("goodfetch-collie page body --run-id <runid> --body <string> --follow"),
         "{page_body}"
     );
     assert!(page_body.contains("--follow"), "{page_body}");

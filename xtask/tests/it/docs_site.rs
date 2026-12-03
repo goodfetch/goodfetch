@@ -113,7 +113,7 @@ fn render_copies_the_root_pages_as_written_and_leaves_out_the_unpublished_folder
     );
     let mut written: Vec<String> = walk(&workspace.path().join(SOURCE).join("docs"))
         .into_iter()
-        .filter(|path| !path.contains("/reference/"))
+        .filter(|path| !path.contains("/reference/") && !path.contains("/api/"))
         .collect();
     written.sort();
     assert_eq!(

@@ -2120,16 +2120,15 @@ impl Pages {
             touched,
             consent_detected,
         };
-        let navigated = self
-            .settle_navigation(
-                page_id,
-                page,
-                first,
-                (blocked_before, applied_scriptlets),
-                events,
-                context,
-            )
-            .await?;
+        let navigated = Box::pin(self.settle_navigation(
+            page_id,
+            page,
+            first,
+            (blocked_before, applied_scriptlets),
+            events,
+            context,
+        ))
+        .await?;
         if run_hooks {
             hooks::dispatch(
                 page_id,

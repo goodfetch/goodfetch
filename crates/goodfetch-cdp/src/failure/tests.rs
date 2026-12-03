@@ -13,7 +13,7 @@ fn refusal(message: &str) -> Refusal {
 #[case::target_closed("Target closed", Refusal::TargetGone)]
 #[case::session_gone("Session with given id not found", Refusal::TargetGone)]
 #[case::no_target("No target with given id found", Refusal::TargetGone)]
-#[case::detached("Not attached to an active page", Refusal::TargetGone)]
+#[case::not_attached_to_active_page("Not attached to an active page", Refusal::PageNotActive)]
 #[case::invalid_url("Cannot navigate to invalid URL", Refusal::InvalidUrl)]
 #[case::context_unknown("Cannot find context with specified id", Refusal::ContextGone)]
 #[case::context_destroyed("Execution context was destroyed.", Refusal::ContextGone)]

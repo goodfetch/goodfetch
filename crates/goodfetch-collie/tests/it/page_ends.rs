@@ -623,3 +623,67 @@ fn a_persons_abort_under_a_call_raises_call_cancelled_naming_the_person_and_the_
         "{aborted} {called}"
     );
 }
+
+/// An action sent while a page script starts a navigation succeeds or fails as
+/// `navigation_interrupted`, never `page_crashed`, and never stalls for the
+/// five-second `ENDING_WAIT` (issue #2328).
+#[test]
+fn an_action_during_a_script_navigation_never_raises_page_crashed() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let (mut exchange, page, _) = on_a_page(&env, &proving_ground, "script-nav");
+    exchange.listen(&page, "response");
+    let first = proving_ground.url("catalog.test", "/catalog/1");
+    let second = proving_ground.url("2.navigation.test", "/");
+
+    for round in 0..4u64 {
+        let marker = format!("round={round}");
+        let destination = if round % 2 == 0 {
+            format!("{second}?{marker}")
+        } else {
+            format!("{first}?{marker}")
+        };
+        // Trigger a cross-origin page-script navigation; as soon as the
+        // document's response arrives (Chromium's `ReadyToCommitNavigation`
+        // window, where the pending RFH is not yet active), send `page.go_back`
+        // (which calls `Page.getNavigationHistory`, hitting "Not attached to an
+        // active page" while the document finishes activating).
+        let trigger = exchange.request(
+            "page.evaluate",
+            &json!({
+                "page_id": page,
+                "function": "url => { location.href = url; return true; }",
+                "arg": destination,
+            }),
+        );
+        exchange.until("page.response", |data| {
+            data["response"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains(&marker))
+        });
+
+        let started = std::time::Instant::now();
+        let acted = exchange.call("page.go_back", &json!({ "page_id": page }));
+        let elapsed = started.elapsed();
+        let _ = exchange.answer(trigger);
+
+        if acted.get("result").is_none() {
+            let (code, _) = failure(&acted);
+            assert_eq!(
+                code,
+                json!("navigation_interrupted"),
+                "round {round} raised unexpected error (must never be page_crashed): {acted}"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "round {round} stalled for {elapsed:?} (must not wait out ENDING_WAIT): {acted}"
+        );
+        // Ensure we end each round on a known document with history.
+        let reset = exchange.call("page.goto", &json!({ "page_id": page, "url": destination }));
+        assert_eq!(reset["result"]["response"]["status"], json!(200), "{reset}");
+    }
+
+    let _ = exchange.call("run.finish", &json!({ "run_id": "script-nav" }));
+    let _ = exchange.engine.finish();
+}

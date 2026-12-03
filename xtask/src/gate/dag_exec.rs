@@ -32,6 +32,7 @@ use super::dag::{
     build_non_rust_dag, parse_listing, schedule_dag_with_pool,
 };
 use super::host;
+use super::nextest_plan;
 use super::plan::StepScopeKind;
 use super::steps::{Form, Kind, Stage};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
@@ -1298,10 +1299,31 @@ impl ProcessStepExecutor {
         Ok(None)
     }
 
+    fn prepare_nextest_metadata(
+        &self,
+        step_name: &str,
+        metadata_dir: &Path,
+    ) -> Result<i32, FatalGateError> {
+        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let rel_dir = metadata_dir
+            .strip_prefix(&self.root)
+            .unwrap_or(metadata_dir)
+            .display()
+            .to_string();
+        let prep_args = vec![
+            "_test-nextest-prepare".to_owned(),
+            nextest_profile.to_owned(),
+            rel_dir,
+        ];
+        let (prep_status, _) = self.run_timed(step_name, None, &prep_args, &[], None)?;
+        Ok(prep_status)
+    }
+
     fn hoist_chunked_setup(
         &self,
         step_name: &str,
         quarantine_file: &Path,
+        metadata_dir: &Path,
     ) -> Result<i32, FatalGateError> {
         let mut tool_args = vec!["_test-tools".to_owned()];
         if let Ok(engine) = std::env::var("GOODFETCH_TEST_ENGINE")
@@ -1360,7 +1382,10 @@ impl ProcessStepExecutor {
                 &cg_json,
             );
         }
-        Ok(quarantine_status)
+        if self.interrupted() || quarantine_status != 0 {
+            return Ok(quarantine_status);
+        }
+        self.prepare_nextest_metadata(step_name, metadata_dir)
     }
 
     fn run_post_chunk_rust_checks(
@@ -1410,7 +1435,20 @@ impl ProcessStepExecutor {
                 "target/t2-references".to_owned(),
             ];
             unref_args.extend(rust_crates.iter().cloned());
-            let (unref_status, _) = self.run_timed(step_name, None, &unref_args, &[], None)?;
+            let mut unref_env_owned = Vec::new();
+            let cargo_meta = paths.t2_metadata_dir.join("cargo-metadata.json");
+            if cargo_meta.is_file() {
+                unref_env_owned.push((
+                    "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA".to_owned(),
+                    cargo_meta.display().to_string(),
+                ));
+            }
+            let unref_env: Vec<(&str, &str)> = unref_env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let (unref_status, _) =
+                self.run_timed(step_name, None, &unref_args, &unref_env, None)?;
             if unref_status != 0 {
                 append_non_junit_failure(
                     &target,
@@ -1424,6 +1462,42 @@ impl ProcessStepExecutor {
             }
         }
         Ok(())
+    }
+
+    fn prepare_suite_rust_setup(
+        &self,
+        request: &StepExecutionRequest,
+        step_name: &str,
+        rust_crates: &[String],
+        chunked_rust: bool,
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<Option<i32>, FatalGateError> {
+        let status = if chunked_rust {
+            Some(self.hoist_chunked_setup(
+                step_name,
+                paths.quarantine_file,
+                paths.t2_metadata_dir,
+            )?)
+        } else if matches!(step_name, "t2-suite" | "pre-merge")
+            && (!rust_crates.is_empty() || request.action == StepAction::Run)
+        {
+            Some(self.prepare_nextest_metadata(step_name, paths.t2_metadata_dir)?)
+        } else {
+            None
+        };
+        if let Some(code) = status {
+            if self.interrupted() {
+                return Ok(Some(code));
+            }
+            if code != 0 {
+                state.suite_compile_failed = true;
+                state.overall = code;
+                state.raw_overall = code;
+                state.halt_kind = HaltKind::CircuitBreaker;
+            }
+        }
+        Ok(None)
     }
 
     fn execute_suite_chunked(
@@ -1465,22 +1539,20 @@ impl ProcessStepExecutor {
         }
 
         let mut state = ChunkedSuiteState::default();
-        if chunked_rust {
-            let hoist_status = self.hoist_chunked_setup(step_name, paths.quarantine_file)?;
-            if self.interrupted() {
-                return Ok(interrupted_result(
-                    hoist_status,
-                    start.elapsed().as_secs(),
-                    None,
-                    true,
-                ));
-            }
-            if hoist_status != 0 {
-                state.suite_compile_failed = true;
-                state.overall = hoist_status;
-                state.raw_overall = hoist_status;
-                state.halt_kind = HaltKind::CircuitBreaker;
-            }
+        if let Some(interrupted_status) = self.prepare_suite_rust_setup(
+            request,
+            step_name,
+            rust_crates,
+            chunked_rust,
+            &paths,
+            &mut state,
+        )? {
+            return Ok(interrupted_result(
+                interrupted_status,
+                start.elapsed().as_secs(),
+                None,
+                true,
+            ));
         }
 
         if !state.halt_kind.is_halted() && !self.interrupted() {
@@ -1722,10 +1794,10 @@ impl ProcessStepExecutor {
         let step_name = request.node.name.as_str();
         let batches: Vec<Vec<String>> = if !rust_crates.is_empty() {
             if chunked_rust {
-                rust_crates
-                    .chunks(self.t2_chunk_size)
-                    .map(<[String]>::to_vec)
-                    .collect()
+                let env_results = std::env::var_os("GOODFETCH_RESULTS_DIR").map(PathBuf::from);
+                let durations =
+                    nextest_plan::load_nextest_durations(&self.root, None, env_results.as_deref());
+                nextest_plan::lpt_balance_crate_chunks(rust_crates, self.t2_chunk_size, &durations)
             } else {
                 vec![rust_crates.to_vec()]
             }
@@ -2061,6 +2133,7 @@ impl ProcessStepExecutor {
 struct OwnedChunkedPaths {
     t2_junit_dir: PathBuf,
     t2_refs_dir: PathBuf,
+    t2_metadata_dir: PathBuf,
     docs_counts_dir: PathBuf,
     docs_run_id: String,
     quarantine_file: PathBuf,
@@ -2073,6 +2146,7 @@ impl OwnedChunkedPaths {
         ChunkedPaths {
             t2_junit_dir: &self.t2_junit_dir,
             t2_refs_dir: &self.t2_refs_dir,
+            t2_metadata_dir: &self.t2_metadata_dir,
             docs_counts_dir: &self.docs_counts_dir,
             docs_run_id: &self.docs_run_id,
             quarantine_file: &self.quarantine_file,
@@ -2085,17 +2159,20 @@ impl OwnedChunkedPaths {
 fn prepare_chunked_dirs(target: &Path, step_name: &str) -> OwnedChunkedPaths {
     let t2_junit_dir = target.join("t2-junit");
     let t2_refs_dir = target.join("t2-references");
+    let t2_metadata_dir = target.join("t2-metadata");
     let docs_counts_dir = target.join("docs-samples-counts");
     let quarantine_file = target.join("t2-quarantine.json");
     let tools_manifest = target.join("test-tools.json");
     let _ = std::fs::remove_dir_all(&t2_junit_dir);
     let _ = std::fs::remove_dir_all(target.join("t2-smoke-evidence"));
     let _ = std::fs::remove_dir_all(&t2_refs_dir);
+    let _ = std::fs::remove_dir_all(&t2_metadata_dir);
     let _ = std::fs::remove_dir_all(&docs_counts_dir);
     let _ = std::fs::remove_file(&quarantine_file);
     let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
     let _ = std::fs::create_dir_all(&t2_junit_dir);
     let _ = std::fs::create_dir_all(&t2_refs_dir);
+    let _ = std::fs::create_dir_all(&t2_metadata_dir);
     let _ = std::fs::create_dir_all(&docs_counts_dir);
     let docs_run_id = format!(
         "gate-{}-{}-{step_name}",
@@ -2105,11 +2182,34 @@ fn prepare_chunked_dirs(target: &Path, step_name: &str) -> OwnedChunkedPaths {
     OwnedChunkedPaths {
         t2_junit_dir,
         t2_refs_dir,
+        t2_metadata_dir,
         docs_counts_dir,
         docs_run_id,
         quarantine_file,
         tools_manifest,
         step_evidence_dirs: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+fn append_prebuilt_nextest_env(metadata_dir: &Path, env_owned: &mut Vec<(String, String)>) {
+    let bin_meta = metadata_dir.join("binaries-metadata.json");
+    let cargo_meta = metadata_dir.join("cargo-metadata.json");
+    if bin_meta.is_file() && cargo_meta.is_file() {
+        env_owned.push((
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA".to_owned(),
+            bin_meta.display().to_string(),
+        ));
+        env_owned.push((
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA".to_owned(),
+            cargo_meta.display().to_string(),
+        ));
+        let lpt_cfg = metadata_dir.join("lpt-priority.toml");
+        if std::fs::metadata(&lpt_cfg).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            env_owned.push((
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG".to_owned(),
+                lpt_cfg.display().to_string(),
+            ));
+        }
     }
 }
 
@@ -2177,6 +2277,7 @@ fn build_rust_chunk_env(
             ));
         }
     }
+    append_prebuilt_nextest_env(paths.t2_metadata_dir, &mut env_owned);
     env_owned
 }
 
@@ -2256,6 +2357,7 @@ struct SuiteFaults {
 struct ChunkedPaths<'a> {
     t2_junit_dir: &'a Path,
     t2_refs_dir: &'a Path,
+    t2_metadata_dir: &'a Path,
     docs_counts_dir: &'a Path,
     docs_run_id: &'a str,
     quarantine_file: &'a Path,
@@ -2924,6 +3026,12 @@ impl ProcessStepExecutor {
             if let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()) {
                 extra_env_owned.push(("GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(), smoke_ev));
             }
+        }
+        if step == "stress" {
+            append_prebuilt_nextest_env(
+                &self.root.join("target/t2-metadata"),
+                &mut extra_env_owned,
+            );
         }
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()

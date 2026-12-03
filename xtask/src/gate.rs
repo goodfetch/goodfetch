@@ -78,6 +78,7 @@ mod evidence;
 mod host;
 mod inventory;
 mod lint;
+mod nextest_plan;
 mod plan;
 mod quick_runs;
 mod record;
@@ -298,6 +299,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: target_pool::Command,
     },
+    /// Synthesizes an ephemeral `--tool-config-file` TOML with nextest LPT
+    /// `priority` overrides from `GOODFETCH_RESULTS_DIR/index.jsonl` (`GE2`, `#4380`).
+    NextestLpt(nextest_plan::LptArguments),
+    /// Validates the union of `INSTA_SNAPSHOT_REFERENCES_FILE` outputs once at
+    /// gate end against pre-generated `cargo-metadata.json` (`GE2`, `#4380`).
+    UnreferencedSnapshots(nextest_plan::UnreferencedSnapshotsArguments),
 }
 
 /// Subcommands of `xtask gate docs-axe`.
@@ -656,6 +663,10 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::T3 { command } => return t3::run(command, environment),
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
         Command::TargetPool { command } => return target_pool::run(command, environment),
+        Command::NextestLpt(arguments) => return nextest_plan::run_lpt(&arguments, environment),
+        Command::UnreferencedSnapshots(arguments) => {
+            return nextest_plan::run_unreferenced_snapshots(&arguments, environment);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

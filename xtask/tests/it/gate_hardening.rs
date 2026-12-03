@@ -1841,18 +1841,26 @@ fn docs_and_quick_non_site_fast_path_and_signed_verdict_enforcement() {
     assert_ne!(bad_sig.code, 0, "tampered docs record must be rejected");
     std::fs::write(&record_file, &original).unwrap();
 
-    // 2. Non-site R&D non-Markdown edit (`rnd/lab/note.txt`) -> `Form::Quick` skips docs steps.
+    // 2. Non-site R&D non-Markdown edit (`rnd/lab/note.txt`) -> `Form::Quick` skips docs steps
+    //    and `xtask gate steps --form quick` never schedules `docs-site-axe`.
     workspace.write("rnd/lab/note.txt", b"experiment note\n");
     commit_all(&workspace, "Edit R&D note");
+    let quick_steps_out = workspace.xtask(&["gate", "steps", "--form", "quick"]);
+    assert_eq!(quick_steps_out.code, 0, "{}", quick_steps_out.stderr);
+    let quick_steps: BTreeSet<&str> = quick_steps_out
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("steps="))
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert!(
+        !quick_steps.contains("docs-site-axe"),
+        "Form::Quick must not schedule docs-site-axe: {quick_steps:?}"
+    );
     let rnd_plan = plan_raw(&workspace, &records, "CI=", &["--form", "quick"]);
     assert_eq!(rnd_plan.code, 0, "{}", rnd_plan.stderr);
     let (_, rnd_head, rnd_actions) = parse_plan_actions(&rnd_plan);
-    for step in [
-        "docs-site-build",
-        "docs-site-links",
-        "docs-site-axe",
-        "docs-samples-changed",
-    ] {
+    for step in ["docs-site-build", "docs-site-links", "docs-samples-changed"] {
         assert_eq!(
             rnd_actions.get(step).map(String::as_str),
             Some("not-reached"),
@@ -1864,26 +1872,59 @@ fn docs_and_quick_non_site_fast_path_and_signed_verdict_enforcement() {
     assert_eq!(ok_rnd.code, 0, "{}", ok_rnd.stderr);
 }
 
-/// `N5` (#4344) planted-break verification: both a `docs` PR touching a docs
-/// site page (`docs/guide.md`) and a `quick` PR touching a non-Markdown docs
-/// asset (`website/static/logo.svg`) require `docs-site-build`,
-/// `docs-site-links`, incremental `N4` `docs-site-axe` (light + dark), and
-/// `docs-samples-changed`. A planted broken internal link (`docs-site-links`
-/// red) or WCAG 2.2 AA accessibility violation (`docs-site-axe` red / unverified
-/// page) turns BOTH `docs` and `quick` gates red and fails `xtask gate verify`
-/// before merge.
+/// `N5` (#4344) planted-break verification: a `docs` PR touching a docs site
+/// page (`docs/guide.md`) and a `t2` PR touching a non-Markdown docs asset
+/// (`website/static/logo.svg`) require `docs-site-build`, `docs-site-links`,
+/// and incremental `N4` `docs-site-axe` (light + dark), turning red on a
+/// broken internal link or WCAG 2.2 AA violation before merge; meanwhile
+/// `Form::Quick` (`T1` / `--quick`) keeps `docs-site-build`, `docs-site-links`,
+/// and `docs-samples-changed` without scheduling the 32-shard Playwright
+/// `docs-site-axe` sweep.
 #[test]
 fn docs_and_quick_planted_break_broken_link_or_wcag_axe_turns_gate_red_before_merge() {
-    for (form, touched_file, bytes) in [
-        ("docs", "docs/guide.md", b"# Updated Guide\n".as_slice()),
-        (
-            "quick",
-            "website/static/logo.svg",
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n".as_slice(),
-        ),
-    ] {
-        assert_planted_docs_link_and_wcag_break(form, touched_file, bytes);
-    }
+    assert_planted_docs_link_and_wcag_break("docs", "docs/guide.md", b"# Updated Guide\n");
+    assert_planted_docs_link_and_wcag_break(
+        "t2",
+        "website/static/logo.svg",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+    );
+
+    // Non-docs `Form::Quick` (`--quick`) touching a root/CI file must NOT schedule `docs-site-axe`,
+    // and `xtask gate verify --form quick` succeeds without recording `docs-site-axe`.
+    let (workspace, _folder, records) = gated_repository(&[]);
+    workspace.write("Cargo.lock", b"# root lockfile touch\n");
+    commit_all(&workspace, "Touch root Cargo.lock");
+    let quick_steps_out = workspace.xtask(&["gate", "steps", "--form", "quick"]);
+    assert_eq!(quick_steps_out.code, 0, "{}", quick_steps_out.stderr);
+    let quick_step_names: BTreeSet<String> = quick_steps_out
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("steps="))
+        .flat_map(str::split_whitespace)
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !quick_step_names.contains("docs-site-axe"),
+        "Form::Quick must omit docs-site-axe for root/CI edits: {quick_step_names:?}"
+    );
+    let quick_plan = plan_raw(&workspace, &records, "CI=", &["--form", "quick"]);
+    assert_eq!(quick_plan.code, 0, "{}", quick_plan.stderr);
+    let (_, quick_head, quick_actions) = parse_plan_actions(&quick_plan);
+    assert_eq!(
+        quick_actions.get("docs-site-build").map(String::as_str),
+        Some("run")
+    );
+    assert_eq!(
+        quick_actions.get("docs-site-links").map(String::as_str),
+        Some("run")
+    );
+    let only_quick: BTreeMap<String, String> = quick_actions
+        .into_iter()
+        .filter(|(step, _)| quick_step_names.contains(step))
+        .collect();
+    record_all_planned(&workspace, &records, &quick_head, &only_quick, &[]);
+    let ok_quick = verify(&workspace, &records, &quick_head, "quick");
+    assert_eq!(ok_quick.code, 0, "{}", ok_quick.stderr);
 }
 
 fn assert_planted_docs_link_and_wcag_break(form: &str, touched_file: &str, bytes: &[u8]) {
@@ -1933,12 +1974,17 @@ fn assert_planted_docs_link_and_wcag_break(form: &str, touched_file: &str, bytes
     let plan_out = plan_raw(&workspace, &records, "CI=", &["--form", form]);
     assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
     let (_, head, actions) = parse_plan_actions(&plan_out);
-    for step in [
-        "docs-site-build",
-        "docs-site-links",
-        "docs-site-axe",
-        "docs-samples-changed",
-    ] {
+    let required_steps: &[&str] = if form == "docs" {
+        &[
+            "docs-site-build",
+            "docs-site-links",
+            "docs-site-axe",
+            "docs-samples-changed",
+        ]
+    } else {
+        &["docs-site-build", "docs-site-links", "docs-site-axe"]
+    };
+    for &step in required_steps {
         assert_eq!(
             actions.get(step).map(String::as_str),
             Some("run"),
@@ -2023,6 +2069,7 @@ fn assert_wcag_and_link_verify_sequence(
     );
     record_step(workspace, records, head, "docs-site-axe", "fail");
 
+    let has_docs_samples = form == "docs";
     let red_verify = verify(workspace, records, head, form);
     assert_ne!(
         red_verify.code, 0,
@@ -2031,7 +2078,7 @@ fn assert_wcag_and_link_verify_sequence(
     assert!(
         red_verify.stderr.contains("docs-site-links is red on")
             && red_verify.stderr.contains("docs-site-axe is red on")
-            && red_verify.stderr.contains("docs-samples-changed is red on"),
+            && (!has_docs_samples || red_verify.stderr.contains("docs-samples-changed is red on")),
         "{}",
         red_verify.stderr
     );
@@ -2055,24 +2102,25 @@ fn assert_wcag_and_link_verify_sequence(
     let still_red_links = verify(workspace, records, head, form);
     assert_ne!(
         still_red_links.code, 0,
-        "{form} must still fail verify while docs-site-links and docs-samples-changed are red"
+        "{form} must still fail verify while docs-site-links is red"
     );
 
     record_step(workspace, records, head, "docs-site-links", "pass");
-    let still_red_samples = verify(workspace, records, head, form);
-    assert_ne!(
-        still_red_samples.code, 0,
-        "{form} must still fail verify while docs-samples-changed is red"
-    );
-    assert!(
-        still_red_samples
-            .stderr
-            .contains("docs-samples-changed is red on"),
-        "{}",
-        still_red_samples.stderr
-    );
-
-    record_step(workspace, records, head, "docs-samples-changed", "pass");
+    if has_docs_samples {
+        let still_red_samples = verify(workspace, records, head, form);
+        assert_ne!(
+            still_red_samples.code, 0,
+            "{form} must still fail verify while docs-samples-changed is red"
+        );
+        assert!(
+            still_red_samples
+                .stderr
+                .contains("docs-samples-changed is red on"),
+            "{}",
+            still_red_samples.stderr
+        );
+        record_step(workspace, records, head, "docs-samples-changed", "pass");
+    }
     let green_verify = verify(workspace, records, head, form);
     assert_eq!(green_verify.code, 0, "{}", green_verify.stderr);
     assert!(

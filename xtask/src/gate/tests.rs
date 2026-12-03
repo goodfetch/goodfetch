@@ -4237,17 +4237,16 @@ fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_a
         .iter()
         .map(|entry| entry.name)
         .collect();
-    for expected in [
-        "docs-site-build",
-        "docs-site-links",
-        "docs-site-axe",
-        "docs-samples-changed",
-    ] {
+    for expected in ["docs-site-build", "docs-site-links", "docs-samples-changed"] {
         assert!(
             quick_names.contains(&expected),
             "Form::Quick must include {expected}: {quick_names:?}"
         );
     }
+    assert!(
+        !quick_names.contains(&"docs-site-axe"),
+        "Form::Quick must not include docs-site-axe (kept in Form::Docs, Form::T2, Form::All): {quick_names:?}"
+    );
     assert!(!quick_names.contains(&"lint-documents"));
 
     let t2_names: Vec<&str> = entries(Form::T2).iter().map(|entry| entry.name).collect();
@@ -4292,13 +4291,22 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         release_differs: &BTreeMap::new(),
         change_selects_docs: false,
     };
+    let expected_docs_steps: &[Step] = match form {
+        Form::Docs => &[
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSiteAxe,
+            Step::DocsSamplesChanged,
+        ],
+        Form::Quick => &[
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSamplesChanged,
+        ],
+        _ => unreachable!(),
+    };
     let fast_plan = plan(&head_non_site, &earlier(&[], &[]), &BTreeMap::new());
-    for step in [
-        Step::DocsSiteBuild,
-        Step::DocsSiteLinks,
-        Step::DocsSiteAxe,
-        Step::DocsSamplesChanged,
-    ] {
+    for &step in expected_docs_steps {
         let planned_step = fast_plan.iter().find(|p| p.step == step).unwrap();
         assert!(
             matches!(planned_step.action, Action::NotReached { .. }),
@@ -4310,10 +4318,16 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
             "NotReached must carry zero fake green units"
         );
     }
+    if form == Form::Quick {
+        assert!(
+            !steps::runs_in(Step::DocsSiteAxe, Form::Quick),
+            "Form::Quick must omit DocsSiteAxe"
+        );
+    }
 
     // 2. Docs change after an earlier full green run: Job::Docs in touched
-    //    must force all 4 docs steps to run (including DocsSamplesChanged, NOT
-    //    falsely covered by the stale PreMerge pass from EARLIER).
+    //    must force the form's docs steps to run (including DocsSamplesChanged,
+    //    NOT falsely covered by the stale PreMerge pass from EARLIER).
     let record = full_green_run();
     let touched = Touched {
         jobs: BTreeSet::from([Job::Docs]),
@@ -4329,12 +4343,7 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         &earlier(&prev, &[]),
         &touched_since_earlier(touched),
     );
-    for step in [
-        Step::DocsSiteBuild,
-        Step::DocsSiteLinks,
-        Step::DocsSiteAxe,
-        Step::DocsSamplesChanged,
-    ] {
+    for &step in expected_docs_steps {
         assert!(
             matches!(action(&docs_plan, step), Action::Run { .. }),
             "{form:?} {step:?} must rerun when Job::Docs changed, got {:?}",

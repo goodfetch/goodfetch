@@ -15,7 +15,7 @@
 //! each request whichever client sends it, and a secret is an input, so
 //! neither is a state the browser holds that a transport would lack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::run::below_registrable;
@@ -180,6 +180,40 @@ impl LabelPools {
             PoolKey::Run => None,
             PoolKey::Label(label) => self.labels.get(label)?.login.as_ref(),
         }
+    }
+
+    /// The pools whose Sessions are exempt from rotation, retirement, and
+    /// proxy-tier escalation (ADR 0056): those opening from a Profile
+    /// directory used in place or a Borrowed browser, given the Run's own
+    /// `session.source` (`run_source`).
+    #[must_use]
+    pub fn exempt_pools(&self, run_source: Option<&SessionSource>) -> BTreeSet<PoolKey> {
+        let mut exempt = BTreeSet::new();
+        let run_exempt = if self.run_sources.is_empty() {
+            run_source.is_some_and(SessionSource::is_exempt_from_pool_rotation)
+        } else {
+            self.run_sources
+                .iter()
+                .any(SessionSource::is_exempt_from_pool_rotation)
+        };
+        if run_exempt {
+            exempt.insert(PoolKey::Run);
+        }
+        for (label, own) in &self.labels {
+            let label_exempt = if own.sources.is_empty() {
+                own.source
+                    .as_ref()
+                    .is_some_and(SessionSource::is_exempt_from_pool_rotation)
+            } else {
+                own.sources
+                    .iter()
+                    .any(SessionSource::is_exempt_from_pool_rotation)
+            };
+            if label_exempt {
+                exempt.insert(PoolKey::Label(label.clone()));
+            }
+        }
+        exempt
     }
 }
 

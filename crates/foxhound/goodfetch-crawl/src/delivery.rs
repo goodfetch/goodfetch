@@ -1188,7 +1188,9 @@ async fn deliver(
     (settings, choices): (&RunSettings, TierChoices),
     (fetching, handing): (&Fetching<'_>, &std::sync::Arc<RunHandOver>),
 ) {
-    let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
+    let Some((mut admission, mut state)) =
+        opened(run, settings, choices, arrivals, &fetching.labels).await
+    else {
         return;
     };
     state.configure_analysis_budget(handing.pending_bytes.clone());
@@ -3702,8 +3704,9 @@ async fn opened(
     settings: &RunSettings,
     choices: TierChoices,
     arrivals: &Opened,
+    labels: &labels::Declared,
 ) -> Option<(Admission, RunState)> {
-    match open(run, settings, arrivals).await {
+    match open(run, settings, arrivals, labels).await {
         Ok((admission, (pool, opening), stored)) => Some((
             admission,
             RunState::owned(
@@ -3732,6 +3735,7 @@ async fn open(
     run: &CrawlRun,
     settings: &RunSettings,
     arrivals: &Opened,
+    labels: &labels::Declared,
 ) -> Result<(Admission, (SessionPool, Opening), Stored), String> {
     let resolved = settings.resolved();
     let mut admission = run
@@ -3791,7 +3795,9 @@ async fn open(
         None => pool,
     };
     let ladder = proxy_ladder(resolved)?;
-    let pool = pool.with_ladder(ladder);
+    let pool = pool
+        .with_ladder(ladder)
+        .with_exempt_pools(labels.exempt_pools(resolved));
     Ok((admission, (pool, opening), stored))
 }
 

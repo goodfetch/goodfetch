@@ -84,6 +84,18 @@ impl Declared {
         }
     }
 
+    /// Pools whose browser Sessions are exempt from rotation, retirement, and
+    /// proxy-tier escalation (ADR 0056: a Profile directory used in place or a
+    /// Borrowed browser).
+    pub(crate) fn exempt_pools(&self, settings: &Resolved) -> std::collections::BTreeSet<PoolKey> {
+        let run_source = settings.effective(&SESSION_SOURCE).and_then(|effective| {
+            serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
+                .ok()
+                .flatten()
+        });
+        self.pools.exempt_pools(run_source.as_ref())
+    }
+
     /// Where the HTTP of a request of `label` leaves from where the engine
     /// chooses its tier: from the browser when its pool holds a login,
     /// else as its Label's `fetch.http_from`, else `run`, the Run's, says.

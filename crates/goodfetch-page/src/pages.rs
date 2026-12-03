@@ -1372,6 +1372,64 @@ impl Drop for EnginePendingBody {
     }
 }
 
+/// The Block cause of `error` when it is one that would retire a non-exempt
+/// Session pool Session (`challenge`, `captcha`, `rate_limit`, or `ip_block`;
+/// ADRs 0021, 0035, 0045, 0048, and 0056). `payment_required` and
+/// `consent_required` never retire a Session.
+fn retiring_block_cause(error: &CallError) -> Option<goodfetch_protocol::block::BlockCause> {
+    if error.code() != goodfetch_protocol::page::BLOCKED.name {
+        return None;
+    }
+    let cause: goodfetch_protocol::block::BlockCause =
+        serde_json::from_value(error.details()?.get("cause")?.clone()).ok()?;
+    matches!(
+        cause,
+        goodfetch_protocol::block::BlockCause::Challenge
+            | goodfetch_protocol::block::BlockCause::Captcha
+            | goodfetch_protocol::block::BlockCause::RateLimit
+            | goodfetch_protocol::block::BlockCause::IpBlock
+    )
+    .then_some(cause)
+}
+
+impl Opener {
+    /// Raises a Human pause on the live page `page_id` when a crawl's exempt
+    /// pool Session (a Profile directory used in place or a Borrowed browser,
+    /// ADR 0056) hits a Block cause that would otherwise retire a pool Session.
+    async fn pause_exempt_block(
+        &self,
+        page_id: PageId,
+        page: &OpenPage,
+        url: &str,
+        cause: goodfetch_protocol::block::BlockCause,
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
+        let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
+            page_id: page_id.clone(),
+            reason: Some(format!(
+                "Blocked (`{}`) on `{url}` in a user's own browser; resolve the block and answer Done to continue.",
+                cause.as_str(),
+            )),
+            until: None,
+            timeout: None,
+        };
+        Box::pin(self.pages.pause_with_origin(
+            pause_params,
+            context.form(),
+            goodfetch_protocol::run::PauseOrigin::Engine {
+                step: goodfetch_protocol::run::EngineStep::ChallengeLadder,
+            },
+        ))
+        .await?;
+        let response = page
+            .owner
+            .events()
+            .document()
+            .map(|(_, response, _)| response);
+        Ok((page_id, Navigated { response }))
+    }
+}
+
 impl BrowserPages for Opener {
     fn open<'a>(
         &'a self,
@@ -1447,14 +1505,32 @@ impl BrowserPages for Opener {
                     context,
                 )
                 .await;
-            if own.bypass_cache && navigated.is_ok() {
+            if own.bypass_cache {
                 let _ = CdpPage::of(&page.driver).set_cache_disabled(false).await;
             }
             drop(sent);
-            closing.disarm();
             match navigated {
-                Ok(navigated) => Ok((page_id, navigated)),
+                Ok(navigated) => {
+                    closing.disarm();
+                    Ok((page_id, navigated))
+                }
                 Err(error) => {
+                    if self
+                        .pages
+                        .sessions
+                        .is_exempt_from_pool_rotation(&page.session)
+                        && let Some(cause) = retiring_block_cause(&error)
+                    {
+                        let outcome = self
+                            .pause_exempt_block(page_id.clone(), &page, own.url, cause, context)
+                            .await;
+                        closing.disarm();
+                        if outcome.is_err() {
+                            self.close(&page_id).await;
+                        }
+                        return outcome;
+                    }
+                    closing.disarm();
                     self.close(&page_id).await;
                     Err(error)
                 }

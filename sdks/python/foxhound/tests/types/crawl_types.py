@@ -67,6 +67,15 @@ def types_each_payload_by_its_label(crawl: AsyncCrawl) -> None:
     @crawl.handle(shelf)
     async def read_shelf(ctx: AsyncCrawlContext[Shelf]) -> None:
         assert_type(ctx.request.payload, "Shelf")
+        assert_type(ctx.request.depth, int)
+        assert_type(ctx.request.attempt, int)
+        _tier: str = ctx.tier()
+        _status: int = ctx.response.status
+        del _tier, _status
+        if ctx.request.depth > 5:
+            ctx.skip("too deep")
+        if ctx.request.attempt == 1:
+            ctx.retry("try again")
 
     @crawl.handle(book)
     async def read_book(ctx: AsyncCrawlContext[JSONObject]) -> None:

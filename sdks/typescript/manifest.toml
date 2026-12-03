@@ -353,6 +353,42 @@ form = "read"
 [[member]]
 package = "@goodfetch/foxhound"
 receiver = "CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, from `crawl_request.handle` as Collie's `Response` (ADRs 0093, 0118 and 0119)."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
+member = "skip"
+entry = "none"
+reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADR 0093)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADR 0093)."
+words = ["retry"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
 member = "enqueue"
 entry = "crawl_request.enqueue"
 words = ["enqueue"]
@@ -3445,6 +3481,16 @@ member = "CrawlContext"
 entry = "none"
 reason = "What a handler's attempt holds (ADR 0093): its page and the calls that add to the crawl."
 words = ["crawl", "context"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "CrawlRequest"
+entry = "none"
+reason = "The request a handler's attempt serves, from `crawl_request.handle`: its id, URL, Label, method, typed Payload, depth and attempt (ADR 0093)."
+only = "TypeScript and Python hold the request's fields in one `CrawlRequest`; Rust's context reads each with its own method."
+words = ["crawl", "request"]
 form = "type"
 
 [[member]]

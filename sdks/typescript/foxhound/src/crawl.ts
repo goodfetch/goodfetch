@@ -22,13 +22,14 @@ import type { UrlMatcher } from "@goodfetch/collie-client/generated";
 import { nonJSON, parse, wireSchema, type SchemaIssue } from "@goodfetch/collie-client/runtime";
 import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
 import type {
-  CrawlRequest,
+  CrawlRequest as WireCrawlRequest,
   CrawlRequestEnqueueLinksParams,
   CrawlStartParams,
   DatasetDeclaration,
   DatasetRecord as WireDatasetRecord,
   Enqueued,
   EnqueuedLinks,
+  FetchTier,
   HttpBody,
   InvalidRecord,
   LabelDeclaration,
@@ -479,13 +480,30 @@ export interface AttemptRun {
 }
 
 /**
- * What a handler's attempt at one work item holds (ADR 0093): the page the
- * engine lends it, and what it adds to the crawl, staged with the attempt.
- * Once the attempt ends, or its Run is closed, each call fails.
+ * The crawl request a handler's attempt handles: one work item (ADR 0093).
+ * `payload` is typed by its Label (`undefined` for a Label without one).
  */
-export interface CrawlContext {
-  /** The crawl request this attempt handles, including its URL, label, method, body and headers. */
-  readonly request: CrawlRequest;
+export interface CrawlRequest<P extends object | undefined = undefined> extends Omit<
+  WireCrawlRequest,
+  "payload" | "depth"
+> {
+  /** The request's Payload, typed by its Label. */
+  readonly payload: P;
+  /** Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued child request (ADR 0093). */
+  readonly depth: number;
+  /** Which attempt this is, from `1` (ADR 0093). */
+  readonly attempt: number;
+}
+
+/**
+ * What a handler's attempt at one work item holds (ADR 0093): the request,
+ * its page, its main document response, its fetch tier, and what it adds to
+ * the crawl, staged with the attempt. Once the attempt ends, or its Run is
+ * closed, each call fails.
+ */
+export interface CrawlContext<P extends object | undefined = undefined> {
+  /** The crawl request this attempt handles, including its URL, label, typed payload, depth, attempt, method, body and headers. */
+  readonly request: CrawlRequest<P>;
   /**
    * The crawl's Run bound to this attempt (ADR 0093), not the program's own
    * Run value: its Key-value store's writes are staged with the attempt.
@@ -500,6 +518,15 @@ export interface CrawlContext {
    * The work item's page: a Collie `Page`, on every fetch tier (ADR 0093).
    */
   readonly page: Page;
+  /**
+   * The main document's final `Response`, after redirects, with its status,
+   * headers as received, redirect chain and body (ADRs 0093, 0118 and 0119).
+   */
+  readonly response: Response;
+  /**
+   * The fetch tier serving this attempt, as an open string (ADR 0093).
+   */
+  tier(): FetchTier;
   /**
    * Adds one request to a crawl from inside a handler's attempt, a handler
    * context's `enqueue`, and answers what the Frontier did with it: added,
@@ -638,6 +665,20 @@ export interface CrawlContext {
    * @experimental
    */
   keptResponses(url?: UrlMatcher, options?: CallOptions): Promise<readonly Response[]>;
+  /**
+   * Skips the request: it ends `skipped`, with the reason `handler` and
+   * `message`, and what the attempt pushed or enqueued is discarded (ADR 0093).
+   * Unwinds the handler by throwing `AttemptEndedError`; catching it changes
+   * nothing, and every later call on the context fails with `attempt_ended`.
+   */
+  skip(message: string): never;
+  /**
+   * Ends the attempt with `retry_requested`, retryable under `crawl.retry.max`,
+   * discarding what the attempt staged (ADR 0093). Unwinds the handler by
+   * throwing `RetryRequestedError`; catching it changes nothing, and every
+   * later call on the context fails with `attempt_ended`.
+   */
+  retry(message: string): never;
 }
 
 /**
@@ -646,17 +687,22 @@ export interface CrawlContext {
  * attempt; one that is not a Goodfetch error fails it with
  * `handler_failed`.
  */
-export type Handler = (context: CrawlContext) => unknown;
+export type Handler<P extends object | undefined = undefined> = (
+  context: CrawlContext<P>,
+) => unknown;
 
 /** What the engine leases a work item of one Label to. */
 interface Declared {
   readonly label: Label<object | undefined>;
   readonly settings: LabelSettings | undefined;
-  handler: Handler | undefined;
+  handler: ((context: CrawlContext<object | undefined>) => unknown) | undefined;
 }
 
 let declarationOf: (crawl: Crawl) => Pick<CrawlStartParams, "labels" | "datasets">;
-let handlerIn: (crawl: Crawl, label: string) => Handler | undefined;
+let handlerIn: (
+  crawl: Crawl,
+  label: string,
+) => ((context: CrawlContext<object | undefined>) => unknown) | undefined;
 let declaredIn: (crawl: Crawl, label: Label<object | undefined>) => string;
 let checkStartable: (crawl: Crawl, seeds: readonly Seed[]) => void;
 let labelNamed: (crawl: Crawl, name: string) => Label<object | undefined> | undefined;
@@ -705,7 +751,7 @@ export class Crawl {
    * fails with `label_unknown`, and a second handler for one Label with
    * `label_duplicate`.
    */
-  handle(label: Label<object | undefined>, handler: Handler): void {
+  handle<P extends object | undefined>(label: Label<P>, handler: Handler<P>): void {
     const declared = this.#declared(label);
     if (declared.handler !== undefined) {
       throw new LabelDuplicateError(`the Label ${label.name} already has a handler`, {
@@ -713,7 +759,8 @@ export class Crawl {
         details: { label: label.name },
       });
     }
-    declared.handler = handler;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `handle` binds `handler` to `label`'s own `P`, and the runtime decodes each incoming request's Payload against that Label's schema.
+    declared.handler = handler as (context: CrawlContext<object | undefined>) => unknown;
   }
 
   /**
@@ -858,8 +905,32 @@ export function declaredLabel(crawl: Crawl, label: Label<object | undefined>): s
 }
 
 /** The handler attached to the Label named `label` in `crawl`, if any. */
-export function handlerOf(crawl: Crawl, label: string): Handler | undefined {
+export function handlerOf(
+  crawl: Crawl,
+  label: string,
+): ((context: CrawlContext<object | undefined>) => unknown) | undefined {
   return handlerIn(crawl, label);
+}
+
+/**
+ * Decodes an incoming crawl request's Payload for `label` in `crawl`, using its
+ * Label's typed schema when declared; returns `undefined` for a Label without one.
+ */
+export async function readPayload(
+  crawl: Crawl,
+  label: string,
+  payload: WireObject | undefined,
+): Promise<object | undefined> {
+  if (payload === undefined) return undefined;
+  const declared = labelNamed(crawl, label);
+  if (declared === undefined) return undefined;
+  const schema = payloadSchemas.get(declared);
+  if (schema === undefined) return undefined;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wire payload is a JSON object.
+  const parsed = await parse(schema, payload as JSONObject);
+  if ("issues" in parsed) throw payloadRefused(label, parsed.issues);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a Label's Payload schema parses to an object.
+  return parsed.value as object;
 }
 
 /**

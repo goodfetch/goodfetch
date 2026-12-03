@@ -49,11 +49,13 @@ import {
   isLinkPayload,
   payloadAndOptions,
   payloadOf,
+  readPayload,
   readRecord,
   recordsRefused,
   requestOptions,
   type Crawl,
   type CrawlContext,
+  type CrawlRequest,
   type Dataset,
   type DatasetRecord,
   type Label,
@@ -62,7 +64,12 @@ import {
 } from "./crawl.ts";
 import { makeExport, type Export, type ExportOptions } from "./export.ts";
 import { openSeedStream } from "./seed-stream.ts";
-import { HandlerFailedError, RecordInvalidError } from "./generated/errors.ts";
+import {
+  AttemptEndedError,
+  HandlerFailedError,
+  RecordInvalidError,
+  RetryRequestedError,
+} from "./generated/errors.ts";
 import {
   foxhoundOperations,
   type CrawlRequestEnqueueLinksParams,
@@ -780,26 +787,93 @@ export class CrawlRun extends Run {
     }
     const attempt = new AbortController();
     this.#attempts.add(attempt);
+    let ending:
+      | { readonly kind: "skipped"; readonly message: string }
+      | { readonly kind: "retry"; readonly message: string }
+      | undefined;
+    const attemptEnded = (): AttemptEndedError =>
+      new AttemptEndedError(
+        `the attempt ${String(request.attempt)} of the crawl request \`${request.crawlRequest.id}\` already ended`,
+        {
+          fix: "Make the call before the handler skips, retries or returns.",
+          details: { crawlRequestId: request.crawlRequest.id },
+        },
+      );
+    const end = (
+      next:
+        | { readonly kind: "skipped"; readonly message: string }
+        | { readonly kind: "retry"; readonly message: string },
+    ): never => {
+      const first = ending === undefined;
+      ending ??= next;
+      const ended = attemptEnded();
+      if (!attempt.signal.aborted) attempt.abort(ended);
+      if (first && next.kind === "retry") throw retryRequested(next.message);
+      throw ended;
+    };
     try {
-      await handler(this.#contextOf(crawl, request, AbortSignal.any([attempt.signal, served])));
-      return {};
+      const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
+      await handler(
+        this.#contextOf(
+          crawl,
+          request,
+          requestPayload,
+          AbortSignal.any([attempt.signal, served]),
+          end,
+        ),
+      );
     } catch (error) {
+      if (ending?.kind === "skipped") return { skipped: { message: ending.message } };
+      if (ending?.kind === "retry") throw retryRequested(ending.message);
       if (error instanceof GoodfetchError) throw error;
       throw handlerFailed(label, error);
     } finally {
       this.#attempts.delete(attempt);
     }
+    if (ending?.kind === "skipped") return { skipped: { message: ending.message } };
+    if (ending?.kind === "retry") throw retryRequested(ending.message);
+    return {};
   }
 
-  #contextOf(crawl: Crawl, request: CrawlRequestHandleParams, signal: AbortSignal): CrawlContext {
+  #contextOf(
+    crawl: Crawl,
+    request: CrawlRequestHandleParams,
+    requestPayload: object | undefined,
+    signal: AbortSignal,
+    end: (
+      next:
+        | { readonly kind: "skipped"; readonly message: string }
+        | { readonly kind: "retry"; readonly message: string },
+    ) => never,
+  ): CrawlContext<object | undefined> {
     const lease = { crawlRequestId: request.crawlRequest.id, leaseEpoch: request.leaseEpoch };
     const attempt = { runId: this.id(), ...lease };
     const calls = this.#crawlHost.calls;
     const options: CallOptions = { signal };
     const pageId = request.pageId;
     const page = pageOf(this, pageId, request.session.id, signal, lease);
+    const mainResponse = responseOf(
+      this,
+      pageId,
+      request.session.id,
+      signal,
+      request.response ?? {
+        url: request.crawlRequest.url,
+        status: 0,
+        statusText: "",
+        headers: {},
+        requestId: "",
+        fromServiceWorker: false,
+      },
+    );
+    const crawlRequest: CrawlRequest<object | undefined> = {
+      ...request.crawlRequest,
+      payload: requestPayload,
+      depth: request.crawlRequest.depth ?? 0,
+      attempt: request.attempt,
+    };
     return {
-      request: request.crawlRequest,
+      request: crawlRequest,
       run: {
         id: () => attempt.runId,
         keyValueStore: attemptStoreOf(this, lease, signal),
@@ -825,6 +899,10 @@ export class CrawlRun extends Run {
           ),
       },
       page,
+      response: mainResponse,
+      tier: () => request.tier,
+      skip: (message) => end({ kind: "skipped", message }),
+      retry: (message) => end({ kind: "retry", message }),
       async enqueue(url, label, ...rest) {
         warnEntry(foxhoundOperations, "crawl_request.enqueue");
         signal.throwIfAborted();
@@ -958,6 +1036,14 @@ export class CrawlRun extends Run {
       },
     };
   }
+}
+
+/** Builds the `retry_requested` error of a handler's `ctx.retry(message)` (ADR 0093). */
+function retryRequested(message: string): RetryRequestedError {
+  return new RetryRequestedError(`the handler asked to retry its attempt: ${message}`, {
+    fix: "The request is retried under `crawl.retry.max`: raise it for more attempts.",
+    details: { message },
+  });
 }
 
 /** Combines two optional abort signals without allocating when at most one is set. */

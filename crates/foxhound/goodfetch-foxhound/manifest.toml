@@ -1330,8 +1330,36 @@ receiver = "CrawlContext"
 member = "attempt"
 entry = "none"
 reason = "The attempt's number, 1 for the first, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "depth"
+entry = "none"
+reason = "The request's depth in the crawl, 0 for a seed, from `crawl_request.handle`, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, from `crawl_request.handle` as Collie's `Response` (ADRs 0093, 0118 and 0119)."
+words = ["response"]
 form = "read"
 
 [[member]]
@@ -1340,7 +1368,7 @@ receiver = "CrawlContext"
 member = "run_id"
 entry = "none"
 reason = "The Run's ID, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's read the Run's ID from `ctx.run`."
 words = ["run", "id"]
 form = "read"
 
@@ -1350,7 +1378,6 @@ receiver = "CrawlContext"
 member = "skip"
 entry = "none"
 reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["skip"]
 form = "read"
 
@@ -1360,7 +1387,6 @@ receiver = "CrawlContext"
 member = "retry"
 entry = "none"
 reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["retry"]
 form = "read"
 
@@ -2558,8 +2584,36 @@ receiver = "blocking::CrawlContext"
 member = "attempt"
 entry = "none"
 reason = "The attempt's number, 1 for the first, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "depth"
+entry = "none"
+reason = "The request's depth in the crawl, 0 for a seed, from `crawl_request.handle`, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, as a blocking `Response` (ADRs 0081, 0093, 0118 and 0119)."
+words = ["response"]
 form = "read"
 
 [[member]]
@@ -2568,7 +2622,7 @@ receiver = "blocking::CrawlContext"
 member = "run_id"
 entry = "none"
 reason = "The Run's ID, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's read the Run's ID from `ctx.run`."
 words = ["run", "id"]
 form = "read"
 
@@ -2578,7 +2632,6 @@ receiver = "blocking::CrawlContext"
 member = "skip"
 entry = "none"
 reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["skip"]
 form = "read"
 
@@ -2588,7 +2641,6 @@ receiver = "blocking::CrawlContext"
 member = "retry"
 entry = "none"
 reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["retry"]
 form = "read"
 

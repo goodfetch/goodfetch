@@ -60,7 +60,11 @@ from goodfetch_foxhound.generated.models import (
     NothingCommitted,
     OutcomeRequest,
 )
-from goodfetch_foxhound.generated.open_values import OutcomeKind, SkipReason
+from goodfetch_foxhound.generated.open_values import (
+    FetchTier,
+    OutcomeKind,
+    SkipReason,
+)
 from goodfetch_foxhound.generated.settings import DatasetSettings, SinkSettings
 from goodfetch_foxhound.handlers import (
     AsyncFetchBackendHandler,
@@ -106,6 +110,7 @@ __all__ = [
     "ExportId",
     "ExportSaved",
     "FetchBackendHandler",
+    "FetchTier",
     "Foxhound",
     "Label",
     "NothingCommitted",

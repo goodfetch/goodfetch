@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
@@ -294,6 +295,24 @@ impl<P> CrawlContext<P> {
     /// The attempt's number, 1 for the first.
     pub fn attempt(&self) -> u32 {
         self.inner.attempt()
+    }
+
+    /// The request's depth in the crawl: 0 for a seed, `parent + 1` for an
+    /// enqueued child request (ADR 0093).
+    pub fn depth(&self) -> u32 {
+        self.inner.depth()
+    }
+
+    /// The fetch tier serving this attempt, as an open value (ADR 0093).
+    pub fn tier(&self) -> &FetchTier {
+        self.inner.tier()
+    }
+
+    /// The main document's final response, after redirects, as
+    /// [`crate::CrawlContext::response`], whose body reads by blocking.
+    #[must_use]
+    pub fn response(&self) -> blocking::Response {
+        blocking::Response::from_async(self.inner.response().clone())
     }
 
     /// The Run's ID.

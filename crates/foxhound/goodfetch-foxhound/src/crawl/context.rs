@@ -14,8 +14,9 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
-use goodfetch_protocol::page::PageAttempt;
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::page::{PageAttempt, PageResponse};
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -74,6 +75,8 @@ pub(super) struct Attempt {
     run: AttemptRun,
     /// The page `params` names, served from the request's document.
     page: Page,
+    /// The main document's final response, after redirects.
+    response: Response,
     pub(super) params: CrawlRequestHandleParams,
     crawl: CrawlId,
     /// The names of the Labels the crawl declares, in order, which the
@@ -101,6 +104,16 @@ impl Attempt {
                 lease_epoch: params.lease_epoch,
             }),
         );
+        let response = page.response_of(params.response.clone().unwrap_or_else(|| PageResponse {
+            url: params.crawl_request.url.clone(),
+            status: 0,
+            status_text: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            encoding: None,
+            request_id: String::new(),
+            from_service_worker: false,
+            redirect_chain: Vec::new(),
+        }));
         Self {
             run: AttemptRun::new(
                 run,
@@ -111,6 +124,7 @@ impl Attempt {
             ),
             connection,
             page,
+            response,
             params,
             crawl,
             declared,
@@ -253,6 +267,23 @@ impl<P> CrawlContext<P> {
     /// The attempt's number, 1 for the first.
     pub fn attempt(&self) -> u32 {
         self.attempt.params.attempt
+    }
+
+    /// The request's depth in the crawl: 0 for a seed, `parent + 1` for an
+    /// enqueued child request (ADR 0093).
+    pub fn depth(&self) -> u32 {
+        self.attempt.params.crawl_request.depth
+    }
+
+    /// The fetch tier serving this attempt, as an open value (ADR 0093).
+    pub fn tier(&self) -> &FetchTier {
+        &self.attempt.params.tier
+    }
+
+    /// The main document's final response, after redirects, with its status,
+    /// headers, redirect chain and body (ADRs 0093, 0118 and 0119).
+    pub fn response(&self) -> &Response {
+        &self.attempt.response
     }
 
     /// The Run's ID.

@@ -48,6 +48,7 @@ from goodfetch_collie_client.generated.handles import (
 from goodfetch_collie_client.generated.models import (
     NewSessionPageParams,
     PageAttempt,
+    PageResponse,
     RunFinishParams,
     RunParams,
     RunStarted,
@@ -59,6 +60,7 @@ from goodfetch_collie_client.limits import limit_list
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
 from goodfetch_collie_client.portal import CallGroup, LoopStopped
+from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.sequence import Sequence
 from goodfetch_collie_client.settings import settings_on_wire
@@ -67,6 +69,7 @@ from pydantic import BaseModel, ConfigDict
 from goodfetch_foxhound.crawl import (
     AsyncAttemptRun,
     AsyncCrawlContext,
+    AttemptEnding,
     AttemptRun,
     Crawl,
     CrawlContext,
@@ -80,9 +83,11 @@ from goodfetch_foxhound.crawl import (
     handler_of,
     payload_of,
     read_record,
+    retry_requested_error,
 )
 from goodfetch_foxhound.export import AsyncExport, Export
 from goodfetch_foxhound.generated.errors import (
+    AttemptEndedError,
     CrawlNotImportableError,
     HandlerFailedError,
     RecordInvalidError,
@@ -985,13 +990,32 @@ class AsyncCrawlRun(AsyncRun):
             raise self._stopped()
         self._attempts.add(attempt)
         attempt.held_by = self._attempts
+        ending = AttemptEnding()
         with attempt.scope:
             try:
-                await self._run_handler(crawl, handler, request, attempt)
+                await self._run_handler(crawl, handler, request, attempt, ending)
+            except AttemptEndedError:
+                if ending.kind == "skipped":
+                    return {"skipped": {"message": ending.message}}
+                if ending.kind == "retry":
+                    raise retry_requested_error(ending.message) from None
+                raise
             except GoodfetchError:
+                if ending.kind == "skipped":
+                    return {"skipped": {"message": ending.message}}
+                if ending.kind == "retry":
+                    raise retry_requested_error(ending.message) from None
                 raise
             except Exception as error:
+                if ending.kind == "skipped":
+                    return {"skipped": {"message": ending.message}}
+                if ending.kind == "retry":
+                    raise retry_requested_error(ending.message) from None
                 raise handler_failed(label, error) from error
+            if ending.kind == "skipped":
+                return {"skipped": {"message": ending.message}}
+            if ending.kind == "retry":
+                raise retry_requested_error(ending.message)
             return {}
         # Only closing the Run cancels the attempt's scope.
         raise self._stopped()
@@ -1002,11 +1026,20 @@ class AsyncCrawlRun(AsyncRun):
         handler: Callable[..., object],
         request: CrawlRequestHandleParams,
         attempt: _Attempt,
+        ending: AttemptEnding,
     ) -> None:
         """Runs `crawl`'s async handler here, or its sync one on a worker thread."""
         crawl_request = self._request_of(crawl, request)
-        lease = self._lease_of(crawl, request)
+        lease = self._lease_of(crawl, request, ending)
         page_id = request.page_id
+        page_response = request.response or PageResponse(
+            url=request.crawl_request.url,
+            status=0,
+            status_text="",
+            headers={},
+            request_id="",
+            from_service_worker=False,
+        )
         seed_attempt = SeedAttempt(
             crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
         )
@@ -1018,8 +1051,17 @@ class AsyncCrawlRun(AsyncRun):
             operations = AsyncFoxhoundOperations(self._host)
             store = self._attempt_key_value_store(lease.key_value_store_attempt())
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
+            response = AsyncResponse(page_host, page_response)
             context = AsyncCrawlContext(
-                crawl_request, lease, run, operations, page, page_host, self._host
+                crawl_request,
+                lease,
+                run,
+                operations,
+                page,
+                page_host,
+                self._host,
+                response,
+                request.tier,
             )
             await cast("Callable[[AsyncCrawlContext[Any]], Awaitable[None]]", handler)(
                 context
@@ -1037,6 +1079,7 @@ class AsyncCrawlRun(AsyncRun):
             threaded.key_value_store(lease.key_value_store_attempt()),
             _ThreadedReads(threaded.loop, _AttemptReads(self, seed_attempt)),
         )
+        sync_response = Response(sync_page_host, page_response)
         sync_context = CrawlContext(
             crawl_request,
             lease,
@@ -1045,6 +1088,8 @@ class AsyncCrawlRun(AsyncRun):
             sync_page,
             sync_page_host,
             threaded.host,
+            sync_response,
+            request.tier,
         )
         # The thread's calls run on the loop outside the attempt's scope,
         # which waits for the thread, so closing the Run cancels them apart.
@@ -1082,10 +1127,15 @@ class AsyncCrawlRun(AsyncRun):
             method=crawl_request.method.root,
             payload=payload_of(crawl, crawl_request.label, crawl_request.payload),
             headers=dict(crawl_request.headers or {}),
+            depth=crawl_request.depth or 0,
+            attempt=request.attempt,
         )
 
     def _lease_of(
-        self, crawl: AsyncCrawl | Crawl, request: CrawlRequestHandleParams
+        self,
+        crawl: AsyncCrawl | Crawl,
+        request: CrawlRequestHandleParams,
+        ending: AttemptEnding,
     ) -> HandlerAttempt:
         """The lease the attempt's context calls the engine with, on this Run."""
         return HandlerAttempt(
@@ -1094,6 +1144,8 @@ class AsyncCrawlRun(AsyncRun):
             lease_epoch=request.lease_epoch,
             crawl=crawl,
             page_id=request.page_id,
+            attempt_number=request.attempt,
+            ending=ending,
         )
 
     def _stopped(self) -> ClosedError:

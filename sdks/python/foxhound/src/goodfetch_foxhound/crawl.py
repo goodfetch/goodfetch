@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import base64
 import inspect
+import threading
 import weakref
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
+    Literal,
+    NoReturn,
     Protocol,
     TypeVar,
     cast,
@@ -51,6 +54,7 @@ from goodfetch_collie_client.settings import settings_on_wire
 from pydantic import BaseModel
 
 from goodfetch_foxhound.generated.errors import (
+    AttemptEndedError,
     DatasetDuplicateError,
     DatasetKeyInvalidError,
     LabelDuplicateError,
@@ -58,6 +62,7 @@ from goodfetch_foxhound.generated.errors import (
     LabelUnknownError,
     PayloadInvalidError,
     RecordInvalidError,
+    RetryRequestedError,
 )
 from goodfetch_foxhound.generated.models import (
     CrawlRequestEnqueueLinksParams,
@@ -116,6 +121,7 @@ if TYPE_CHECKING:
         MatchedLink,
         RejectedRecord,
     )
+    from goodfetch_foxhound.generated.open_values import FetchTier
     from goodfetch_foxhound.generated.operations import (
         AsyncFoxhoundOperations,
         FoxhoundOperations,
@@ -221,6 +227,67 @@ class CrawlRequest(Generic[P]):
     """The Payload its program attached, typed by its Label."""
     headers: Mapping[str, str] = field(default_factory=_empty_headers)
     """Extra request headers carried from its seed or enqueue (ADR 0093)."""
+    depth: int = 0
+    """Its crawl depth: `0` for a seed, `parent + 1` for a child (ADR 0093)."""
+    attempt: int = 1
+    """Which attempt this is, from `1` (ADR 0093)."""
+
+
+def retry_requested_error(message: str) -> RetryRequestedError:
+    """The `retry_requested` error of a handler's `ctx.retry(message)` (ADR 0093)."""
+    return RetryRequestedError(
+        f"the handler asked to retry its attempt: {message}",
+        fix=(
+            "The request is retried under `crawl.retry.max`: "
+            "raise it for more attempts."
+        ),
+        details={"message": message},
+    )
+
+
+@dataclass
+class AttemptEnding:
+    """Records a handler's own `skip` or `retry` decision for its attempt (ADR 0093)."""
+
+    kind: Literal["skipped", "retry"] | None = None
+    message: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def end(
+        self,
+        kind: Literal["skipped", "retry"],
+        message: str,
+        attempt_number: int,
+        crawl_request_id: str,
+    ) -> NoReturn:
+        """Records `kind` if the attempt has not ended yet and unwinds the handler."""
+        with self._lock:
+            first = self.kind is None
+            if first:
+                self.kind = kind
+                self.message = message
+        if first and kind == "retry":
+            raise retry_requested_error(message)
+        raise _attempt_ended_error(attempt_number, crawl_request_id)
+
+    def ensure_running(self, attempt_number: int, crawl_request_id: str) -> None:
+        """Raises `AttemptEndedError` once the handler ended the attempt itself."""
+        with self._lock:
+            ended = self.kind is not None
+        if ended:
+            raise _attempt_ended_error(attempt_number, crawl_request_id)
+
+
+def _attempt_ended_error(
+    attempt_number: int, crawl_request_id: str
+) -> AttemptEndedError:
+    """The `attempt_ended` error of a call on an attempt that already ended."""
+    return AttemptEndedError(
+        f"the attempt {attempt_number} of the crawl request "
+        f"`{crawl_request_id}` already ended",
+        fix="Make the call before the handler skips, retries or returns.",
+        details={"crawl_request_id": crawl_request_id},
+    )
 
 
 @dataclass(frozen=True)
@@ -241,6 +308,18 @@ class HandlerAttempt:
     """The crawl whose handler it runs."""
     page_id: PageId
     """The page it was given, against whose document a relative `enqueue` resolves."""
+    attempt_number: int = 1
+    """Which attempt this is, from `1`."""
+    ending: AttemptEnding = field(default_factory=AttemptEnding)
+    """How the handler ended the attempt itself, once it did."""
+
+    def end(self, kind: Literal["skipped", "retry"], message: str) -> NoReturn:
+        """Ends the attempt as `kind` and unwinds the handler."""
+        self.ending.end(kind, message, self.attempt_number, self.crawl_request_id)
+
+    def ensure_running(self) -> None:
+        """Raises `AttemptEndedError` once the handler ended the attempt itself."""
+        self.ending.ensure_running(self.attempt_number, self.crawl_request_id)
 
     def lease(self) -> dict[str, object]:
         """The fields naming its lease, which each of its calls carries."""
@@ -933,8 +1012,10 @@ class AsyncCrawlContext(Generic[P]):
         page: AsyncPage,
         page_host: AsyncHandleHost[PageId],
         host: AsyncHandleHost[RunId],
+        response: AsyncResponse,
+        tier: FetchTier,
     ) -> None:
-        """Takes the attempt's request, lease and Run, that Run's calls and its page."""
+        """Takes the attempt's request, lease, Run, calls, page, response and tier."""
         self._request = request
         self._attempt = attempt
         self._run = run
@@ -942,6 +1023,8 @@ class AsyncCrawlContext(Generic[P]):
         self._page = page
         self._page_host = page_host
         self._host = host
+        self._response = response
+        self._tier = tier
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -972,6 +1055,23 @@ class AsyncCrawlContext(Generic[P]):
                 as a PDF its Label's `crawl.content_types` lists.
         """
         return self._page
+
+    @property
+    def response(self) -> AsyncResponse:
+        """The main document's final `AsyncResponse` (ADRs 0093, 0118, 0119)."""
+        return self._response
+
+    def tier(self) -> FetchTier:
+        """The fetch tier serving this attempt, as an open string (ADR 0093)."""
+        return self._tier
+
+    def skip(self, message: str) -> NoReturn:
+        """Skips the request (`skipped`, reason `handler`) (ADR 0093)."""
+        self._attempt.end("skipped", message)
+
+    def retry(self, message: str) -> NoReturn:
+        """Ends the attempt with `retry_requested` (ADR 0093)."""
+        self._attempt.end("retry", message)
 
     @overload
     async def enqueue(
@@ -1062,6 +1162,7 @@ class AsyncCrawlContext(Generic[P]):
         warn_entry(
             "crawl_request.enqueue", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
+        self._attempt.ensure_running()
         options = _request_options(method, body, headers, priority, forefront, key)
         params = self._attempt.enqueue_params(url, label, payload, options)
         return await self._operations.crawl_request_enqueue(params)
@@ -1157,6 +1258,7 @@ class AsyncCrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         options = _links_options(include, exclude, limit, priority)
         answers: list[object] | None = None
         if callable(payload):
@@ -1204,6 +1306,7 @@ class AsyncCrawlContext(Generic[P]):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("crawl_request.push", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._attempt.ensure_running()
         push = self._attempt.push(dataset, records)
         if push.params is not None:
             try:
@@ -1244,6 +1347,7 @@ class AsyncCrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         params = self._attempt.kept_response_params(url, timeout)
         answer = await self._host.call(
             "crawl_request.kept_response", params, timeout_setting="timeout.wait"
@@ -1272,6 +1376,7 @@ class AsyncCrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         params = self._attempt.kept_responses_params(url)
         listed = await self._operations.crawl_request_kept_responses(params)
         return [AsyncResponse(self._page_host, r) for r in listed.responses]
@@ -1295,8 +1400,10 @@ class CrawlContext(Generic[P]):
         page: Page,
         page_host: HandleHost[PageId],
         host: HandleHost[RunId],
+        response: Response,
+        tier: FetchTier,
     ) -> None:
-        """Takes the attempt's request, lease and Run, that Run's calls and its page."""
+        """Takes the attempt's request, lease, Run, calls, page, response and tier."""
         self._request = request
         self._attempt = attempt
         self._run = run
@@ -1304,6 +1411,8 @@ class CrawlContext(Generic[P]):
         self._page = page
         self._page_host = page_host
         self._host = host
+        self._response = response
+        self._tier = tier
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -1334,6 +1443,23 @@ class CrawlContext(Generic[P]):
                 as a PDF its Label's `crawl.content_types` lists.
         """
         return self._page
+
+    @property
+    def response(self) -> Response:
+        """The main document's final `Response` (ADRs 0093, 0118, 0119)."""
+        return self._response
+
+    def tier(self) -> FetchTier:
+        """The fetch tier serving this attempt, as an open string (ADR 0093)."""
+        return self._tier
+
+    def skip(self, message: str) -> NoReturn:
+        """Skips the request (`skipped`, reason `handler`) (ADR 0093)."""
+        self._attempt.end("skipped", message)
+
+    def retry(self, message: str) -> NoReturn:
+        """Ends the attempt with `retry_requested` (ADR 0093)."""
+        self._attempt.end("retry", message)
 
     @overload
     def enqueue(
@@ -1417,6 +1543,7 @@ class CrawlContext(Generic[P]):
         warn_entry(
             "crawl_request.enqueue", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
+        self._attempt.ensure_running()
         options = _request_options(method, body, headers, priority, forefront, key)
         params = self._attempt.enqueue_params(url, label, payload, options)
         return self._operations.crawl_request_enqueue(params)
@@ -1505,6 +1632,7 @@ class CrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         options = _links_options(include, exclude, limit, priority)
         answers: list[object] | None = None
         if callable(payload):
@@ -1549,6 +1677,7 @@ class CrawlContext(Generic[P]):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("crawl_request.push", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._attempt.ensure_running()
         push = self._attempt.push(dataset, records)
         if push.params is not None:
             try:
@@ -1589,6 +1718,7 @@ class CrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         params = self._attempt.kept_response_params(url, timeout)
         answer = self._host.call(
             "crawl_request.kept_response", params, timeout_setting="timeout.wait"
@@ -1617,6 +1747,7 @@ class CrawlContext(Generic[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        self._attempt.ensure_running()
         params = self._attempt.kept_responses_params(url)
         listed = self._operations.crawl_request_kept_responses(params)
         return [Response(self._page_host, r) for r in listed.responses]

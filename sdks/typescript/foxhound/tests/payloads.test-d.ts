@@ -9,6 +9,7 @@ import {
   sitemap,
   type CrawlContext,
   type CrawlRun,
+  type FetchTier,
   type Label,
   type RequestSeed,
   type Seed,
@@ -110,4 +111,26 @@ export async function addedSeeds(run: CrawlRun, context: CrawlContext): Promise<
   await context.run.addSeed("https://shop.test/shelf/1", shelf);
   // @ts-expect-error a Label without a Payload takes none on ctx.run.addSeed
   await context.run.addSeed("https://shop.test/", page, { from: "home" }, { priority: 1 });
+}
+
+// `crawl.handle` infers `CrawlContext<P>` from its Label, exposing typed `payload`, `depth`, `attempt`, `tier()`, `response`, `skip()` and `retry()`.
+export function typedHandlers(): void {
+  const local = new Crawl();
+  const item = local.label("item", { payload: z.object({ sku: z.string() }) });
+  const plain = local.label("plain");
+  local.handle(item, (ctx) => {
+    const sku: string = ctx.request.payload.sku;
+    const depth: number = ctx.request.depth;
+    const attempt: number = ctx.request.attempt;
+    const tier: FetchTier = ctx.tier();
+    const status: number = ctx.response.status();
+    if (sku === "" && depth === 0 && attempt === 1 && tier === "http" && status === 200) {
+      ctx.skip("empty");
+    }
+    if (status === 503) ctx.retry("try again");
+  });
+  local.handle(plain, (ctx) => {
+    const payload: undefined = ctx.request.payload;
+    return payload;
+  });
 }

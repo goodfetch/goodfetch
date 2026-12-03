@@ -2216,7 +2216,7 @@ receiver = "CrawlContext"
 member = "request"
 entry = "none"
 reason = "The attempt's request from `crawl_request.handle`, its Payload typed by its Label, read without a round trip."
-only = "Python holds the request's fields in one `CrawlRequest`; Rust's context reads each with its own method, and TypeScript's holds none."
+only = "TypeScript and Python hold the request's fields in one `CrawlRequest`; Rust's context reads each with its own method."
 words = ["request"]
 form = "read"
 
@@ -2286,6 +2286,42 @@ form = "read"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, from `crawl_request.handle` as Collie's `Response` (ADRs 0093, 0118 and 0119)."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlContext"
+member = "skip"
+entry = "none"
+reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADR 0093)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADR 0093)."
+words = ["retry"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlContext"
 member = "enqueue"
 entry = "crawl_request.enqueue"
 words = ["enqueue"]
@@ -2339,7 +2375,7 @@ receiver = "AsyncCrawlContext"
 member = "request"
 entry = "none"
 reason = "`CrawlContext.request` in the async API."
-only = "Python holds the request's fields in one `CrawlRequest`; Rust's context reads each with its own method, and TypeScript's holds none."
+only = "TypeScript and Python hold the request's fields in one `CrawlRequest`; Rust's context reads each with its own method."
 words = ["request"]
 form = "read"
 
@@ -2405,6 +2441,42 @@ member = "page"
 entry = "none"
 reason = "The page the engine serves the attempt, `crawl_request.handle`'s `page_id` as Collie's `AsyncPage` (ADR 0093)."
 words = ["page"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlContext"
+member = "response"
+entry = "none"
+reason = "`CrawlContext.response` in the async API (ADRs 0093, 0118 and 0119)."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlContext"
+member = "tier"
+entry = "none"
+reason = "`CrawlContext.tier` in the async API (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlContext"
+member = "skip"
+entry = "none"
+reason = "`CrawlContext.skip` in the async API (ADR 0093)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlContext"
+member = "retry"
+entry = "none"
+reason = "`CrawlContext.retry` in the async API (ADR 0093)."
+words = ["retry"]
 form = "read"
 
 [[member]]
@@ -2900,8 +2972,8 @@ package = "goodfetch_foxhound"
 receiver = "(module)"
 member = "CrawlRequest"
 entry = "none"
-reason = "The request a handler's attempt serves, from `crawl_request.handle`: its id, URL, Label, method and typed Payload."
-only = "Python holds the request's fields in one `CrawlRequest`; Rust's context reads each with its own method, and TypeScript's holds none."
+reason = "The request a handler's attempt serves, from `crawl_request.handle`: its id, URL, Label, method, typed Payload, depth and attempt (ADR 0093)."
+only = "TypeScript and Python hold the request's fields in one `CrawlRequest`; Rust's context reads each with its own method."
 words = ["crawl", "request"]
 form = "type"
 

@@ -1123,3 +1123,245 @@ def test_sync_crawl_context_kept_response_and_kept_responses() -> None:
     assert sync_queued_error[0].limit is not None
     assert sync_queued_error[0].limit.key == "timeout.wait"
     assert sync_queued_error[0].details.get("waited_for") == "calls_in_flight"
+
+
+class _ContextContractEngine(ByteStream):
+    """Minimal in-memory engine serving two requests with depth, tier, and response."""
+
+    def __init__(self, run_id: str) -> None:
+        self._run_id = run_id
+        self._incoming: list[bytes] = []
+        self._buffer = b""
+        self._ready = anyio.Event()
+        self._closed = False
+        self.replies: dict[str, dict[str, object]] = {}
+        self.handled = anyio.Event()
+        self.done = threading.Event()
+
+    def _push(self, message: dict[str, object]) -> None:
+        self._incoming.append(f"{json.dumps(message)}\n".encode())
+        self._ready.set()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        while not self._incoming:
+            if self._closed:
+                raise anyio.EndOfStream
+            self._ready = anyio.Event()
+            await self._ready.wait()
+        return self._incoming.pop(0)
+
+    async def send(self, item: bytes | bytearray | memoryview) -> None:
+        self._buffer += bytes(item)
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            if not line.strip():
+                continue
+            parsed: dict[str, object] = json.loads(line)
+            msg_id = parsed.get("id")
+            method = parsed.get("method")
+            if method == "hello":
+                self._push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.0.0",
+                            "engine_instance": "inst",
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                self._push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "run_id": self._run_id,
+                            "lifecycle": "running",
+                            "needs": "foxhound",
+                            "started_as": "new",
+                        },
+                    }
+                )
+                for req_id, depth, attempt, tier in (
+                    ("req-skip", 2, 1, "http"),
+                    ("req-retry", 3, 2, "custom_tier"),
+                ):
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": f"srv-{req_id}",
+                            "method": "crawl_request.handle",
+                            "params": {
+                                "run_id": self._run_id,
+                                "crawl_request": {
+                                    "id": req_id,
+                                    "url": f"https://shop.test/{req_id}",
+                                    "label": "page",
+                                    "method": "GET",
+                                    "depth": depth,
+                                },
+                                "attempt": attempt,
+                                "lease_epoch": 1,
+                                "page_id": f"page-{req_id}",
+                                "session": {
+                                    "id": "session-1",
+                                    "proxy_tier": "none",
+                                    "revalidate": False,
+                                },
+                                "tier": tier,
+                                "response": {
+                                    "url": f"https://shop.test/final/{req_id}",
+                                    "status": 200,
+                                    "status_text": "OK",
+                                    "headers": {"content-type": "text/html"},
+                                    "encoding": "UTF-8",
+                                    "request_id": f"doc-{req_id}",
+                                    "from_service_worker": False,
+                                    "redirect_chain": [
+                                        {
+                                            "url": f"https://shop.test/{req_id}",
+                                            "status": 302,
+                                            "refresh": False,
+                                        },
+                                        {
+                                            "url": f"https://shop.test/bounce/{req_id}",
+                                            "status": 200,
+                                            "refresh": True,
+                                        },
+                                    ],
+                                },
+                            },
+                        }
+                    )
+            elif method == "run.abort":
+                self._push({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif method is None and isinstance(msg_id, str):
+                self.replies[msg_id] = parsed
+                if len(self.replies) == 2:
+                    self.handled.set()
+                    self.done.set()
+
+    async def send_eof(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+
+@pytest.mark.anyio
+async def test_async_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> (
+    None
+):
+    """`AsyncCrawlContext` exposes depth, attempt, tier, response, skip and retry."""
+    from goodfetch_foxhound.generated.errors import (
+        AttemptEndedError,
+        RetryRequestedError,
+    )
+
+    engine = _ContextContractEngine("run-py-async-ctx")
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    observed: list[dict[str, object]] = []
+
+    @crawl.handle(page)
+    async def handle(ctx: AsyncCrawlContext[None]) -> None:
+        observed.append(
+            {
+                "id": ctx.request.id,
+                "depth": ctx.request.depth,
+                "attempt": ctx.request.attempt,
+                "tier": ctx.tier(),
+                "status": ctx.response.status,
+                "url": ctx.response.url,
+                "hops": len(ctx.response.redirect_chain),
+                "refresh": ctx.response.redirect_chain[1].refresh,
+            }
+        )
+        if ctx.request.id == "req-skip":
+            with pytest.raises(AttemptEndedError):
+                ctx.skip("out of stock")
+            with pytest.raises(AttemptEndedError):
+                await ctx.enqueue("/after", page)
+            return
+        with pytest.raises(RetryRequestedError):
+            ctx.retry("rate limited")
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl,
+        seeds=[seed("https://shop.test/req-skip", page)],
+        run_id="run-py-async-ctx",
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    await run.close()
+    await foxhound.close()
+
+    assert len(observed) == 2
+    by_id = {str(item["id"]): item for item in observed}
+    assert by_id["req-skip"] == {
+        "id": "req-skip",
+        "depth": 2,
+        "attempt": 1,
+        "tier": "http",
+        "status": 200,
+        "url": "https://shop.test/final/req-skip",
+        "hops": 2,
+        "refresh": True,
+    }
+    assert by_id["req-retry"]["tier"] == "custom_tier"
+    assert by_id["req-retry"]["attempt"] == 2
+    assert engine.replies["srv-req-skip"].get("result") == {
+        "skipped": {"message": "out of stock"}
+    }
+    err = engine.replies["srv-req-retry"].get("error")
+    assert isinstance(err, dict)
+    assert err["data"]["code"] == "retry_requested"
+
+
+def test_sync_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> None:
+    """Sync `CrawlContext` exposes depth, attempt, tier, response, skip and retry."""
+    from goodfetch_foxhound.generated.errors import AttemptEndedError
+
+    engine = _ContextContractEngine("run-py-sync-ctx")
+    crawl = Crawl()
+    page = crawl.label("page")
+    tiers: dict[str, str] = {}
+
+    @crawl.handle(page)
+    def handle(ctx: CrawlContext[None]) -> None:
+        tiers[ctx.request.id] = ctx.tier()
+        assert ctx.response.status == 200
+        assert len(ctx.response.redirect_chain) == 2
+        if ctx.request.id == "req-skip":
+            assert ctx.request.depth == 2
+            assert ctx.request.attempt == 1
+            with pytest.raises(AttemptEndedError):
+                ctx.skip("sync skip")
+            with pytest.raises(AttemptEndedError):
+                ctx.enqueue("/after", page)
+            return
+        ctx.retry("sync retry")
+
+    with connect_over(engine) as foxhound:
+        run = foxhound.start_crawl(
+            crawl,
+            seeds=[seed("https://shop.test/req-skip", page)],
+            run_id="run-py-sync-ctx",
+        )
+        assert engine.done.wait(timeout=WAIT_SECONDS)
+        run.close()
+
+    assert tiers == {"req-skip": "http", "req-retry": "custom_tier"}
+    assert engine.replies["srv-req-skip"].get("result") == {
+        "skipped": {"message": "sync skip"}
+    }
+    err = engine.replies["srv-req-retry"].get("error")
+    assert isinstance(err, dict)
+    assert err["data"]["code"] == "retry_requested"

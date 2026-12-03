@@ -79,6 +79,7 @@ pub use goodfetch_protocol::foxhound::error_code;
 pub use goodfetch_protocol::foxhound::export::{
     ExportCompression, ExportFormat, ExportId, ExportSaved,
 };
+pub use goodfetch_protocol::foxhound::fetch::FetchTier;
 pub use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, EnqueuedLinks, HttpMethod, MatchedLink, NotAddedReason,
 };

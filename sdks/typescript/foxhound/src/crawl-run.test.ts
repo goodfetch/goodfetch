@@ -7,13 +7,16 @@ import { playScript, test } from "@goodfetch/test-support";
 import { describe, expect, expectTypeOf } from "vitest";
 import { crawl, listing } from "../tests/programs/two-page-types.ts";
 import {
+  AttemptEndedError,
   Crawl,
+  RetryRequestedError,
   seed,
   type CrawlRun,
   type CrawlRunProgress,
   type CrawlRunReport,
   type ResponseUnavailableError,
 } from "./index.ts";
+import { z } from "zod";
 import { connectOver } from "./testing.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -239,5 +242,198 @@ describe("a crawl's Run", () => {
     expect(sessionNewPages).toHaveLength(2);
     expect(runNewPages).toHaveLength(1);
     expect(runNewPages[0]).not.toHaveProperty("attempt");
+  });
+
+  test("exposes typed payload, depth, attempt, tier(), response, skip() and retry() on CrawlContext", async () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let emit: ((chunk: Uint8Array) => void) | undefined;
+    let closeReadable: (() => void) | undefined;
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        emit = (chunk) => controller.enqueue(chunk);
+        closeReadable = () => controller.close();
+      },
+    });
+    const send = (message: Record<string, unknown>): void => {
+      emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
+    };
+    const replies = new Map<string, Record<string, unknown>>();
+    let resolveHandled: (() => void) | undefined;
+    const allHandled = new Promise<void>((resolve) => {
+      resolveHandled = resolve;
+    });
+    let buffer = "";
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        buffer += decoder.decode(chunk, { stream: true });
+        for (;;) {
+          const newline = buffer.indexOf("\n");
+          if (newline < 0) break;
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (!line.trim()) continue;
+          const parsed: unknown = JSON.parse(line);
+          if (!isRecord(parsed)) continue;
+          const id = parsed["id"];
+          const method = parsed["method"];
+          if (method === "hello") {
+            send({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                protocol_version: "0.1",
+                product: "foxhound",
+                product_version: "0.0.0",
+                engine_instance: "inst",
+              },
+            });
+          } else if (method === "crawl.start") {
+            send({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                run_id: "run-ctx",
+                lifecycle: "running",
+                needs: "foxhound",
+                started_as: "new",
+              },
+            });
+            for (const [reqId, depth, attempt, tier] of [
+              ["req-skip", 2, 1, "http"],
+              ["req-retry", 3, 2, "custom_tier"],
+            ] as const) {
+              send({
+                jsonrpc: "2.0",
+                id: `srv-${reqId}`,
+                method: "crawl_request.handle",
+                params: {
+                  run_id: "run-ctx",
+                  crawl_request: {
+                    id: reqId,
+                    url: `https://shop.test/${reqId}`,
+                    label: "book",
+                    method: "GET",
+                    depth,
+                    payload: { sku: reqId },
+                  },
+                  attempt,
+                  lease_epoch: 1,
+                  page_id: `page-${reqId}`,
+                  session: { id: "session-1", proxy_tier: "none", revalidate: false },
+                  tier,
+                  response: {
+                    url: `https://shop.test/final/${reqId}`,
+                    status: 200,
+                    status_text: "OK",
+                    headers: { "content-type": "text/html" },
+                    encoding: "UTF-8",
+                    request_id: `doc-${reqId}`,
+                    from_service_worker: false,
+                    redirect_chain: [
+                      { url: `https://shop.test/${reqId}`, status: 302, refresh: false },
+                      { url: `https://shop.test/bounce/${reqId}`, status: 200, refresh: true },
+                    ],
+                  },
+                },
+              });
+            }
+          } else if (method === "run.abort") {
+            send({ jsonrpc: "2.0", id, result: {} });
+          } else if (method === undefined && typeof id === "string") {
+            replies.set(id, parsed);
+            if (replies.size === 2) resolveHandled?.();
+          }
+        }
+      },
+      close() {
+        closeReadable?.();
+      },
+    });
+
+    const c = new Crawl();
+    const book = c.label("book", { payload: z.object({ sku: z.string() }) });
+    const observed: unknown[] = [];
+    let caughtSkip: unknown;
+    let postSkipError: unknown;
+    let caughtRetry: unknown;
+    c.handle(book, async (ctx) => {
+      observed.push({
+        sku: ctx.request.payload.sku,
+        depth: ctx.request.depth,
+        attempt: ctx.request.attempt,
+        tier: ctx.tier(),
+        status: ctx.response.status(),
+        url: ctx.response.url(),
+        hops: ctx.response.redirectChain(),
+      });
+      if (ctx.request.id === "req-skip") {
+        try {
+          ctx.skip("out of stock");
+        } catch (err) {
+          caughtSkip = err;
+          try {
+            await ctx.enqueue("/after", book, { sku: "after" });
+          } catch (afterErr) {
+            postSkipError = afterErr;
+          }
+        }
+        return;
+      }
+      try {
+        ctx.retry("rate limited");
+      } catch (err) {
+        caughtRetry = err;
+      }
+    });
+
+    const foxhound = await connectOver({ readable, writable });
+    const run = await foxhound.startCrawl(c, {
+      seeds: [seed("https://shop.test/req-skip", book, { sku: "req-skip" })],
+      runId: "run-ctx",
+    });
+    await allHandled;
+    await run.close();
+    await foxhound.close();
+
+    expect(caughtSkip).toBeInstanceOf(AttemptEndedError);
+    expect(postSkipError).toBeInstanceOf(AttemptEndedError);
+    expect(caughtRetry).toBeInstanceOf(RetryRequestedError);
+
+    expect(observed).toEqual([
+      {
+        sku: "req-skip",
+        depth: 2,
+        attempt: 1,
+        tier: "http",
+        status: 200,
+        url: "https://shop.test/final/req-skip",
+        hops: [
+          { url: "https://shop.test/req-skip", status: 302, refresh: false },
+          { url: "https://shop.test/bounce/req-skip", status: 200, refresh: true },
+        ],
+      },
+      {
+        sku: "req-retry",
+        depth: 3,
+        attempt: 2,
+        tier: "custom_tier",
+        status: 200,
+        url: "https://shop.test/final/req-retry",
+        hops: [
+          { url: "https://shop.test/req-retry", status: 302, refresh: false },
+          { url: "https://shop.test/bounce/req-retry", status: 200, refresh: true },
+        ],
+      },
+    ]);
+    expect(replies.get("srv-req-skip")).toMatchObject({
+      result: { skipped: { message: "out of stock" } },
+    });
+    expect(replies.get("srv-req-retry")).toMatchObject({
+      error: {
+        message: expect.stringContaining("rate limited"),
+        data: { code: "retry_requested", retryable: true },
+      },
+    });
   });
 });

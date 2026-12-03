@@ -18,6 +18,7 @@ export type { Limits, Money } from "./limits.ts";
 export type { PageSettings, RunSettings, SessionSettings, Settings } from "./generated/settings.ts";
 export type { Logger } from "./logger.ts";
 export { SecretPlaceholder, secret, type SecretRequest, type SecretResolver } from "./secrets.ts";
+export type { LocatorFilterOptions, RoleOptions, TextMatch, TextOptions } from "./locator.ts";
 export { Run } from "./run.ts";
 export type { Effect, EffectOptions, EffectResult } from "./effect.ts";
 export {
@@ -92,6 +93,7 @@ export type {
 } from "./generated/plugins.ts";
 export type {
   Acted,
+  AriaRole,
   BlockCause,
   BrowserLaunchParams,
   BrowserLaunchResult,

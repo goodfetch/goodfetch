@@ -685,6 +685,11 @@ const FIELD_VALUES_MODULE: &str = "../field-values.ts";
 /// `SecretPlaceholder` (ADR 0092).
 const SECRETS_MODULE: &str = "../secrets.ts";
 
+/// The hand-written module of Collie's client package that holds the
+/// locator constructors and combinators (`PageLocators`, `LocatorMethods`;
+/// ADR 0085).
+const LOCATOR_MODULE: &str = "../locator.ts";
+
 /// The type parameter of a member typed by the fields its caller declares.
 const FIELDS: &str = "Fields";
 
@@ -929,8 +934,16 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     } else {
         String::new()
     };
+    let has_locators = handles
+        .iter()
+        .any(|handle| matches!(handle.namespace, "page" | "locator"));
+    let locators = if has_locators {
+        format!("import {{ LocatorMethods, PageLocators }} from \"{LOCATOR_MODULE}\";\n")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -1038,9 +1051,14 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             text,
             "\nlet idIn{class}: (handle: {class}) => {id_type};\n\n/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */\nexport function idOf{class}(handle: {class}): {id_type} {{\n  return idIn{class}(handle);\n}}\n"
         );
+        let base = match handle.namespace {
+            "page" => "PageLocators",
+            "locator" => "LocatorMethods",
+            _ => "Handle",
+        };
         let _ = write!(
             text,
-            "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends Handle{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
+            "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends {base}{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
             handle.namespace
         );
         let opened = handle.reads.as_ref().map(|reads| &reads.opened);
@@ -1092,6 +1110,15 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&on);
         text.push_str(&builder_members(handle));
+        if handle.namespace == "page" {
+            text.push_str(
+                "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n",
+            );
+        } else if handle.namespace == "locator" {
+            text.push_str(
+                "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n",
+            );
+        }
         if handle.closes() {
             text.push_str(
                 "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",

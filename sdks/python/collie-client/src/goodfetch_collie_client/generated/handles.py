@@ -17,6 +17,7 @@ from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
 from goodfetch_collie_client.secrets import SecretPlaceholder
+from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators
 from goodfetch_collie_client.settings import settings_on_wire
 
 from . import models
@@ -456,7 +457,7 @@ class AsyncPageTouchscreen:
         return result_of(models.Acted, await self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class AsyncPage(AsyncHandle):
+class AsyncPage(AsyncPageLocators):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: AsyncHandleHost[models.PageId], session: AsyncSession) -> None:
@@ -814,6 +815,12 @@ class AsyncPage(AsyncHandle):
         """
         return AsyncLocator(self._host.child(models.Locator(page_id=self._host.id, selector=selector)))
 
+    def _page_id(self) -> models.PageId:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> AsyncLocator:
+        return AsyncLocator(self._host.child(value))
+
     async def __aenter__(self) -> Self:
         """Holds it for an `async with` block, which closes it."""
         return self
@@ -823,7 +830,7 @@ class AsyncPage(AsyncHandle):
         await self.close()
 
 
-class AsyncLocator(AsyncHandle):
+class AsyncLocator(AsyncLocatorMethods):
     """A `locator` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: AsyncHandleHost[models.Locator]) -> None:
@@ -1144,6 +1151,15 @@ class AsyncLocator(AsyncHandle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("locator.wait_for_function", params, timeout_setting="timeout.wait")).value
+
+    def _locator_id(self) -> models.Locator:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> AsyncLocator:
+        return AsyncLocator(self._host.child(value))
+
+    async def _count_matches(self) -> int:
+        return await self.count()
 
 
 class AsyncSchedule(AsyncHandle):
@@ -1624,7 +1640,7 @@ class PageTouchscreen:
         return result_of(models.Acted, self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class Page(Handle):
+class Page(PageLocators):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: HandleHost[models.PageId], session: Session) -> None:
@@ -1982,6 +1998,12 @@ class Page(Handle):
         """
         return Locator(self._host.child(models.Locator(page_id=self._host.id, selector=selector)))
 
+    def _page_id(self) -> models.PageId:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> Locator:
+        return Locator(self._host.child(value))
+
     def __enter__(self) -> Self:
         """Holds it for a `with` block, which closes it."""
         return self
@@ -1991,7 +2013,7 @@ class Page(Handle):
         self.close()
 
 
-class Locator(Handle):
+class Locator(LocatorMethods):
     """A `locator` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: HandleHost[models.Locator]) -> None:
@@ -2312,6 +2334,15 @@ class Locator(Handle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("locator.wait_for_function", params, timeout_setting="timeout.wait")).value
+
+    def _locator_id(self) -> models.Locator:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> Locator:
+        return Locator(self._host.child(value))
+
+    def _count_matches(self) -> int:
+        return self.count()
 
 
 class Schedule(Handle):

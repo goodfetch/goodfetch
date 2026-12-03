@@ -45,18 +45,16 @@ pub(super) struct Named {
 pub(super) fn foxhound_only(command: &Command, arguments: &[OsString]) -> Option<Named> {
     let words = words(arguments);
     let (first, second) = (words.first()?, words.get(1));
-    let subcommand = foxhound_names::COMMANDS
+    let longest_command = foxhound_names::COMMANDS
         .iter()
         .filter_map(|path| {
             let parts: Vec<&str> = path.split('.').collect();
-            (parts.len() > 2
-                && words.len() >= parts.len()
+            (words.len() >= parts.len()
                 && parts.iter().zip(&words).all(|(part, word)| part == word))
             .then_some((*path, parts.len()))
         })
-        .max_by_key(|(_, len)| *len)
-        .map(|(path, _)| path);
-    if let Some(path) = subcommand {
+        .max_by_key(|(_, len)| *len);
+    if let Some((path, _)) = longest_command.filter(|(_, len)| *len > 2) {
         return Some(Named {
             name: path.to_owned(),
             operation: false,
@@ -72,17 +70,7 @@ pub(super) fn foxhound_only(command: &Command, arguments: &[OsString]) -> Option
             operation: true,
         });
     }
-    let path = foxhound_names::COMMANDS
-        .iter()
-        .filter_map(|path| {
-            let parts: Vec<&str> = path.split('.').collect();
-            (words.len() >= parts.len()
-                && parts.iter().zip(&words).all(|(part, word)| part == word))
-            .then_some((*path, parts.len()))
-        })
-        .max_by_key(|(_, len)| *len)
-        .map(|(path, _)| path);
-    if let Some(path) = path {
+    if let Some((path, _)) = longest_command {
         return Some(Named {
             name: path.to_owned(),
             operation: false,

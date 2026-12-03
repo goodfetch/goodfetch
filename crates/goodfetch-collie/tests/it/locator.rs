@@ -453,17 +453,18 @@ fn traced_counts(env: &TestEnv) -> BTreeMap<String, usize> {
 /// A click on a target with no animation or transition running checks and
 /// arms in one round trip into the guard's world, sends its three pointer
 /// events and disarms through the kept guard bundle handle: no stability
-/// wait, no second check (ADR 0019's speed target; ADR 0140 C3 #1893 and
-/// C4-2). Live hiding and the Consent prompt runner's answering are off,
-/// and the Page check matches by URL alone, so that the Run trace holds the
-/// guard's commands beside block detection's one read of the document the
-/// `goto` reached (since a rule reads a 200 page's captcha widget), the
-/// wall test's start in it, which runs with the answering off, and the
-/// `goto`'s question to the runner whether its first pass there found a
-/// prompt to wait on (ADR 0048): the guard shares the document's kept
-/// isolated world (3 `Page.createIsolatedWorld` total) and invokes disarm
-/// via `Runtime.callFunctionOn` on the kept bundle handle (6
-/// `Runtime.callFunctionOn` total).
+/// wait, no second check (ADR 0019's speed target; ADR 0140 C3 #1893,
+/// C4-1 `4b84d7e691`, and C4-2 `4727180a3f`). Live hiding and the Consent
+/// prompt runner's answering are off, and the Page check matches by URL
+/// alone, so every isolated-world call on the document shares its single
+/// kept guard world (1 `Page.createIsolatedWorld` total, ADR 0140 C4-2)
+/// and the Run trace holds 6 `Runtime.callFunctionOn` calls total:
+/// (1) the Consent wall test's start (`consent::begin`, ADR 0048),
+/// (2) composed block detection + first-pass prompt check (`C4-1`
+/// `4b84d7e691`), (3) `persist_page_state`'s `localStorage` read after
+/// `goto` (`a1a3b4f1d3`), (4) guard check/arm, (5) guard disarm via the
+/// kept bundle handle (`C3` `8d3b435599`), and (6) `persist_page_state`'s
+/// `localStorage` read after `act` (`a1a3b4f1d3`).
 /// Covers: story:5-2, operation:locator.click
 #[test]
 fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
@@ -500,7 +501,7 @@ fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
             counts.get("Input.dispatchMouseEvent"),
             counts.get("Runtime.enable"),
         ),
-        (&json!({}), Some(&3), Some(&6), Some(&3), None),
+        (&json!({}), Some(&1), Some(&6), Some(&3), None),
         "{counts:?}"
     );
 }

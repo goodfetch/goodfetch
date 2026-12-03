@@ -282,7 +282,7 @@ fn on_the_pinned_build<T>(
 ) -> T {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).expect("the Proving ground starts");
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let proxy = fixtures.proxies[PROXY].clone();
     let credentials = Credentials {
         username: fixtures.proxy_credentials.username.clone(),

@@ -114,6 +114,9 @@ pub(crate) enum Command {
 /// Where the samples are written, from the workspace's folder.
 const OUTPUT: &str = "target/docs-samples";
 
+/// The extracted docs-samples manifest, from the workspace's folder.
+pub(crate) const MANIFEST_PATH: &str = "target/docs-samples/manifest.json";
+
 /// Folders of `docs/` that publish no Product-section pages: the decisions,
 /// the agents' configuration, `TESTING.md`'s sections, and root pages (which
 /// are not rendered into Product sections and ignored by `language-check`).
@@ -283,18 +286,11 @@ struct Extraction {
     findings: Vec<Finding>,
 }
 
-fn extract(root: &Path) -> Result<ExitCode> {
-    extract_inner(root, false)
+pub(crate) fn extract(root: &Path) -> Result<ExitCode> {
+    extract_to(root, output::line)
 }
 
-/// Extracts docs samples into `<root>/target/docs-samples/` without printing
-/// progress to stdout, for callers whose stdout is machine-readable (such as
-/// `xtask stress select` preparing a base checkout; `GE3`, #4381).
-pub(crate) fn extract_quiet(root: &Path) -> Result<ExitCode> {
-    extract_inner(root, true)
-}
-
-fn extract_inner(root: &Path, quiet: bool) -> Result<ExitCode> {
+pub(crate) fn extract_to(root: &Path, write: fn(&str)) -> Result<ExitCode> {
     let output = root.join(OUTPUT);
     let mut extraction = Extraction::default();
     for source in sources(root)? {
@@ -325,7 +321,7 @@ fn extract_inner(root: &Path, quiet: bool) -> Result<ExitCode> {
             std::fs::remove_dir_all(&output)
                 .with_context(|| format!("clearing {}", output.display()))?;
         }
-        return Ok(check::report(&extraction.findings));
+        return Ok(check::report_to(&extraction.findings, write));
     }
 
     let mut desired: BTreeMap<String, String> = BTreeMap::new();
@@ -374,12 +370,10 @@ fn extract_inner(root: &Path, quiet: bool) -> Result<ExitCode> {
         }
     }
     let pruned = prune_stale(&output, &output, &desired)?;
-    if !quiet {
-        output::line(&format!(
-            "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
-            extraction.files.len()
-        ));
-    }
+    write(&format!(
+        "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
+        extraction.files.len()
+    ));
     Ok(ExitCode::SUCCESS)
 }
 

@@ -911,7 +911,8 @@ fn the_light_browser_bridge_applies_per_host_tls_exceptions_pins_and_client_cert
             let _ = std::fs::remove_dir_all(&path);
         }
     }
-    let ca = proving_ground.description().ca.display();
+    let ca_path = proving_ground.description().ca;
+    let ca = ca_path.display();
     let start_engine = |config_toml: String| {
         env.user_configuration(&config_toml);
         crate::attached_with(&env, None, |command| {

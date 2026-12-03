@@ -124,12 +124,11 @@ const ZERO_STEP_ENTRY: Narrowed = Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-///
 /// Paths reached by zero gate steps (`ci/just/dev.just`, `ci/just/release.just`,
 /// and non-gate helper scripts) live canonically in
 /// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
 /// share one Guard-v2-verified source of truth.
-const NARROWED: [Narrowed; 45] = [
+const NARROWED: [Narrowed; 44] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -146,7 +145,7 @@ const NARROWED: [Narrowed; 45] = [
         member: Some(XTASK),
     },
     // Helper scripts executed directly by xtask tests (`xtask/src/gate/tests.rs`,
-    // `xtask/tests/it/mutants.rs`, `xtask/tests/it/gate_backstop.rs`).
+    // `xtask/tests/it/mutants.rs`).
     Narrowed {
         path: "ci/mutants.sh",
         steps: &[Step::Linux],
@@ -154,11 +153,6 @@ const NARROWED: [Narrowed; 45] = [
     },
     Narrowed {
         path: "ci/t3-run.sh",
-        steps: &[Step::Linux],
-        member: Some(XTASK),
-    },
-    Narrowed {
-        path: "ci/backstop-green.sh",
         steps: &[Step::Linux],
         member: Some(XTASK),
     },

@@ -532,7 +532,7 @@ fn base_listings(
         let checkout = Checkout::new(root, base)?;
         let listed = checkout
             .build_console(runners.cargo, &target_directory)
-            .and_then(|()| extract_base_docs_samples_if_needed(root, checkout.path(), base))
+            .and_then(|()| checkout.extract_docs_samples())
             .and_then(|()| {
                 for &runner in &missing {
                     output::error(&format!(
@@ -714,6 +714,15 @@ impl<'a> Checkout<'a> {
         )
     }
 
+    /// Extracts the checkout's own docs samples into its `target/docs-samples/`
+    /// when the head workspace has an extracted manifest, so base and head
+    /// share identical manifest presence during pytest listing (avoiding
+    /// `[NOTSET]` placeholders in the base checkout that `stress` would
+    /// otherwise report as `error[deleted-test]`).
+    fn extract_docs_samples(&self) -> Result<()> {
+        extract_docs_samples_if_present(self.root, &self.path)
+    }
+
     fn run_install(&self, command: &mut Process, name: &str) -> Result<()> {
         let output = command
             .current_dir(&self.path)
@@ -748,26 +757,14 @@ impl<'a> Checkout<'a> {
     }
 }
 
-/// When HEAD has extracted `target/docs-samples/manifest.json` and the base
-/// checkout carries `docs/`, extracts docs samples into the base checkout so
-/// `pytest` and `vitest` collect the same sample tests rather than `[NOTSET]`
-/// placeholders that trigger false `error[deleted-test]` findings (`GE3`, #4381).
-fn extract_base_docs_samples_if_needed(
-    head_root: &Path,
-    base_checkout: &Path,
-    base: &str,
-) -> Result<()> {
-    if !head_root
-        .join("target/docs-samples/manifest.json")
-        .is_file()
-        || !base_checkout.join("docs").is_dir()
-    {
+fn extract_docs_samples_if_present(root: &Path, checkout: &Path) -> Result<()> {
+    if !root.join(crate::docs_samples::MANIFEST_PATH).is_file() {
         return Ok(());
     }
-    let code = crate::docs_samples::extract_quiet(base_checkout)
-        .with_context(|| format!("extracting docs samples in base checkout {base}"))?;
-    if code != ExitCode::SUCCESS {
-        bail!("extracting docs samples in base checkout {base} failed");
+    let exit = crate::docs_samples::extract_to(checkout, output::error)
+        .context("extracting docs samples in the checkout of the base")?;
+    if exit != ExitCode::SUCCESS {
+        bail!("xtask docs-samples extract in the checkout of the base failed");
     }
     Ok(())
 }
@@ -1084,37 +1081,45 @@ reason = "Pre-existing baseline failure"
     }
 
     #[test]
-    fn base_checkout_extracts_docs_samples_when_head_has_manifest() {
-        let head = tempfile::tempdir().unwrap();
-        let base = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(base.path().join("docs")).unwrap();
+    fn extract_docs_samples_mirrors_head_manifest_presence_and_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let docs = checkout.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
         std::fs::write(
-            base.path().join("docs/guide.md"),
-            "# Guide\n\n```python\nprint('ok')\n```\n",
+            docs.join("guide.md"),
+            "# Guide\n\n```python\nprint('hello')\n```\n",
         )
         .unwrap();
 
-        // Without HEAD manifest, base checkout stays untouched.
-        extract_base_docs_samples_if_needed(head.path(), base.path(), "deadbeef").unwrap();
+        let checkout_manifest = checkout.path().join(crate::docs_samples::MANIFEST_PATH);
+
+        // When head has no extracted manifest, base checkout skips extraction.
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        assert!(!checkout_manifest.exists());
+
+        // When head has an extracted manifest, base checkout extracts its own.
+        let root_manifest = root.path().join(crate::docs_samples::MANIFEST_PATH);
+        std::fs::create_dir_all(root_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&root_manifest, "{\"samples\":[]}\n").unwrap();
+
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        let manifest_text = std::fs::read_to_string(&checkout_manifest).unwrap();
         assert!(
-            !base
-                .path()
-                .join("target/docs-samples/manifest.json")
-                .exists(),
-            "base checkout should not extract when HEAD has no docs-samples manifest"
+            manifest_text.contains("docs/guide.md"),
+            "expected extracted manifest to contain docs/guide.md, got: {manifest_text}"
         );
 
-        // Once HEAD has target/docs-samples/manifest.json, base checkout extracts quietly.
-        let head_manifest = head.path().join("target/docs-samples/manifest.json");
-        std::fs::create_dir_all(head_manifest.parent().unwrap()).unwrap();
-        std::fs::write(&head_manifest, "{}\n").unwrap();
-
-        extract_base_docs_samples_if_needed(head.path(), base.path(), "deadbeef").unwrap();
+        // Malformed docs samples in the base checkout fail closed.
+        std::fs::write(
+            docs.join("guide.md"),
+            "# Guide\n\n```json mcp-answer\n{\"ok\": true}\n```\n",
+        )
+        .unwrap();
+        let err = extract_docs_samples_if_present(root.path(), checkout.path()).unwrap_err();
         assert!(
-            base.path()
-                .join("target/docs-samples/manifest.json")
-                .is_file(),
-            "base checkout must extract target/docs-samples/manifest.json to prevent [NOTSET] false deleted-test errors"
+            err.to_string().contains("docs-samples extract"),
+            "unexpected error: {err}"
         );
     }
 }

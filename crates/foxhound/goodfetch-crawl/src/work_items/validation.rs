@@ -10,7 +10,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::hostile_input;
 use goodfetch_frontier::payload::Payload;
-use goodfetch_protocol::foxhound::crawl::{Seed, SitemapSeed};
+use goodfetch_protocol::foxhound::crawl::{Seed, SitemapRule, SitemapSeed};
 use goodfetch_protocol::foxhound::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
@@ -43,23 +43,41 @@ pub(crate) fn is_http_token_byte(byte: u8) -> bool {
     )
 }
 
-/// Checks `headers` on a seed or enqueue: refuses invalid HTTP header names,
-/// ADR 0033's forbidden headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`,
-/// method overrides) with `header_forbidden`, and CR/LF/NUL characters with
-/// `header_value_invalid`.
+/// Checks `headers` and `secret_headers` on a seed or enqueue (ADRs 0033,
+/// 0092 and 0104): refuses invalid HTTP header names, forbidden headers,
+/// case-insensitive duplicates or overlap between `headers` and
+/// `secret_headers`, and CR/LF/NUL characters in header names or values.
 ///
 /// # Errors
 ///
 /// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Result<(), CallError> {
+pub(crate) fn check_headers(
+    headers: &BTreeMap<String, String>,
+    secret_headers: &BTreeMap<String, SecretHeader>,
+) -> Result<(), CallError> {
+    check_plain_headers(headers)?;
+    check_secret_headers(headers, secret_headers)
+}
+
+/// Checks that `name` is a safe, syntactically valid RFC 9110 HTTP header token.
+fn check_header_name(name: &str) -> Result<(), CallError> {
+    hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
+    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        return Err(CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+            format!("The header name `{name}` is not a valid HTTP header token."),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks plain `headers` on a seed or enqueue: refuses invalid HTTP header
+/// names, ADR 0033's forbidden headers (`Host`, `Cookie`, `Authorization`,
+/// `Proxy-*`, method overrides) with `header_forbidden`, and CR/LF/NUL
+/// characters with `header_value_invalid`.
+fn check_plain_headers(headers: &BTreeMap<String, String>) -> Result<(), CallError> {
     for (name, value) in headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
+        check_header_name(name)?;
         if is_forbidden_request_header(name) {
             return Err(CallError::new(
                 &HEADER_FORBIDDEN,
@@ -74,29 +92,37 @@ pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Resul
     Ok(())
 }
 
+/// Checks the non-secret prefix or Basic username of `header` for CR/LF/NUL
+/// characters.
+fn check_secret_header_value(name: &str, header: &SecretHeader) -> Result<(), CallError> {
+    match header {
+        SecretHeader::Value {
+            prefix: Some(prefix),
+            ..
+        } => {
+            hostile_input::check_header_value(name, prefix).map_err(|invalid| invalid.error())?;
+        }
+        SecretHeader::Basic { username, .. } => {
+            hostile_input::check_header_value(name, username).map_err(|invalid| invalid.error())?;
+        }
+        SecretHeader::Value { prefix: None, .. } => {}
+    }
+    Ok(())
+}
+
 /// Checks `secret_headers` on a seed or enqueue (ADRs 0033, 0092 and 0104):
 /// refuses invalid HTTP header names, case-insensitive duplicates or overlap
 /// with `plain_headers` (`invalid_params`), CR/LF/NUL characters
 /// (`header_value_invalid`), and forbidden headers other than `Authorization`
 /// carrying a Secret placeholder optionally after an auth scheme
 /// (`header_forbidden`).
-///
-/// # Errors
-///
-/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_secret_headers(
+fn check_secret_headers(
     plain_headers: &BTreeMap<String, String>,
     secret_headers: &BTreeMap<String, SecretHeader>,
 ) -> Result<(), CallError> {
     let mut seen: Vec<&str> = Vec::with_capacity(secret_headers.len());
     for (name, header) in secret_headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
+        check_header_name(name)?;
         if seen
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(name))
@@ -126,26 +152,13 @@ pub(crate) fn check_request_secret_headers(
                 &HeaderForbiddenDetails { name: name.clone() },
             ));
         }
-        match header {
-            SecretHeader::Value {
-                prefix: Some(prefix),
-                ..
-            } => {
-                hostile_input::check_header_value(name, prefix)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Basic { username, .. } => {
-                hostile_input::check_header_value(name, username)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Value { prefix: None, .. } => {}
-        }
+        check_secret_header_value(name, header)?;
         seen.push(name);
     }
     Ok(())
 }
 
-/// A seed checked as [`check_seed`] does, its Payload serialized once,
+/// A seed checked as [`check_seeds`] does, its Payload serialized once,
 /// for its check and for the run file (#1896).
 #[derive(Clone, Debug)]
 pub(crate) struct CheckedSeed {
@@ -175,8 +188,15 @@ impl CheckedSeed {
     }
 }
 
-/// Checks each of `seeds` as [`check_seed`] does, failing at the first
-/// that does not hold.
+/// Checks each of `seeds` before admission, failing at the first that does not
+/// hold: a request's headers, declared Label and serialized Payload against its
+/// schema and cap, and a sitemap or syndication seed's rule patterns and
+/// payload-free Labels.
+///
+/// # Errors
+///
+/// `header_value_invalid`, `invalid_params`, `header_forbidden`,
+/// `label_unknown`, `payload_invalid` or `pattern_unsupported`.
 pub(crate) fn check_seeds(
     invariants: &Invariants,
     seeds: impl IntoIterator<Item = Seed>,
@@ -188,56 +208,50 @@ pub(crate) fn check_seeds(
         .collect()
 }
 
-/// Checks `seed` before it is admitted: a request's Label, one the crawl
-/// declares, and its Payload, serialized once, against its Label's schema
-/// and the cap the Run's `invariants` hold, and a sitemap seed's rules,
-/// each pattern one the engine matches (`pattern_unsupported`), kept
-/// compiled for its sitemaps' reads, and each Label one the crawl declares
-/// that takes no Payload, since an entry carries none.
-///
-/// # Errors
-///
-/// `label_unknown`, `payload_invalid` or `pattern_unsupported`.
-pub(crate) fn check_seed(
+/// Compiles and validates the URL rules and payload-free Labels of a sitemap
+/// or syndication seed.
+fn check_source_rules(
+    invariants: &Invariants,
+    rules: &[SitemapRule],
+    work: &CountedWork,
+) -> Result<(), CallError> {
+    invariants
+        .frontier()
+        .know_sitemap_rules(rules)
+        .map_err(CallError::from)?;
+    let payloads = invariants.payloads();
+    rules
+        .iter()
+        .try_for_each(|rule| payloads.check(&rule.label, None, work))
+}
+
+/// Checks one `seed` before admission.
+fn check_seed(
     invariants: &Invariants,
     mut seed: Seed,
     work: &CountedWork,
 ) -> Result<CheckedSeed, CallError> {
-    let payloads = invariants.payloads();
     match &mut seed {
         Seed::Request(request) => {
-            check_request_headers(&request.headers)?;
-            check_request_secret_headers(&request.headers, &request.secret_headers)?;
+            check_headers(&request.headers, &request.secret_headers)?;
             let payload = request
                 .payload
                 .take()
                 .map(|payload| Arc::new(Payload::of(payload, work)));
-            payloads.check(&request.label, payload.as_deref(), work)?;
+            invariants
+                .payloads()
+                .check(&request.label, payload.as_deref(), work)?;
             Ok(CheckedSeed { seed, payload })
         }
         Seed::Sitemap(sitemap) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&sitemap.rules)
-                .map_err(CallError::from)?;
-            sitemap
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
+            check_source_rules(invariants, &sitemap.rules, work)?;
             Ok(CheckedSeed {
                 seed,
                 payload: None,
             })
         }
         Seed::Syndication(syndication) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&syndication.rules)
-                .map_err(CallError::from)?;
-            syndication
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
+            check_source_rules(invariants, &syndication.rules, work)?;
             Ok(CheckedSeed {
                 seed,
                 payload: None,

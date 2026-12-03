@@ -83,7 +83,7 @@ fn a_sites_429_through_a_proxy_writes_no_domain_limit_and_no_proxy_ceiling_where
     let planted = rows(&file, "domain_limits");
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let proxies = &proving_ground.description().fixtures.proxies;
+    let proxies = proving_ground.description().fixtures.proxies;
     let (open, limited) = (
         format!("http://{}", proxies["open"]),
         format!("http://{}", proxies["limited"]),

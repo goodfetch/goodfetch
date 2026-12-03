@@ -2,9 +2,9 @@
 //! disk work of a start or a resume, from the read of its run file or
 //! Checkpoint to its lock and its next run epoch, runs in a task of its
 //! own, which owns what it reads. The registry's loop keeps every
-//! decision: the task hands each to it ([`Decisions`]), so only the loop
-//! reads the Lifecycle's table and changes what the registry keeps, and it
-//! answers the calls on every other Run meanwhile.
+//! decision: the task hands each to it through [`OpeningHost`], so only the
+//! loop reads the Lifecycle's table and changes what the registry keeps, and
+//! it answers the calls on every other Run meanwhile.
 //!
 //! Size: one concern, a Run's opening, kept whole: a start's and a
 //! resume's disk work share each step, from the read of what the folder
@@ -12,41 +12,38 @@
 //! goes back to the loop at the same seam.
 
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::audit::RUN_ROLLED_BACK;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::checkpoint::{RunBinding, RunStatePosition};
 use goodfetch_protocol::run::{
-    Lifecycle, LimitScope, Presence, ProgressMessage, RunAxes, RunId, RunIndexRow, RunKind,
-    RunStarted, StartInput, StartedAs, StopReason,
+    Lifecycle, LimitScope, Presence, ProgressMessage, RedoneReport, RunId, RunIndexRow, RunKind,
+    RunStarted, Tags,
 };
+use goodfetch_protocol::settings::WeakenedSetting;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch};
 
-use super::folder::{
-    self, Compared, FixedSettings, Found, Recorded, RunRow, canonical_inputs, input_differences,
-    masked_tags, read_found,
-};
-use super::lifecycle::{self, Next, RunEvent};
+use super::folder::{self, ChangedSetting, FixedSettings, Found, Recorded, RunRow, read_found};
+use super::lifecycle::{self, RunEvent};
+use super::slices::Limits;
 use super::writer::{retried, try_lock};
 use super::{
-    Behind, Command, ConnectionId, Ended, FromCheckpoint, Keys, Limits, Live, LiveRun, Registry,
-    ReopenCheck, Resume, Resumed, RunError, Start, StartError, Started, StorageExhausted,
-    UncleanDiscard, Unlocked, applied, critical_among, discard, durability_of,
-    ledger_read_interval, parts, periodic_checkpoints, trace_changes, usage_thresholds,
-    warn_over_charged,
+    Behind, ConnectionId, EndedBy, FromCheckpoint, Gone, Keys, ReopenCheck, Resume, Resumed,
+    RunError, RunParts, Start, StartError, Started, StorageExhausted, UncleanDiscard, Unlocked,
+    applied, critical_among, discard, durability_of, ledger_read_interval, usage_thresholds,
 };
 use crate::audit::{AuditLog, Origin};
 use crate::checkpoint;
 use crate::clock::Clock;
-use crate::engine_context::CALLER;
 use crate::entropy::Entropy;
-use crate::events::Events;
 use crate::governor::{Filesystem, Governor};
 use crate::ledger::{Charging, Refusal};
-use crate::mask::Scope;
+use crate::plugin_kinds::SdkHandlers;
 use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
 use crate::run_key::StoredKey;
@@ -56,57 +53,133 @@ use crate::run_state::{
 };
 use crate::secrets::RunSecrets;
 use crate::settings::RunSettings;
-use crate::tasks::{OwnerKind, TaskOwner};
-use crate::trace::Link;
+use crate::tasks::TaskOwner;
 
-/// The registry's loop is gone: the engine stops, and so does the work
-/// beside it.
-pub(super) struct Gone;
+/// The future an [`OpeningHost`] method answers.
+pub(super) type OpeningFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-impl From<Gone> for StartError {
-    fn from(_: Gone) -> Self {
-        Self::Stopped
-    }
+/// What the registry's loop checks to decide whether a Run may resume.
+pub(super) struct MayResumeRequest {
+    pub(super) run_id: RunId,
+    pub(super) held: checkpoint::Held,
+    pub(super) machine: Option<String>,
+    pub(super) critical: Option<(PathBuf, Filesystem)>,
+    pub(super) fixed: FixedSettings,
+    pub(super) event: RunEvent,
 }
 
-impl From<Gone> for RunError {
-    fn from(_: Gone) -> Self {
-        Self::Stopped
-    }
+/// Disk-opened state of a new Run ready to go live in the registry.
+pub(super) struct StartedActivation {
+    pub(super) run_id: RunId,
+    pub(super) folder: PathBuf,
+    pub(super) state: RunState,
+    pub(super) charging: Charging,
+    pub(super) connection: Option<ConnectionId>,
+    pub(super) settings: Option<RunSettings>,
+    pub(super) keys: Keys,
+    pub(super) extra_limit_scopes: Vec<LimitScope>,
+    pub(super) kind: RunKind,
+    pub(super) needs: Product,
+    pub(super) tags: Tags,
+    pub(super) inputs: String,
+    pub(super) fixed_settings: String,
+    pub(super) ended_by: EndedBy,
+    pub(super) started_at: SystemTime,
+    pub(super) policy_version: Option<String>,
+    pub(super) weakened: Vec<WeakenedSetting>,
+    pub(super) writer: Arc<TaskOwner>,
+    pub(super) lock: File,
+    pub(super) detached: bool,
+    pub(super) timeout: Option<Duration>,
+    pub(super) checkpoint_interval: Option<Duration>,
 }
 
-/// The registry's loop, as the work beside it hands it each decision.
-#[derive(Clone)]
-pub(super) struct Decisions(mpsc::WeakSender<Command>);
+/// Disk-opened state of a resumed Run ready to go live in the registry.
+pub(super) struct ResumedActivation {
+    pub(super) run_id: RunId,
+    pub(super) folder: PathBuf,
+    pub(super) state: RunState,
+    pub(super) connection: Option<ConnectionId>,
+    pub(super) settings: Option<RunSettings>,
+    pub(super) keys: Keys,
+    pub(super) extra_limit_scopes: Vec<LimitScope>,
+    pub(super) recorded: Recorded,
+    pub(super) fixed_settings: String,
+    pub(super) weakened: Vec<WeakenedSetting>,
+    pub(super) changed: Vec<ChangedSetting>,
+    pub(super) was_running: bool,
+    pub(super) lifecycle: Lifecycle,
+    pub(super) progress_message: Option<ProgressMessage>,
+    pub(super) writer: Arc<TaskOwner>,
+    pub(super) lock: File,
+    pub(super) detached: bool,
+    pub(super) timeout: Option<Duration>,
+    pub(super) checkpoint_interval: Option<Duration>,
+}
 
-impl Decisions {
-    /// What `decision` answers, taken in the loop on what the registry
-    /// keeps.
-    pub(super) async fn decide<T: Send + 'static>(
+/// What a Run's opening beside the registry asks the registry's loop to decide
+/// or activate, without depending on the registry or its command channel.
+pub(super) trait OpeningHost: Send + Sync {
+    /// Forgets any remembered end of `run_id` after its crashed state was discarded.
+    fn forget(&self, run_id: RunId) -> OpeningFuture<'_, Result<(), Gone>>;
+
+    /// Compares a Run found on disk against what the start declared, recording
+    /// a finished match in the registry.
+    fn check_found(
         &self,
-        decision: impl FnOnce(&mut Registry) -> T + Send + 'static,
-    ) -> Result<T, Gone> {
-        let (answer, answered) = oneshot::channel();
-        self.send(Command::Decide(Box::new(move |registry| {
-            let _ = answer.send(decision(registry));
-        })))
-        .await?;
-        answered.await.map_err(|_| Gone)
-    }
+        run_id: RunId,
+        declared: Declared,
+        found: Found,
+    ) -> OpeningFuture<'_, Result<FoundRun, StartError>>;
 
-    /// The machine's identity, which the loop reads once (ADR 0056).
-    async fn machine(&self) -> Result<String, RunError> {
-        let (answer, answered) = oneshot::channel();
-        self.send(Command::Machine(answer)).await?;
-        answered.await.map_err(|_| RunError::Stopped)?
-    }
+    /// Whether the interrupted Run `run_id` was stopped by a Limit.
+    fn was_stopped_by_limit(&self, run_id: RunId) -> OpeningFuture<'_, Result<bool, StartError>>;
 
-    /// Sends `command` to the loop, holding its mailbox only meanwhile, so
-    /// the work beside it never keeps the registry from ending.
-    async fn send(&self, command: Command) -> Result<(), Gone> {
-        let registry = self.0.upgrade().ok_or(Gone)?;
-        registry.send(command).await.map_err(|_| Gone)
-    }
+    /// The machine's identity, read once by the loop (ADR 0056).
+    fn machine(&self) -> OpeningFuture<'_, Result<String, RunError>>;
+
+    /// Decides in the loop whether this engine may resume the Run.
+    fn may_resume(
+        &self,
+        request: MayResumeRequest,
+    ) -> OpeningFuture<'_, Result<(Option<Lifecycle>, checkpoint::Held), RunError>>;
+
+    /// The SDK handlers registered on `connection`, if any.
+    fn sdk_handlers(
+        &self,
+        connection: Option<ConnectionId>,
+    ) -> OpeningFuture<'_, Result<Option<SdkHandlers>, Gone>>;
+
+    /// The kind's reopen check registered for `kind`, if any.
+    fn reopen_check(&self, kind: RunKind) -> OpeningFuture<'_, Result<Option<ReopenCheck>, Gone>>;
+
+    /// Forgets remembered ended/unrecorded state for `run_id` and returns any
+    /// unrecorded redone report to carry into the resumed Run.
+    fn forget_ended(&self, run_id: RunId) -> OpeningFuture<'_, Result<Option<RedoneReport>, Gone>>;
+
+    /// Makes a newly started Run live in the registry and returns its [`RunParts`].
+    fn activate_started(
+        &self,
+        activation: StartedActivation,
+    ) -> OpeningFuture<'_, Result<RunParts, Gone>>;
+
+    /// Makes a reopened Run live in the registry and returns its [`RunParts`].
+    fn activate_resumed(
+        &self,
+        activation: ResumedActivation,
+    ) -> OpeningFuture<'_, Result<RunParts, Gone>>;
+}
+
+/// Inputs that build a [`Disk`].
+pub(super) struct DiskParts {
+    pub(super) run_id: RunId,
+    pub(super) folder: PathBuf,
+    pub(super) owner: Arc<TaskOwner>,
+    pub(super) clock: Clock,
+    pub(super) vfs: Option<String>,
+    pub(super) install: Option<Arc<InstallDatabase>>,
+    pub(super) index: RunIndex,
+    pub(super) response_cache: ResponseCache,
 }
 
 /// What a Run's disk work beside the registry reads and writes with.
@@ -129,6 +202,140 @@ pub(super) struct Disk {
 }
 
 impl Disk {
+    /// Builds a [`Disk`] from `parts`.
+    pub(super) fn new(parts: DiskParts) -> Self {
+        Self {
+            run_id: parts.run_id,
+            folder: parts.folder,
+            owner: parts.owner,
+            clock: parts.clock,
+            vfs: parts.vfs,
+            install: parts.install,
+            index: parts.index,
+            response_cache: parts.response_cache,
+        }
+    }
+
+    /// Current wall clock reading as a `SystemTime`.
+    fn point_in_time(&self) -> SystemTime {
+        self.clock.point_in_time()
+    }
+
+    /// Current wall clock timestamp for Audit log entries.
+    fn timestamp(&self) -> jiff::Timestamp {
+        self.clock.timestamp()
+    }
+
+    /// Opens a brand-new run file at epoch 1 under `writer`.
+    async fn open_new(
+        &self,
+        options: &RunStateOptions,
+        tables: Vec<RunStateTables>,
+        writer: &TaskOwner,
+    ) -> Result<RunState, StartError> {
+        RunState::open(self.folder.join(RUN_FILE), options, tables, 1, writer)
+            .await
+            .map_err(|error| match error {
+                RunStateError::FilesystemUnsupported(refused) => {
+                    StartError::FilesystemUnsupported(self.run_id.clone(), refused)
+                }
+                other => self.unavailable(other.to_string()),
+            })
+    }
+
+    /// Reads the `run_plugins` table from `checkpoint` when given, else from
+    /// this Run's run file; returns empty when the table has no rows or does
+    /// not exist in an older run file.
+    async fn read_recorded_plugins(
+        &self,
+        checkpoint: Option<&Path>,
+    ) -> Result<Vec<goodfetch_protocol::run::PluginRun>, RunError> {
+        let path = checkpoint.map_or_else(|| self.folder.join(RUN_FILE), Path::to_owned);
+        let vfs = if checkpoint.is_some() {
+            None
+        } else {
+            self.vfs.clone()
+        };
+        let is_checkpoint = checkpoint.is_some();
+        let run_id = self.run_id.clone();
+        let folder = self.folder.clone();
+        self.owner
+            .blocking(move || {
+                let connection = if is_checkpoint {
+                    checkpoint::open_checkpoint(&path)
+                } else {
+                    run_state::open_reader(&path, vfs.as_deref())
+                }
+                .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
+                match super::report::run_plugins(&connection) {
+                    Ok(Some(plugins)) => Ok(plugins),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                        if msg.contains("no such table") =>
+                    {
+                        Ok(Vec::new())
+                    }
+                    Err(error) => Err(RunError::Unavailable {
+                        run_id,
+                        folder,
+                        error: format!("cannot read recorded Plugins: {error}"),
+                    }),
+                }
+            })
+            .await
+    }
+
+    /// Verifies recorded third-party process Plugins against `plugins_folder`
+    /// on the Run's blocking pool (ADR 0033).
+    async fn verify_process_plugins(
+        &self,
+        recorded: Vec<goodfetch_protocol::run::PluginRun>,
+        plugins_folder: PathBuf,
+        accepted_names: Vec<String>,
+    ) -> Result<Vec<AcceptedPluginChange>, RunError> {
+        let run_id = self.run_id.clone();
+        self.owner
+            .blocking(move || {
+                let store = crate::plugin_store::PluginStore::new(plugins_folder);
+                let mut accepted = Vec::new();
+                for plugin in recorded {
+                    if plugin.form != goodfetch_protocol::run::PluginForm::Process {
+                        continue;
+                    }
+                    if plugin.origin
+                        == Some(goodfetch_protocol::plugin::approvals::Origin::FirstParty)
+                    {
+                        continue;
+                    }
+                    let Some(recorded_digest) = plugin.digest else {
+                        continue;
+                    };
+                    let current_digest = store
+                        .installed(&plugin.name)
+                        .ok()
+                        .and_then(|installed| installed.digest);
+                    if current_digest.as_deref() == Some(recorded_digest.as_str()) {
+                        continue;
+                    }
+                    if accepted_names.iter().any(|name| name == &plugin.name) {
+                        accepted.push(AcceptedPluginChange {
+                            plugin: plugin.name,
+                            previous_digest: recorded_digest,
+                            new_digest: current_digest,
+                        });
+                    } else {
+                        return Err(RunError::PluginChanged(super::PluginChanged {
+                            run_id,
+                            plugin: plugin.name,
+                            recorded_digest,
+                            current_digest,
+                        }));
+                    }
+                }
+                Ok(accepted)
+            })
+            .await
+    }
     /// A start's refusal for `error`, of the Run's folder.
     fn unavailable(&self, error: String) -> StartError {
         StartError::Unavailable {
@@ -519,32 +726,53 @@ pub(super) async fn write_index(index: &RunIndex, row: RunIndexRow) {
 
 /// What a start declares of its Run, which a Run found under its Run ID
 /// must match.
-struct Declared {
-    kind: RunKind,
-    needs: Product,
+pub(super) struct Declared {
+    pub(super) kind: RunKind,
+    pub(super) needs: Product,
     /// Its inputs, as given.
-    given: String,
+    pub(super) given: String,
     /// Its inputs, masked as run state keeps them.
-    inputs: String,
+    pub(super) inputs: String,
     /// The settings fixed for the Run's life, masked.
-    fixed: FixedSettings,
+    pub(super) fixed: FixedSettings,
 }
 
 /// What a start found under its Run ID, once it matched what the start
 /// declared.
-enum FoundRun {
+pub(super) enum FoundRun {
     /// A finished Run, answered as it ended.
     Ended(RunStarted),
     /// An interrupted Run, which its caller resumes.
     Interrupted,
 }
 
+/// Inputs that build an [`Opening`].
+pub(super) struct OpeningParts {
+    pub(super) run_id: RunId,
+    pub(super) folder: PathBuf,
+    pub(super) disk: Disk,
+    pub(super) entropy: Entropy,
+    pub(super) host: Arc<dyn OpeningHost>,
+    pub(super) connection: Option<ConnectionId>,
+    pub(super) limits: Arc<Limits>,
+    pub(super) governor: Governor,
+    pub(super) essential: Vec<PathBuf>,
+    pub(super) options: RunStateOptions,
+    pub(super) tables: Vec<RunStateTables>,
+    pub(super) writer: Arc<TaskOwner>,
+    pub(super) audit: AuditLog,
+    pub(super) limit_scope_readers: Arc<[crate::run_state::LimitScopeReader]>,
+    pub(super) plugins_folder: PathBuf,
+}
+
 /// What a start or a resume opens its Run with, beside the registry.
-struct Opening {
+pub(super) struct Opening {
+    run_id: RunId,
+    folder: PathBuf,
     disk: Disk,
     /// Drawn from only by a retry of its lock or its discard's.
     entropy: Entropy,
-    decisions: Decisions,
+    host: Arc<dyn OpeningHost>,
     connection: Option<ConnectionId>,
     limits: Arc<Limits>,
     governor: Governor,
@@ -555,7 +783,6 @@ struct Opening {
     tables: Vec<RunStateTables>,
     /// The owner its writer runs under.
     writer: Arc<TaskOwner>,
-    events: Events,
     /// The Audit log a resume's roll-back or accepted Plugin change is
     /// recorded in first.
     audit: AuditLog,
@@ -567,286 +794,32 @@ struct Opening {
     plugins_folder: PathBuf,
 }
 
-impl Registry {
-    /// The disk of the Run `run_id`, for its work beside the loop.
-    pub(super) fn disk_of(&self, run_id: &RunId) -> Disk {
-        Disk {
-            run_id: run_id.clone(),
-            folder: self.folder(run_id),
-            owner: Arc::clone(&self.disk),
-            clock: self.setup.engine.clock(),
-            vfs: self.setup.run_state.vfs.clone(),
-            install: self.setup.install.clone(),
-            index: self.setup.engine.run_index().clone(),
-            response_cache: self.setup.engine.response_cache().clone(),
-        }
-    }
-
-    /// The loop, as the work beside it hands it each decision.
-    pub(super) fn decisions(&self) -> Decisions {
-        Decisions(self.runs.clone())
-    }
-
-    /// What the Run `run_id`'s start or resume opens it with, under its
-    /// resolved `settings`, started on `connection`.
-    fn opening(
-        &mut self,
-        run_id: &RunId,
-        connection: Option<ConnectionId>,
-        essential: Vec<PathBuf>,
-        settings: Option<&RunSettings>,
-    ) -> Opening {
-        Opening {
-            disk: self.disk_of(run_id),
-            entropy: self.setup.entropy.fork(),
-            decisions: self.decisions(),
-            connection,
-            limits: Arc::clone(&self.limits),
-            governor: self.setup.governor.clone(),
-            essential,
-            options: self.opened_with(settings),
-            tables: self.setup.tables.clone(),
-            writer: Arc::new(self.owner.child_for(OwnerKind::Run)),
-            events: self.setup.events.clone(),
-            audit: self.setup.engine.audit().clone(),
-            limit_scope_readers: Arc::clone(&self.setup.limit_scope_readers),
-            plugins_folder: self.setup.engine.home().plugins(),
-        }
-    }
-
-    /// Starts a Run as [`super::Runs::start`] says: a Run this engine runs
-    /// under its Run ID is compared in the loop, and one its folder holds,
-    /// or a new one, beside it, which answers `answer` once its Run began
-    /// or was refused.
-    pub(super) fn start(
-        &mut self,
-        start: Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
-        connection: Option<ConnectionId>,
-        answer: oneshot::Sender<Result<Started, StartError>>,
-    ) {
-        let (mut start, extra_limit_scopes, secrets, link) = *start;
-        let run_id = match &start.run_id {
-            Some(run_id) => run_id.clone(),
-            None => self.generated_id(),
-        };
-        // Its tags and inputs pass through the `Mask` before run state and
-        // the Run index keep them (spec #564), as every writer does.
-        let given = canonical_inputs(&start.inputs);
-        let mut kept = start.inputs.clone();
-        for value in kept.values_mut() {
-            self.setup.masks.apply_value(value, Scope::Kept);
-        }
-        let inputs = canonical_inputs(&kept);
-        start.tags = masked_tags(&self.setup.masks, &start.tags);
-        let declared = Declared {
-            kind: start.kind,
-            needs: start.needs,
-            given,
-            inputs: inputs.clone(),
-            fixed: FixedSettings::of(start.settings.as_ref(), &self.setup.masks),
-        };
-        // The start table (ADR 0102): a Run this engine runs is in use.
-        if let Some(live) = self.live.get(&run_id) {
-            let found = Found {
-                kind: live.kind,
-                needs: live.needs,
-                caller: CALLER.to_owned(),
-                inputs: live.inputs.clone(),
-                lifecycle: live.lifecycle,
-                fixed_settings: live.fixed_settings.clone(),
-            };
-            let folder = live.folder.clone();
-            let refused = self
-                .found(&run_id, &declared, &found)
-                .and(Err(StartError::Live { run_id, folder }));
-            let _ = answer.send(refused);
-            return;
-        }
-        let row = self.run_row(&run_id, &start, inputs, self.now());
-        let syncing = self.start_syncing(start.kind);
-        let essential = self.engine_folders().essential();
-        let opening = self.opening(&run_id, connection, essential, start.settings.as_ref());
-        self.beside(Some(run_id), async move {
-            let started = opening
-                .start(declared, start, extra_limit_scopes, secrets, (row, syncing))
-                .await;
-            if let Ok(Started::New(run)) = &started {
-                link.add_to(run.identity.span());
-            }
-            let _ = answer.send(started);
-        });
-    }
-
-    /// Resumes an interrupted Run as [`super::Runs::resume`] says: one this
-    /// engine runs is answered in the loop, and any other beside it, which
-    /// answers `answer` once the Run went on or was refused.
-    pub(super) fn resume(
-        &mut self,
-        resume: Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
-        connection: Option<ConnectionId>,
-        answer: oneshot::Sender<Result<Resumed, RunError>>,
-    ) {
-        let (resume, link, unlocked, stored) = *resume;
-        // Fixed keys the resume gives keep their values, in any state (ADR 0102).
-        let fixed = FixedSettings::of(resume.settings.as_ref(), &self.setup.masks);
-        if let Some(live) = self.resumed_live(&resume.run_id, &fixed) {
-            let _ = answer.send(live);
-            return;
-        }
-        let run_id = resume.run_id.clone();
-        let essential = vec![
-            self.run_state_of(&self.folder(&run_id)),
-            self.setup.engine.home().root().to_owned(),
-        ];
-        let opening = self.opening(&run_id, connection, essential, resume.settings.as_ref());
-        self.beside(Some(run_id), async move {
-            let resumed = opening.resume(resume, fixed, unlocked, stored).await;
-            if let Ok(Resumed::New { run, .. }) = &resumed {
-                link.add_to(run.identity.span());
-            }
-            let _ = answer.send(resumed);
-        });
-    }
-
-    /// Whether the Run `run_id` that a start found, `found`, matches what
-    /// the start `declared`, and what the start table (ADR 0102) answers
-    /// of it: a finished one is answered as it ended, and any other is
-    /// interrupted, which its caller resumes.
-    fn found(
-        &self,
-        run_id: &RunId,
-        declared: &Declared,
-        found: &Found,
-    ) -> Result<FoundRun, StartError> {
-        let mut differences = Vec::new();
-        if found.needs != declared.needs {
-            differences.push(StartInput::Product);
-        }
-        if found.kind != declared.kind {
-            differences.push(StartInput::Kind);
-        }
-        if found.caller != CALLER {
-            differences.push(StartInput::Caller);
-        }
-        // A value that left the masks since the Run kept its inputs
-        // masked is no difference: an input differs when it differs
-        // both masked and as given.
-        let unmasked = input_differences(&found.inputs, &declared.given);
-        differences.extend(
-            input_differences(&found.inputs, &declared.inputs)
-                .into_iter()
-                .filter(|input| unmasked.contains(input)),
-        );
-        if !differences.is_empty() {
-            return Err(StartError::Conflict {
-                run_id: run_id.clone(),
-                differences,
-            });
-        }
-        // A start declares the whole Run again: every key fixed for
-        // its life keeps the value it began with (ADRs 0102 and 0120).
-        declared
-            .fixed
-            .unchanged(run_id, &found.fixed_settings, Compared::Every)
-            .map_err(StartError::FixedSetting)?;
-        if let Err(refused) = lifecycle::apply(found.lifecycle, RunEvent::Start) {
-            let folder = self.folder(run_id);
-            return Err(match RunError::refused(run_id, &folder, refused) {
-                RunError::InUse { run_id, folder } => StartError::InUse { run_id, folder },
-                other => StartError::Internal {
-                    run_id: run_id.clone(),
-                    message: other.to_string(),
-                },
-            });
-        }
-        if found.lifecycle != Lifecycle::Finished {
-            return Ok(FoundRun::Interrupted);
-        }
-        Ok(FoundRun::Ended(RunStarted {
-            run_id: run_id.clone(),
-            started_as: StartedAs::Ended,
-            lifecycle: found.lifecycle,
-            needs: found.needs,
-        }))
-    }
-
-    /// Forgets the end of the Run `run_id`, whose state is gone.
-    pub(super) fn forget(&mut self, run_id: &RunId) {
-        self.ended.forget(run_id);
-        self.found_ended.remove(run_id);
-        self.unrecorded.remove(run_id);
-    }
-
-    /// Whether this engine may resume the Run `run_id` that `held` holds:
-    /// one bound to its machine only there, `machine` (ADR 0056), one of
-    /// its Product only, and none while the filesystem of its run state or
-    /// of the Goodfetch home is at `critical`, as `critical` read it (ADR
-    /// 0122); then whether its `fixed` settings are unchanged, and the
-    /// Lifecycle the Run's table takes it to, none when it leaves it as it
-    /// is.
-    fn may_resume(
-        &self,
-        run_id: &RunId,
-        held: &checkpoint::Held,
-        (machine, critical): (Option<String>, Option<(PathBuf, Filesystem)>),
-        fixed: &FixedSettings,
-        event: RunEvent,
-    ) -> Result<Option<Lifecycle>, RunError> {
-        if let Some(RunBinding::Machine { machine: bound }) = &held.binding
-            && Some(bound) != machine.as_ref()
-        {
-            return Err(RunError::BoundToMachine(run_id.clone()));
-        }
-        if !self.setup.product.contains(held.needs) {
-            return Err(RunError::NotInProduct {
-                run_id: run_id.clone(),
-                needs: held.needs,
-            });
-        }
-        if let Some((folder, filesystem)) = critical {
-            return Err(RunError::ResourcesExhausted(Box::new(StorageExhausted {
-                run_id: run_id.clone(),
-                folder,
-                filesystem,
-            })));
-        }
-        fixed.unchanged(run_id, &held.fixed_settings, Compared::Given)?;
-        match lifecycle::apply(held.lifecycle, event) {
-            Ok(Next::To(next)) => Ok(Some(next)),
-            Ok(Next::Unchanged) => Ok(None),
-            Err(refused) => Err(RunError::refused(run_id, &self.folder(run_id), refused)),
-        }
-    }
-
-    /// Takes `live`, which went live with `timeout` and a Checkpoint every
-    /// `interval`, among the live Runs, and answers its Run.
-    fn went_live(
-        &mut self,
-        live: Live,
-        timeout: Option<std::time::Duration>,
-        interval: Option<std::time::Duration>,
-    ) -> LiveRun {
-        let run = live
-            .run
-            .clone()
-            .expect("invariant: a Run goes live with its writer");
-        super::watch_safe_points(&run, timeout, live.ended_by);
-        self.setup.metrics.run_live(live.kind);
-        self.watch_panics(&live, &run);
-        self.live.insert(live.id.clone(), live);
-        if let Some(interval) = interval {
-            run.identity
-                .spawn(periodic_checkpoints(run.clone(), interval));
-        }
-        run
-    }
-}
-
 impl Opening {
+    /// Builds an [`Opening`] from `parts`.
+    pub(super) fn new(parts: OpeningParts) -> Self {
+        Self {
+            run_id: parts.run_id,
+            folder: parts.folder,
+            disk: parts.disk,
+            entropy: parts.entropy,
+            host: parts.host,
+            connection: parts.connection,
+            limits: parts.limits,
+            governor: parts.governor,
+            essential: parts.essential,
+            options: parts.options,
+            tables: parts.tables,
+            writer: parts.writer,
+            audit: parts.audit,
+            limit_scope_readers: parts.limit_scope_readers,
+            plugins_folder: parts.plugins_folder,
+        }
+    }
+
     /// The start of the Run that `declared` and `start` declare, resolving
     /// its Secret references through `secrets`, its `row` written as its
     /// run file opens with `syncing`.
-    async fn start(
+    pub(super) async fn start(
         mut self,
         declared: Declared,
         start: Start,
@@ -854,7 +827,7 @@ impl Opening {
         secrets: RunSecrets,
         (row, syncing): (RunRow, Syncing),
     ) -> Result<Started, StartError> {
-        let run_id = self.disk.run_id.clone();
+        let run_id = self.run_id.clone();
         // A run file a crash left at `off` is discarded, never read: the Run
         // starts again (ADR 0138).
         let discarded = self
@@ -862,10 +835,7 @@ impl Opening {
             .discard_unclean(&mut self.entropy, durability_of(start.settings.as_ref()))
             .await?;
         if discarded {
-            let id = run_id.clone();
-            self.decisions
-                .decide(move |registry| registry.forget(&id))
-                .await?;
+            self.host.forget(run_id.clone()).await?;
         }
         let found = self
             .disk
@@ -873,17 +843,10 @@ impl Opening {
             .await
             .map_err(|error| self.disk.unavailable(error))?;
         if let Some(found) = found {
-            let id = run_id.clone();
             let found = self
-                .decisions
-                .decide(move |registry| {
-                    let found = registry.found(&id, &declared, &found);
-                    if let Ok(FoundRun::Ended(_)) = &found {
-                        registry.found_ended.insert(id);
-                    }
-                    found
-                })
-                .await??;
+                .host
+                .check_found(run_id.clone(), declared, found)
+                .await?;
             return match found {
                 FoundRun::Ended(started) => Ok(Started::Ended(started)),
                 FoundRun::Interrupted => {
@@ -922,22 +885,7 @@ impl Opening {
         &self,
         extra_limit_scopes: &[LimitScope],
     ) -> Result<(), StartError> {
-        let run_id = self.disk.run_id.clone();
-        let report = self
-            .decisions
-            .decide(move |registry| registry.report_of(&run_id))
-            .await?;
-        // A Run whose run file holds no report, killed while it ran, was
-        // stopped by no Limit; one whose file cannot be read fails the
-        // resume that follows with that cause.
-        let Ok(ended) = report.resolve().await else {
-            return Ok(());
-        };
-        let stopped_by_limit = matches!(
-            &*ended.borrow(),
-            Some(Ended::Report(report) | Ended::Unwritten(report))
-                if matches!(report.stop_reason, Some(StopReason::Limit(_)))
-        );
+        let stopped_by_limit = self.host.was_stopped_by_limit(self.run_id.clone()).await?;
         if !stopped_by_limit {
             return Ok(());
         }
@@ -959,7 +907,7 @@ impl Opening {
         mut row: RunRow,
         syncing: Syncing,
     ) -> Result<Started, StartError> {
-        let run_id = self.disk.run_id.clone();
+        let run_id = self.run_id.clone();
         self.disk.check_index().await?;
         let charging = self
             .disk
@@ -971,20 +919,10 @@ impl Opening {
             )
             .await?;
         let lock = self.disk.lock(&mut self.entropy).await?;
-        let state = RunState::open(
-            self.disk.folder.join(RUN_FILE),
-            &self.options,
-            self.tables.clone(),
-            1,
-            &self.writer,
-        )
-        .await
-        .map_err(|error| match error {
-            RunStateError::FilesystemUnsupported(refused) => {
-                StartError::FilesystemUnsupported(run_id.clone(), refused)
-            }
-            other => self.disk.unavailable(other.to_string()),
-        })?;
+        let state = self
+            .disk
+            .open_new(&self.options, self.tables.clone(), &self.writer)
+            .await?;
         let Start {
             kind,
             needs,
@@ -999,95 +937,39 @@ impl Opening {
             detached,
             ..
         } = start;
-        row.started_at = self.disk.clock.point_in_time();
+        row.started_at = self.disk.point_in_time();
         let (started_at, inputs) = (row.started_at, row.inputs.clone());
         let fixed_settings = row.fixed_settings.clone();
         self.write_initial_rows(&state, syncing, row, &tags, initialize)
             .await?;
-        let (connection, writer) = (self.connection, Arc::clone(&self.writer));
-        let folder = self.disk.folder.clone();
-        let times = (timeout, checkpoint_interval);
         let run = self
-            .go_live(Lifecycle::Running, times, move |registry| {
-                let (run, let_finish) = registry.new_run(
-                    (&run_id, kind),
-                    state,
-                    connection,
-                    (settings, &tags),
-                    keys,
-                    &extra_limit_scopes,
-                );
-                run.shared.charging.hold(charging);
-                let trace_sampled = registry.setup.governor.sample(folder.join("trace"));
-                Live {
-                    id: run_id,
-                    progress: run.shared.progress.clone(),
-                    run: Some(run),
-                    let_finish,
-                    folder,
-                    kind,
-                    needs,
-                    tags,
-                    inputs,
-                    fixed_settings,
-                    ended_by,
-                    started_at,
-                    policy_version,
-                    weakened,
-                    report: watch::Sender::new(None),
-                    writer,
-                    lock: Arc::new(lock),
-                    // A detached Run is no Connection's, so no Connection's
-                    // end stops it (ADR 0102).
-                    connection: connection.filter(|_| !detached),
-                    checkpoint: None,
-                    progress_message: None,
-                    lifecycle: Lifecycle::Running,
-                    storage: None,
-                    warned_low: std::collections::BTreeSet::new(),
-                    sampled_after: registry.setup.governor.storage_samples_begun(),
-                    raw_endings: Vec::new(),
-                    _trace_sampled: trace_sampled,
-                    essential_folder: None,
-                    closing_endings: None,
-                }
-            })
-            .await?;
-        Ok(Started::New(parts(&run)))
-    }
-
-    /// The Run that `live` makes live at `lifecycle`, with its timeout and
-    /// its Checkpoint interval: its Run index row written, then its axes
-    /// published.
-    async fn go_live(
-        &self,
-        lifecycle: Lifecycle,
-        (timeout, interval): (Option<std::time::Duration>, Option<std::time::Duration>),
-        live: impl FnOnce(&mut Registry) -> Live + Send + 'static,
-    ) -> Result<LiveRun, Gone> {
-        let (live, row) = self
-            .decisions
-            .decide(move |registry| {
-                let live = live(registry);
-                let row = registry.index_row(&live, lifecycle, None);
-                (live, row)
-            })
-            .await?;
-        write_index(&self.disk.index, row).await;
-        let run_id = live.id.clone();
-        let run = self
-            .decisions
-            .decide(move |registry| registry.went_live(live, timeout, interval))
-            .await?;
-        self.events
-            .publish_axes(RunAxes {
+            .host
+            .activate_started(StartedActivation {
                 run_id,
-                lifecycle,
-                verdict: None,
-                completeness: None,
+                folder: self.folder.clone(),
+                state,
+                charging,
+                connection: self.connection,
+                settings,
+                keys,
+                extra_limit_scopes,
+                kind,
+                needs,
+                tags,
+                inputs,
+                fixed_settings,
+                ended_by,
+                started_at,
+                policy_version,
+                weakened,
+                writer: Arc::clone(&self.writer),
+                lock,
+                detached,
+                timeout,
+                checkpoint_interval,
             })
-            .await;
-        Ok(run)
+            .await?;
+        Ok(Started::New(run))
     }
 
     /// Whether the resume of this Opening's Run may go on, read with
@@ -1103,33 +985,31 @@ impl Opening {
         durability: Durability,
         event: RunEvent,
     ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
-        let run_id = self.disk.run_id.clone();
+        let run_id = self.run_id.clone();
         if self
             .disk
             .discard_unclean(&mut self.entropy, durability)
             .await?
         {
-            let id = run_id.clone();
-            self.decisions
-                .decide(move |registry| registry.forget(&id))
-                .await?;
+            self.host.forget(run_id.clone()).await?;
         }
         let held = self.disk.held_with_key(checkpoint, stored).await?;
         let machine = match &held.binding {
-            Some(RunBinding::Machine { .. }) => Some(self.decisions.machine().await?),
+            Some(RunBinding::Machine { .. }) => Some(self.host.machine().await?),
             _ => None,
         };
         let essential = std::mem::take(&mut self.essential);
         let critical = self.disk.critical_among(&self.governor, essential).await;
-        let (decided, held) = self
-            .decisions
-            .decide(move |registry| {
-                let decided =
-                    registry.may_resume(&run_id, &held, (machine, critical), &fixed, event);
-                (decided, held)
+        self.host
+            .may_resume(MayResumeRequest {
+                run_id,
+                held,
+                machine,
+                critical,
+                fixed,
+                event,
             })
-            .await?;
-        Ok((decided?, held))
+            .await
     }
 
     /// Takes the writer role of the Run, `held` as its state, or the
@@ -1145,17 +1025,13 @@ impl Opening {
         checkpoint: Option<FromCheckpoint>,
         redeclared: bool,
     ) -> Result<(File, RunState), RunError> {
-        let run_id = self.disk.run_id.clone();
+        let run_id = self.run_id.clone();
         let lock = self
             .disk
             .lock(&mut self.entropy)
             .await
             .map_err(|error| writer_found(&run_id, error, held.lifecycle))?;
-        let kind = held.kind;
-        let check = self
-            .decisions
-            .decide(move |registry| registry.driving(kind).reopen_check)
-            .await?;
+        let check = self.host.reopen_check(held.kind).await?;
         if let Some(check) = check.filter(|_| !redeclared) {
             self.disk
                 .may_reopen(check, checkpoint.as_ref().map(|from| from.path.as_path()))
@@ -1185,8 +1061,8 @@ impl Opening {
             Ok(None) => None,
             Ok(Some(_)) => Some(self.disk.held(None).await),
             Err(error) => Some(Err(RunError::Unavailable {
-                run_id: self.disk.run_id.clone(),
-                folder: self.disk.folder.clone(),
+                run_id: self.run_id.clone(),
+                folder: self.folder.clone(),
                 error,
             })),
         };
@@ -1214,7 +1090,7 @@ impl Opening {
         checkpoint: RunStatePosition,
         run_file: Result<RunStatePosition, RunError>,
     ) -> Result<(), RunError> {
-        let run_id = &self.disk.run_id;
+        let run_id = &self.run_id;
         let Some(by) = &from.rollback else {
             return Err(match run_file {
                 Ok(run_file) => RunError::Behind(Behind {
@@ -1237,13 +1113,13 @@ impl Opening {
                 &origin,
                 &RUN_ROLLED_BACK,
                 json!({ "checkpoint": checkpoint, "run_file": run_file }),
-                self.disk.clock.timestamp(),
+                self.disk.timestamp(),
             )
             .await
             .map(drop)
             .map_err(|error| RunError::Unavailable {
                 run_id: run_id.clone(),
-                folder: self.disk.folder.clone(),
+                folder: self.folder.clone(),
                 error: format!("the Audit log cannot record its roll-back: {error}"),
             })
     }
@@ -1251,7 +1127,7 @@ impl Opening {
     /// The resume `resume` of an interrupted Run, its `fixed` settings
     /// compared, its Secret references and data key resolved as `unlocked`
     /// holds them, the data key its file holds being `stored`.
-    async fn resume(
+    pub(super) async fn resume(
         mut self,
         resume: Resume,
         fixed: FixedSettings,
@@ -1286,7 +1162,7 @@ impl Opening {
             .reopen_checked(&held, checkpoint, redeclared, acceptance)
             .await?;
         let recorded = self.disk.recorded().await?;
-        let folder = self.disk.folder.clone();
+        let folder = self.folder.clone();
         self.record_prior_redone(&state, &run_id, &folder).await?;
         let progress_message = recorded
             .progress_message
@@ -1300,48 +1176,33 @@ impl Opening {
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)
             .await?;
-        let (id, kind, connection, tags) = (
-            run_id.clone(),
-            recorded.kind,
-            self.connection,
-            recorded.tags.clone(),
-        );
-        let (run, let_finish) = self
-            .decisions
-            .decide(move |registry| {
-                registry.new_run(
-                    (&id, kind),
-                    state,
-                    connection,
-                    (settings, &tags),
-                    keys,
-                    &extra_limit_scopes,
-                )
-            })
-            .await?;
-        trace_changes(&run, &changed).await;
-        run.shared.charging.read_limits(&self.disk.owner).await;
-        if held.lifecycle == Lifecycle::Running {
-            warn_over_charged(&run).await;
-        }
-        run.shared
-            .progress
-            .resumed(lifecycle, progress_message.clone());
-        let (writer, needs) = (Arc::clone(&self.writer), recorded.needs);
+        let (kind, needs) = (recorded.kind, recorded.needs);
         let run = self
-            .go_live(lifecycle, (timeout, checkpoint_interval), move |registry| {
-                // A detached Run is no Connection's, so no Connection's end
-                // stops it (ADR 0102).
-                Self::build_resumed_live(
-                    registry,
-                    (run_id, run, let_finish, folder),
-                    (recorded, held.fixed_settings, weakened, progress_message),
-                    (writer, lock, connection.filter(|_| !detached), lifecycle),
-                )
+            .host
+            .activate_resumed(ResumedActivation {
+                run_id,
+                folder,
+                state,
+                connection: self.connection,
+                settings,
+                keys,
+                extra_limit_scopes,
+                recorded,
+                fixed_settings: held.fixed_settings,
+                weakened,
+                changed,
+                was_running: held.lifecycle == Lifecycle::Running,
+                lifecycle,
+                progress_message,
+                writer: Arc::clone(&self.writer),
+                lock,
+                detached,
+                timeout,
+                checkpoint_interval,
             })
             .await?;
         Ok(Resumed::New {
-            run: Box::new(parts(&run)),
+            run: Box::new(run),
             kind,
             needs,
             listed,
@@ -1389,19 +1250,8 @@ impl Opening {
             .map_err(|error| self.disk.unavailable(error.to_string()))
     }
 
-    async fn forget_ended(
-        &self,
-        run_id: &RunId,
-    ) -> Result<Option<goodfetch_protocol::run::RedoneReport>, RunError> {
-        let id = run_id.clone();
-        let redone = self
-            .decisions
-            .decide(move |registry| {
-                registry.ended.forget(&id);
-                registry.unrecorded.remove(&id);
-                registry.unrecorded_redone.remove(&id)
-            })
-            .await?;
+    async fn forget_ended(&self, run_id: &RunId) -> Result<Option<RedoneReport>, RunError> {
+        let redone = self.host.forget_ended(run_id.clone()).await?;
         Ok(redone)
     }
 
@@ -1461,7 +1311,7 @@ impl Opening {
         checkpoint: Option<&Path>,
         accept_plugin_change: &[String],
     ) -> Result<Vec<AcceptedPluginChange>, RunError> {
-        let recorded = self.read_recorded_plugins(checkpoint).await?;
+        let recorded = self.disk.read_recorded_plugins(checkpoint).await?;
         if recorded.is_empty() {
             return Ok(Vec::new());
         }
@@ -1474,11 +1324,7 @@ impl Opening {
             .map(|plugin| (plugin.name.clone(), plugin.kind.clone()))
             .collect();
         if !recorded_sdk.is_empty() {
-            let connection = self.connection;
-            let registered = self
-                .decisions
-                .decide(move |registry| registry.sdk_handlers.get(&connection).cloned())
-                .await?;
+            let registered = self.host.sdk_handlers(self.connection).await?;
             for (handler, kind) in recorded_sdk {
                 let is_registered = registered.as_ref().is_some_and(|handlers| match &kind {
                     Some(kind) => handlers.has(kind, &handler),
@@ -1489,99 +1335,18 @@ impl Opening {
                 });
                 if !is_registered {
                     return Err(RunError::MissingSdkHandler {
-                        run_id: self.disk.run_id.clone(),
+                        run_id: self.run_id.clone(),
                         handler,
                     });
                 }
             }
         }
-        let plugins_folder = self.plugins_folder.clone();
-        let run_id = self.disk.run_id.clone();
-        let accepted_names: Vec<String> = accept_plugin_change.to_vec();
         self.disk
-            .owner
-            .blocking(move || {
-                let store = crate::plugin_store::PluginStore::new(plugins_folder);
-                let mut accepted = Vec::new();
-                for plugin in recorded {
-                    if plugin.form != goodfetch_protocol::run::PluginForm::Process {
-                        continue;
-                    }
-                    if plugin.origin
-                        == Some(goodfetch_protocol::plugin::approvals::Origin::FirstParty)
-                    {
-                        continue;
-                    }
-                    let Some(recorded_digest) = plugin.digest else {
-                        continue;
-                    };
-                    let current_digest = store
-                        .installed(&plugin.name)
-                        .ok()
-                        .and_then(|installed| installed.digest);
-                    if current_digest.as_deref() == Some(recorded_digest.as_str()) {
-                        continue;
-                    }
-                    if accepted_names.iter().any(|name| name == &plugin.name) {
-                        accepted.push(AcceptedPluginChange {
-                            plugin: plugin.name,
-                            previous_digest: recorded_digest,
-                            new_digest: current_digest,
-                        });
-                    } else {
-                        return Err(RunError::PluginChanged(super::PluginChanged {
-                            run_id,
-                            plugin: plugin.name,
-                            recorded_digest,
-                            current_digest,
-                        }));
-                    }
-                }
-                Ok(accepted)
-            })
-            .await
-    }
-
-    /// Reads the `run_plugins` table from `checkpoint` when given, else from
-    /// this Run's run file; returns empty when the table has no rows or does
-    /// not exist in an older run file.
-    async fn read_recorded_plugins(
-        &self,
-        checkpoint: Option<&Path>,
-    ) -> Result<Vec<goodfetch_protocol::run::PluginRun>, RunError> {
-        let path = checkpoint.map_or_else(|| self.disk.folder.join(RUN_FILE), Path::to_owned);
-        let vfs = if checkpoint.is_some() {
-            None
-        } else {
-            self.disk.vfs.clone()
-        };
-        let is_checkpoint = checkpoint.is_some();
-        let run_id = self.disk.run_id.clone();
-        let folder = self.disk.folder.clone();
-        self.disk
-            .owner
-            .blocking(move || {
-                let connection = if is_checkpoint {
-                    checkpoint::open_checkpoint(&path)
-                } else {
-                    run_state::open_reader(&path, vfs.as_deref())
-                }
-                .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
-                match super::report::run_plugins(&connection) {
-                    Ok(Some(plugins)) => Ok(plugins),
-                    Ok(None) => Ok(Vec::new()),
-                    Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                        if msg.contains("no such table") =>
-                    {
-                        Ok(Vec::new())
-                    }
-                    Err(error) => Err(RunError::Unavailable {
-                        run_id,
-                        folder,
-                        error: format!("cannot read recorded Plugins: {error}"),
-                    }),
-                }
-            })
+            .verify_process_plugins(
+                recorded,
+                self.plugins_folder.clone(),
+                accept_plugin_change.to_vec(),
+            )
             .await
     }
 
@@ -1596,7 +1361,7 @@ impl Opening {
         if changes.is_empty() {
             return Ok(());
         }
-        let run_id = &self.disk.run_id;
+        let run_id = &self.run_id;
         let epoch = state.epoch();
         let origin = Origin {
             actor: by.map_or(goodfetch_protocol::audit::Actor::Engine, |by| {
@@ -1607,7 +1372,7 @@ impl Opening {
             run_id: Some(run_id.clone()),
         };
         for change in changes {
-            let now = self.disk.clock.timestamp();
+            let now = self.disk.timestamp();
             let accepted_at = now.to_string();
             self.audit
                 .record(
@@ -1624,7 +1389,7 @@ impl Opening {
                 .map(drop)
                 .map_err(|error| RunError::Unavailable {
                     run_id: run_id.clone(),
-                    folder: self.disk.folder.clone(),
+                    folder: self.folder.clone(),
                     error: format!(
                         "the Audit log cannot record the accepted Plugin change: {error}"
                     ),
@@ -1644,7 +1409,7 @@ impl Opening {
                     )
                 })
                 .await
-                .map_err(|error| RunError::of_state(run_id, &self.disk.folder, error))?;
+                .map_err(|error| RunError::of_state(run_id, &self.folder, error))?;
         }
         Ok(())
     }
@@ -1655,56 +1420,4 @@ struct AcceptedPluginChange {
     plugin: String,
     previous_digest: String,
     new_digest: Option<String>,
-}
-
-impl Opening {
-    fn build_resumed_live(
-        registry: &Registry,
-        (run_id, run, let_finish, folder): (RunId, LiveRun, watch::Sender<bool>, PathBuf),
-        (recorded, fixed_settings, weakened, progress_message): (
-            Recorded,
-            String,
-            Vec<goodfetch_protocol::settings::WeakenedSetting>,
-            Option<ProgressMessage>,
-        ),
-        (writer, lock, connection, lifecycle): (
-            Arc<TaskOwner>,
-            File,
-            Option<ConnectionId>,
-            Lifecycle,
-        ),
-    ) -> Live {
-        let trace_sampled = registry.setup.governor.sample(folder.join("trace"));
-        let kind = recorded.kind;
-        Live {
-            id: run_id,
-            progress: run.shared.progress.clone(),
-            run: Some(run),
-            let_finish,
-            folder,
-            kind,
-            needs: recorded.needs,
-            tags: recorded.tags,
-            inputs: recorded.inputs,
-            fixed_settings,
-            ended_by: registry.driving(kind).ended_by,
-            started_at: recorded.started_at,
-            policy_version: recorded.policy_version,
-            weakened,
-            report: watch::Sender::new(None),
-            writer,
-            lock: Arc::new(lock),
-            connection,
-            checkpoint: None,
-            progress_message,
-            lifecycle,
-            storage: None,
-            warned_low: std::collections::BTreeSet::new(),
-            sampled_after: registry.setup.governor.storage_samples_begun(),
-            raw_endings: Vec::new(),
-            _trace_sampled: trace_sampled,
-            essential_folder: None,
-            closing_endings: None,
-        }
-    }
 }

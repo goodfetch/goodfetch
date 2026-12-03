@@ -435,6 +435,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         plan_members_raw: Option<&str>,
         step_evidence_dirs: &[String],
+        docs_site_prebuilt: Option<bool>,
     ) -> bool {
         if !self.run_mode.is_planned()
             || self.planned_head == "none"
@@ -480,6 +481,12 @@ impl ProcessStepExecutor {
                 required_profile,
                 &mut extra_env,
             );
+        }
+        if let Some(prebuilt) = docs_site_prebuilt {
+            extra_env.push((
+                "GOODFETCH_DOCS_SITE_PREBUILT".to_owned(),
+                if prebuilt { "1" } else { "0" }.to_owned(),
+            ));
         }
         let extra_env_refs: Vec<(&str, &str)> = extra_env
             .iter()
@@ -932,7 +939,12 @@ impl ProcessStepExecutor {
         let log_path = self.root.join(format!("target/t2-logs/{step_name}.log"));
         let log_opt = self.fail_fast.then_some(log_path.as_path());
         let suite_args = suite_command_args(request, suite_name);
-        let extra_env_owned = self.unplanned_suite_env(step_name, &ev_dir, &suite_args);
+        let docs_site_prebuilt = self
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file();
+        let extra_env_owned =
+            self.unplanned_suite_env(step_name, &ev_dir, &suite_args, docs_site_prebuilt);
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -991,6 +1003,7 @@ impl ProcessStepExecutor {
             nextest_status,
             audit_failed,
             elapsed,
+            docs_site_prebuilt,
         )
     }
 
@@ -999,42 +1012,31 @@ impl ProcessStepExecutor {
         step_name: &str,
         ev_dir: &str,
         suite_args: &[String],
+        docs_site_prebuilt: bool,
     ) -> Vec<(&'static str, String)> {
+        let docs_counts_dir = self.root.join("target/docs-samples-counts");
+        let _ = std::fs::create_dir_all(&docs_counts_dir);
+        let docs_run_id = format!(
+            "gate-{}-{}-{step_name}",
+            jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+            std::process::id()
+        );
         let mut env = vec![
             ("GOODFETCH_EVIDENCE_DIR", ev_dir.to_owned()),
             ("GOODFETCH_EVIDENCE_STEP", step_name.to_owned()),
             ("GOODFETCH_DOCS_AXE_SEPARATE", "1".to_owned()),
             ("GOODFETCH_DOCS_LINKS_SEPARATE", "1".to_owned()),
-        ];
-        if step_name == "smoke-journeys" {
-            // `just journeys --smoke` runs only journey tests (no rustdoc/docs-samples).
-            env.push((
-                "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK",
-                "1".to_owned(),
-            ));
-        } else {
-            let docs_counts_dir = self.root.join("target/docs-samples-counts");
-            let _ = std::fs::create_dir_all(&docs_counts_dir);
-            let docs_run_id = format!(
-                "gate-{}-{}-{step_name}",
-                jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
-                std::process::id()
-            );
-            env.push((
+            (
                 "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR",
                 docs_counts_dir.display().to_string(),
-            ));
-            env.push(("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id));
-            env.push((
+            ),
+            ("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id),
+            (
                 "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
                 expected_docs_products(suite_args).to_owned(),
-            ));
-        }
-        if self
-            .root
-            .join("target/docs-site/build/sitemap.xml")
-            .is_file()
-        {
+            ),
+        ];
+        if docs_site_prebuilt {
             env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1".to_owned()));
         }
         if step_name == "t2-suite" {
@@ -1061,6 +1063,7 @@ impl ProcessStepExecutor {
         nextest_status: i32,
         audit_failed: bool,
         elapsed: u64,
+        docs_site_prebuilt: bool,
     ) -> Result<RawExecutionResult, FatalGateError> {
         let step_evidence_dirs = vec![ev_dir.to_owned()];
         let raw_exit = status;
@@ -1078,6 +1081,7 @@ impl ProcessStepExecutor {
                 step_name,
                 request.plan_members_raw.as_deref(),
                 &step_evidence_dirs,
+                Some(docs_site_prebuilt),
             );
         if inv_failed && status == 0 {
             status = 1;
@@ -1614,6 +1618,10 @@ impl ProcessStepExecutor {
         rust_crates: &[String],
     ) -> Result<RawExecutionResult, FatalGateError> {
         let target = self.root.join("target");
+        let docs_site_prebuilt = self
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file();
         let owned_paths = prepare_chunked_dirs(&target, step_name);
         let paths = owned_paths.as_paths();
         let l1_active = self.has_subblock_session();
@@ -1698,6 +1706,7 @@ impl ProcessStepExecutor {
             &raw_non_rust_scope,
             rust_crates,
             (l1_active, chunked_rust && !all_rust_reused),
+            docs_site_prebuilt,
             extra_env,
             request.node.demand,
             &paths,
@@ -1714,6 +1723,7 @@ impl ProcessStepExecutor {
             state,
             &l1_state,
             non_rust_waived,
+            docs_site_prebuilt,
             start,
             started_epoch,
             cg_dir.as_deref(),
@@ -1734,6 +1744,7 @@ impl ProcessStepExecutor {
         raw_scope: &NonRustScope,
         rust_crates: &[String],
         (l1_active, tools_already_built): (bool, bool),
+        docs_site_prebuilt: bool,
         extra_env: &[(&str, &str)],
         parent_demand: ResourceDemand,
         paths: &ChunkedPaths<'_>,
@@ -1765,6 +1776,7 @@ impl ProcessStepExecutor {
                 state.doctests_failed,
                 parent_demand,
                 tools_already_built,
+                docs_site_prebuilt,
                 paths,
                 Arc::clone(&l1_state.ran_non_rust),
             )?;
@@ -1906,6 +1918,7 @@ impl ProcessStepExecutor {
         mut state: ChunkedSuiteState,
         l1_state: &SuiteL1State,
         non_rust_waived: bool,
+        docs_site_prebuilt: bool,
         start: Instant,
         started_epoch: i64,
         cg_dir: Option<&Path>,
@@ -1934,6 +1947,7 @@ impl ProcessStepExecutor {
                 step_name,
                 request.plan_members_raw.as_deref(),
                 &ev_dirs_snapshot,
+                Some(docs_site_prebuilt),
             )
         {
             inv_failed = true;
@@ -2346,6 +2360,7 @@ impl ProcessStepExecutor {
         doctests_failed: bool,
         parent_demand: ResourceDemand,
         tools_already_built: bool,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
     ) -> Result<NonRustOutcome, FatalGateError> {
@@ -2387,7 +2402,7 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
-            extra_env: build_non_rust_extra_env(&self.root, extra_env, paths),
+            extra_env: build_non_rust_extra_env(extra_env, paths, docs_site_prebuilt),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
             scope: scope.clone(),
             ran_non_rust,
@@ -2673,9 +2688,9 @@ fn build_rust_chunk_env(
 }
 
 fn build_non_rust_extra_env(
-    root: &Path,
     extra_env: &[(&str, &str)],
     paths: &ChunkedPaths<'_>,
+    docs_site_prebuilt: bool,
 ) -> Vec<(String, String)> {
     let mut sub_extra: Vec<(String, String)> = extra_env
         .iter()
@@ -2708,7 +2723,7 @@ fn build_non_rust_extra_env(
     ));
     sub_extra.push(("GOODFETCH_DOCS_AXE_SEPARATE".to_owned(), "1".to_owned()));
     sub_extra.push(("GOODFETCH_DOCS_LINKS_SEPARATE".to_owned(), "1".to_owned()));
-    if root.join("target/docs-site/build/sitemap.xml").is_file() {
+    if docs_site_prebuilt {
         sub_extra.push(("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned()));
     }
     sub_extra
@@ -3085,6 +3100,7 @@ impl ProcessStepExecutor {
                 step,
                 request.plan_members_raw.as_deref(),
                 &step_evidence_dirs,
+                None,
             );
         if inv_failed && status == 0 {
             status = 1;
@@ -4151,6 +4167,10 @@ impl ProcessStepExecutor {
                 "GOODFETCH_EVIDENCE_STEP".to_owned(),
                 "smoke-journeys".to_owned(),
             ),
+            (
+                "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+                "1".to_owned(),
+            ),
         ];
         if self.form == Form::T2 {
             extra_env_owned.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
@@ -4500,6 +4520,7 @@ impl ProcessStepExecutor {
                 step,
                 request.plan_members_raw.as_deref(),
                 step_evidence_dirs,
+                None,
             );
         if inv_failed && status == 0 {
             status = 1;
@@ -4582,19 +4603,17 @@ impl ProcessStepExecutor {
         }
         let started_epoch = jiff::Timestamp::now().as_second();
         let args = standard_step_args(request, &self.records);
-        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
-        let ev_dir = (node.kind == Kind::Step && Self::step_requires_evidence(step)).then(|| {
-            let dir = self.allocate_evidence_dir(step, None);
-            extra_env_owned.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.clone()));
-            extra_env_owned.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step.to_owned()));
-            dir
-        });
-        if self.form == Form::T2 && step == "smoke-journeys" {
-            extra_env_owned.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
-            if let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()) {
-                extra_env_owned.push(("GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(), smoke_ev));
-            }
-        }
+        let ev_dir = (node.kind == Kind::Step && Self::step_requires_evidence(step))
+            .then(|| self.allocate_evidence_dir(step, None));
+        let t2_smoke_evidence = (self.form == Form::T2 && step == "smoke-journeys")
+            .then(|| self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()))
+            .flatten();
+        let mut extra_env_owned = standard_step_env(
+            self.form,
+            step,
+            ev_dir.as_deref(),
+            t2_smoke_evidence.as_deref(),
+        );
         if step == "stress" {
             append_prebuilt_nextest_env(
                 &self.root.join("target/t2-metadata"),
@@ -5010,6 +5029,36 @@ pub(super) fn standard_step_args(request: &StepExecutionRequest, records: &str) 
         args.push(request.node.name.clone());
     }
     args
+}
+
+fn standard_step_env(
+    form: Form,
+    step: &str,
+    ev_dir: Option<&str>,
+    t2_smoke_evidence: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(dir) = ev_dir {
+        env.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.to_owned()));
+        env.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step.to_owned()));
+    }
+    if step == "smoke-journeys" {
+        // `just journeys --smoke` runs only journey tests (no rustdoc/docs-samples).
+        env.push((
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        ));
+        if form == Form::T2 {
+            env.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
+            if let Some(smoke_ev) = t2_smoke_evidence {
+                env.push((
+                    "GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(),
+                    smoke_ev.to_owned(),
+                ));
+            }
+        }
+    }
+    env
 }
 
 fn suite_record_evidence(
@@ -5532,7 +5581,7 @@ fn conclude_run(
 
 #[cfg(test)]
 mod tests {
-    use super::append_prebuilt_nextest_env;
+    use super::*;
 
     fn write_metadata_dir(
         dir: &std::path::Path,
@@ -5614,6 +5663,48 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE" && v == "ci"),
             "ci-profile metadata must be reusable for t2: {env_ci:?}"
+        );
+    }
+
+    #[test]
+    fn smoke_journeys_standard_step_skips_docs_samples_check() {
+        let t2_env = standard_step_env(
+            Form::T2,
+            "smoke-journeys",
+            Some("target/gate-evidence/002-smoke-journeys"),
+            Some("target/t2-smoke-evidence"),
+        );
+        assert!(t2_env.contains(&(
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        )));
+        assert!(t2_env.contains(&("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned())));
+        assert!(t2_env.contains(&(
+            "GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(),
+            "target/t2-smoke-evidence".to_owned(),
+        )));
+
+        let all_env = standard_step_env(
+            Form::All,
+            "smoke-journeys",
+            Some("target/gate-evidence/001-smoke-journeys"),
+            None,
+        );
+        assert!(all_env.contains(&(
+            "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+            "1".to_owned(),
+        )));
+        assert!(
+            !all_env
+                .iter()
+                .any(|(k, _)| k == "GOODFETCH_TEST_KEEP_GOING")
+        );
+
+        let other_env = standard_step_env(Form::T2, "lint", None, None);
+        assert!(
+            !other_env
+                .iter()
+                .any(|(k, _)| k == "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK")
         );
     }
 }

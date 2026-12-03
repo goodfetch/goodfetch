@@ -280,9 +280,8 @@ fn the_stress_base_build_and_linked_folders_are_never_entered() {
 }
 
 /// `--leave` names a folder the sweep never enters, wherever it is under the
-/// target folder: the backstop's sweep leaves the weekly constrained
-/// test-health run's `ci-test` profile out of its two-day window
-/// (`ci/gate-backstop.sh`).
+/// target folder: a two-day sweep can leave the weekly constrained
+/// test-health run's `ci-test` profile untouched.
 #[test]
 fn a_folder_the_sweep_is_told_to_leave_is_never_entered() {
     let workspace = Workspace::from_fixture("empty");

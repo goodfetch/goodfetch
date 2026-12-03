@@ -578,17 +578,18 @@ async fn capture_run_parts(
         goodfetch_protocol::catalog::Product::Foxhound,
     )
     .unwrap();
-    let admission = goodfetch_engine::admission::of_run(
-        context.runs().admission_gates(),
-        (&parts.state, Clock::system()),
-        &parts.entropy,
-        &parts.politeness,
-        &resolved,
-        false,
-    )
-    .await
-    .expect("admission")
-    .expect("frontier gate");
+    let admission = context
+        .runs()
+        .open_admission(
+            (&parts.state, Clock::system()),
+            &parts.entropy,
+            &parts.politeness,
+            &resolved,
+            false,
+        )
+        .await
+        .expect("admission")
+        .expect("frontier gate");
     (parts, context.engine().clone(), admission.second_copies())
 }
 

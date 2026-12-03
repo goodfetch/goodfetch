@@ -1455,7 +1455,7 @@ impl Session<'_> {
         let answered = match hello {
             Ok(hello) => handshake::answer(
                 &self.dispatch.identity,
-                self.connection.events.instance(),
+                &self.connection.events,
                 &hello,
                 self.access.handshake_role(),
             )
@@ -2935,12 +2935,7 @@ pub(crate) async fn check_http_hello(
     daemon: &dyn DaemonSide,
     hello: &HelloParams,
 ) -> Result<(), CallError> {
-    match handshake::answer(
-        &dispatch.identity,
-        events.instance(),
-        hello,
-        handshake::Role::Engine,
-    ) {
+    match handshake::answer(&dispatch.identity, events, hello, handshake::Role::Engine) {
         Ok(_) => Ok(()),
         Err(refusal) => {
             let handover = if refusal.by_product_or_version() {
@@ -3022,7 +3017,7 @@ async fn resolve_http_records_setup(
         Some(hello) => {
             match handshake::answer(
                 &context.dispatch.identity,
-                context.events.instance(),
+                &context.events,
                 hello,
                 handshake::Role::Engine,
             ) {
@@ -3109,7 +3104,7 @@ async fn resolve_http_records_setup(
         };
         handshake::answer(
             &context.dispatch.identity,
-            context.events.instance(),
+            &context.events,
             &default_hello,
             handshake::Role::Engine,
         )
@@ -3316,7 +3311,7 @@ async fn serve_http_inner(
 ) -> HttpAnswer {
     let accepted = match handshake::answer(
         &context.dispatch.identity,
-        context.events.instance(),
+        &context.events,
         &request.hello,
         handshake::Role::Engine,
     ) {

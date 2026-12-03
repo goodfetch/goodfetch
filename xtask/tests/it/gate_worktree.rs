@@ -779,3 +779,112 @@ fn target_pool_prune_closed_runs_gh_in_worktree_cwd() {
         "merged PR slot should have been pruned"
     );
 }
+
+/// A gate worktree keeps its npm packages from one gate to the next, but
+/// never Vite's pre-bundled dependencies (Vitest's, or another tool's at any
+/// depth of `node_modules`): their cache is keyed by the lockfile and the
+/// config only, so a head importing a package the previous head did not
+/// would find it missing, have Vite bundle it mid-run and reload, and every
+/// browser test file would fail to import.
+#[test]
+fn a_gate_worktree_keeps_its_npm_packages_but_not_vites_prebundled_dependencies() {
+    let workspace = repository();
+    workspace.write(".git/info/exclude", b"node_modules/\n");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let checkout = || {
+        let run = format!(
+            "source '{}'; gate_worktree_checkout '{head}'; echo \"$worktree\"",
+            script().display()
+        );
+        let out = workspace
+            .command("bash")
+            .args(["-c", &run])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "checkout failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    };
+    let wt = checkout();
+    let prebundled = [
+        "node_modules/.vite/vitest/0a1b/deps",
+        "node_modules/.cache/a-tool/10.6.3/0c2d/vitest/0e3f/deps",
+        "website/node_modules/.vite/deps",
+    ];
+    for deps in prebundled {
+        let dir = wt.join(deps);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("_metadata.json"), b"{}").unwrap();
+        std::fs::write(dir.join("react.js"), b"").unwrap();
+    }
+    let kept = [
+        "node_modules/react/index.js",
+        "website/node_modules/.bin/vite",
+        "node_modules/.vite/vitest/0a1b/results.json",
+    ];
+    for file in kept {
+        let path = wt.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+    }
+
+    checkout();
+
+    for deps in prebundled {
+        assert!(!wt.join(deps).exists(), "{deps} was kept");
+    }
+    for file in kept {
+        assert!(wt.join(file).exists(), "{file} was removed");
+    }
+}
+
+/// A gate worktree keeps perf's base build and the base's tree from one gate
+/// to the next, as it keeps the head's build, so the next gate's perf
+/// rebuilds only what the base changed; any other output of a step goes.
+#[test]
+fn a_gate_worktree_keeps_perfs_base_build_and_tree() {
+    let workspace = repository();
+    workspace.write(".git/info/exclude", b"/target/\n");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let checkout = || {
+        let run = format!(
+            "source '{}'; gate_worktree_checkout '{head}'; echo \"$worktree\"",
+            script().display()
+        );
+        let out = workspace
+            .command("bash")
+            .args(["-c", &run])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "checkout failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    };
+    let wt = checkout();
+    let kept = [
+        "target/release/deps/bench",
+        "target/perf-base/release/deps/bench",
+        "target/perf-base-tree/Cargo.toml",
+    ];
+    for file in kept {
+        let path = wt.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+    }
+    let plan = wt.join("target/perf/plan.json");
+    std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+    std::fs::write(&plan, b"{}").unwrap();
+
+    checkout();
+
+    for file in kept {
+        assert!(wt.join(file).exists(), "{file} was removed");
+    }
+    assert!(!plan.exists(), "an earlier gate's perf plan was kept");
+}

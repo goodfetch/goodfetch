@@ -109,9 +109,8 @@ preflight:
 # gate, `just pre-merge all`, which starts with `just quick all`'s lint and
 # runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
 # (ADR 0135's note of 2026-11-26). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
-# to force fresh execution bypassing Level 1/Level 2 resume caches. It refuses
-# once 10 merges have landed on `main` since the backstop's last green run (ci/merge-cap.sh) unless the
-# owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
+# to force fresh execution bypassing Level 1/Level 2 resume caches. It prints `N/10 merges since last green T3`
+# via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run). It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git
@@ -277,25 +276,6 @@ _quick-record by head base form status:
 # `cgroup v2` for functional suites and 32-target fuzzing.
 t3-run *args:
     ci/t3-run.sh {{ args }}
-
-# The incremental gate's backstop (ADR 0135), started by hand on `main`'s
-# head, since no cron or timer runs tests (ADR 0135's note of 2026-11-26),
-# each run with that commit's own scripts: in a gate
-# worktree of its own, `just pre-merge all` in full (`GOODFETCH_GATE_FULL=1`), then
-# each result an incremental run of `just merge` on the same tree reused and the
-# full run found red, a selection miss to fix, and a whole-count stress run of
-# each crate whose result in a merge since its last green run counted earned
-# passes (ci/gate-backstop.sh). It needs GOODFETCH_LAZYFS on Linux, and its way
-# past a miss nothing can clear is TESTING.md's, never an edit of its results.
-# It waits for a running gate of `just merge` before its full run, as a gate
-# started meanwhile waits for it. After its day's line, still holding its
-# lock, it runs `just existing-code-sweep --apply` (ADR 0144) and sweeps its
-# worktree's `target/`. It has a switch, the one word of
-# ci/gate-backstop.state (`on` or `off`): switched off, a run does nothing.
-# Its log and results go to ~/gate-backstop/ (GOODFETCH_GATE_BACKSTOP_LOG). Run
-# from the main checkout.
-gate-backstop ref="origin/main":
-    ci/gate-backstop.sh {{ ref }}
 
 # The test-health runs, started by hand on the gate host while Actions is
 # off (TESTING.md, After merge), since no cron or timer runs tests (ADR

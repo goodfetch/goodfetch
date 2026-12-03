@@ -72,7 +72,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
                 let for_model = context.surface().acts_for_model();
-                let owner = pages.sessions.page_owners().get(&params.page_id);
+                let owner = pages.sessions.page_owner(&params.page_id);
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -295,7 +295,7 @@ impl Pages {
     ) -> Result<T, CallError> {
         // It only listens, and its limit runs in `armed`: it waits for no
         // `Runtime` a `page.on` is turning on.
-        if let Some(settling) = self.sessions.page_owners().settling(page_id) {
+        if let Some(settling) = self.sessions.page_settling(page_id) {
             settling.await;
         }
         let page = self.opened(page_id, Some(context)).await?;

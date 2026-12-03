@@ -734,7 +734,7 @@ impl<C> JourneyRun<C> {
     }
 
     /// The Proving ground's description, when this Journey started one.
-    pub fn proving_ground_description(&self) -> Option<&ProvingGroundDescription> {
+    pub fn proving_ground_description(&self) -> Option<ProvingGroundDescription> {
         self.proving_ground.as_ref().map(ProvingGround::description)
     }
 

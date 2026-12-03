@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A worktree of the local gate (ADR 0135), shared by `just merge`
-# (ci/merge-pr.sh), whose worktree is `merge-gate`, and the backstop's full
-# run (ci/gate-backstop.sh), whose own is `gate-backstop`, named by
+# (ci/merge-pr.sh), whose worktree is `merge-gate`, and the `gate-backstop`
+# worktree (used by `ci/test-health/scheduled.sh`), named by
 # `gate_worktree_name` before this file is sourced. Each is at a fixed path
 # beside the other worktrees in the main checkout, so Cargo's fingerprints,
 # sccache's keys and the perf container's build volume, all keyed by
@@ -79,8 +79,8 @@ fuzz_nightly_holder() {
 # gate, process `$1`, lets end before it starts, as `the test-health run,
 # process <n>` or `the backstop, process <n>`; nothing when the gate may
 # start. ci/test-health/scheduled.sh marks the lock it takes with a
-# `test-health` file. The backstop's own run that found a gate running names
-# it in `waits-for` and lets it end first (ci/gate-backstop.sh): that gate
+# `test-health` file. A run in `gate-backstop` that found a gate running names
+# it in `waits-for` and lets it end first: that gate
 # does not wait for the backstop in turn, and any later gate does, since the
 # backstop was there before it. A run that died holds nothing.
 run_in_the_backstops_worktree() {

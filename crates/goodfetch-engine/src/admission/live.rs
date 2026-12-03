@@ -73,10 +73,9 @@ pub async fn of_run(
     // The one Politeness the Run shares, its proxies' limits included.
     let (shared, holder) = politeness.open(settings).await?;
     let own = politeness.held_by_admission().await;
-    Ok(Some(admission.sharing(
-        (shared, own),
-        holder,
-        clock,
-        settings,
-    )))
+    Ok(Some(
+        admission
+            .sharing((shared, own), holder, clock, settings)
+            .with_run_politeness(politeness.clone()),
+    ))
 }

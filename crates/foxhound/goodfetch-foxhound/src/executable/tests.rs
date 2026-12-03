@@ -108,10 +108,7 @@ fn foxhounds_executable_carries_the_crawl_commands_and_collies_does_not(
     let refused = asked(Product::Collie, arguments).err().unwrap();
 
     assert_eq!(
-        (
-            (call.operation().name, Value::Object(call.params().clone())),
-            refused.kind()
-        ),
+        ((call.operation().name, call.params_value()), refused.kind()),
         (expected, ErrorKind::InvalidSubcommand)
     );
 }
@@ -171,7 +168,7 @@ fn crawl_starts_flags_give_its_seeds_and_extraction(
 ) {
     let call = asked(Product::Foxhound, arguments).unwrap();
 
-    assert_eq!(Value::Object(call.params().clone()), params);
+    assert_eq!(call.params_value(), params);
 }
 
 /// `--seeds-file` adds a seed per line, a URL or a seed as JSON, after the
@@ -216,11 +213,9 @@ fn crawl_start_reads_seeds_and_fields_from_files() {
     )
     .unwrap();
 
+    let params = call.params_value();
     assert_eq!(
-        (
-            call.params()["seeds"].clone(),
-            call.params()["extraction"].clone()
-        ),
+        (params["seeds"].clone(), params["extraction"].clone()),
         (
             json!([
                 { "url": "https://a.test/", "label": "page" },
@@ -392,14 +387,16 @@ fn crawl_start_reads_a_declaration_from_a_file() {
     )
     .unwrap();
 
+    let from_declaration = from_declaration.params_value();
+    let with_seeds_file = with_seeds_file.params_value();
     assert_eq!(
         (
-            from_declaration.params().get("extraction").cloned(),
-            from_declaration.params()["seeds"].clone(),
-            from_declaration.params()["declaration"].clone(),
-            with_seeds_file.params().get("extraction").cloned(),
-            with_seeds_file.params()["seeds"].clone(),
-            with_seeds_file.params()["declaration"]["seeds"].clone(),
+            from_declaration.get("extraction").cloned(),
+            from_declaration["seeds"].clone(),
+            from_declaration["declaration"].clone(),
+            with_seeds_file.get("extraction").cloned(),
+            with_seeds_file["seeds"].clone(),
+            with_seeds_file["declaration"]["seeds"].clone(),
         ),
         (
             None,
@@ -452,10 +449,10 @@ fn crawl_start_sends_both_declaration_and_extraction_when_extraction_flags_are_g
 
     let call = asked(Product::Foxhound, &arguments).unwrap();
 
+    let params = call.params_value();
     assert!(
-        call.params().contains_key("declaration") && call.params().contains_key("extraction"),
-        "{:?}",
-        call.params()
+        params.get("declaration").is_some() && params.get("extraction").is_some(),
+        "{params:?}",
     );
 }
 
@@ -512,7 +509,7 @@ fn run_export_takes_its_dataset_second_and_out(
 
     assert_eq!(
         asked
-            .map(|call| Value::Object(call.params().clone()))
+            .map(|call| call.params_value())
             .map_err(|refused| refused.kind()),
         expected
     );

@@ -7,7 +7,6 @@
 //! Daemon can mark the one it hands over on (ADR 0098).
 
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, ProtocolVersion};
-use goodfetch_protocol::connection::EngineInstance;
 use goodfetch_protocol::connection::{
     HelloParams, HelloResult, NOT_IN_PRODUCT, NotInProductDetails, PROTOCOL_VERSION_UNSUPPORTED,
     ProtocolVersionUnsupportedDetails, Surface,
@@ -17,6 +16,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use crate::call_error::CallError;
 use crate::composition::Holding;
+use crate::events::Events;
 use crate::product::{Identity, Requested};
 
 /// A `hello` the engine accepted.
@@ -79,10 +79,10 @@ pub(crate) enum Role {
     BrowserHost,
 }
 
-/// Accepts `hello`, naming the engine as `instance`, or refuses it.
+/// Accepts `hello`, naming the engine's instance from `events`, or refuses it.
 pub(crate) fn answer(
     identity: &Identity,
-    instance: &EngineInstance,
+    events: &Events,
     hello: &HelloParams,
     role: Role,
 ) -> Result<Accepted, Refused> {
@@ -126,16 +126,12 @@ pub(crate) fn answer(
         return Err(Refused::Version(message, details));
     }
     Ok(Accepted {
-        result: HelloResult {
-            protocol_version: PROTOCOL_VERSION.min(client),
-            product: identity.product,
-            product_version: identity.product_version.clone(),
-            engine_instance: instance.clone(),
-            private_endpoint: None,
-            max_calls_in_flight: super::max_calls_in_flight(),
-            // The Connection fills them once its settings resolve.
-            timeouts: Vec::new(),
-        },
+        result: events.hello_result(
+            PROTOCOL_VERSION.min(client),
+            identity.product,
+            identity.product_version.clone(),
+            super::max_calls_in_flight(),
+        ),
         surface,
         behind_gateway,
         holding: if surface == Surface::Kennel && !hello.keep_daemon_alive {

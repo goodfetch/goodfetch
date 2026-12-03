@@ -1278,6 +1278,23 @@ impl PageEvents {
             .await?
     }
 
+    /// The decoded response body of `request_id` as UTF-8 (lossy) from either
+    /// staged wire bytes or `Network.getResponseBody`, without counting an
+    /// observer read. Returns `None` when the browser no longer holds the body
+    /// or the answer exceeded one CDP message.
+    pub(crate) async fn response_body_text(&self, request_id: &str) -> Option<String> {
+        let staged = lock(&self.shared.state)
+            .staged
+            .get(browser_id(request_id))
+            .cloned();
+        let bytes = match staged {
+            Some(StagedBody::Whole(bytes)) => bytes.to_vec(),
+            Some(StagedBody::PastLimit(_) | StagedBody::Cut) => return None,
+            None => body_bytes(&self.shared, request_id, None).await.ok()??,
+        };
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// The body of the response to the request `request_id`, once it
     /// ended, as [`body`](Self::body) answers it, with no deadline.
     async fn ended_body(&self, request_id: &str, form: Form) -> Result<BodyHandle, CallError> {

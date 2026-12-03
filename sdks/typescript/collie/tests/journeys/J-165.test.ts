@@ -38,6 +38,7 @@ test(
       const client = collie;
 
       let caught: unknown;
+      let hasSteps = false;
       let hasHumanPauseStep = true;
       let sessionStayedOpen = false;
 
@@ -48,7 +49,8 @@ test(
           const page = await activeRun.newPage();
           caught = await failure(page.goto(challengeUrl));
           if (caught instanceof ChallengeUnsolvedError) {
-            const steps = caught.details?.steps ?? [];
+            const steps = caught.typedDetails?.steps ?? [];
+            hasSteps = steps.length > 0;
             hasHumanPauseStep = steps.some((step) => step.step === "human_pause");
           }
           const after = await page.goto(versionUrl);
@@ -61,6 +63,7 @@ test(
         "The unattended Challenge raises typed `challenge_unsolved` at once with `steps` showing no `human_pause`, and the Session remains open for the next navigation",
         () => {
           expect(caught).toBeInstanceOf(ChallengeUnsolvedError);
+          expect(hasSteps).toBe(true);
           expect(hasHumanPauseStep).toBe(false);
           expect(sessionStayedOpen).toBe(true);
         },

@@ -982,28 +982,31 @@ fn opening_number(page: &PageId) -> Option<u64> {
     page.0.strip_prefix("page-")?.parse().ok()
 }
 
-/// Whether `open` runs a headful browser window (or a Borrowed browser) where
-/// a person can see and interact with the page directly (#1067).
+/// Whether `open` runs a headful browser window visible to a person (or a
+/// Borrowed browser) where they can interact with the page directly (#1067).
+/// On Linux without a display (`!host_has_display`), a `Headful` browser
+/// runs inside an invisible virtual Xvfb display and is not a human channel.
 fn session_is_headful(open: &Session, run: &BrowserRun) -> bool {
-    if open.borrowed_source.is_some() {
-        return true;
-    }
-    let session_settings = crate::access_mode::SessionSettings::new(
-        &open.settings,
-        run.identity
-            .settings()
-            .map(goodfetch_engine::settings::RunSettings::resolved),
-    );
-    let (headless_value, headless_scope) =
-        session_settings.scoped(&goodfetch_protocol::page::BROWSER_HEADLESS);
-    let headless = if open.access_mode == crate::access_mode::AccessMode::Stealth
-        && headless_scope.layer() == goodfetch_protocol::settings::SettingsLayer::Default
-    {
-        false
-    } else {
-        headless_value.as_bool().unwrap_or(true)
-    };
-    !headless
+    is_visible_headful(
+        open.borrowed_source.is_some(),
+        open.window,
+        cfg!(target_os = "linux"),
+        run.engine.host_has_display(),
+    )
+}
+
+/// Pure helper for [`session_is_headful`]: a Borrowed browser is always
+/// visible, while a `Window::Headful` browser is visible on non-Linux hosts
+/// and on Linux only when a real display is present (not an invisible Xvfb).
+pub(crate) const fn is_visible_headful(
+    borrowed: bool,
+    window: crate::cdp::launch::Window,
+    is_linux: bool,
+    host_has_display: bool,
+) -> bool {
+    borrowed
+        || (matches!(window, crate::cdp::launch::Window::Headful)
+            && (!is_linux || host_has_display))
 }
 
 impl Session {

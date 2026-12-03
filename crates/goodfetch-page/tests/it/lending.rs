@@ -249,6 +249,7 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
 
             // Open two pages in Session 1 and one page in Session 2.
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
             let session1_id = p1["result"]["session_id"].as_str().unwrap().to_owned();
 
@@ -642,6 +643,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
                 .await;
             assert!(started.get("result").is_some(), "run.start: {started}");
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
 
             // Effect opened BEFORE page.lend.
@@ -733,7 +735,7 @@ fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() 
                     json!({
                         "run_id": RUN,
                         "settings": {
-                            "browser": { "access_mode": "stealth", "headless": true },
+                            "browser": { "access_mode": "stealth", "headless": false },
                             "stealth": {
                                 "fingerprint_method": "basic",
                                 "human_input": false,
@@ -745,6 +747,7 @@ fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() 
                 .await;
             assert!(started.get("result").is_some(), "run.start: {started}");
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
 
             // Lend #1: library attaches, mutates overrides, and ends attach via Browser.close.

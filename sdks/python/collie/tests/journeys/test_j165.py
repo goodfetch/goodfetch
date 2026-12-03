@@ -40,6 +40,7 @@ async def test_j165(run: JourneyRun) -> None:
     }
 
     caught: BaseException | None = None
+    has_steps = False
     has_human_pause_step = True
     session_stayed_open = False
 
@@ -47,7 +48,7 @@ async def test_j165(run: JourneyRun) -> None:
     try:
 
         async def step_unattended_challenge() -> None:
-            nonlocal caught, has_human_pause_step, session_stayed_open
+            nonlocal caught, has_steps, has_human_pause_step, session_stayed_open
             active_run = await collie.start(settings=unattended_settings)
             page = await active_run.new_page()
             try:
@@ -55,17 +56,19 @@ async def test_j165(run: JourneyRun) -> None:
             except ChallengeUnsolvedError as error:
                 caught = error
                 steps = (
-                    error.details.get("steps", []) if error.details is not None else []
+                    (error.typed_details.steps or [])
+                    if error.typed_details is not None
+                    else []
                 )
-                has_human_pause_step = any(
-                    step.get("step") == "human_pause" for step in steps
-                )
+                has_steps = len(steps) > 0
+                has_human_pause_step = any(step.step == "human_pause" for step in steps)
             after = await page.goto(version_url)
             session_stayed_open = after is not None and after.status == 200
             await active_run.finish()
 
         async def check_unattended_challenge() -> None:
             assert isinstance(caught, ChallengeUnsolvedError)
+            assert has_steps
             assert not has_human_pause_step
             assert session_stayed_open
 

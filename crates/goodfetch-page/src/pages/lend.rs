@@ -27,13 +27,94 @@ use crate::trace;
 /// Active lending endpoints across open pages.
 #[derive(Clone, Default)]
 pub(super) struct ActiveLends {
-    inner: Arc<Mutex<LendsState>>,
+    inner: Arc<Mutex<LendRegistry<Arc<OpenLend>>>>,
 }
 
-#[derive(Default)]
-struct LendsState {
+struct LendRegistry<T> {
     next_id: u64,
-    lends: BTreeMap<CdpEndpointId, Arc<OpenLend>>,
+    lends: BTreeMap<CdpEndpointId, LendSlot<T>>,
+}
+
+impl<T> Default for LendRegistry<T> {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            lends: BTreeMap::new(),
+        }
+    }
+}
+
+enum LendSlot<T> {
+    /// `lend_page` inserted the endpoint and its guards; `finalizing` becomes
+    /// `true` once `finish_lend` starts teardown while keeping the handle
+    /// visible to concurrent `close_lend` calls until teardown completes.
+    Active { open: T, finalizing: bool },
+    /// `finish_lend` started before `lend_page` could insert `OpenLend`; the
+    /// late `insert_unless_finalized` removes this tombstone and drops its
+    /// `OpenLend` instead of leaking guards.
+    FinalizedBeforeInsert,
+}
+
+impl<T> LendRegistry<T> {
+    fn next_id(&mut self, page_id: &PageId) -> CdpEndpointId {
+        self.next_id += 1;
+        CdpEndpointId(format!("{}.lend-{}", page_id.0, self.next_id))
+    }
+
+    fn insert_unless_finalized(&mut self, id: CdpEndpointId, open: T) -> bool {
+        if matches!(self.lends.get(&id), Some(LendSlot::FinalizedBeforeInsert)) {
+            self.lends.remove(&id);
+            return false;
+        }
+        self.lends.insert(
+            id,
+            LendSlot::Active {
+                open,
+                finalizing: false,
+            },
+        );
+        true
+    }
+
+    fn get(&self, id: &CdpEndpointId) -> Option<&T> {
+        match self.lends.get(id) {
+            Some(LendSlot::Active { open, .. }) => Some(open),
+            Some(LendSlot::FinalizedBeforeInsert) | None => None,
+        }
+    }
+
+    fn begin_finalize(&mut self, id: &CdpEndpointId) -> bool {
+        match self.lends.get_mut(id) {
+            Some(LendSlot::Active { finalizing, .. }) => {
+                if *finalizing {
+                    return false;
+                }
+                *finalizing = true;
+                true
+            }
+            Some(LendSlot::FinalizedBeforeInsert) => false,
+            None => {
+                self.lends
+                    .insert(id.clone(), LendSlot::FinalizedBeforeInsert);
+                true
+            }
+        }
+    }
+
+    fn finish_remove(&mut self, id: &CdpEndpointId) -> Option<T> {
+        if matches!(self.lends.get(id), Some(LendSlot::Active { .. }))
+            && let Some(LendSlot::Active { open, .. }) = self.lends.remove(id)
+        {
+            return Some(open);
+        }
+        None
+    }
+
+    fn abort_uninserted(&mut self, id: &CdpEndpointId) {
+        if matches!(self.lends.get(id), Some(LendSlot::FinalizedBeforeInsert)) {
+            self.lends.remove(id);
+        }
+    }
 }
 
 struct OpenLend {
@@ -52,24 +133,29 @@ struct OpenLend {
 
 impl ActiveLends {
     fn next_id(&self, page_id: &PageId) -> CdpEndpointId {
-        let mut state = self.inner.lock();
-        state.next_id += 1;
-        CdpEndpointId(format!("{}.lend-{}", page_id.0, state.next_id))
+        self.inner.lock().next_id(page_id)
     }
 
-    fn insert(&self, open: Arc<OpenLend>) {
-        let mut state = self.inner.lock();
-        state.lends.insert(open.id.clone(), open);
+    fn insert_unless_finalized(&self, open: Arc<OpenLend>) -> bool {
+        self.inner
+            .lock()
+            .insert_unless_finalized(open.id.clone(), open)
     }
 
     fn handle(&self, id: &CdpEndpointId) -> Option<LendHandle> {
-        let state = self.inner.lock();
-        state.lends.get(id).map(|open| open.endpoint.handle())
+        self.inner.lock().get(id).map(|open| open.endpoint.handle())
     }
 
-    fn remove(&self, id: &CdpEndpointId) -> Option<Arc<OpenLend>> {
-        let mut state = self.inner.lock();
-        state.lends.remove(id)
+    fn begin_finalize(&self, id: &CdpEndpointId) -> bool {
+        self.inner.lock().begin_finalize(id)
+    }
+
+    fn finish_remove(&self, id: &CdpEndpointId) -> Option<Arc<OpenLend>> {
+        self.inner.lock().finish_remove(id)
+    }
+
+    fn abort_uninserted(&self, id: &CdpEndpointId) {
+        self.inner.lock().abort_uninserted(id);
     }
 }
 
@@ -134,9 +220,8 @@ impl Pages {
         let shared_host =
             exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
 
-        let finalized = Arc::new(Mutex::new(false));
         let (on_detached, on_target_detached, on_lent_target_closed) =
-            self.lend_callbacks(&cdp_endpoint_id, &page, &params.page_id, &finalized);
+            self.lend_callbacks(&cdp_endpoint_id, &page, &params.page_id);
 
         let endpoint = match lending::start(LendStart {
             endpoint_id: cdp_endpoint_id.0.clone(),
@@ -151,6 +236,7 @@ impl Pages {
         {
             Ok(endpoint) => endpoint,
             Err(error) => {
+                self.lends.abort_uninserted(&cdp_endpoint_id);
                 self.sessions
                     .end_lend(&page.session, &params.page_id, &page)
                     .await;
@@ -168,8 +254,8 @@ impl Pages {
             _pool_hold: page.hold(PageHold::Held),
             _external_driver: external_driver,
         });
-        if !*finalized.lock() {
-            self.lends.insert(Arc::clone(&open));
+        if !self.lends.insert_unless_finalized(Arc::clone(&open)) {
+            drop(open);
         }
 
         record_lend_audit(context, &page, &params.page_id, &cdp_endpoint_id).await;
@@ -201,23 +287,18 @@ impl Pages {
         cdp_endpoint_id: &CdpEndpointId,
         page: &OpenPage,
         page_id: &PageId,
-        finalized: &Arc<Mutex<bool>>,
     ) -> (DetachedCallback, AsyncCallback, AsyncCallback) {
         let cleanup_pages = self.clone();
         let cleanup_id = cdp_endpoint_id.clone();
         let cleanup_page = page.clone();
         let cleanup_page_id = page_id.clone();
-        let cleanup_finalized = Arc::clone(finalized);
         let on_detached: DetachedCallback = Arc::new(move |reason| {
             let pages = cleanup_pages.clone();
             let id = cleanup_id.clone();
             let page = cleanup_page.clone();
             let page_id = cleanup_page_id.clone();
-            let finalized = Arc::clone(&cleanup_finalized);
             Box::pin(async move {
-                pages
-                    .finish_lend(&id, &page, &page_id, &finalized, reason)
-                    .await;
+                pages.finish_lend(&id, &page, &page_id, reason).await;
             })
         });
 
@@ -293,17 +374,11 @@ impl Pages {
         id: &CdpEndpointId,
         page: &OpenPage,
         page_id: &PageId,
-        finalized: &Mutex<bool>,
         reason: &str,
     ) {
-        {
-            let mut done = finalized.lock();
-            if *done {
-                return;
-            }
-            *done = true;
+        if !self.lends.begin_finalize(id) {
+            return;
         }
-        let open = self.lends.remove(id);
         self.sessions.end_lend(&page.session, page_id, page).await;
         trace::provenance(
             &page.run.trace,
@@ -317,6 +392,7 @@ impl Pages {
             }),
         )
         .await;
+        let open = self.lends.finish_remove(id);
         drop(open);
     }
 }
@@ -340,4 +416,62 @@ async fn record_lend_audit(
         details,
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DropFlag(Arc<Mutex<bool>>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            *self.0.lock() = true;
+        }
+    }
+
+    #[test]
+    fn lend_registry_keeps_handle_visible_during_teardown_until_finish_remove() {
+        let mut registry = LendRegistry::default();
+        let id = registry.next_id(&PageId("page-1".to_owned()));
+        let dropped = Arc::new(Mutex::new(false));
+        assert!(registry.insert_unless_finalized(id.clone(), DropFlag(Arc::clone(&dropped))));
+
+        // First `begin_finalize` claims teardown; second is a no-op.
+        assert!(registry.begin_finalize(&id));
+        assert!(!registry.begin_finalize(&id));
+
+        // While teardown (`end_lend` + Provenance) is still running, `get`
+        // keeps returning the entry so concurrent `close_lend` calls await
+        // `close_and_wait` instead of returning early.
+        assert!(registry.get(&id).is_some());
+        assert!(!*dropped.lock());
+
+        // Once teardown finishes, `finish_remove` takes the entry and drops it.
+        let open = registry.finish_remove(&id);
+        assert!(open.is_some());
+        assert!(registry.get(&id).is_none());
+        drop(open);
+        assert!(*dropped.lock());
+        assert!(registry.lends.is_empty());
+    }
+
+    #[test]
+    fn lend_registry_does_not_leak_open_lend_when_finalize_races_before_insert() {
+        let mut registry = LendRegistry::default();
+        let id = registry.next_id(&PageId("page-1".to_owned()));
+        let dropped = Arc::new(Mutex::new(false));
+
+        // Listener exits and runs `finish_lend` before `lend_page` calls insert.
+        assert!(registry.begin_finalize(&id));
+        assert!(!registry.begin_finalize(&id));
+        assert!(registry.finish_remove(&id).is_none());
+
+        // Late `insert_unless_finalized` sees the tombstone, clears it, and
+        // drops `OpenLend` rather than leaking its guards in the registry.
+        assert!(!registry.insert_unless_finalized(id.clone(), DropFlag(Arc::clone(&dropped))));
+        assert!(*dropped.lock());
+        assert!(registry.get(&id).is_none());
+        assert!(registry.lends.is_empty());
+    }
 }

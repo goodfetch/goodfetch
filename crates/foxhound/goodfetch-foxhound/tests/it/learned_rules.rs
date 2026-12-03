@@ -361,19 +361,22 @@ fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
 /// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue
 #[test]
 fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified() {
+    let no_delay = json!({ "politeness": { "domain": { "delay": 0 } } });
     let (env, proving_ground) = ground();
-    let calendar = crawl(
+    let calendar = crawl_under(
         &env,
         &proving_ground,
         "calendar",
         &[("learning.test", "/calendar/2026/01")],
+        no_delay.clone(),
     );
     let (agenda_env, agenda_ground) = ground();
-    let agenda = crawl(
+    let agenda = crawl_under(
         &agenda_env,
         &agenda_ground,
         "agenda",
         &[("learning.test", "/agenda/2026/01")],
+        no_delay,
     );
 
     let month = |index: u32| {

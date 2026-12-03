@@ -23,14 +23,16 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::Path;
+use std::process::Stdio;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
-use super::evidence::RustInputs;
+use super::evidence::{Read as EvidenceRead, RustInputs};
 use super::plan::Layer;
 use crate::affected::{self, Job, RepoPath, WorkspaceMembers, strip_runner_prefix};
 use crate::git;
@@ -505,6 +507,119 @@ impl GitTreeIndex {
     }
 }
 
+/// Precomputed lookup tables shared across all sub-blocks of a gate invocation
+/// so `RustInputs::reached`, unowned path/directory-prefix indexing, and
+/// `git cat-file --batch` blob reads happen once instead of $O(N^2)$ per crate.
+pub(crate) struct PrecomputedKeyData {
+    missing_dep_info: BTreeMap<String, EvidenceRead>,
+    unowned_index: UnownedLiteralIndex,
+    source_blobs: BTreeMap<String, String>,
+}
+
+impl PrecomputedKeyData {
+    /// Builds all precomputed indexes for `(root, workspace, tree_index, rust_inputs)`
+    /// in a single pass + a single `git cat-file --batch` invocation.
+    pub(crate) fn build(
+        root: &Path,
+        workspace: &WorkspaceMembers,
+        tree_index: &GitTreeIndex,
+        rust_inputs: Option<&RustInputs>,
+    ) -> Result<Self> {
+        let missing_dep_info = rust_inputs
+            .map(|inputs| inputs.reached(workspace, &BTreeSet::new()))
+            .unwrap_or_default();
+        let unowned_index = UnownedLiteralIndex::build(workspace, tree_index);
+        let source_oids: BTreeSet<&str> = if unowned_index.is_empty() {
+            BTreeSet::new()
+        } else {
+            tree_index
+                .iter()
+                .filter(|(path, _)| is_literal_source_path(path))
+                .map(|(_, oid)| oid)
+                .collect()
+        };
+        let source_blobs = git_cat_file_batch(root, &source_oids)?;
+        Ok(Self {
+            missing_dep_info,
+            unowned_index,
+            source_blobs,
+        })
+    }
+}
+
+/// Inverted index over tracked unowned files (excluding `rnd/`) supporting
+/// exact-path, directory-prefix, and file-name literal lookup in $O(\log U)$.
+#[derive(Clone, Debug)]
+struct UnownedLiteralIndex {
+    entries: Vec<(String, String)>,
+    by_exact_path: BTreeMap<String, usize>,
+    by_dir_prefix: BTreeMap<String, Vec<usize>>,
+    by_file_name: BTreeMap<String, Vec<usize>>,
+}
+
+impl UnownedLiteralIndex {
+    fn build(workspace: &WorkspaceMembers, tree_index: &GitTreeIndex) -> Self {
+        let mut entries = Vec::new();
+        let mut by_exact_path = BTreeMap::new();
+        let mut by_dir_prefix: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_file_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+        for (path, oid) in tree_index.iter() {
+            if workspace.owner(path).is_some() || RepoPath::new(path).is_in("rnd") {
+                continue;
+            }
+            let idx = entries.len();
+            entries.push((path.to_owned(), oid.to_owned()));
+            by_exact_path.insert(path.to_owned(), idx);
+
+            let parts: Vec<&str> = path.split('/').collect();
+            if let Some(name) = parts.last() {
+                by_file_name
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+            for end in 1..parts.len() {
+                let folder = parts[..end].join("/");
+                by_dir_prefix.entry(folder).or_default().push(idx);
+            }
+        }
+
+        Self {
+            entries,
+            by_exact_path,
+            by_dir_prefix,
+            by_file_name,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn match_literal(&self, literal: &str, matched: &mut BTreeSet<usize>) {
+        let trimmed = literal.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut exact_or_dir = false;
+        if let Some(&idx) = self.by_exact_path.get(trimmed) {
+            matched.insert(idx);
+            exact_or_dir = true;
+        }
+        if let Some(indices) = self.by_dir_prefix.get(trimmed) {
+            matched.extend(indices.iter().copied());
+            exact_or_dir = true;
+        }
+        if !exact_or_dir && !literal.ends_with('/') {
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if let Some(indices) = self.by_file_name.get(name) {
+                matched.extend(indices.iter().copied());
+            }
+        }
+    }
+}
+
 /// Shared immutable context for computing deterministic content keys across all
 /// sub-blocks of a gate invocation without re-running `git ls-tree` or
 /// `tests_read_elsewhere` per sub-block.
@@ -545,9 +660,19 @@ pub(crate) struct SubblockKeyContext<'a> {
     /// Precomputed digest of `target/docs-site/build` (when omitted, computed
     /// from disk under `root/target/docs-site/build`).
     pub(crate) docs_site_build_digest: Option<&'a str>,
+    /// Optional precomputed per-invocation lookup tables (`PrecomputedKeyData::build`)
+    /// eliminating repeated `RustInputs::reached`, unowned-index builds, and
+    /// `git cat-file --batch` calls across sub-blocks.
+    pub(crate) precomputed: Option<&'a PrecomputedKeyData>,
 }
 
 impl SubblockKeyContext<'_> {
+    /// Builds [`PrecomputedKeyData`] for this context's `(root, workspace,
+    /// tree_index, rust_inputs)`.
+    pub(crate) fn precompute(&self) -> Result<PrecomputedKeyData> {
+        PrecomputedKeyData::build(self.root, self.workspace, self.tree_index, self.rust_inputs)
+    }
+
     /// Discovers every workspace crate whose `tests/` files are referenced
     /// outside its own `tests/` folder via [`affected::tests_read_elsewhere`].
     pub(crate) fn discover_tests_read_elsewhere(
@@ -876,8 +1001,10 @@ fn hash_rust_subblock(
     }
 
     let mut hashed_crate_folders = BTreeSet::new();
+    let mut literal_folders: Vec<(String, bool)> = Vec::new();
     if let Some(folder) = &crate_folder {
         hashed_crate_folders.insert(folder.clone());
+        literal_folders.push((folder.clone(), true));
     }
 
     for dep in &dep_crates {
@@ -887,6 +1014,7 @@ fn hash_rust_subblock(
         if let Some(dep_folder) = ctx.workspace.folder(dep) {
             hashed_crate_folders.insert(dep_folder.clone());
             let include_tests = ctx.tests_read_elsewhere.contains(dep);
+            literal_folders.push((dep_folder.clone(), include_tests));
             hash_crate_folder(
                 hasher,
                 "dep_crate",
@@ -902,6 +1030,7 @@ fn hash_rust_subblock(
     for folder in ctx.workspace.transitive_dependency_folders(krate) {
         if !hashed_crate_folders.contains(&folder) {
             hash_tree_path(hasher, "reads_pkg", ctx.tree_index, &folder);
+            literal_folders.push((folder, true));
         }
     }
 
@@ -915,10 +1044,9 @@ fn hash_rust_subblock(
         pin_reason,
     );
 
-    // String-literal unowned file readers inside the crate's own source files.
-    if let Some(folder) = &crate_folder {
-        hash_literal_readers(ctx, hasher, folder);
-    }
+    // String-literal unowned file readers inside the crate and its transitive
+    // dependency folders (reading committed git blobs, never dirty disk).
+    hash_literal_readers(ctx, hasher, &literal_folders)?;
 
     // `docs-samples` manifest digest for Product crates (`goodfetch-collie` /
     // `goodfetch-foxhound`).
@@ -967,7 +1095,13 @@ fn hash_rust_dep_info(
 
     // Calling `reached` with an empty changed set returns ONLY crates that have
     // missing dep-info (either none at all, or a required test target missing).
-    let missing_map = rust_inputs.reached(ctx.workspace, &BTreeSet::new());
+    let owned_missing_map;
+    let missing_map = if let Some(pre) = ctx.precomputed {
+        &pre.missing_dep_info
+    } else {
+        owned_missing_map = rust_inputs.reached(ctx.workspace, &BTreeSet::new());
+        &owned_missing_map
+    };
     if let Some(read) = missing_map.get(krate)
         && read.missing_dep_info
     {
@@ -1047,12 +1181,7 @@ fn hash_rust_dep_info(
     }
 }
 
-fn hash_vitest_subblock(
-    ctx: &SubblockKeyContext<'_>,
-    hasher: &mut Sha256,
-    package: Option<&str>,
-    spec: &SubblockSpec,
-) -> Result<()> {
+fn hash_vitest_common(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256) {
     for path in [
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
@@ -1071,8 +1200,16 @@ fn hash_vitest_subblock(
     hash_root_matching(hasher, "vitest_cfg_extra", ctx.tree_index, |path| {
         !path.contains('/') && path.starts_with("vitest.config.") && path != "vitest.config.ts"
     });
+}
 
-    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".test.");
+fn hash_vitest_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    package: Option<&str>,
+    spec: &SubblockSpec,
+) -> Result<()> {
+    hash_vitest_common(ctx, hasher);
+    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".test.")?;
 
     if let Some(pkg) = package {
         let bare = strip_runner_prefix(pkg);
@@ -1100,7 +1237,7 @@ fn hash_playwright_common(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256) -> 
     ] {
         hash_tree_path(hasher, "playwright_cfg", ctx.tree_index, path);
     }
-    hash_playwright_browsers_json(ctx.root, hasher)?;
+    super::docs_axe::hash_playwright_browsers_json(ctx.root, hasher)?;
     Ok(())
 }
 
@@ -1111,7 +1248,7 @@ fn hash_playwright_subblock(
     spec: &SubblockSpec,
 ) -> Result<()> {
     hash_playwright_common(ctx, hasher)?;
-    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".spec.");
+    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".spec.")?;
 
     if package.map(strip_runner_prefix) == Some("website") {
         let build_digest = match ctx.docs_site_build_digest {
@@ -1145,7 +1282,7 @@ fn hash_pytest_subblock(
         hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, path);
     }
     hash_ancestor_conftest_files(ctx.tree_index, hasher, package);
-    hash_non_rust_member_closure(ctx, hasher, package, "pytest:", ".py");
+    hash_non_rust_member_closure(ctx, hasher, package, "pytest:", ".py")?;
 
     if let Some(pkg) = package {
         let bare = strip_runner_prefix(pkg);
@@ -1172,25 +1309,86 @@ fn hash_non_rust_member_closure(
     package: Option<&str>,
     prefix_hint: &str,
     unowned_marker: &str,
-) {
+) -> Result<()> {
     let Some(pkg) = package else {
-        // Unowned tests: hash all tracked unowned test files matching the
-        // runner plus every workspace package of that ecosystem.
+        // Unowned tests: hash all tracked unowned files in matching test trees
+        // (including sibling unowned helpers), plus every workspace member of
+        // that ecosystem with its `transitive_dependency_folders` (including
+        // `loaded_by_every_run`), `transitive_dependency_crates` (`runs`
+        // closures), and string-literal unowned readers.
+        let mut unowned_test_dirs = BTreeSet::new();
         for (path, oid) in ctx.tree_index.iter() {
-            if ctx.workspace.owner(path).is_none() && path.contains(unowned_marker) {
+            if ctx.workspace.owner(path).is_none()
+                && !RepoPath::new(path).is_in("rnd")
+                && path.contains(unowned_marker)
+            {
                 hash_kv(hasher, "unowned_test", path, oid);
+                if let Some((parent, _)) = path.rsplit_once('/')
+                    && !parent.is_empty()
+                {
+                    unowned_test_dirs.insert(parent.to_owned());
+                }
             }
         }
-        return;
+        let mut literal_folders: Vec<(String, bool)> = Vec::new();
+        for dir in &unowned_test_dirs {
+            for (path, oid) in ctx.tree_index.under(dir) {
+                if ctx.workspace.owner(path).is_none() && !RepoPath::new(path).is_in("rnd") {
+                    hash_kv(hasher, "unowned_tree_file", path, oid);
+                }
+            }
+            literal_folders.push((dir.clone(), true));
+        }
+
+        let target_kind = if prefix_hint == "pytest:" {
+            affected::Kind::Python
+        } else {
+            affected::Kind::TypeScript
+        };
+        let mut all_crate_deps = BTreeSet::new();
+        let mut all_pkg_folders = BTreeSet::new();
+        for (member, kind) in ctx.workspace.all() {
+            if kind != target_kind {
+                continue;
+            }
+            all_crate_deps.extend(ctx.workspace.transitive_dependency_crates(&member));
+            all_pkg_folders.extend(ctx.workspace.transitive_dependency_folders(&member));
+        }
+
+        let mut crate_folders = BTreeSet::new();
+        for dep in &all_crate_deps {
+            if let Some(folder) = ctx.workspace.folder(dep) {
+                crate_folders.insert(folder.clone());
+                let include_tests = ctx.tests_read_elsewhere.contains(dep);
+                literal_folders.push((folder.clone(), include_tests));
+                hash_crate_folder(
+                    hasher,
+                    "unowned_runs_crate",
+                    ctx.tree_index,
+                    &folder,
+                    include_tests,
+                );
+            }
+        }
+        for folder in &all_pkg_folders {
+            if !crate_folders.contains(folder) {
+                hash_tree_path(hasher, "unowned_pkg_closure", ctx.tree_index, folder);
+                literal_folders.push((folder.clone(), true));
+            }
+        }
+        hash_literal_readers(ctx, hasher, &literal_folders)?;
+        return Ok(());
     };
 
     let qualified = resolve_member_key(ctx.workspace, pkg, prefix_hint);
     let crate_deps = ctx.workspace.transitive_dependency_crates(&qualified);
     let mut crate_folders = BTreeSet::new();
+    let mut literal_folders: Vec<(String, bool)> = Vec::new();
     for dep in &crate_deps {
         if let Some(folder) = ctx.workspace.folder(dep) {
             crate_folders.insert(folder.clone());
             let include_tests = ctx.tests_read_elsewhere.contains(dep);
+            literal_folders.push((folder.clone(), include_tests));
             hash_crate_folder(hasher, "runs_crate", ctx.tree_index, &folder, include_tests);
         }
     }
@@ -1199,15 +1397,17 @@ fn hash_non_rust_member_closure(
     let bare = strip_runner_prefix(pkg);
     if folders.is_empty() {
         hash_tree_path(hasher, "pkg_direct", ctx.tree_index, bare);
+        literal_folders.push((bare.to_owned(), true));
     } else {
         for folder in &folders {
             if !crate_folders.contains(folder) {
                 hash_tree_path(hasher, "pkg_closure", ctx.tree_index, folder);
+                literal_folders.push((folder.clone(), true));
             }
         }
     }
 
-    hash_literal_readers(ctx, hasher, bare);
+    hash_literal_readers(ctx, hasher, &literal_folders)
 }
 
 fn hash_smoke_subblock(
@@ -1283,10 +1483,10 @@ fn hash_journeys_like_subblock(
                 hash_rust_subblock(ctx, hasher, member, false, spec, pin_reason)?;
             }
             Some(affected::Kind::TypeScript) => {
-                hash_non_rust_member_closure(ctx, hasher, Some(member), "ts:", ".test.");
+                hash_non_rust_member_closure(ctx, hasher, Some(member), "ts:", ".test.")?;
             }
             Some(affected::Kind::Python) => {
-                hash_non_rust_member_closure(ctx, hasher, Some(member), "pytest:", ".py");
+                hash_non_rust_member_closure(ctx, hasher, Some(member), "pytest:", ".py")?;
             }
             None => {
                 hash_tree_path(
@@ -1302,8 +1502,7 @@ fn hash_journeys_like_subblock(
     match runner {
         Runner::Nextest => {}
         Runner::Vitest => {
-            hash_tree_path(hasher, "vitest_cfg", ctx.tree_index, "pnpm-lock.yaml");
-            hash_tree_path(hasher, "vitest_cfg", ctx.tree_index, "vitest.config.ts");
+            hash_vitest_common(ctx, hasher);
             hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
         }
         Runner::Playwright => {
@@ -1313,6 +1512,12 @@ fn hash_journeys_like_subblock(
         Runner::Pytest => {
             hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, "uv.lock");
             hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, "pyproject.toml");
+            hash_ancestor_conftest_files(ctx.tree_index, hasher, None);
+            for member in owning_members {
+                if ctx.workspace.kind(member) == Some(affected::Kind::Python) {
+                    hash_ancestor_conftest_files(ctx.tree_index, hasher, Some(member));
+                }
+            }
             hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
         }
     }
@@ -1417,121 +1622,243 @@ fn hash_ancestor_conftest_files(index: &GitTreeIndex, hasher: &mut Sha256, packa
     }
 }
 
-/// Scans source files inside `member_folder` for string literals naming any
-/// tracked unowned file in `ctx.tree_index`, and hashes the git blob OID of
-/// each matched unowned file.
-fn hash_literal_readers(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256, member_folder: &str) {
-    let unowned: Vec<(&str, &str)> = ctx
-        .tree_index
-        .iter()
-        .filter(|(path, _)| ctx.workspace.owner(path).is_none())
-        .filter(|(path, _)| !RepoPath::new(*path).is_in("rnd"))
-        .collect();
-    if unowned.is_empty() {
-        return;
+fn is_literal_source_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| LITERAL_SOURCE_EXTENSIONS.contains(&ext))
+}
+
+/// Scans committed source blobs inside `folders` (each paired with whether its
+/// `tests/` subfolder is included) for string literals naming any tracked
+/// unowned file or directory prefix in `ctx.tree_index`, and hashes the git
+/// blob OID of each matched unowned file.
+fn hash_literal_readers(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    folders: &[(String, bool)],
+) -> Result<()> {
+    let owned_index;
+    let index = if let Some(pre) = ctx.precomputed {
+        &pre.unowned_index
+    } else {
+        owned_index = UnownedLiteralIndex::build(ctx.workspace, ctx.tree_index);
+        &owned_index
+    };
+    if index.is_empty() || folders.is_empty() {
+        return Ok(());
     }
 
-    let mut code_corpus = String::new();
-    for (path, _) in ctx.tree_index.under(member_folder) {
-        let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !LITERAL_SOURCE_EXTENSIONS.contains(&ext) {
+    let mut source_files: Vec<(&str, &str, &str)> = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut needed_oids = BTreeSet::new();
+    for (folder, include_tests) in folders {
+        let trimmed = folder.trim_end_matches('/');
+        if trimmed.is_empty() {
             continue;
         }
-        let full = ctx.root.join(path);
-        let Ok(text) = std::fs::read_to_string(&full) else {
-            continue;
-        };
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        let tests_prefix = format!("{trimmed}/tests/");
+        let tests_exact = format!("{trimmed}/tests");
+        for (path, oid) in ctx.tree_index.under(trimmed) {
+            if !*include_tests && (path.starts_with(&tests_prefix) || path == tests_exact) {
                 continue;
             }
-            code_corpus.push_str(line);
-            code_corpus.push('\n');
-        }
-    }
-
-    if code_corpus.is_empty() {
-        return;
-    }
-
-    for (path, oid) in unowned {
-        if contains_quoted_path(&code_corpus, path) {
-            hash_kv(hasher, "literal_read", path, oid);
-        }
-    }
-}
-
-/// Checks whether `corpus` contains `"<path>"` or `'<path>'` (or backtick-quoted).
-fn contains_quoted_path(corpus: &str, path: &str) -> bool {
-    for quote in ['"', '\'', '`'] {
-        let needle = format!("{quote}{path}{quote}");
-        if corpus.contains(&needle) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Hashes resolved `playwright-core/browsers.json` under pnpm's `.pnpm` store
-/// (falling back to hoisted `node_modules/playwright-core/browsers.json`),
-/// mirroring `docs_axe::hash_playwright_browsers_json`.
-fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
-    digest.update(b"playwright-browsers-json\0");
-    let mut candidates = Vec::new();
-    let pnpm_dir = root.join("node_modules/.pnpm");
-    if pnpm_dir.is_dir() {
-        for entry in std::fs::read_dir(&pnpm_dir)
-            .with_context(|| format!("reading {}", pnpm_dir.display()))?
-        {
-            let entry =
-                entry.with_context(|| format!("reading entry in {}", pnpm_dir.display()))?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if name.starts_with("playwright-core@") {
-                let candidate = entry
-                    .path()
-                    .join("node_modules/playwright-core/browsers.json");
-                if candidate.is_file() {
-                    candidates.push((name, candidate));
+            if !LITERAL_SOURCE_EXTENSIONS.contains(&ext) {
+                continue;
+            }
+            if seen_paths.insert(path) {
+                source_files.push((path, oid, ext));
+                if ctx.precomputed.is_none() {
+                    needed_oids.insert(oid);
                 }
             }
         }
     }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    if !candidates.is_empty() {
-        digest.update(b"present\0");
-        digest.update((candidates.len() as u64).to_le_bytes());
-        for (name, path) in candidates {
-            let bytes =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            digest.update(name.as_bytes());
-            digest.update(b"\0");
-            digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(&bytes);
-        }
+    if source_files.is_empty() {
         return Ok(());
     }
-    let hoisted = root.join("node_modules/playwright-core/browsers.json");
-    match std::fs::read(&hoisted) {
-        Ok(bytes) => {
-            digest.update(b"present\0");
-            digest.update(1u64.to_le_bytes());
-            digest.update(b"hoisted\0");
-            digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(&bytes);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            digest.update(b"absent\0");
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", hoisted.display()));
+
+    let owned_blobs;
+    let blobs = if let Some(pre) = ctx.precomputed {
+        &pre.source_blobs
+    } else {
+        owned_blobs = git_cat_file_batch(ctx.root, &needed_oids)?;
+        &owned_blobs
+    };
+
+    let mut matched_indices = BTreeSet::new();
+    let mut literals = Vec::new();
+    for (_, oid, ext) in source_files {
+        let Some(text) = blobs.get(oid) else {
+            continue;
+        };
+        let markers: &[&str] = if ext == "py" {
+            &["#"]
+        } else {
+            &["//", "/*", "*"]
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if markers.iter().any(|marker| trimmed.starts_with(marker)) {
+                continue;
+            }
+            literals.clear();
+            extract_quoted_literals(line, ext, &mut literals);
+            for lit in &literals {
+                index.match_literal(lit, &mut matched_indices);
+            }
         }
     }
+
+    for idx in matched_indices {
+        let (path, oid) = &index.entries[idx];
+        hash_kv(hasher, "literal_read", path, oid);
+    }
     Ok(())
+}
+
+/// Extracts quoted string literal contents from one source line using
+/// extension-aware delimiters (avoiding Rust `'a` lifetime false splits).
+fn extract_quoted_literals(line: &str, ext: &str, out: &mut Vec<String>) {
+    let quotes: &[u8] = match ext {
+        "rs" => b"\"",
+        "py" => b"\"'",
+        _ => b"\"'`",
+    };
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quotes.contains(&byte) {
+            let delimiter = byte;
+            i += 1;
+            let start = i;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == delimiter {
+                    if let Ok(lit) = std::str::from_utf8(&bytes[start..i])
+                        && !lit.is_empty()
+                    {
+                        out.push(lit.to_owned());
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Reads UTF-8 git blobs for `oids` in a single `git cat-file --batch` call.
+fn git_cat_file_batch(root: &Path, oids: &BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
+    if oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut child = git::command(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning git cat-file --batch")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("taking stdin of git cat-file --batch")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("taking stdout of git cat-file --batch")?;
+
+    let mut blobs = BTreeMap::new();
+    let read_result: Result<()> = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            for oid in oids {
+                writeln!(stdin, "{oid}")?;
+            }
+            drop(stdin);
+            Ok(())
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        loop {
+            header.clear();
+            let n = reader
+                .read_line(&mut header)
+                .context("reading header from git cat-file --batch")?;
+            if n == 0 {
+                break;
+            }
+            let line = header.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            if kind == "missing" {
+                continue;
+            }
+            let Some(size_str) = parts.next() else {
+                bail!("malformed git cat-file --batch header: {line:?}");
+            };
+            let size: usize = size_str
+                .parse()
+                .with_context(|| format!("parsing blob size in {line:?}"))?;
+            let mut buf = vec![0_u8; size];
+            reader
+                .read_exact(&mut buf)
+                .with_context(|| format!("reading {size} bytes for git blob {oid}"))?;
+            let mut trailing = [0_u8; 1];
+            reader
+                .read_exact(&mut trailing)
+                .with_context(|| format!("reading trailing newline for git blob {oid}"))?;
+            if kind == "blob"
+                && let Ok(text) = String::from_utf8(buf)
+            {
+                blobs.insert(oid.to_owned(), text);
+            }
+        }
+
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("git cat-file --batch writer thread panicked"))?
+            .context("writing OIDs to git cat-file --batch")?;
+        Ok(())
+    });
+
+    let output = child
+        .wait_with_output()
+        .context("waiting for git cat-file --batch")?;
+    read_result?;
+    if !output.status.success() {
+        bail!(
+            "git cat-file --batch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(blobs)
 }
 
 fn resolve_file_digest(
@@ -1994,6 +2321,7 @@ edition = "2021"
             skipped_txt_digest: Some("none"),
             docs_samples_manifest_digest: Some("none"),
             docs_site_build_digest: None,
+            precomputed: None,
         }
     }
 
@@ -2510,6 +2838,211 @@ edition = "2021"
             compute_subblock_key(&ctx1, &stress_vitest).unwrap(),
             compute_subblock_key(&ctx_seed_b, &stress_vitest).unwrap(),
             "stress vitest must include GOODFETCH_ORDER_SEED"
+        );
+    }
+
+    #[test]
+    fn unowned_subblock_key_invalidates_on_ecosystem_pkg_and_sibling_helper() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let empty = BTreeSet::new();
+        let unowned_spec = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Vitest { package: None },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        write(root, "extra-tests/unowned.test.ts", "export const a = 1;\n");
+        write(root, "extra-tests/helper.ts", "export const h = 1;\n");
+        let (h_base, t_base, idx_base) = commit_all(root, "add unowned test and sibling helper");
+        let ctx_base = make_ctx(root, &h_base, &t_base, &idx_base, &workspace, None, &empty);
+        let key_base = compute_subblock_key(&ctx_base, &unowned_spec).unwrap();
+
+        // Editing sibling unowned helper inside the same test tree must bust ::unowned.
+        write(root, "extra-tests/helper.ts", "export const h = 2;\n");
+        let (h_sib, t_sib, idx_sib) = commit_all(root, "edit sibling unowned helper");
+        let ctx_sib = make_ctx(root, &h_sib, &t_sib, &idx_sib, &workspace, None, &empty);
+        let key_sib = compute_subblock_key(&ctx_sib, &unowned_spec).unwrap();
+        assert_ne!(
+            key_base, key_sib,
+            "editing sibling helper in unowned test tree must invalidate vitest::unowned"
+        );
+
+        // Editing an ecosystem workspace package (`packages/ts-pkg`) must bust ::unowned.
+        write(root, "packages/ts-pkg/index.ts", "export const x = 999;\n");
+        let (h_pkg, t_pkg, idx_pkg) = commit_all(root, "edit ts ecosystem workspace package");
+        let ctx_pkg = make_ctx(root, &h_pkg, &t_pkg, &idx_pkg, &workspace, None, &empty);
+        let key_pkg = compute_subblock_key(&ctx_pkg, &unowned_spec).unwrap();
+        assert_ne!(
+            key_sib, key_pkg,
+            "editing ecosystem workspace package must invalidate vitest::unowned"
+        );
+        let _ = (head1, tree1, idx1);
+    }
+
+    #[test]
+    fn literal_readers_match_dir_literals_dep_crates_rust_attrs_and_committed_blobs() {
+        let (dir, workspace, _, _, _) = make_fixture_repo();
+        let root = dir.path();
+        // Unowned files under `skills/` and `docs/guide.md`.
+        write(root, "skills/alpha/SKILL.md", "skill v1\n");
+        write(root, "docs/guide.md", "guide v1\n");
+        // Transitive dep `lib-a` references directory literal `"skills"` AND
+        // uses a Rust `#[doc = include_str!("../../docs/guide.md")]` attribute.
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "#[doc = include_str!(\"../../docs/guide.md\")]\n\
+             pub fn skills_dir() -> &'static str { \"skills\" }\n",
+        );
+        let (h1, t1, idx1) = commit_all(root, "add dir literal and rust attr in dep crate");
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+
+        let ctx1 = make_ctx(
+            root,
+            &h1,
+            &t1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let pre1 = ctx1.precompute().unwrap();
+        let ctx1_pre = SubblockKeyContext {
+            precomputed: Some(&pre1),
+            ..ctx1
+        };
+        let key1 = compute_subblock_key(&ctx1, &spec).unwrap();
+        let key1_pre = compute_subblock_key(&ctx1_pre, &spec).unwrap();
+        assert_eq!(
+            key1, key1_pre,
+            "PrecomputedKeyData must produce identical ContentKey"
+        );
+
+        // Dirtying worktree disk without committing MUST NOT change key for `idx1`
+        // (proving committed git blobs are read via `git cat-file --batch`).
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn skills_dir() -> &'static str { \"unrelated\" }\n",
+        );
+        let key1_dirty_disk = compute_subblock_key(&ctx1, &spec).unwrap();
+        assert_eq!(
+            key1, key1_dirty_disk,
+            "hash_literal_readers must read committed git blobs, not dirty worktree disk"
+        );
+        // Restore lib-a before committing unowned edits.
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "#[doc = include_str!(\"../../docs/guide.md\")]\n\
+             pub fn skills_dir() -> &'static str { \"skills\" }\n",
+        );
+
+        // Editing an unowned file inside `"skills"` must invalidate `app-b` via dep `lib-a`.
+        write(root, "skills/alpha/SKILL.md", "skill v2\n");
+        let (h2, t2, idx2) = commit_all(root, "edit file under skills dir");
+        let ctx2 = make_ctx(
+            root,
+            &h2,
+            &t2,
+            &idx2,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let key2 = compute_subblock_key(&ctx2, &spec).unwrap();
+        assert_ne!(
+            key1, key2,
+            "directory literal in transitive dep crate must invalidate consumer ContentKey"
+        );
+
+        // Editing `docs/guide.md` referenced by `#[doc = include_str!(...)]` must invalidate `app-b`.
+        write(root, "docs/guide.md", "guide v2\n");
+        let (h3, t3, idx3) = commit_all(root, "edit doc referenced by #[doc = include_str!]");
+        let ctx3 = make_ctx(
+            root,
+            &h3,
+            &t3,
+            &idx3,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let key3 = compute_subblock_key(&ctx3, &spec).unwrap();
+        assert_ne!(
+            key2, key3,
+            "Rust #[doc = include_str!(...)] attribute must not be stripped as a comment"
+        );
+    }
+
+    #[test]
+    fn smoke_vitest_and_pytest_include_full_config_and_conftest_closures() {
+        let (dir, workspace, _, _, _) = make_fixture_repo();
+        let root = dir.path();
+        write(root, "pnpm-workspace.yaml", "packages: ['packages/*']\n");
+        write(root, "tsconfig.json", "{}\n");
+        write(root, "conftest.py", "ROOT_CONFTEST = 1\n");
+        let (h1, t1, idx1) = commit_all(root, "add vitest workspace/tsconfig and root conftest");
+        let empty = BTreeSet::new();
+
+        let smoke_vitest = SubblockSpec {
+            step: "smoke-journeys".to_owned(),
+            kind: SubblockKind::Smoke {
+                runner: Runner::Vitest,
+                selection_lines: vec!["vitest-core".to_owned()],
+                owning_members: BTreeSet::new(),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let smoke_pytest = SubblockSpec {
+            kind: SubblockKind::Smoke {
+                runner: Runner::Pytest,
+                selection_lines: vec!["pytest-core".to_owned()],
+                owning_members: BTreeSet::new(),
+            },
+            ..smoke_vitest.clone()
+        };
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let k_vitest_1 = compute_subblock_key(&ctx1, &smoke_vitest).unwrap();
+        let k_pytest_1 = compute_subblock_key(&ctx1, &smoke_pytest).unwrap();
+
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            "packages: ['packages/*']\ncatalog:\n  vitest: 5.0.6\n",
+        );
+        let (h2, t2, idx2) = commit_all(root, "bump vitest catalog in pnpm-workspace.yaml");
+        let ctx2 = make_ctx(root, &h2, &t2, &idx2, &workspace, None, &empty);
+        assert_ne!(
+            k_vitest_1,
+            compute_subblock_key(&ctx2, &smoke_vitest).unwrap(),
+            "smoke:vitest must invalidate on pnpm-workspace.yaml change"
+        );
+
+        write(root, "conftest.py", "ROOT_CONFTEST = 2\n");
+        let (h3, t3, idx3) = commit_all(root, "edit root conftest.py");
+        let ctx3 = make_ctx(root, &h3, &t3, &idx3, &workspace, None, &empty);
+        assert_ne!(
+            k_pytest_1,
+            compute_subblock_key(&ctx3, &smoke_pytest).unwrap(),
+            "smoke:pytest must invalidate on ancestor conftest.py change"
         );
     }
 }

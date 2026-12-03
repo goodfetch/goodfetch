@@ -185,7 +185,16 @@ fn cache_gc_handles_missing_records_dir_and_preserves_tampered_ledger_without_re
         "--max-gib",
         "2",
     ]);
-    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_ne!(
+        outcome.code, 0,
+        "cache-gc must fail closed on tampered ledger, stdout: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stderr.contains("subblocks.tsv") || outcome.stderr.contains("not signed"),
+        "stderr: {}",
+        outcome.stderr
+    );
     assert_eq!(
         std::fs::read_to_string(records.join("subblocks.tsv")).unwrap(),
         tampered

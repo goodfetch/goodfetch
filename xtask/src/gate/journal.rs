@@ -30,10 +30,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -41,6 +39,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::plan::is_valid_commit_sha;
 use super::runs::{Key, host_tag, is_valid_host_tag, signed_line};
+use super::store_fs::{
+    atomic_write_file, collect_regular_files_checked, copy_dir_files, copy_dir_files_under,
+    current_unix_secs, ensure_real_dir_under, ensure_real_file_under, validate_step,
+};
 use super::subblock_key::{ContentKey, SubblockId};
 use crate::environment::Environment;
 use crate::junit::{
@@ -67,6 +69,13 @@ const HEADER_KIND: &str = "header";
 const ATTEMPT_KIND: &str = "attempt";
 const TEST_KIND: &str = "test";
 const NONE_MARKER: &str = "-";
+/// Vitest flag enabling faster pre-parsing on filtered resume invocations
+/// (supported natively by workspace `vitest 5.0.5`).
+const VITEST_PRE_PARSE_FLAG: &str = "--experimental.preParse";
+/// Byte length of `runners::vitest_pattern` wrapper `"^(?:"` + `")$"`.
+const VITEST_PATTERN_WRAPPER_LEN: usize = 6;
+/// Byte length of `runners::playwright_pattern` wrapper `"(?:^| )(?:"` + `")(?: |$)"`.
+const PLAYWRIGHT_PATTERN_WRAPPER_LEN: usize = 17;
 
 /// Supported test runners for Level 2 per-test journaling and exact resume
 /// filter generation.
@@ -850,15 +859,16 @@ pub(crate) fn build_vitest_filters(
     if let Some(file_lines) =
         unambiguous_vitest_file_lines(remaining, &remaining_set, expected, locations, quarantined)
     {
-        let batches = batch_positional_args(&file_lines, &[], limits)
-            .context("batching Vitest file:line targets within Limits")?
-            .into_iter()
-            .map(|args| FilterBatch {
-                args,
-                filter_file: None,
-                filter_file_content: None,
-            })
-            .collect();
+        let batches =
+            batch_positional_args(&file_lines, &[VITEST_PRE_PARSE_FLAG.to_owned()], limits)
+                .context("batching Vitest file:line targets within Limits")?
+                .into_iter()
+                .map(|args| FilterBatch {
+                    args,
+                    filter_file: None,
+                    filter_file_content: None,
+                })
+                .collect();
         return Ok(ResumeFilterPlan {
             runner: JournalRunner::Vitest,
             mode: FilterMode::VitestFileLine,
@@ -868,65 +878,54 @@ pub(crate) fn build_vitest_filters(
     }
 
     // Anchored inclusion regex + unique files per batch within Limits.
+    // Partition located vs unlocated tests so mixing them never passes
+    // positional file args that silently skip unlocated tests, and track
+    // pattern byte length incrementally in O(N).
     let flag_prefix = "--testNamePattern=";
-    let mut parsed_remaining: Vec<(TestId, Option<&str>)> = Vec::with_capacity(remaining.len());
+    let extra_footprint = footprint(VITEST_PRE_PARSE_FLAG);
+    let mut located: Vec<(TestId, &str, usize)> = Vec::new();
+    let mut unlocated: Vec<(TestId, usize)> = Vec::new();
     for raw in remaining {
         let id = TestId::parse(Runner::Vitest, raw)?;
+        let alt_len = runners::vitest_pattern(&[&id])
+            .len()
+            .saturating_sub(VITEST_PATTERN_WRAPPER_LEN);
         let file = locations
             .get(raw)
             .map(|loc| loc.file.as_str())
             .filter(|f| !f.is_empty());
-        parsed_remaining.push((id, file));
+        if let Some(path) = file {
+            located.push((id, path, alt_len));
+        } else {
+            unlocated.push((id, alt_len));
+        }
     }
 
     let mut batches = Vec::new();
-    let mut batch_ids: Vec<&TestId> = Vec::new();
-    let mut batch_files: BTreeSet<&str> = BTreeSet::new();
-
-    for (id, file) in &parsed_remaining {
-        let mut candidate_ids = batch_ids.clone();
-        candidate_ids.push(id);
-        let mut candidate_files = batch_files.clone();
-        if let Some(path) = file {
-            candidate_files.insert(*path);
-        }
-
-        if vitest_batch_fits(&candidate_ids, &candidate_files, flag_prefix, limits) {
-            batch_ids = candidate_ids;
-            batch_files = candidate_files;
-            continue;
-        }
-
-        if !batch_ids.is_empty() {
-            batches.push(render_vitest_pattern_batch(
-                &batch_ids,
-                &batch_files,
-                flag_prefix,
-                limits,
-            )?);
-            batch_ids.clear();
-            batch_files.clear();
-        }
-
-        batch_ids.push(id);
-        if let Some(path) = file {
-            batch_files.insert(*path);
-        }
-        ensure!(
-            vitest_batch_fits(&batch_ids, &batch_files, flag_prefix, limits),
-            "Vitest test `{}` alone exceeds single-argument or command Limits",
-            id.as_str()
-        );
-    }
-
-    if !batch_ids.is_empty() {
-        batches.push(render_vitest_pattern_batch(
-            &batch_ids,
-            &batch_files,
-            flag_prefix,
-            limits,
-        )?);
-    }
+    batch_vitest_pattern_group(
+        &located
+            .iter()
+            .map(|(id, file, alt_len)| (id, Some(*file), *alt_len))
+            .collect::<Vec<_>>(),
+        flag_prefix,
+        VITEST_PRE_PARSE_FLAG,
+        extra_footprint,
+        VITEST_PATTERN_WRAPPER_LEN,
+        limits,
+        &mut batches,
+    )?;
+    batch_vitest_pattern_group(
+        &unlocated
+            .iter()
+            .map(|(id, alt_len)| (id, None, *alt_len))
+            .collect::<Vec<_>>(),
+        flag_prefix,
+        VITEST_PRE_PARSE_FLAG,
+        extra_footprint,
+        VITEST_PATTERN_WRAPPER_LEN,
+        limits,
+        &mut batches,
+    )?;
 
     Ok(ResumeFilterPlan {
         runner: JournalRunner::Vitest,
@@ -934,6 +933,129 @@ pub(crate) fn build_vitest_filters(
         omit_quarantine_pattern: true,
         batches,
     })
+}
+
+fn batch_vitest_pattern_group<'a>(
+    items: &[(&'a TestId, Option<&'a str>, usize)],
+    flag_prefix: &str,
+    pre_parse_flag: &str,
+    extra_footprint: usize,
+    wrapper_len: usize,
+    limits: Limits,
+    out: &mut Vec<FilterBatch>,
+) -> Result<()> {
+    let mut batch_ids: Vec<&TestId> = Vec::new();
+    let mut batch_files: BTreeSet<&str> = BTreeSet::new();
+    let mut batch_has_unlocated = false;
+    let mut batch_alt_sum = 0_usize;
+    let mut batch_files_fp = 0_usize;
+
+    for &(id, file, alt_len) in items {
+        let next_count = batch_ids.len() + 1;
+        let next_alt_sum = batch_alt_sum + alt_len;
+        let next_has_unlocated = batch_has_unlocated || file.is_none();
+        let added_file_fp = if next_has_unlocated {
+            0
+        } else if let Some(path) = file
+            && !batch_files.contains(path)
+        {
+            footprint(path)
+        } else {
+            0
+        };
+        let next_files_fp = if next_has_unlocated {
+            0
+        } else {
+            batch_files_fp + added_file_fp
+        };
+
+        if pattern_batch_fits(
+            flag_prefix,
+            wrapper_len,
+            next_alt_sum,
+            next_count,
+            next_files_fp + extra_footprint,
+            limits,
+        ) {
+            batch_ids.push(id);
+            batch_alt_sum = next_alt_sum;
+            batch_has_unlocated = next_has_unlocated;
+            if let Some(path) = file
+                && batch_files.insert(path)
+            {
+                batch_files_fp += footprint(path);
+            }
+            continue;
+        }
+
+        if !batch_ids.is_empty() {
+            out.push(render_vitest_pattern_batch(
+                &batch_ids,
+                &batch_files,
+                batch_has_unlocated,
+                flag_prefix,
+                pre_parse_flag,
+                limits,
+            )?);
+            batch_ids.clear();
+            batch_files.clear();
+            batch_files_fp = 0;
+        }
+
+        batch_ids.push(id);
+        batch_alt_sum = alt_len;
+        batch_has_unlocated = file.is_none();
+        if let Some(path) = file {
+            batch_files.insert(path);
+            batch_files_fp = footprint(path);
+        }
+        let single_files_fp = if batch_has_unlocated {
+            0
+        } else {
+            batch_files_fp
+        };
+        ensure!(
+            pattern_batch_fits(
+                flag_prefix,
+                wrapper_len,
+                batch_alt_sum,
+                1,
+                single_files_fp + extra_footprint,
+                limits,
+            ),
+            "Vitest test `{}` alone exceeds single-argument or command Limits",
+            id.as_str()
+        );
+    }
+
+    if !batch_ids.is_empty() {
+        out.push(render_vitest_pattern_batch(
+            &batch_ids,
+            &batch_files,
+            batch_has_unlocated,
+            flag_prefix,
+            pre_parse_flag,
+            limits,
+        )?);
+    }
+    Ok(())
+}
+
+fn pattern_batch_fits(
+    flag_prefix: &str,
+    wrapper_len: usize,
+    alt_sum: usize,
+    count: usize,
+    other_args_footprint: usize,
+    limits: Limits,
+) -> bool {
+    let pattern_len = wrapper_len + alt_sum + count.saturating_sub(1);
+    let arg_len = flag_prefix.len() + pattern_len;
+    if arg_len > limits.argument {
+        return false;
+    }
+    let arg_footprint = arg_len + 1 + size_of::<usize>();
+    other_args_footprint + arg_footprint <= limits.command
 }
 
 fn unambiguous_vitest_file_lines(
@@ -975,26 +1097,12 @@ fn unambiguous_vitest_file_lines(
     )
 }
 
-fn vitest_batch_fits(
-    ids: &[&TestId],
-    files: &BTreeSet<&str>,
-    flag_prefix: &str,
-    limits: Limits,
-) -> bool {
-    let pattern = runners::vitest_pattern(ids);
-    let arg_len = flag_prefix.len() + pattern.len();
-    if arg_len > limits.argument {
-        return false;
-    }
-    let files_footprint: usize = files.iter().map(|f| footprint(f)).sum();
-    let arg_footprint = arg_len + 1 + size_of::<usize>();
-    files_footprint + arg_footprint <= limits.command
-}
-
 fn render_vitest_pattern_batch(
     ids: &[&TestId],
     files: &BTreeSet<&str>,
+    has_unlocated: bool,
     flag_prefix: &str,
+    pre_parse_flag: &str,
     limits: Limits,
 ) -> Result<FilterBatch> {
     let pattern_room = limits.argument.saturating_sub(flag_prefix.len());
@@ -1004,7 +1112,12 @@ fn render_vitest_pattern_batch(
         "invariant: pre-sized Vitest batch must produce exactly 1 anchored pattern, got {}",
         patterns.len()
     );
-    let mut args: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+    let mut args: Vec<String> = if has_unlocated {
+        Vec::with_capacity(2)
+    } else {
+        files.iter().map(|f| (*f).to_owned()).collect()
+    };
+    args.push(pre_parse_flag.to_owned());
     args.push(format!("{flag_prefix}{}", patterns[0]));
     Ok(FilterBatch {
         args,
@@ -1068,56 +1181,44 @@ pub(crate) fn build_playwright_filters(
 
     // Fallback / inline mode: anchored `--grep=...` + unique `.spec.ts` files
     // per batch strictly within Limits (composes with quarantine --grep-invert).
+    // Partition located vs unlocated tests so mixing them never restricts
+    // discovery to positional spec files and silently skips unlocated tests,
+    // and track pattern byte length incrementally in O(N).
     let flag_prefix = "--grep=";
-    let mut batches = Vec::new();
-    let mut batch_ids: Vec<&TestId> = Vec::new();
-    let mut batch_files: BTreeSet<&str> = BTreeSet::new();
-
+    let mut located: Vec<(&TestId, &str, usize)> = Vec::new();
+    let mut unlocated: Vec<(&TestId, usize)> = Vec::new();
     for id in &parsed_remaining {
-        let file = playwright_spec_file(id.as_str());
-        let mut candidate_ids = batch_ids.clone();
-        candidate_ids.push(id);
-        let mut candidate_files = batch_files.clone();
-        if let Some(spec) = file {
-            candidate_files.insert(spec);
+        let alt_len = runners::playwright_pattern(&[id])
+            .len()
+            .saturating_sub(PLAYWRIGHT_PATTERN_WRAPPER_LEN);
+        if let Some(spec) = playwright_spec_file(id.as_str()) {
+            located.push((id, spec, alt_len));
+        } else {
+            unlocated.push((id, alt_len));
         }
-
-        if playwright_batch_fits(&candidate_ids, &candidate_files, flag_prefix, limits) {
-            batch_ids = candidate_ids;
-            batch_files = candidate_files;
-            continue;
-        }
-
-        if !batch_ids.is_empty() {
-            batches.push(render_playwright_grep_batch(
-                &batch_ids,
-                &batch_files,
-                flag_prefix,
-                limits,
-            )?);
-            batch_ids.clear();
-            batch_files.clear();
-        }
-
-        batch_ids.push(id);
-        if let Some(spec) = file {
-            batch_files.insert(spec);
-        }
-        ensure!(
-            playwright_batch_fits(&batch_ids, &batch_files, flag_prefix, limits),
-            "Playwright test `{}` alone exceeds single-argument or command Limits",
-            id.as_str()
-        );
     }
 
-    if !batch_ids.is_empty() {
-        batches.push(render_playwright_grep_batch(
-            &batch_ids,
-            &batch_files,
-            flag_prefix,
-            limits,
-        )?);
-    }
+    let mut batches = Vec::new();
+    batch_playwright_grep_group(
+        &located
+            .iter()
+            .map(|&(id, spec, alt_len)| (id, Some(spec), alt_len))
+            .collect::<Vec<_>>(),
+        flag_prefix,
+        PLAYWRIGHT_PATTERN_WRAPPER_LEN,
+        limits,
+        &mut batches,
+    )?;
+    batch_playwright_grep_group(
+        &unlocated
+            .iter()
+            .map(|&(id, alt_len)| (id, None, alt_len))
+            .collect::<Vec<_>>(),
+        flag_prefix,
+        PLAYWRIGHT_PATTERN_WRAPPER_LEN,
+        limits,
+        &mut batches,
+    )?;
 
     Ok(ResumeFilterPlan {
         runner: JournalRunner::Playwright,
@@ -1125,6 +1226,108 @@ pub(crate) fn build_playwright_filters(
         omit_quarantine_pattern: false,
         batches,
     })
+}
+
+fn batch_playwright_grep_group<'a>(
+    items: &[(&'a TestId, Option<&'a str>, usize)],
+    flag_prefix: &str,
+    wrapper_len: usize,
+    limits: Limits,
+    out: &mut Vec<FilterBatch>,
+) -> Result<()> {
+    let mut batch_ids: Vec<&TestId> = Vec::new();
+    let mut batch_files: BTreeSet<&str> = BTreeSet::new();
+    let mut batch_has_unlocated = false;
+    let mut batch_alt_sum = 0_usize;
+    let mut batch_files_fp = 0_usize;
+
+    for &(id, file, alt_len) in items {
+        let next_count = batch_ids.len() + 1;
+        let next_alt_sum = batch_alt_sum + alt_len;
+        let next_has_unlocated = batch_has_unlocated || file.is_none();
+        let added_file_fp = if next_has_unlocated {
+            0
+        } else if let Some(spec) = file
+            && !batch_files.contains(spec)
+        {
+            footprint(spec)
+        } else {
+            0
+        };
+        let next_files_fp = if next_has_unlocated {
+            0
+        } else {
+            batch_files_fp + added_file_fp
+        };
+
+        if pattern_batch_fits(
+            flag_prefix,
+            wrapper_len,
+            next_alt_sum,
+            next_count,
+            next_files_fp,
+            limits,
+        ) {
+            batch_ids.push(id);
+            batch_alt_sum = next_alt_sum;
+            batch_has_unlocated = next_has_unlocated;
+            if let Some(spec) = file
+                && batch_files.insert(spec)
+            {
+                batch_files_fp += footprint(spec);
+            }
+            continue;
+        }
+
+        if !batch_ids.is_empty() {
+            out.push(render_playwright_grep_batch(
+                &batch_ids,
+                &batch_files,
+                batch_has_unlocated,
+                flag_prefix,
+                limits,
+            )?);
+            batch_ids.clear();
+            batch_files.clear();
+            batch_files_fp = 0;
+        }
+
+        batch_ids.push(id);
+        batch_alt_sum = alt_len;
+        batch_has_unlocated = file.is_none();
+        if let Some(spec) = file {
+            batch_files.insert(spec);
+            batch_files_fp = footprint(spec);
+        }
+        let single_files_fp = if batch_has_unlocated {
+            0
+        } else {
+            batch_files_fp
+        };
+        ensure!(
+            pattern_batch_fits(
+                flag_prefix,
+                wrapper_len,
+                batch_alt_sum,
+                1,
+                single_files_fp,
+                limits,
+            ),
+            "Playwright test `{}` alone exceeds single-argument or command Limits",
+            id.as_str()
+        );
+    }
+
+    if !batch_ids.is_empty() {
+        out.push(render_playwright_grep_batch(
+            &batch_ids,
+            &batch_files,
+            batch_has_unlocated,
+            flag_prefix,
+            limits,
+        )?);
+    }
+    Ok(())
 }
 
 fn playwright_title_segments(id: &str) -> Vec<&str> {
@@ -1160,25 +1363,10 @@ fn playwright_spec_file(id: &str) -> Option<&str> {
         .filter(|first| !first.is_empty() && !first.starts_with('['))
 }
 
-fn playwright_batch_fits(
-    ids: &[&TestId],
-    files: &BTreeSet<&str>,
-    flag_prefix: &str,
-    limits: Limits,
-) -> bool {
-    let pattern = runners::playwright_pattern(ids);
-    let arg_len = flag_prefix.len() + pattern.len();
-    if arg_len > limits.argument {
-        return false;
-    }
-    let files_footprint: usize = files.iter().map(|f| footprint(f)).sum();
-    let arg_footprint = arg_len + 1 + size_of::<usize>();
-    files_footprint + arg_footprint <= limits.command
-}
-
 fn render_playwright_grep_batch(
     ids: &[&TestId],
     files: &BTreeSet<&str>,
+    has_unlocated: bool,
     flag_prefix: &str,
     limits: Limits,
 ) -> Result<FilterBatch> {
@@ -1189,7 +1377,11 @@ fn render_playwright_grep_batch(
         "invariant: pre-sized Playwright batch must produce exactly 1 anchored pattern, got {}",
         patterns.len()
     );
-    let mut args: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+    let mut args: Vec<String> = if has_unlocated {
+        Vec::with_capacity(1)
+    } else {
+        files.iter().map(|f| (*f).to_owned()).collect()
+    };
     args.push(format!("{flag_prefix}{}", patterns[0]));
     Ok(FilterBatch {
         args,
@@ -1726,8 +1918,10 @@ impl JournalStore {
             input.id.subblock_id
         );
 
+        let journals_root = self.records.join(JOURNALS_DIR);
         let attempts_dir = self.attempts_dir(input.id);
-        let loaded_xmls = load_verified_attempt_xmls(&attempts_dir, input.id, &journal.attempts)?;
+        let loaded_xmls =
+            load_verified_attempt_xmls(&journals_root, &attempts_dir, input.id, &journal.attempts)?;
         let attempt_inputs: Vec<AttemptJunit<'_>> = loaded_xmls
             .iter()
             .map(|(attempt_n, _, xml)| AttemptJunit {
@@ -1742,6 +1936,7 @@ impl JournalStore {
             write_merged_evidence_dir(input, &journal.attempts, &merged)?;
 
         union_attempt_side_fragments(
+            &journals_root,
             &attempts_dir,
             &journal.attempts,
             input.insta_refs_out,
@@ -1883,16 +2078,18 @@ fn emit_and_append_fail_to_pass(
 }
 
 fn load_verified_attempt_xmls(
+    journals_root: &Path,
     attempts_dir: &Path,
     id: &JournalKey,
     attempts: &[AttemptRecord],
 ) -> Result<Vec<(u32, PathBuf, String)>> {
-    let canonical_attempts = std::fs::canonicalize(attempts_dir).with_context(|| {
-        format!(
-            "canonicalizing journal attempts directory {}",
-            attempts_dir.display()
-        )
-    })?;
+    let canonical_attempts =
+        ensure_real_dir_under(journals_root, attempts_dir).with_context(|| {
+            format!(
+                "validating journal attempts directory {}",
+                attempts_dir.display()
+            )
+        })?;
     let mut loaded_xmls = Vec::with_capacity(attempts.len());
     for attempt in attempts {
         let Some(junit_ref) = &attempt.junit else {
@@ -1904,28 +2101,14 @@ fn load_verified_attempt_xmls(
         };
         validate_attempt_rel_path(&junit_ref.rel_path)?;
         let raw_path = attempts_dir.join(&junit_ref.rel_path);
-        let meta = std::fs::symlink_metadata(&raw_path).with_context(|| {
-            format!(
-                "reading metadata of attempt {} JUnit {}",
-                attempt.attempt_n,
-                raw_path.display()
-            )
-        })?;
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_file(),
-            "attempt {} JUnit {} must be a regular non-symlink file",
-            attempt.attempt_n,
-            raw_path.display()
-        );
-        let canonical_file = std::fs::canonicalize(&raw_path)
-            .with_context(|| format!("canonicalizing attempt JUnit {}", raw_path.display()))?;
-        ensure!(
-            canonical_file.starts_with(&canonical_attempts),
-            "attempt {} JUnit {} escapes attempts directory {}",
-            attempt.attempt_n,
-            raw_path.display(),
-            canonical_attempts.display()
-        );
+        let canonical_file =
+            ensure_real_file_under(&canonical_attempts, &raw_path).with_context(|| {
+                format!(
+                    "validating attempt {} JUnit {}",
+                    attempt.attempt_n,
+                    raw_path.display()
+                )
+            })?;
         let bytes = std::fs::read(&canonical_file).with_context(|| {
             format!(
                 "reading attempt {} JUnit {}",
@@ -1964,7 +2147,10 @@ fn write_merged_evidence_dir(
     let merged_junit_path = input.out_dir.join(&xml_file_name);
     atomic_write_file(&merged_junit_path, merged.xml.as_bytes())?;
 
-    let merged_exit = if merged.failures == 0 && merged.errors == 0 {
+    let final_attempt_clean = attempts
+        .last()
+        .is_some_and(|a| a.exit_status == 0 && !a.interrupted);
+    let merged_exit = if merged.failures == 0 && merged.errors == 0 && final_attempt_clean {
         0
     } else {
         attempts
@@ -2436,34 +2622,68 @@ fn persist_attempt_side_fragments(
         && records_src.is_dir()
     {
         let dest = attempts_dir.join(format!("attempt-{attempt_n}.test-records"));
-        copy_dir_files(records_src, &dest)?;
+        let _ = copy_dir_files(records_src, &dest)?;
     }
     if let Some(counts_src) = fragments.docs_samples_counts_dir
         && counts_src.is_dir()
     {
         let dest = attempts_dir.join(format!("attempt-{attempt_n}.docs-samples-counts"));
-        copy_dir_files(counts_src, &dest)?;
+        let _ = copy_dir_files(counts_src, &dest)?;
     }
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DocsSamplesCountKey {
+    runner: String,
+    product: String,
+    check: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MergedDocsSamplesCount {
+    count: u64,
+    run_id: Option<String>,
+}
+
+#[derive(Default)]
+struct MergedDocsSamplesFile {
+    was_array_form: bool,
+    entries: BTreeMap<DocsSamplesCountKey, MergedDocsSamplesCount>,
+}
+
 fn union_attempt_side_fragments(
+    journals_root: &Path,
     attempts_dir: &Path,
     attempts: &[AttemptRecord],
     insta_refs_out: Option<&Path>,
     test_records_out: Option<&Path>,
     docs_samples_counts_out: Option<&Path>,
 ) -> Result<()> {
+    if insta_refs_out.is_none() && test_records_out.is_none() && docs_samples_counts_out.is_none() {
+        return Ok(());
+    }
+    let canonical_attempts =
+        ensure_real_dir_under(journals_root, attempts_dir).with_context(|| {
+            format!(
+                "validating journal attempts directory {}",
+                attempts_dir.display()
+            )
+        })?;
+
     if let Some(dest) = insta_refs_out {
         let mut lines = BTreeSet::new();
         for attempt in attempts {
             let src = attempts_dir.join(format!("attempt-{}.insta-refs.txt", attempt.attempt_n));
-            if src.is_file() {
-                let text = std::fs::read_to_string(&src)
-                    .with_context(|| format!("reading {}", src.display()))?;
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    lines.insert(line.to_owned());
-                }
+            if !path_exists_no_follow(&src)? {
+                continue;
+            }
+            let canonical_file = ensure_real_file_under(&canonical_attempts, &src)
+                .with_context(|| format!("validating {}", src.display()))?;
+            let text = std::fs::read_to_string(&canonical_file)
+                .with_context(|| format!("reading {}", canonical_file.display()))?;
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                lines.insert(line.to_owned());
             }
         }
         if !lines.is_empty() {
@@ -2480,110 +2700,196 @@ fn union_attempt_side_fragments(
     if let Some(dest) = test_records_out {
         for attempt in attempts {
             let src = attempts_dir.join(format!("attempt-{}.test-records", attempt.attempt_n));
-            if src.is_dir() {
-                copy_dir_files(&src, dest)?;
+            if !path_exists_no_follow(&src)? {
+                continue;
             }
+            let _ = copy_dir_files_under(&canonical_attempts, &src, dest)?;
         }
     }
 
     if let Some(dest) = docs_samples_counts_out {
-        for attempt in attempts {
-            let src =
-                attempts_dir.join(format!("attempt-{}.docs-samples-counts", attempt.attempt_n));
-            if src.is_dir() {
-                copy_dir_files(&src, dest)?;
+        merge_docs_samples_counts_across_attempts(
+            &canonical_attempts,
+            attempts_dir,
+            attempts,
+            dest,
+        )?;
+    }
+    Ok(())
+}
+
+fn path_exists_no_follow(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("reading metadata of {}", path.display())),
+    }
+}
+
+fn merge_docs_samples_counts_across_attempts(
+    canonical_attempts: &Path,
+    attempts_dir: &Path,
+    attempts: &[AttemptRecord],
+    dest_dir: &Path,
+) -> Result<()> {
+    let mut merged_json_files: BTreeMap<String, MergedDocsSamplesFile> = BTreeMap::new();
+    let mut non_json_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    for attempt in attempts {
+        let src = attempts_dir.join(format!("attempt-{}.docs-samples-counts", attempt.attempt_n));
+        if !path_exists_no_follow(&src)? {
+            continue;
+        }
+        let canonical_src = ensure_real_dir_under(canonical_attempts, &src)
+            .with_context(|| format!("validating {}", src.display()))?;
+        let mut files = Vec::new();
+        collect_regular_files_checked(&canonical_src, &canonical_src, &mut files)?;
+        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (rel, full) in files {
+            let is_json = Path::new(&rel)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !is_json {
+                non_json_files.insert(rel, full);
+                continue;
             }
+            let raw = std::fs::read_to_string(&full)
+                .with_context(|| format!("reading {}", full.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing docs-samples-counts JSON {}", full.display()))?;
+            let target = merged_json_files.entry(rel).or_default();
+            accumulate_docs_samples_count_value(&value, target)
+                .with_context(|| format!("merging docs-samples-counts JSON {}", full.display()))?;
         }
+    }
+
+    if !merged_json_files.is_empty() || !non_json_files.is_empty() {
+        std::fs::create_dir_all(dest_dir)
+            .with_context(|| format!("creating {}", dest_dir.display()))?;
+    }
+    for (rel, full) in non_json_files {
+        let dst = dest_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::copy(&full, &dst)
+            .with_context(|| format!("copying {} -> {}", full.display(), dst.display()))?;
+    }
+    for (rel, merged) in merged_json_files {
+        let dst = dest_dir.join(&rel);
+        let serialized = serialize_merged_docs_samples_file(&merged)?;
+        atomic_write_file(&dst, serialized.as_bytes())?;
     }
     Ok(())
 }
 
-fn copy_dir_files(src_dir: &Path, dest_dir: &Path) -> Result<()> {
-    let canonical_src = std::fs::canonicalize(src_dir)
-        .with_context(|| format!("canonicalizing {}", src_dir.display()))?;
-    std::fs::create_dir_all(dest_dir)
-        .with_context(|| format!("creating {}", dest_dir.display()))?;
-    for entry in
-        std::fs::read_dir(src_dir).with_context(|| format!("reading {}", src_dir.display()))?
-    {
-        let entry = entry.with_context(|| format!("reading entry in {}", src_dir.display()))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("reading file type of {}", path.display()))?;
-        ensure!(
-            !file_type.is_symlink(),
-            "refusing to copy symlink {} inside journal side-fragment directory",
-            path.display()
-        );
-        let name = entry.file_name();
-        let dest = dest_dir.join(name);
-        if file_type.is_dir() {
-            copy_dir_files(&path, &dest)?;
-        } else if file_type.is_file() {
-            let canonical_file = std::fs::canonicalize(&path)
-                .with_context(|| format!("canonicalizing {}", path.display()))?;
-            ensure!(
-                canonical_file.starts_with(&canonical_src),
-                "side-fragment file {} escapes {}",
-                path.display(),
-                canonical_src.display()
+fn accumulate_docs_samples_count_value(
+    value: &serde_json::Value,
+    target: &mut MergedDocsSamplesFile,
+) -> Result<()> {
+    let object = value
+        .as_object()
+        .context("docs-samples-counts JSON root must be an object")?;
+    if let Some(counts) = object.get("counts") {
+        target.was_array_form = true;
+        let items = counts
+            .as_array()
+            .context("docs-samples-counts `counts` field must be an array")?;
+        for item in items {
+            accumulate_docs_samples_count_entry(item, target)?;
+        }
+    } else {
+        accumulate_docs_samples_count_entry(value, target)?;
+    }
+    Ok(())
+}
+
+fn accumulate_docs_samples_count_entry(
+    value: &serde_json::Value,
+    target: &mut MergedDocsSamplesFile,
+) -> Result<()> {
+    let obj = value
+        .as_object()
+        .context("docs-samples-counts entry must be an object")?;
+    let runner = obj
+        .get("runner")
+        .and_then(serde_json::Value::as_str)
+        .context("docs-samples-counts entry missing string `runner`")?
+        .to_owned();
+    let product = obj
+        .get("product")
+        .and_then(serde_json::Value::as_str)
+        .context("docs-samples-counts entry missing string `product`")?
+        .to_owned();
+    let count = obj
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .context("docs-samples-counts entry missing integer `count`")?;
+    let check = obj
+        .get("check")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let run_id = obj
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let key = DocsSamplesCountKey {
+        runner,
+        product,
+        check,
+    };
+    target
+        .entries
+        .entry(key)
+        .and_modify(|existing| {
+            existing.count = existing.count.saturating_add(count);
+            if run_id.is_some() {
+                existing.run_id.clone_from(&run_id);
+            }
+        })
+        .or_insert(MergedDocsSamplesCount { count, run_id });
+    Ok(())
+}
+
+fn serialize_merged_docs_samples_file(merged: &MergedDocsSamplesFile) -> Result<String> {
+    let entries: Vec<serde_json::Value> = merged
+        .entries
+        .iter()
+        .map(|(key, value)| {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "runner".to_owned(),
+                serde_json::Value::String(key.runner.clone()),
             );
-            std::fs::copy(&canonical_file, &dest).with_context(|| {
-                format!("copying {} -> {}", canonical_file.display(), dest.display())
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dest
-        .parent()
-        .context("atomic write target must have a parent directory")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let mut nonce = [0_u8; 8];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| anyhow::anyhow!("reading random nonce: {error}"))?;
-    let mut hex = String::with_capacity(16);
-    for b in nonce {
-        let _ = write!(hex, "{b:02x}");
-    }
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("journal");
-    let tmp = parent.join(format!(".{file_name}.{}.{hex}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .with_context(|| format!("creating temporary file {}", tmp.display()))?;
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error).with_context(|| format!("writing {}", tmp.display()));
-    }
-    if let Err(error) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error)
-            .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
-    }
-    Ok(())
-}
-
-fn validate_step(step: &str) -> Result<()> {
-    ensure!(
-        !step.is_empty()
-            && !step.bytes().any(|b| b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || b == b'/'
-                || b == b'\\')
-            && !step.contains(".."),
-        "invalid gate step name {step:?}"
-    );
-    Ok(())
+            map.insert(
+                "product".to_owned(),
+                serde_json::Value::String(key.product.clone()),
+            );
+            map.insert("count".to_owned(), serde_json::Value::from(value.count));
+            if let Some(check) = &key.check {
+                map.insert("check".to_owned(), serde_json::Value::String(check.clone()));
+            }
+            if let Some(run_id) = &value.run_id {
+                map.insert(
+                    "run_id".to_owned(),
+                    serde_json::Value::String(run_id.clone()),
+                );
+            }
+            serde_json::Value::Object(map)
+        })
+        .collect();
+    let root = if !merged.was_array_form && entries.len() == 1 {
+        entries.into_iter().next().expect("invariant: len == 1")
+    } else {
+        serde_json::json!({ "counts": entries })
+    };
+    let mut rendered =
+        serde_json::to_string_pretty(&root).context("serializing merged docs-samples-counts")?;
+    rendered.push('\n');
+    Ok(rendered)
 }
 
 fn validate_field(name: &str, value: &str) -> Result<()> {
@@ -2629,12 +2935,6 @@ fn seconds_to_millis(seconds: f64) -> u64 {
     } else {
         ms as u64
     }
-}
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 // ---------------------------------------------------------------------------
@@ -2957,7 +3257,7 @@ fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<Exit
         .map_or(0, |j| j.fail_to_pass_transitions().len());
     let l1_promotion_allowed = journal_opt
         .as_ref()
-        .is_none_or(|j| j.fail_to_pass_transitions().is_empty());
+        .is_none_or(Journal::allows_l1_promotion);
 
     let report = ResumePlanJson {
         status,
@@ -3463,6 +3763,7 @@ mod tests {
         assert_eq!(
             fl.batches[0].args,
             vec![
+                "--experimental.preParse",
                 "sdks/typescript/collie/src/a.test.ts:12",
                 "sdks/typescript/collie/src/b.test.ts:34",
             ]
@@ -3487,16 +3788,18 @@ mod tests {
             vec![
                 "sdks/typescript/collie/src/a.test.ts",
                 "sdks/typescript/collie/src/b.test.ts",
+                "--experimental.preParse",
                 "--testNamePattern=^(?:suite > alpha|suite > beta)$",
             ]
         );
 
         // Tight command limit splits into 2 batches.
         let one_file_fp = footprint("sdks/typescript/collie/src/a.test.ts");
+        let pre_parse_fp = footprint("--experimental.preParse");
         let one_pat_fp = footprint("--testNamePattern=^(?:suite > alpha)$");
         let tight = Limits {
             argument: 128,
-            command: one_file_fp + one_pat_fp + 4,
+            command: one_file_fp + pre_parse_fp + one_pat_fp + 4,
         };
         let split =
             build_vitest_filters(&remaining, &expected, &locations, &quarantined, tight).unwrap();
@@ -3835,6 +4138,219 @@ mod tests {
         assert_ne!(
             store.journal_path(flaky_id),
             store.journal_path(&other_host_id)
+        );
+    }
+
+    #[test]
+    fn mixed_located_and_unlocated_vitest_and_playwright_batches_never_skip_unlocated() {
+        let remaining = vec!["suite > located".to_owned(), "suite > unlocated".to_owned()];
+        let expected: BTreeSet<String> = remaining.iter().cloned().collect();
+        let mut locations = BTreeMap::new();
+        locations.insert(
+            "suite > located".to_owned(),
+            VitestLocation {
+                file: "src/a.test.ts".to_owned(),
+                line: None,
+            },
+        );
+        let vitest = build_vitest_filters(
+            &remaining,
+            &expected,
+            &locations,
+            &BTreeSet::new(),
+            generous_limits(),
+        )
+        .unwrap();
+        assert_eq!(vitest.mode, FilterMode::VitestNamePattern);
+        assert_eq!(vitest.batches.len(), 2);
+        // Batch containing `suite > unlocated` MUST NOT pass positional file `src/a.test.ts`.
+        let unlocated_batch = vitest
+            .batches
+            .iter()
+            .find(|b| b.args.iter().any(|a| a.contains("unlocated")))
+            .expect("unlocated test must appear in a batch");
+        assert!(
+            !unlocated_batch.args.iter().any(|a| a == "src/a.test.ts"),
+            "unlocated Vitest batch must omit positional file args: {:?}",
+            unlocated_batch.args
+        );
+
+        let pw_remaining = vec![
+            "e2e/a.spec.ts › Suite › located".to_owned(),
+            "[chromium] › e2e/b.spec.ts › Suite › unlocated".to_owned(),
+        ];
+        let pw = build_playwright_filters(&pw_remaining, &BTreeSet::new(), None, generous_limits())
+            .unwrap();
+        assert_eq!(pw.mode, FilterMode::PlaywrightGrep);
+        assert_eq!(pw.batches.len(), 2);
+        let pw_unlocated = pw
+            .batches
+            .iter()
+            .find(|b| b.args.iter().any(|a| a.contains("unlocated")))
+            .expect("unlocated Playwright test must appear in a batch");
+        assert!(
+            !pw_unlocated.args.iter().any(|a| a == "e2e/a.spec.ts"),
+            "unlocated Playwright batch must omit positional spec file args: {:?}",
+            pw_unlocated.args
+        );
+    }
+
+    #[test]
+    fn merged_evidence_preserves_nonzero_exit_and_interrupted_and_sums_docs_samples_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(tmp.path().join("records"));
+        let key = test_key();
+        let id = JournalKey::new(
+            HEAD,
+            HOST,
+            "t2-suite",
+            SubblockId::parse("vitest:sdks/typescript/collie").unwrap(),
+        )
+        .unwrap();
+        let ck = ckey('5');
+
+        for (n, test_name, count, run_id, exit_status, interrupted) in [
+            (1_u32, "t1", 3, "run-1", 0, true),
+            (2_u32, "t2", 4, "run-2", 137, false),
+        ] {
+            let xml = tmp.path().join(format!("a{n}.xml"));
+            std::fs::write(
+                &xml,
+                format!(
+                    r#"<testsuites><testsuite name="s" tests="1" failures="0" errors="0"><testcase classname="s" name="{test_name}" time="0.1"/></testsuite></testsuites>"#
+                ),
+            )
+            .unwrap();
+            let counts = tmp.path().join(format!("counts{n}"));
+            std::fs::create_dir_all(&counts).unwrap();
+            std::fs::write(
+                counts.join("vitest-collie.json"),
+                format!(
+                    r#"{{"runner":"vitest","product":"collie","count":{count},"run_id":"{run_id}"}}"#
+                ),
+            )
+            .unwrap();
+            store
+                .record_attempt(
+                    &key,
+                    &RecordAttemptInput {
+                        id: &id,
+                        content_key: &ck,
+                        tree: TREE,
+                        order_seed: None,
+                        runner: JournalRunner::Vitest,
+                        at: u64::from(n) * 100,
+                        exit_status,
+                        interrupted,
+                        source: AttemptOutcomeSource::JunitFile(&xml),
+                        side_fragments: AttemptSideFragments {
+                            insta_refs: None,
+                            test_records_dir: None,
+                            docs_samples_counts_dir: Some(&counts),
+                        },
+                    },
+                )
+                .unwrap();
+        }
+
+        let out_dir = tmp.path().join("merged-ev");
+        let counts_out = tmp.path().join("merged-counts");
+        let merged = store
+            .merge_junit_into_evidence(
+                &key,
+                &MergeEvidenceInput {
+                    id: &id,
+                    content_key: &ck,
+                    runner: JournalRunner::Vitest,
+                    out_dir: &out_dir,
+                    invocation_id: None,
+                    chunk: None,
+                    insta_refs_out: None,
+                    test_records_out: None,
+                    docs_samples_counts_out: Some(&counts_out),
+                },
+            )
+            .unwrap();
+        assert_eq!(merged.failures, 0);
+        let manifest: EvidenceManifest =
+            serde_json::from_str(&std::fs::read_to_string(&merged.manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            manifest.exit_status, 137,
+            "non-zero final attempt exit_status must not be masked as 0"
+        );
+        let summed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(counts_out.join("vitest-collie.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            summed["count"], 7,
+            "docs-samples-counts must sum across resumed attempts (3 + 4 = 7)"
+        );
+        assert_eq!(summed["run_id"], "run-2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn union_side_fragments_rejects_symlinked_attempt_side_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(tmp.path().join("records"));
+        let key = test_key();
+        let id = JournalKey::new(
+            HEAD,
+            HOST,
+            "t2-suite",
+            SubblockId::parse("nextest:crate-sym").unwrap(),
+        )
+        .unwrap();
+        let ck = ckey('6');
+        let xml1 = tmp.path().join("a1.xml");
+        std::fs::write(
+            &xml1,
+            r#"<testsuites><testsuite name="s" tests="1" failures="0" errors="0"><testcase classname="s" name="t1" time="0.1"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        store
+            .record_attempt(
+                &key,
+                &RecordAttemptInput {
+                    id: &id,
+                    content_key: &ck,
+                    tree: TREE,
+                    order_seed: None,
+                    runner: JournalRunner::Nextest,
+                    at: 100,
+                    exit_status: 0,
+                    interrupted: false,
+                    source: AttemptOutcomeSource::JunitFile(&xml1),
+                    side_fragments: AttemptSideFragments::default(),
+                },
+            )
+            .unwrap();
+
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "crates/secret/a.snap\n").unwrap();
+        let symlink_src = store.attempts_dir(&id).join("attempt-1.insta-refs.txt");
+        std::os::unix::fs::symlink(&outside, &symlink_src).unwrap();
+
+        let err = store
+            .merge_junit_into_evidence(
+                &key,
+                &MergeEvidenceInput {
+                    id: &id,
+                    content_key: &ck,
+                    runner: JournalRunner::Nextest,
+                    out_dir: &tmp.path().join("ev-out"),
+                    invocation_id: None,
+                    chunk: None,
+                    insta_refs_out: Some(&tmp.path().join("insta-out.txt")),
+                    test_records_out: None,
+                    docs_samples_counts_out: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlink"),
+            "symlinked top-level side fragment must be rejected, got: {err:#}"
         );
     }
 }

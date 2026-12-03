@@ -87,6 +87,7 @@ mod runs;
 mod shadow;
 mod shards;
 mod steps;
+mod store_fs;
 pub(crate) mod subblock_cache;
 pub(crate) mod subblock_key;
 pub(crate) mod t3;

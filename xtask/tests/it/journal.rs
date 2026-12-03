@@ -386,7 +386,7 @@ fn vitest_file_line_anchored_regex_e2big_and_quarantine_safety() {
         "vitest",
         &content_key,
         &expected,
-        &["--max-arg-bytes", "44", "--max-command-bytes", "64"],
+        &["--max-arg-bytes", "44", "--max-command-bytes", "96"],
     );
     assert_eq!(regex.code, 0, "stderr: {}", regex.stderr);
     let regex_json: Value = serde_json::from_str(&regex.stdout).unwrap();

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::plan::{Layer, is_valid_commit_sha, past_max_age};
 use super::runs::{Key, host_tag, is_valid_host_tag, signed_line};
+use super::store_fs::{
+    atomic_write_file, collect_regular_files_checked, copy_dir_files, current_unix_secs,
+    ensure_real_dir, ensure_real_dir_under, validate_step,
+};
 use super::subblock_key::{ContentKey, SubblockId};
 use crate::environment::Environment;
 use crate::junit::{self, Ending, manifest as junit_manifest};
@@ -376,8 +380,9 @@ pub(crate) fn clamp_reused_at(reused_ats: impl IntoIterator<Item = u64>, now: u6
 }
 
 /// Filters `insta-refs.txt` lines to references belonging to `crate_rel_dir`
-/// (e.g. `crates/goodfetch-engine`), returning sorted deduplicated lines with
-/// trailing newline when non-empty.
+/// (e.g. `crates/goodfetch-engine`), normalizing each matched line to a
+/// repo-relative forward-slash path (`<crate_rel_dir>/...`) so cross-worktree
+/// Level 1 cache hits match `_test-unreferenced-snapshots` in any worktree.
 pub(crate) fn filter_insta_refs_for_crate(refs_text: &str, crate_rel_dir: &str) -> String {
     let normalized_dir = crate_rel_dir.trim_matches('/').replace('\\', "/");
     if normalized_dir.is_empty() {
@@ -385,6 +390,7 @@ pub(crate) fn filter_insta_refs_for_crate(refs_text: &str, crate_rel_dir: &str) 
     }
     let rel_prefix = format!("{normalized_dir}/");
     let abs_segment = format!("/{normalized_dir}/");
+    let abs_suffix = format!("/{normalized_dir}");
     let mut kept = BTreeSet::new();
     for raw in refs_text.lines() {
         let trimmed = raw.trim();
@@ -392,12 +398,12 @@ pub(crate) fn filter_insta_refs_for_crate(refs_text: &str, crate_rel_dir: &str) 
             continue;
         }
         let normalized = trimmed.replace('\\', "/");
-        if normalized.starts_with(&rel_prefix)
-            || normalized == normalized_dir
-            || normalized.contains(&abs_segment)
-            || normalized.ends_with(&format!("/{normalized_dir}"))
-        {
-            kept.insert(trimmed.to_owned());
+        if normalized.starts_with(&rel_prefix) || normalized == normalized_dir {
+            kept.insert(normalized);
+        } else if let Some(offset) = normalized.find(&abs_segment) {
+            kept.insert(normalized[offset + 1..].to_owned());
+        } else if normalized.ends_with(&abs_suffix) {
+            kept.insert(normalized_dir.clone());
         }
     }
     let mut out = String::new();
@@ -530,10 +536,27 @@ impl SubblockStore {
                 continue;
             }
             let dir = self.artifact_dir(&entry.host, &entry.content_key);
-            if !dir.is_dir() {
-                return Ok(LookupOutcome::Miss(MissReason::ArtifactMissing));
+            match std::fs::symlink_metadata(&dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(LookupOutcome::Miss(MissReason::ArtifactMissing));
+                }
+                Err(error) => {
+                    return Ok(LookupOutcome::Miss(MissReason::ArtifactCorrupt(format!(
+                        "reading metadata of {}: {error}",
+                        dir.display()
+                    ))));
+                }
+                Ok(_) => {}
             }
-            match compute_artifact_digest(&dir) {
+            let canonical_dir = match ensure_real_dir_under(&self.store_root(), &dir) {
+                Ok(path) => path,
+                Err(error) => {
+                    return Ok(LookupOutcome::Miss(MissReason::ArtifactCorrupt(format!(
+                        "{error:#}"
+                    ))));
+                }
+            };
+            match compute_artifact_digest(&canonical_dir) {
                 Ok(actual) if actual == entry.artifact_digest => {
                     return Ok(LookupOutcome::Hit(entry));
                 }
@@ -673,13 +696,15 @@ impl SubblockStore {
             entry.at
         );
         let src_dir = self.artifact_dir(&entry.host, &entry.content_key);
-        ensure!(
-            src_dir.is_dir(),
-            "cached artifact directory {} is missing for sub-block {}",
-            src_dir.display(),
-            entry.subblock_id
-        );
-        let actual_digest = compute_artifact_digest(&src_dir)?;
+        let canonical_src =
+            ensure_real_dir_under(&self.store_root(), &src_dir).with_context(|| {
+                format!(
+                    "validating cached artifact directory {} for sub-block {}",
+                    src_dir.display(),
+                    entry.subblock_id
+                )
+            })?;
+        let actual_digest = compute_artifact_digest(&canonical_src)?;
         ensure!(
             actual_digest == entry.artifact_digest,
             "cached artifact_digest mismatch for {} in {}: expected {}, got {actual_digest}",
@@ -773,7 +798,7 @@ impl SubblockStore {
         let mut report = GcReport::default();
         let max_age_secs = options.max_age_hours.saturating_mul(3600);
         let verified_entries = match key {
-            Some(k) if self.ledger_path().is_file() => self.read_ledger(k).ok(),
+            Some(k) if self.ledger_path().is_file() => Some(self.read_ledger(k)?),
             _ => None,
         };
         let ledger_timestamps = newest_ledger_timestamps(verified_entries.as_deref());
@@ -1038,12 +1063,11 @@ pub(crate) fn parse_ledger(text: &str, key: &Key) -> Result<Vec<SubblockEntry>> 
 }
 
 /// Computes the canonical SHA-256 `artifact_digest` over every file in `dir`,
-/// enforcing canonical symlink-escape guards on every entry.
+/// enforcing canonical symlink-escape guards on `dir` and every entry.
 pub(crate) fn compute_artifact_digest(dir: &Path) -> Result<ArtifactDigest> {
-    let canonical_base = std::fs::canonicalize(dir)
-        .with_context(|| format!("canonicalizing artifact directory {}", dir.display()))?;
+    let canonical_base = ensure_real_dir(dir)?;
     let mut files = Vec::new();
-    collect_regular_files_checked(&canonical_base, dir, &mut files)?;
+    collect_regular_files_checked(&canonical_base, &canonical_base, &mut files)?;
     ensure!(
         !files.is_empty(),
         "cached artifact directory {} holds no files",
@@ -1064,85 +1088,6 @@ pub(crate) fn compute_artifact_digest(dir: &Path) -> Result<ArtifactDigest> {
         manifest_hasher.update(b"\n");
     }
     ArtifactDigest::parse(&format!("{:x}", manifest_hasher.finalize()))
-}
-
-/// Walks `directory` collecting regular files while failing closed on any
-/// symlink (reporting symlink escapes explicitly when pointing outside
-/// `canonical_base` or dangling).
-fn collect_regular_files_checked(
-    canonical_base: &Path,
-    directory: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
-    for entry in std::fs::read_dir(directory)
-        .with_context(|| format!("reading directory {}", directory.display()))?
-    {
-        let entry = entry.with_context(|| format!("reading entry in {}", directory.display()))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("reading file type of {}", path.display()))?;
-        if file_type.is_symlink() {
-            match std::fs::canonicalize(&path) {
-                Ok(target) if !target.starts_with(canonical_base) => {
-                    bail!(
-                        "cached artifact symlink {} escapes {} -> {}",
-                        path.display(),
-                        canonical_base.display(),
-                        target.display()
-                    );
-                }
-                Ok(_) => {
-                    bail!(
-                        "cached artifact symlink {} is not permitted inside {}",
-                        path.display(),
-                        canonical_base.display()
-                    );
-                }
-                Err(error) => {
-                    bail!(
-                        "cached artifact symlink {} escapes or is dangling in {}: {error}",
-                        path.display(),
-                        canonical_base.display()
-                    );
-                }
-            }
-        }
-        if file_type.is_dir() {
-            collect_regular_files_checked(canonical_base, &path, out)?;
-        } else if file_type.is_file() {
-            let canonical_file = std::fs::canonicalize(&path)
-                .with_context(|| format!("canonicalizing {}", path.display()))?;
-            ensure!(
-                canonical_file.starts_with(canonical_base),
-                "cached artifact {} escapes {}",
-                path.display(),
-                canonical_base.display()
-            );
-            let rel = canonical_file
-                .strip_prefix(canonical_base)
-                .with_context(|| {
-                    format!(
-                        "stripping {} from {}",
-                        canonical_base.display(),
-                        canonical_file.display()
-                    )
-                })?;
-            let normalized = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((normalized, canonical_file));
-        } else {
-            bail!(
-                "unsupported non-regular file {} inside cached artifact directory {}",
-                path.display(),
-                canonical_base.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 fn verify_green_evidence(dir: &Path, manifest: &junit_manifest::EvidenceManifest) -> Result<()> {
@@ -1252,37 +1197,14 @@ fn copy_side_fragments_into_staging(fragments: &SideFragments, staging: &Path) -
     Ok(())
 }
 
-fn copy_dir_files(src_dir: &Path, dest_dir: &Path) -> Result<usize> {
-    let canonical_src = std::fs::canonicalize(src_dir)
-        .with_context(|| format!("canonicalizing {}", src_dir.display()))?;
-    let mut files = Vec::new();
-    collect_regular_files_checked(&canonical_src, src_dir, &mut files)?;
-    files.sort_by(|(a, _), (b, _)| a.cmp(b));
-    if !files.is_empty() {
-        std::fs::create_dir_all(dest_dir)
-            .with_context(|| format!("creating {}", dest_dir.display()))?;
-    }
-    for (rel, full) in &files {
-        let dst = dest_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        std::fs::copy(full, &dst)
-            .with_context(|| format!("copying {} -> {}", full.display(), dst.display()))?;
-    }
-    Ok(files.len())
-}
-
 fn copy_docs_samples_counts(
     src_dir: &Path,
     dest_dir: &Path,
     run_id: Option<&str>,
 ) -> Result<usize> {
-    let canonical_src = std::fs::canonicalize(src_dir)
-        .with_context(|| format!("canonicalizing {}", src_dir.display()))?;
+    let canonical_src = ensure_real_dir(src_dir)?;
     let mut files = Vec::new();
-    collect_regular_files_checked(&canonical_src, src_dir, &mut files)?;
+    collect_regular_files_checked(&canonical_src, &canonical_src, &mut files)?;
     files.sort_by(|(a, _), (b, _)| a.cmp(b));
     let json_files: Vec<(String, PathBuf)> = files
         .into_iter()
@@ -1343,17 +1265,31 @@ fn install_staging_dir(staging: &Path, dest: &Path, digest: &ArtifactDigest) -> 
             .parent()
             .context("artifact destination has no parent directory")?;
         let replaced = create_staging_dir(parent)?;
-        let _ = std::fs::remove_dir(&replaced);
-        let _ = std::fs::rename(dest, &replaced);
-        let rename_result = std::fs::rename(staging, dest);
-        let _ = std::fs::remove_dir_all(&replaced);
-        rename_result.with_context(|| {
+        std::fs::remove_dir(&replaced)
+            .with_context(|| format!("clearing swap slot {}", replaced.display()))?;
+        std::fs::rename(dest, &replaced).with_context(|| {
             format!(
-                "installing cached artifact {} -> {}",
-                staging.display(),
-                dest.display()
+                "moving existing cached artifact {} -> {}",
+                dest.display(),
+                replaced.display()
             )
-        })
+        })?;
+        match std::fs::rename(staging, dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&replaced);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::rename(&replaced, dest);
+                Err(error).with_context(|| {
+                    format!(
+                        "installing cached artifact {} -> {}",
+                        staging.display(),
+                        dest.display()
+                    )
+                })
+            }
+        }
     } else {
         std::fs::rename(staging, dest).with_context(|| {
             format!(
@@ -1363,26 +1299,6 @@ fn install_staging_dir(staging: &Path, dest: &Path, digest: &ArtifactDigest) -> 
             )
         })
     }
-}
-
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("target file has no parent directory")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let mut nonce = [0_u8; 8];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| anyhow::anyhow!("generating atomic write nonce: {error}"))?;
-    let mut hex = String::with_capacity(16);
-    for byte in nonce {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    let tmp = parent.join(format!("{TMP_PREFIX}{}-{hex}.tsv", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("renaming {} -> {}", tmp.display(), path.display())
-    })
 }
 
 fn directory_size_bytes(dir: &Path) -> Result<u64> {
@@ -1425,19 +1341,6 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-fn validate_step(step: &str) -> Result<()> {
-    ensure!(
-        !step.is_empty()
-            && step.len() <= 64
-            && !step.bytes().any(|b| b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || b == b'/'
-                || b == b'\\'),
-        "invalid sub-block step name {step:?}"
-    );
-    Ok(())
-}
-
 fn validate_host(host: &str) -> Result<()> {
     ensure!(
         !host.is_empty()
@@ -1462,12 +1365,6 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(u64::MAX, |since| since.as_secs())
 }
 
 #[cfg(test)]
@@ -2016,5 +1913,165 @@ mod tests {
         let remaining_entries = store.read_ledger(&key).unwrap();
         assert_eq!(remaining_entries.len(), 1);
         assert_eq!(remaining_entries[0].content_key, k_new);
+    }
+
+    #[test]
+    fn filter_insta_refs_normalizes_worktree_absolute_paths_to_repo_relative() {
+        let raw = "\
+            /wt-a/crates/goodfetch-engine/src/snapshots/a.snap\n\
+            /wt-b/crates/goodfetch-engine/src/snapshots/a.snap\n\
+            C:\\wt-c\\crates\\goodfetch-engine\\tests\\snapshots\\b.snap\n\
+            crates/goodfetch-engine/src/snapshots/c.snap\n\
+            /wt-a/crates/goodfetch-page/src/snapshots/other.snap\n";
+        let filtered = filter_insta_refs_for_crate(raw, "crates/goodfetch-engine");
+        assert_eq!(
+            filtered,
+            "\
+crates/goodfetch-engine/src/snapshots/a.snap\n\
+crates/goodfetch-engine/src/snapshots/c.snap\n\
+crates/goodfetch-engine/tests/snapshots/b.snap\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_artifact_root_dir_is_rejected_on_digest_lookup_and_materialize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SubblockStore::new(tmp.path().join("records"));
+        let key = test_key();
+        let ev_dir = tmp.path().join("ev");
+        write_passing_evidence(&ev_dir, "goodfetch-engine", "unit::ok");
+        let subblock_id = SubblockId::parse("nextest:goodfetch-engine").unwrap();
+        let ckey = content_key('d');
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let entry = store
+            .record(
+                &key,
+                &RecordInput {
+                    step: "t2-suite",
+                    subblock_id: &subblock_id,
+                    content_key: &ckey,
+                    host: HOST,
+                    origin: ORIGIN,
+                    tree: TREE,
+                    at: NOW,
+                    by: Layer::Merge,
+                    policy,
+                    evidence_dir: Some(&ev_dir),
+                    side_fragments: &SideFragments::default(),
+                },
+            )
+            .unwrap();
+
+        // Replace cached artifact directory with a symlink to an external directory
+        // holding the exact same files (same digest if followed blindly).
+        let external = tmp.path().join("external-artifact");
+        let cached_dir = store.artifact_dir(HOST, &ckey);
+        std::fs::rename(&cached_dir, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &cached_dir).unwrap();
+
+        assert!(
+            compute_artifact_digest(&cached_dir).is_err(),
+            "compute_artifact_digest must reject symlinked root directory"
+        );
+        let outcome = store
+            .lookup(
+                &key,
+                "t2-suite",
+                &subblock_id,
+                &ckey,
+                HOST,
+                NOW + 10,
+                policy,
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, LookupOutcome::Miss(MissReason::ArtifactCorrupt(_))),
+            "lookup must report ArtifactCorrupt on symlinked root dir, got {outcome:?}"
+        );
+        let mat_err = store
+            .materialize(
+                &entry,
+                HOST,
+                NOW + 10,
+                &MaterializeTarget {
+                    evidence_dir: &tmp.path().join("mat"),
+                    insta_refs_dest: None,
+                    test_records_dest: None,
+                    docs_samples_counts_dest: None,
+                    docs_samples_run_id: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{mat_err:#}").contains("symlink"),
+            "materialize must reject symlinked root dir, got: {mat_err:#}"
+        );
+    }
+
+    #[test]
+    fn gc_fails_closed_on_tampered_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SubblockStore::new(tmp.path().join("records"));
+        let key = test_key();
+        let ev_dir = tmp.path().join("ev");
+        write_passing_evidence(&ev_dir, "goodfetch-engine", "unit::ok");
+        store
+            .record(
+                &key,
+                &RecordInput {
+                    step: "t2-suite",
+                    subblock_id: &SubblockId::parse("nextest:goodfetch-engine").unwrap(),
+                    content_key: &content_key('e'),
+                    host: HOST,
+                    origin: ORIGIN,
+                    tree: TREE,
+                    at: NOW,
+                    by: Layer::Merge,
+                    policy: SubblockCachePolicy::standard(Layer::Merge),
+                    evidence_dir: Some(&ev_dir),
+                    side_fragments: &SideFragments::default(),
+                },
+            )
+            .unwrap();
+
+        let mut raw = std::fs::read_to_string(store.ledger_path()).unwrap();
+        raw.push_str("tampered\tline\n");
+        std::fs::write(store.ledger_path(), raw).unwrap();
+
+        let err = store
+            .gc(
+                Some(&key),
+                GcOptions {
+                    max_age_hours: 48,
+                    max_bytes: u64::MAX,
+                    now: NOW,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("subblocks.tsv")
+                || format!("{err:#}").contains("signature"),
+            "gc must fail closed on tampered ledger, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn install_staging_dir_rolls_back_dest_when_staging_rename_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "original-content").unwrap();
+
+        let missing_staging = tmp.path().join("nonexistent-staging");
+        let other_digest = ArtifactDigest::parse(&"f".repeat(64)).unwrap();
+
+        let err = install_staging_dir(&missing_staging, &dest, &other_digest).unwrap_err();
+        assert!(format!("{err:#}").contains("installing cached artifact"));
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "original-content",
+            "existing dest must be restored when staging rename fails"
+        );
     }
 }

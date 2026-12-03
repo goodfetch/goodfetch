@@ -97,198 +97,376 @@ pub(crate) fn literal_readers(
     Ok(reached)
 }
 
-/// A changed file of a crate's `tests/` folder, as the search for what names
-/// it takes it.
-struct TestsFile<'a> {
+/// One changed file inside a crate's `tests/` folder.
+struct TestsEntry<'a> {
     path: &'a RepoPath,
+    /// Its path from the `tests/` folder.
+    within: RepoPath,
+}
+
+/// All changed `tests/` files belonging to one workspace crate, grouped so a
+/// reader file scans its `tests` path segments once per crate instead of once
+/// per `tests/` file.
+struct CrateTestsGroup<'a> {
     krate: &'a str,
     folder: &'a str,
     tests_folder: String,
-    /// Its path from the `tests/` folder.
-    within: RepoPath,
     /// The crate's folder name and its name, as a path may name the crate.
     names: [&'a str; 2],
+    /// Strict ancestor folders of `folder` (for example `["crates",
+    /// "crates/foxhound"]`).
+    ancestors: Vec<String>,
+    /// Changed files under `tests_folder`, sorted by `within` for O(log F)
+    /// directory-containment queries.
+    files: Vec<TestsEntry<'a>>,
 }
 
-impl<'a> TestsFile<'a> {
-    fn new(members: &'a WorkspaceMembers, path: &'a RepoPath) -> Option<Self> {
-        let (krate, folder) = members.tests_owner(path)?;
-        let tests_folder = tests_folder(folder);
-        let within = path
-            .as_str()
-            .strip_prefix(&tests_folder)?
-            .strip_prefix('/')?;
-        Some(Self {
-            path,
-            krate,
-            folder,
-            within: RepoPath::new(within),
-            tests_folder,
-            names: [folder.rsplit('/').next().unwrap_or(folder), krate],
-        })
+impl<'a> CrateTestsGroup<'a> {
+    /// Groups every `changed` path inside a crate's `tests/` folder by its
+    /// owning crate.
+    fn group(members: &'a WorkspaceMembers, changed: &'a [RepoPath]) -> Vec<Self> {
+        let mut by_crate: BTreeMap<&'a str, Self> = BTreeMap::new();
+        for path in changed {
+            let Some((krate, folder)) = members.tests_owner(path) else {
+                continue;
+            };
+            let tests_folder = tests_folder(folder);
+            let Some(within) = path
+                .as_str()
+                .strip_prefix(&tests_folder)
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let entry = by_crate.entry(krate).or_insert_with(|| {
+                let parts: Vec<&str> = folder.split('/').collect();
+                let ancestors = (1..parts.len()).map(|end| parts[..end].join("/")).collect();
+                Self {
+                    krate,
+                    folder,
+                    tests_folder,
+                    names: [folder.rsplit('/').next().unwrap_or(folder), krate],
+                    ancestors,
+                    files: Vec::new(),
+                }
+            });
+            entry.files.push(TestsEntry {
+                path,
+                within: RepoPath::new(within),
+            });
+        }
+        let mut groups: Vec<Self> = by_crate.into_values().collect();
+        for group in &mut groups {
+            group
+                .files
+                .sort_unstable_by(|left, right| left.within.as_str().cmp(right.within.as_str()));
+        }
+        groups
     }
 
-    /// Whether `file` still needs to be checked for naming this tests file:
-    /// its crate has not yet been reached and `file` sits outside its own
+    /// Whether `file` still needs to be checked for naming this crate's tests:
+    /// the crate has not yet been reached and `file` sits outside its own
     /// `tests/` folder.
     fn is_pending(&self, file: &RepoPath, reached: &BTreeMap<String, String>) -> bool {
         !reached.contains_key(self.krate) && !file.is_in(&self.tests_folder)
     }
 
-    /// Records this file's crate in `reached` when `reader`, a file outside
-    /// this crate's `tests/` folder, may name this tests file or a folder
-    /// holding it.
-    fn record_if_named(&self, reader: &ReaderFile<'_>, reached: &mut BTreeMap<String, String>) {
-        let naming = Naming {
-            own: reader.file.is_in(self.folder),
-            prose: reader.prose,
-            xtasks: reader.xtasks,
-        };
-        if self.named_in(reader, naming) {
+    /// Returns a changed `tests/` file held by `named_after` (empty means the
+    /// `tests/` folder itself; otherwise a file or folder inside `tests/`).
+    fn find_held_file(&self, named_after: &str) -> Option<&'a RepoPath> {
+        if named_after.is_empty() {
+            return self.files.first().map(|entry| entry.path);
+        }
+        if let Ok(idx) = self
+            .files
+            .binary_search_by(|entry| entry.within.as_str().cmp(named_after))
+        {
+            return Some(self.files[idx].path);
+        }
+        let idx = self.files.partition_point(|entry| {
+            cmp_str_with_slash_suffix(entry.within.as_str(), named_after).is_lt()
+        });
+        self.files
+            .get(idx)
+            .filter(|entry| entry.within.is_in(named_after))
+            .map(|entry| entry.path)
+    }
+
+    /// Records this crate in `reached` when `reader`, a file outside this
+    /// crate's `tests/` folder, may name any of its changed `tests/` files or
+    /// a folder holding one.
+    fn record_if_named(
+        &self,
+        reader: &ReaderFile<'_>,
+        segments: &[TestsSegment<'_>],
+        walk_cache: &mut WalkCache<'_>,
+        reached: &mut BTreeMap<String, String>,
+    ) {
+        if let Some(matched_path) = self.named_in(reader, segments, walk_cache) {
             reached.entry(self.krate.to_owned()).or_insert_with(|| {
-                format!("{} names {}", reader.file.as_str(), self.path.as_str())
+                format!("{} names {}", reader.file.as_str(), matched_path.as_str())
             });
         }
     }
 
-    /// Whether `reader.code`, a file's lines but its comments, may name this file
-    /// or a folder of its `tests/` folder that holds it. Each `tests` that is a
-    /// path segment (after `/`, `\` or `=`, before `/`, or quoted alone; not a
-    /// word of prose such as `the tests'`), followed by nothing more or a path
-    /// holding the file, counts when the piece before it is the crate's folder
-    /// or name; in the crate's own file, unless another folder of the crate is
-    /// that piece (`src/egress/tests`); in another member's file, when a
-    /// computed value is that piece and the file (or a locally imported module
-    /// it brings that identifier from) names the crate, or walks an ancestor
-    /// folder of the crate, but not one of its own location (`LOCATIONS`, and
-    /// a `CLIMBS` step in an expression that starts from one); when the path
-    /// is a crate-rooted glob matching this file; or when the path starts at
-    /// `tests` or `./tests` on a line that names the crate (`{ crate =
-    /// "goodfetch-collie", test = "tests/it/log.rs" }`). Markdown counts
-    /// through the crate's folder or name just before `tests`, or a table row
-    /// pairing the crate and `tests` path across columns; xtask's files count
-    /// only on a line that climbs out of xtask (`../`).
-    fn named_in(&self, reader: &ReaderFile<'_>, naming: Naming) -> bool {
-        let code = reader.code;
-        let mentioned = names_the_crate(code, &self.names);
-        code.match_indices(TESTS_FOLDER).any(|(start, _)| {
-            let before = &code[..start];
-            let after = &code[start + TESTS_FOLDER.len()..];
-            let previous = before.chars().last();
-            let next = after.chars().next();
-            if previous.is_some_and(in_a_name) || next.is_some_and(in_a_name) {
-                return false;
-            }
-            let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
-            let a_segment = matches!(previous, Some('/' | '\\' | '='))
-                || next == Some('/')
-                || (quoted(previous) && quoted(next));
-            if !a_segment {
-                return false;
-            }
-            let line = before.rsplit('\n').next().unwrap_or_default();
-            if naming.xtasks && !naming.own && !line.contains("../") {
-                return false;
-            }
-            let line_end = after
-                .find('\n')
-                .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
-            if !naming.prose
-                && !naming.own
-                && self.glob_matches_at(code, start, line.len(), line_end)
-            {
-                return true;
-            }
-            if !self.holds(after) {
-                return false;
-            }
-            let (piece, joined, expression) = preceding(before);
-            if self.names.contains(&piece) {
-                return true;
-            }
-            let whole_line = &code[start - line.len()..line_end];
-            let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
-            if naming.prose {
-                return from_tests
-                    && is_markdown_table_row(whole_line)
-                    && names_the_crate(whole_line, &self.names);
-            }
-            if naming.own {
-                let another_folder = joined == Joined::Slash && !matches!(piece, "" | "." | "..");
-                return !another_folder;
-            }
-            if from_tests {
-                return names_the_crate(whole_line, &self.names)
-                    || walks_ancestor_folder(code, self.folder);
-            }
-            let last = piece.rsplit('.').next().unwrap_or(piece);
-            let anchored = (LOCATIONS.contains(&last) || CLIMBS.contains(&last))
-                && starts_from_a_location(expression);
-            if joined != Joined::Computed || anchored {
-                return false;
-            }
-            mentioned
-                || walks_ancestor_folder(code, self.folder)
-                || imported_file_names_crate(reader, piece, &self.names)
-        })
-    }
-
-    /// Whether the `tests` segment at `start` sits inside a quoted glob literal
-    /// rooted in an ancestor of this crate's folder that matches `self.path`.
-    fn glob_matches_at(
+    /// Whether `reader.code`, a file's lines but its comments, may name any
+    /// changed file of this crate's `tests/` folder or a folder holding it.
+    /// Each `tests` that is a path segment (after `/`, `\` or `=`, before `/`,
+    /// or quoted alone; not a word of prose such as `the tests'`), followed by
+    /// nothing more or a path holding the file, counts when the piece before
+    /// it is the crate's folder or name; in the crate's own file, unless
+    /// another folder of the crate is that piece (`src/egress/tests`); in
+    /// another member's file, when a computed value is that piece and the file
+    /// (or a locally imported module it brings that identifier from) names the
+    /// crate, or walks an ancestor folder of the crate, but not one of its own
+    /// location (`LOCATIONS`, and a `CLIMBS` step in an expression that starts
+    /// from one); when the path is a crate-rooted glob matching this file; or
+    /// when the path starts at `tests` or `./tests` on a line that names the
+    /// crate (`{ crate = "goodfetch-collie", test = "tests/it/log.rs" }`).
+    /// Markdown counts through the crate's folder or name just before `tests`,
+    /// or a table row pairing the crate and `tests` path across columns;
+    /// xtask's files count only on a line that climbs out of xtask (`../`).
+    fn named_in(
         &self,
-        code: &str,
-        start: usize,
-        line_prefix_len: usize,
-        line_end: usize,
-    ) -> bool {
-        let line_start = start - line_prefix_len;
-        let line_before = &code[line_start..start];
-        let line_after = &code[start + TESTS_FOLDER.len()..line_end];
-        QUOTES.iter().any(|&quote| {
-            let Some(open) = line_before.rfind(quote) else {
-                return false;
-            };
-            let Some(close) = line_after.find(quote) else {
-                return false;
-            };
-            let literal = &code[line_start + open + 1..start + TESTS_FOLDER.len() + close];
-            let mut pattern = literal;
-            loop {
-                if let Some(stripped) = pattern.strip_prefix("../") {
-                    pattern = stripped;
-                } else if let Some(stripped) = pattern.strip_prefix("./") {
-                    pattern = stripped;
-                } else {
-                    break;
+        reader: &ReaderFile<'_>,
+        segments: &[TestsSegment<'_>],
+        walk_cache: &mut WalkCache<'_>,
+    ) -> Option<&'a RepoPath> {
+        let own = reader.file.is_in(self.folder);
+        let mut mentioned: Option<bool> = None;
+        for seg in segments {
+            if reader.xtasks && !own && !seg.has_climb_out {
+                continue;
+            }
+            if !reader.prose && !own {
+                for &(pattern, prefix) in &seg.globs {
+                    if self.folder.starts_with(prefix) || prefix.starts_with(self.folder) {
+                        if let Some(entry) = self.files.iter().find(|entry| {
+                            (self.folder.starts_with(prefix)
+                                || entry.path.as_str().starts_with(prefix))
+                                && glob_matches(pattern, entry.path.as_str())
+                        }) {
+                            return Some(entry.path);
+                        }
+                    }
                 }
             }
-            if !pattern.contains(['*', '?'])
-                || pattern.starts_with(['*', '?'])
-                || pattern.starts_with(":(")
-            {
-                return false;
+            let Some(matched_path) = self.find_held_file(seg.named_after) else {
+                continue;
+            };
+            if self.names.contains(&seg.piece) {
+                return Some(matched_path);
             }
-            let first_wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
-            let prefix = &pattern[..first_wild];
-            if prefix.is_empty()
-                || (!self.folder.starts_with(prefix) && !self.path.as_str().starts_with(prefix))
-            {
-                return false;
+            if reader.prose {
+                if seg.is_table_row && names_the_crate(seg.whole_line, &self.names) {
+                    return Some(matched_path);
+                }
+                continue;
             }
-            glob_matches(pattern, self.path.as_str())
-        })
+            if own {
+                let another_folder =
+                    seg.joined == Joined::Slash && !matches!(seg.piece, "" | "." | "..");
+                if !another_folder {
+                    return Some(matched_path);
+                }
+                continue;
+            }
+            if seg.from_tests {
+                if names_the_crate(seg.whole_line, &self.names)
+                    || walk_cache.walks_any_ancestor(&self.ancestors)
+                {
+                    return Some(matched_path);
+                }
+                continue;
+            }
+            if seg.joined != Joined::Computed || seg.anchored {
+                continue;
+            }
+            let is_mentioned =
+                *mentioned.get_or_insert_with(|| names_the_crate(reader.code, &self.names));
+            if is_mentioned
+                || walk_cache.walks_any_ancestor(&self.ancestors)
+                || imported_file_names_crate(reader, seg.piece, &self.names)
+            {
+                return Some(matched_path);
+            }
+        }
+        None
+    }
+}
+
+/// Compares `candidate` against `prefix + "/"` without allocating.
+fn cmp_str_with_slash_suffix(candidate: &str, prefix: &str) -> std::cmp::Ordering {
+    let c_bytes = candidate.as_bytes();
+    let p_bytes = prefix.as_bytes();
+    let common = c_bytes.len().min(p_bytes.len());
+    match c_bytes[..common].cmp(&p_bytes[..common]) {
+        std::cmp::Ordering::Equal => {
+            if c_bytes.len() <= p_bytes.len() {
+                std::cmp::Ordering::Less
+            } else {
+                c_bytes[p_bytes.len()].cmp(&b'/')
+            }
+        }
+        other => other,
+    }
+}
+
+/// One pre-parsed `tests` path segment inside a reader file's comment-stripped
+/// code, shared across all pending crates.
+struct TestsSegment<'a> {
+    whole_line: &'a str,
+    has_climb_out: bool,
+    /// `(pattern, literal_prefix)` pairs for quoted glob literals containing
+    /// this `tests` segment.
+    globs: Vec<(&'a str, &'a str)>,
+    /// The path segment(s) immediately following `tests/` (empty if none).
+    named_after: &'a str,
+    piece: &'a str,
+    joined: Joined,
+    from_tests: bool,
+    is_table_row: bool,
+    anchored: bool,
+}
+
+/// Extracts every valid `tests` path segment from `code` once per file.
+fn parse_tests_segments<'a>(code: &'a str, prose: bool) -> Vec<TestsSegment<'a>> {
+    let mut segments = Vec::new();
+    let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
+    for (start, _) in code.match_indices(TESTS_FOLDER) {
+        let before = &code[..start];
+        let after = &code[start + TESTS_FOLDER.len()..];
+        let previous = before.chars().last();
+        let next = after.chars().next();
+        if previous.is_some_and(in_a_name) || next.is_some_and(in_a_name) {
+            continue;
+        }
+        let a_segment = matches!(previous, Some('/' | '\\' | '='))
+            || next == Some('/')
+            || (quoted(previous) && quoted(next));
+        if !a_segment {
+            continue;
+        }
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        let line_start = start - line.len();
+        let line_end = after
+            .find('\n')
+            .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
+        let whole_line = &code[line_start..line_end];
+        let has_climb_out = line.contains("../");
+        let globs = if prose {
+            Vec::new()
+        } else {
+            extract_segment_globs(code, start, line_start, line_end)
+        };
+        let named_after = match after.strip_prefix('/') {
+            None => "",
+            Some(rest) => {
+                let len = rest
+                    .char_indices()
+                    .find(|(_, c)| !in_a_path(*c))
+                    .map_or(rest.len(), |(idx, _)| idx);
+                rest[..len].trim_end_matches('/')
+            }
+        };
+        let (piece, joined, expression) = preceding(before);
+        let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
+        let is_table_row = prose && from_tests && is_markdown_table_row(whole_line);
+        let last = piece.rsplit('.').next().unwrap_or(piece);
+        let anchored = (LOCATIONS.contains(&last) || CLIMBS.contains(&last))
+            && starts_from_a_location(expression);
+        segments.push(TestsSegment {
+            whole_line,
+            has_climb_out,
+            globs,
+            named_after,
+            piece,
+            joined,
+            from_tests,
+            is_table_row,
+            anchored,
+        });
+    }
+    segments
+}
+
+/// Extracts quoted glob literals around `tests` at `start` along with their
+/// non-empty leading literal prefixes.
+fn extract_segment_globs(
+    code: &str,
+    start: usize,
+    line_start: usize,
+    line_end: usize,
+) -> Vec<(&str, &str)> {
+    let line_before = &code[line_start..start];
+    let line_after = &code[start + TESTS_FOLDER.len()..line_end];
+    let mut globs = Vec::new();
+    for quote in QUOTES {
+        let Some(open) = line_before.rfind(quote) else {
+            continue;
+        };
+        let Some(close) = line_after.find(quote) else {
+            continue;
+        };
+        let literal = &code[line_start + open + 1..start + TESTS_FOLDER.len() + close];
+        let mut pattern = literal;
+        loop {
+            if let Some(stripped) = pattern.strip_prefix("../") {
+                pattern = stripped;
+            } else if let Some(stripped) = pattern.strip_prefix("./") {
+                pattern = stripped;
+            } else {
+                break;
+            }
+        }
+        if !pattern.contains(['*', '?'])
+            || pattern.starts_with(['*', '?'])
+            || pattern.starts_with(":(")
+        {
+            continue;
+        }
+        let first_wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
+        let prefix = &pattern[..first_wild];
+        if !prefix.is_empty() {
+            globs.push((pattern, prefix));
+        }
+    }
+    globs
+}
+
+/// Lazily caches directory-walk API detection and ancestor-folder literal
+/// checks for one reader file across all pending crates.
+struct WalkCache<'a> {
+    code: &'a str,
+    has_walk: Option<bool>,
+    ancestors: BTreeMap<String, bool>,
+}
+
+impl<'a> WalkCache<'a> {
+    fn new(code: &'a str) -> Self {
+        Self {
+            code,
+            has_walk: None,
+            ancestors: BTreeMap::new(),
+        }
     }
 
-    /// Whether `after`, what follows a `tests` segment, leaves the path at
-    /// the folder or goes on into this file or a folder holding it.
-    fn holds(&self, after: &str) -> bool {
-        let Some(rest) = after.strip_prefix('/') else {
-            return true;
-        };
-        let named: String = rest.chars().take_while(|c| in_a_path(*c)).collect();
-        let named = named.trim_end_matches('/');
-        named.is_empty() || self.within.is_in(named)
+    fn walks_any_ancestor(&mut self, ancestors: &[String]) -> bool {
+        if ancestors.is_empty() {
+            return false;
+        }
+        let has_walk = *self.has_walk.get_or_insert_with(|| has_walk_api(self.code));
+        if !has_walk {
+            return false;
+        }
+        ancestors.iter().any(|ancestor| {
+            if let Some(&cached) = self.ancestors.get(ancestor) {
+                return cached;
+            }
+            let found = mentions_ancestor_folder(self.code, ancestor);
+            self.ancestors.insert(ancestor.clone(), found);
+            found
+        })
     }
 }
 
@@ -299,17 +477,6 @@ struct ReaderFile<'a> {
     owner_folder: Option<&'a str>,
     code: &'a str,
     prose: bool,
-    xtasks: bool,
-}
-
-/// Where a file that may name a crate's `tests/` files stands.
-#[derive(Clone, Copy)]
-struct Naming {
-    /// A file of the crate itself, outside its `tests/` folder.
-    own: bool,
-    /// Markdown, which computes no path.
-    prose: bool,
-    /// xtask's, whose commands run at the repository's root.
     xtasks: bool,
 }
 
@@ -335,33 +502,39 @@ pub(crate) fn tests_read_elsewhere(
     members: &WorkspaceMembers,
     changed: &[RepoPath],
 ) -> Result<BTreeMap<String, String>> {
-    let tests: Vec<TestsFile<'_>> = changed
-        .iter()
-        .filter_map(|path| TestsFile::new(members, path))
-        .collect();
+    let groups = CrateTestsGroup::group(members, changed);
     let mut reached = BTreeMap::new();
-    if tests.is_empty() {
+    if groups.is_empty() {
         return Ok(reached);
     }
     for file in tree::every_file(root)? {
+        if reached.len() == groups.len() {
+            break;
+        }
         let file = RepoPath::new(file);
         if needs_no_tests(&file) {
             continue;
         }
-        let pending: Vec<&TestsFile<'_>> = tests
-            .iter()
-            .filter(|tests_file| tests_file.is_pending(&file, &reached))
-            .collect();
-        if pending.is_empty() {
+        if !groups.iter().any(|group| group.is_pending(&file, &reached)) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(root.join(file.as_str())) else {
             continue;
         };
+        if !text.contains(TESTS_FOLDER) {
+            continue;
+        }
         let code = without_comments(&text, &file);
+        if !code.contains(TESTS_FOLDER) {
+            continue;
+        }
         let prose = Path::new(file.as_str())
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+        let segments = parse_tests_segments(&code, prose);
+        if segments.is_empty() {
+            continue;
+        }
         let owner = members.owner(file.as_str());
         let owner_folder = owner.as_deref().and_then(|member| members.folder(member));
         let reader = ReaderFile {
@@ -372,8 +545,11 @@ pub(crate) fn tests_read_elsewhere(
             prose,
             xtasks: owner.as_deref() == Some(XTASK),
         };
-        for tests_file in pending {
-            tests_file.record_if_named(&reader, &mut reached);
+        let mut walk_cache = WalkCache::new(&code);
+        for group in &groups {
+            if group.is_pending(&file, &reached) {
+                group.record_if_named(&reader, &segments, &mut walk_cache, &mut reached);
+            }
         }
     }
     Ok(reached)
@@ -776,11 +952,11 @@ const WALK_APIS: [&str; 10] = [
     "iglob",
 ];
 
-/// Whether `code` walks a strict ancestor directory of `crate_folder`
-/// (for example `"crates"` or `"crates/foxhound"`).
-fn walks_ancestor_folder(code: &str, crate_folder: &str) -> bool {
+/// Whether `code` calls any directory-walking API (`WALK_APIS`) as a
+/// standalone identifier.
+fn has_walk_api(code: &str) -> bool {
     let is_ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let has_walk = WALK_APIS.iter().any(|api| {
+    WALK_APIS.iter().any(|api| {
         code.match_indices(api).any(|(at, _)| {
             let before_ok = !code[..at].chars().last().is_some_and(is_ident_char);
             let after_ok = !code[at + api.len()..]
@@ -789,26 +965,21 @@ fn walks_ancestor_folder(code: &str, crate_folder: &str) -> bool {
                 .is_some_and(is_ident_char);
             before_ok && after_ok
         })
-    });
-    if !has_walk {
-        return false;
-    }
-    let parts: Vec<&str> = crate_folder.split('/').collect();
-    if parts.len() < 2 {
-        return false;
-    }
-    (1..parts.len()).any(|end| {
-        let ancestor = parts[..end].join("/");
-        QUOTES.iter().any(|&quote| {
-            let exact = format!("{quote}{ancestor}{quote}");
-            let trailing_slash = format!("{quote}{ancestor}/{quote}");
-            let relative_exact = format!("/{ancestor}{quote}");
-            let relative_slash = format!("/{ancestor}/{quote}");
-            code.contains(&exact)
-                || code.contains(&trailing_slash)
-                || code.contains(&relative_exact)
-                || code.contains(&relative_slash)
-        })
+    })
+}
+
+/// Whether `code` contains a quoted or relative literal naming `ancestor`
+/// (for example `"crates"` or `"crates/foxhound"`).
+fn mentions_ancestor_folder(code: &str, ancestor: &str) -> bool {
+    QUOTES.iter().any(|&quote| {
+        let exact = format!("{quote}{ancestor}{quote}");
+        let trailing_slash = format!("{quote}{ancestor}/{quote}");
+        let relative_exact = format!("/{ancestor}{quote}");
+        let relative_slash = format!("/{ancestor}/{quote}");
+        code.contains(&exact)
+            || code.contains(&trailing_slash)
+            || code.contains(&relative_exact)
+            || code.contains(&relative_slash)
     })
 }
 

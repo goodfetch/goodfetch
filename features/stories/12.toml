@@ -341,6 +341,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 60
+title = "As a developer, I want `<goodfetch-live-view>` and a React wrapper emitting connection, control and Session events, so that I embed the view in my product (ADRs 0031, 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 61
 title = "As a developer, I want view-only enforced by the engine, which drops a viewer's input, so that my page cannot be tricked into control (ADR 0031)."
 milestone = "M3 Browser automation"

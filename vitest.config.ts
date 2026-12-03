@@ -39,6 +39,15 @@ const installTests = "**/*.install.test.ts";
 // in Node. It starts a browser, so it runs above the Quick suite. Test
 // support's setup resets hover and browser state before each test, and its
 // commands set that state through the provider.
+const componentInstances =
+  process.env["GOODFETCH_TEST_SUITE"] === "release"
+    ? [
+        { browser: "chromium" as const },
+        { browser: "firefox" as const },
+        { browser: "webkit" as const },
+      ]
+    : [{ browser: "chromium" as const }];
+
 const component: TestProjectInlineConfiguration = {
   extends: true,
   test: {
@@ -51,7 +60,7 @@ const component: TestProjectInlineConfiguration = {
       enabled: true,
       headless: true,
       provider: playwright(),
-      instances: [{ browser: "chromium" }],
+      instances: componentInstances,
       commands: browserCommands,
     },
   },

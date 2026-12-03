@@ -1,0 +1,27 @@
+{
+  "name": "@goodfetch/collie-live-view",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Goodfetch Collie's <goodfetch-live-view> web component for embedding a Session's Live view (ADRs 0031, 0090, 0095 and 0149).",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json"
+  },
+  "devDependencies": {
+    "@goodfetch/collie": "workspace:*",
+    "@goodfetch/test-support": "workspace:*",
+    "@playwright/test": "catalog:",
+    "@types/node": "catalog:",
+    "@types/ws": "8.18.2",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "ws": "8.22.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

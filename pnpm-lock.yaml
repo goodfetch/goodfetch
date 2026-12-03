@@ -743,6 +743,61 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
+  sdks/typescript/collie-live-view:
+    devDependencies:
+      '@goodfetch/collie':
+        specifier: workspace:*
+        version: link:../collie
+      '@goodfetch/test-support':
+        specifier: workspace:*
+        version: link:../../../test-support/typescript
+      '@playwright/test':
+        specifier: 'catalog:'
+        version: 1.64.1
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      '@types/ws':
+        specifier: 8.18.2
+        version: 8.18.2
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+      ws:
+        specifier: 8.22.0
+        version: 8.22.0
+
+  sdks/typescript/collie-live-view-react:
+    dependencies:
+      '@goodfetch/collie-live-view':
+        specifier: workspace:*
+        version: link:../collie-live-view
+    devDependencies:
+      '@goodfetch/test-support':
+        specifier: workspace:*
+        version: link:../../../test-support/typescript
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      '@types/react':
+        specifier: 19.3.0
+        version: 19.3.0
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+      react-dom:
+        specifier: 19.3.1
+        version: 19.3.1(react@19.3.1)
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+
   sdks/typescript/foxhound:
     dependencies:
       '@goodfetch/collie-client':

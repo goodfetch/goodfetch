@@ -23205,6 +23205,17 @@
       ]
     },
     {
+      "id": "story:12-60",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:12-61",
       "kind": "story",
       "area": 12,

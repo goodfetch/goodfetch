@@ -551,6 +551,8 @@ fn is_published_collie_package_dir(dir: &str) -> bool {
             | "crates/goodfetch-collie-client"
             | "sdks/typescript/collie"
             | "sdks/typescript/collie-client"
+            | "sdks/typescript/collie-live-view"
+            | "sdks/typescript/collie-live-view-react"
             | "sdks/python/collie"
             | "sdks/python/collie-client"
     ) || dir.starts_with("adapters/collie/")

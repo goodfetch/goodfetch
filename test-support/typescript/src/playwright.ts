@@ -54,7 +54,10 @@ export {
 export { refuseBypassCSP, type CspOptions } from "./bypass-csp.ts";
 export { refuseStorageState, type StorageStateOptions } from "./storage-state.ts";
 export { noRunningAnimations } from "./reduced-motion.ts";
+export { ProcessRecord } from "./process-record.ts";
+export { productEnv } from "./product-env.ts";
 export { reflow } from "./reflow.ts";
+export { startTestEnv } from "./test-env.ts";
 export { emulateTranslation } from "./translation.ts";
 export {
   watchPageErrors,

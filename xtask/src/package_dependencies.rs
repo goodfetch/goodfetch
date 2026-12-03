@@ -249,7 +249,7 @@ fn side(manifest: &str) -> Option<Side> {
     };
     match product {
         "collie-client" if parts[0] == "sdks" => Some(Side::Client),
-        "collie" => Some(Side::Collie),
+        "collie" | "collie-live-view" | "collie-live-view-react" => Some(Side::Collie),
         "foxhound" => Some(Side::Foxhound),
         _ => None,
     }

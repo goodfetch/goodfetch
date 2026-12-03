@@ -82,9 +82,17 @@ const CRATES: [&str; 3] = [
 /// each published crate: the client crate at exactly the Product version
 /// for both SDK crates (ADR 0095), an internal crate at its `0.0.x`.
 const CARGO_TOML: &str = "Cargo.toml";
-/// Each released package's folder under `sdks/typescript/` and
-/// `sdks/python/`.
+/// Each released package's folder under `sdks/python/`.
 const PACKAGES: [&str; 3] = ["collie", "collie-client", "foxhound"];
+/// Each released TypeScript package's folder under `sdks/typescript/` (ADRs
+/// 0031, 0090, 0095 and 0149).
+const TYPESCRIPT_PACKAGES: [&str; 5] = [
+    "collie",
+    "collie-client",
+    "collie-live-view",
+    "collie-live-view-react",
+    "foxhound",
+];
 const CARGO_LOCK: &str = "Cargo.lock";
 
 /// The suffix of a minor's cut point tag on `main`, `x.y-branch` (ADR 0032).
@@ -689,7 +697,7 @@ fn prepare(tree: Tree<'_>, version: &ProductVersion) -> Result<Vec<(String, Stri
         !entry.contains_key("source")
     })?);
 
-    for package in PACKAGES {
+    for package in TYPESCRIPT_PACKAGES {
         let path = format!("sdks/typescript/{package}/package.json");
         written.push((
             path.clone(),

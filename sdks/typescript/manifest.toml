@@ -4557,3 +4557,583 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewChannel"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "channel"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "status"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["status"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "holder"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["holder"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "open"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["open"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "disconnect"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["disconnect"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "acknowledge"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["acknowledge"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "sendScreen"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["send", "screen"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "takeControl"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["take", "control"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "handBack"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["hand", "back"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "forceControl"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["force", "control"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "grantControlRequest"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["grant", "control", "request"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "denyControlRequest"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["deny", "control", "request"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "selectTab"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["select", "tab"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "LiveViewChannel"
+member = "constructor"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "channel"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewChannelOptions"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "channel", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewConnectionEventDetail"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "connection", "event", "detail"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewConnectionStatus"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "connection", "status"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewControlEventDetail"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "control", "event", "detail"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewSessionEventDetail"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "session", "event", "detail"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "GOODFETCH_LIVE_VIEW_TAG"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view", "tag"]
+form = "constant"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "GoodfetchLiveViewElement"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view", "element"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "url"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["url"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "session"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["session"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "token"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["token"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "connectionStatus"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["connection", "status"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "controlHolder"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["control", "holder"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "connectedCallback"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["connected", "callback"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "disconnectedCallback"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["disconnected", "callback"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "attributeChangedCallback"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["attribute", "changed", "callback"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "open"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["open"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "disconnect"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["disconnect"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "takeControl"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["take", "control"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "handBack"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["hand", "back"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "forceControl"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["force", "control"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "grantControlRequest"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["grant", "control", "request"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "denyControlRequest"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["deny", "control", "request"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "selectTab"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["select", "tab"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "observedAttributes"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["observed", "attributes"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "GoodfetchLiveViewElement"
+member = "constructor"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view", "element"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "defineLiveViewElement"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["define", "live", "view", "element"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "GoodfetchLiveViewEventMap"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view", "event", "map"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "parseEngineMessage"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["parse", "engine", "message"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "serializeViewerMessage"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["serialize", "viewer", "message"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewControl"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "control"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewControlAct"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "control", "act"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewControlOutcome"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "control", "outcome"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewControlRequestEnd"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "control", "request", "end"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewEnd"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "end"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewEngineMessage"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "engine", "message"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewErrorObject"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "error", "object"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewPauseState"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "pause", "state"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewReleaseReason"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "release", "reason"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewScreen"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "screen"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewTab"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "tab"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewTier"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "tier"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view"
+receiver = "(module)"
+member = "LiveViewViewerMessage"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["live", "view", "viewer", "message"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view-react"
+receiver = "(module)"
+member = "GoodfetchLiveViewProps"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view-react` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view", "props"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-live-view-react"
+receiver = "(module)"
+member = "GoodfetchLiveView"
+entry = "none"
+reason = "Public Live view component surface of `@goodfetch/collie-live-view-react` (ADRs 0031, 0099 and 0149)."
+only = "Browser-only Web Component and React wrapper published on npm (ADRs 0031 and 0149)."
+words = ["goodfetch", "live", "view"]
+form = "type"

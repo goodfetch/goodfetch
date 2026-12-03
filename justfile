@@ -814,6 +814,8 @@ test suite *packages:
             goodfetch-proving-ground \
             | sdks/typescript/collie | sdks/typescript/collie/* \
             | sdks/typescript/collie-client | sdks/typescript/collie-client/* \
+            | sdks/typescript/collie-live-view | sdks/typescript/collie-live-view/* \
+            | sdks/typescript/collie-live-view-react | sdks/typescript/collie-live-view-react/* \
             | sdks/typescript/smoke | sdks/typescript/smoke/* \
             | sdks/python/collie-client | sdks/python/collie-client/*)
               ;;

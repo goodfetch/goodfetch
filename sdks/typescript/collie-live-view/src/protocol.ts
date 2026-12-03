@@ -1,0 +1,418 @@
+// Wire contract for Goodfetch Collie's Live view WebSocket channel
+// (`crates/goodfetch-protocol/src/live_view.rs`; ADRs 0031, 0149).
+
+/** A viewer's viewport dimensions sent to the engine. */
+export interface LiveViewScreen {
+  readonly width: number;
+  readonly height: number;
+  readonly devicePixelRatio: number;
+}
+
+/** A tier a Session is captured by. */
+export type LiveViewTier = "window" | "screencast";
+
+/** Who holds a Session's control. */
+export type LiveViewControl = "automation" | "waiting" | "you" | "another";
+
+/** What a viewer does with the control of a Session. */
+export type LiveViewControlAct = "take" | "hand_back" | "force" | "grant" | "deny";
+
+/** Result returned for a viewer's `take` control act. */
+export type LiveViewControlOutcome =
+  | { readonly status: "granted" }
+  | {
+      readonly status: "queued";
+      readonly holder: string;
+      readonly pendingRequester?: string;
+    };
+
+/** Why a viewer lost control of a Session. */
+export type LiveViewReleaseReason = "idle" | "forced" | "granted" | "pause_resolved";
+
+/** Why a pending control request ended without granting control. */
+export type LiveViewControlRequestEnd = "denied" | "dropped";
+
+/** Why a channel ended. */
+export type LiveViewEnd =
+  | "session_closed"
+  | "capture_lost"
+  | "daemon_stopping"
+  | "grant_expired"
+  | "grant_revoked";
+
+/** One tab of a Session. */
+export interface LiveViewTab {
+  readonly page: string;
+  readonly paused: boolean;
+}
+
+/** An active Human pause on the Session. */
+export interface LiveViewPauseState {
+  readonly id: string;
+  readonly page?: string;
+  readonly reason?: string;
+  readonly until?: string;
+  readonly raisedBy?: string;
+  readonly since?: string;
+  readonly deadline?: string;
+}
+
+/** Error payload carried on a channel `error` message. */
+export interface LiveViewErrorObject {
+  readonly code: string;
+  readonly message: string;
+}
+
+/** A message a viewer sends on the Live view channel. */
+export type LiveViewViewerMessage =
+  | {
+      readonly kind: "open";
+      readonly token: string;
+      readonly session: string;
+      readonly screen: LiveViewScreen;
+    }
+  | {
+      readonly kind: "screen";
+      readonly screen: LiveViewScreen;
+    }
+  | {
+      readonly kind: "acknowledge";
+      readonly frame: number;
+    }
+  | {
+      readonly kind: "control";
+      readonly act: LiveViewControlAct;
+    }
+  | {
+      readonly kind: "tab";
+      readonly page: string;
+    };
+
+/** A message the engine sends on the Live view channel. */
+export type LiveViewEngineMessage =
+  | {
+      readonly kind: "opened";
+      readonly session: string;
+      readonly tier: LiveViewTier;
+    }
+  | {
+      readonly kind: "tier";
+      readonly tier: LiveViewTier;
+    }
+  | {
+      readonly kind: "frame";
+      readonly frame: number;
+      readonly page: string;
+      readonly width: number;
+      readonly height: number;
+      readonly data: string;
+    }
+  | {
+      readonly kind: "tabs";
+      readonly tabs: readonly LiveViewTab[];
+      readonly shown: string | null;
+    }
+  | {
+      readonly kind: "control";
+      readonly holder: LiveViewControl;
+      readonly holderName?: string;
+    }
+  | {
+      readonly kind: "control_result";
+      readonly outcome: LiveViewControlOutcome;
+    }
+  | {
+      readonly kind: "control_request";
+      readonly requester: string;
+    }
+  | {
+      readonly kind: "control_request_ended";
+      readonly reason: LiveViewControlRequestEnd;
+    }
+  | {
+      readonly kind: "idle_warning";
+    }
+  | {
+      readonly kind: "released";
+      readonly reason: LiveViewReleaseReason;
+    }
+  | {
+      readonly kind: "pause";
+      readonly pause: LiveViewPauseState | null;
+    }
+  | {
+      readonly kind: "redirect";
+      readonly url: string;
+      readonly token: string;
+      readonly owner: string;
+    }
+  | {
+      readonly kind: "error";
+      readonly error: LiveViewErrorObject;
+    }
+  | {
+      readonly kind: "ended";
+      readonly reason: LiveViewEnd;
+    };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isTier(value: unknown): value is LiveViewTier {
+  return value === "window" || value === "screencast";
+}
+
+function isControl(value: unknown): value is LiveViewControl {
+  return value === "automation" || value === "waiting" || value === "you" || value === "another";
+}
+
+function isReleaseReason(value: unknown): value is LiveViewReleaseReason {
+  return (
+    value === "idle" || value === "forced" || value === "granted" || value === "pause_resolved"
+  );
+}
+
+function isControlRequestEnd(value: unknown): value is LiveViewControlRequestEnd {
+  return value === "denied" || value === "dropped";
+}
+
+function isEndReason(value: unknown): value is LiveViewEnd {
+  return (
+    value === "session_closed" ||
+    value === "capture_lost" ||
+    value === "daemon_stopping" ||
+    value === "grant_expired" ||
+    value === "grant_revoked"
+  );
+}
+
+function parseControlOutcome(raw: unknown): LiveViewControlOutcome | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (raw["status"] === "granted") {
+    return { status: "granted" };
+  }
+  if (raw["status"] === "queued" && isString(raw["holder"])) {
+    const pending = raw["pending_requester"];
+    if (pending === undefined || pending === null) {
+      return { status: "queued", holder: raw["holder"] };
+    }
+    if (isString(pending)) {
+      return { status: "queued", holder: raw["holder"], pendingRequester: pending };
+    }
+  }
+  return null;
+}
+
+function parseTabs(raw: unknown): readonly LiveViewTab[] | null {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  const tabs: LiveViewTab[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || !isString(item["page"])) {
+      return null;
+    }
+    const paused = item["paused"];
+    if (paused !== undefined && typeof paused !== "boolean") {
+      return null;
+    }
+    tabs.push({ page: item["page"], paused: paused === true });
+  }
+  return tabs;
+}
+
+function parsePause(raw: Record<string, unknown>): LiveViewPauseState | null {
+  const id = raw["pause"];
+  if (id === undefined || id === null) {
+    return null;
+  }
+  if (!isString(id)) {
+    return null;
+  }
+  const state: {
+    id: string;
+    page?: string;
+    reason?: string;
+    until?: string;
+    raisedBy?: string;
+    since?: string;
+    deadline?: string;
+  } = { id };
+  if (isString(raw["page"])) {
+    state.page = raw["page"];
+  }
+  if (isString(raw["reason"])) {
+    state.reason = raw["reason"];
+  }
+  if (isString(raw["until"])) {
+    state.until = raw["until"];
+  }
+  if (isString(raw["raised_by"])) {
+    state.raisedBy = raw["raised_by"];
+  }
+  if (isString(raw["since"])) {
+    state.since = raw["since"];
+  }
+  if (isString(raw["deadline"])) {
+    state.deadline = raw["deadline"];
+  }
+  return state;
+}
+
+/** Parses one JSON text frame from the engine; returns `null` when malformed or unrecognized. */
+export function parseEngineMessage(raw: string): LiveViewEngineMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !isString(parsed["kind"])) {
+    return null;
+  }
+  switch (parsed["kind"]) {
+    case "opened":
+      if (isString(parsed["session"]) && isTier(parsed["tier"])) {
+        return { kind: "opened", session: parsed["session"], tier: parsed["tier"] };
+      }
+      return null;
+    case "tier":
+      if (isTier(parsed["tier"])) {
+        return { kind: "tier", tier: parsed["tier"] };
+      }
+      return null;
+    case "frame":
+      if (
+        isFiniteNumber(parsed["frame"]) &&
+        isString(parsed["page"]) &&
+        isFiniteNumber(parsed["width"]) &&
+        isFiniteNumber(parsed["height"]) &&
+        isString(parsed["data"])
+      ) {
+        return {
+          kind: "frame",
+          frame: parsed["frame"],
+          page: parsed["page"],
+          width: parsed["width"],
+          height: parsed["height"],
+          data: parsed["data"],
+        };
+      }
+      return null;
+    case "tabs": {
+      const tabs = parseTabs(parsed["tabs"]);
+      const shown = parsed["shown"];
+      if (tabs !== null && (shown === undefined || shown === null || isString(shown))) {
+        return { kind: "tabs", tabs, shown: isString(shown) ? shown : null };
+      }
+      return null;
+    }
+    case "control": {
+      if (!isControl(parsed["holder"])) {
+        return null;
+      }
+      const holderName = parsed["holder_name"];
+      if (holderName === undefined || holderName === null) {
+        return { kind: "control", holder: parsed["holder"] };
+      }
+      if (isString(holderName)) {
+        return { kind: "control", holder: parsed["holder"], holderName };
+      }
+      return null;
+    }
+    case "control_result": {
+      const outcome = parseControlOutcome(parsed["outcome"]);
+      return outcome === null ? null : { kind: "control_result", outcome };
+    }
+    case "control_request":
+      return isString(parsed["requester"])
+        ? { kind: "control_request", requester: parsed["requester"] }
+        : null;
+    case "control_request_ended":
+      return isControlRequestEnd(parsed["reason"])
+        ? { kind: "control_request_ended", reason: parsed["reason"] }
+        : null;
+    case "idle_warning":
+      return { kind: "idle_warning" };
+    case "released":
+      return isReleaseReason(parsed["reason"])
+        ? { kind: "released", reason: parsed["reason"] }
+        : null;
+    case "pause":
+      return { kind: "pause", pause: parsePause(parsed) };
+    case "redirect":
+      if (isString(parsed["url"]) && isString(parsed["token"]) && isString(parsed["owner"])) {
+        return {
+          kind: "redirect",
+          url: parsed["url"],
+          token: parsed["token"],
+          owner: parsed["owner"],
+        };
+      }
+      return null;
+    case "error": {
+      const err = parsed["error"];
+      if (isRecord(err) && isString(err["code"]) && isString(err["message"])) {
+        return { kind: "error", error: { code: err["code"], message: err["message"] } };
+      }
+      return null;
+    }
+    case "ended":
+      return isEndReason(parsed["reason"]) ? { kind: "ended", reason: parsed["reason"] } : null;
+    default:
+      return null;
+  }
+}
+
+/** Serializes a viewer message to the engine's snake_case wire format. */
+export function serializeViewerMessage(message: LiveViewViewerMessage): string {
+  switch (message.kind) {
+    case "open":
+      return JSON.stringify({
+        kind: "open",
+        token: message.token,
+        session: message.session,
+        screen: {
+          width: Math.max(1, Math.round(message.screen.width)),
+          height: Math.max(1, Math.round(message.screen.height)),
+          device_pixel_ratio:
+            Number.isFinite(message.screen.devicePixelRatio) && message.screen.devicePixelRatio > 0
+              ? message.screen.devicePixelRatio
+              : 1,
+        },
+      });
+    case "screen":
+      return JSON.stringify({
+        kind: "screen",
+        screen: {
+          width: Math.max(1, Math.round(message.screen.width)),
+          height: Math.max(1, Math.round(message.screen.height)),
+          device_pixel_ratio:
+            Number.isFinite(message.screen.devicePixelRatio) && message.screen.devicePixelRatio > 0
+              ? message.screen.devicePixelRatio
+              : 1,
+        },
+      });
+    case "acknowledge":
+      return JSON.stringify({ kind: "acknowledge", frame: message.frame });
+    case "control":
+      return JSON.stringify({ kind: "control", act: message.act });
+    case "tab":
+      return JSON.stringify({ kind: "tab", page: message.page });
+    default: {
+      const exhaustive: never = message;
+      return exhaustive;
+    }
+  }
+}

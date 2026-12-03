@@ -1,6 +1,8 @@
 ---
 title: Live view
 description: Watch and take control of a headless Session using short-lived Live view grants and your own viewer page.
+products:
+  - collie
 ---
 
 # Live view
@@ -18,6 +20,30 @@ goodfetch-collie session live <session-id> --origin http://127.0.0.1:4321
 Confirm the prompt to receive a short-lived, single-use grant (`id`, `token`, `url`, `expires_at`). Neither the CLI nor the Daemon serves a viewer page: serve the sample HTML page below from the origin you passed to `--origin` (for example with `python3 -m http.server 4321 --bind 127.0.0.1`).
 
 Pass `--mode view` for a view-only grant (the engine drops every input event), or `--ttl <ms>` up to `live_view.grant.max_ttl` (default 1 hour). When you omit `--origin`, only a non-browser client that sends no `Origin` header is admitted.
+
+## Embedding with `<goodfetch-live-view>`
+
+Install `@goodfetch/collie-live-view` (or `@goodfetch/collie-live-view-react` for React) to embed the Live view in your own page. The component opens the channel with a short-lived grant, draws incoming frames, and emits `goodfetch-connection`, `goodfetch-control`, and `goodfetch-session` events.
+
+```ts
+import { strictEqual } from "node:assert";
+import { Collie } from "@goodfetch/collie";
+import { GOODFETCH_LIVE_VIEW_TAG } from "@goodfetch/collie-live-view";
+
+const collie = await Collie.connect();
+const run = await collie.start();
+const session = await run.newSession();
+const grant = await session.grantLiveView("control", 60_000, {
+  origins: ["http://127.0.0.1:4321"],
+});
+
+strictEqual(GOODFETCH_LIVE_VIEW_TAG, "goodfetch-live-view");
+strictEqual(grant.url.endsWith("/live-view"), true);
+
+await session.revokeLiveView(grant.id);
+await run.finish();
+await collie.close();
+```
 
 ## Sample viewer page
 

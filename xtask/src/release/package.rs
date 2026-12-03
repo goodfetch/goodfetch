@@ -467,12 +467,18 @@ fn package_npm(
     targets: &[String],
     npm_dir: &Path,
 ) -> Result<()> {
-    let client_dir = npm_dir.join("collie-client");
-    stage_npm_package(root, "collie-client", semver, None, &client_dir)?;
-    pack_npm_tarball(
-        &client_dir,
-        &npm_dir.join(format!("goodfetch-collie-client-{semver}.tgz")),
-    )?;
+    for folder in [
+        "collie-client",
+        "collie-live-view",
+        "collie-live-view-react",
+    ] {
+        let pkg_dir = npm_dir.join(folder);
+        stage_npm_package(root, folder, semver, None, &pkg_dir)?;
+        pack_npm_tarball(
+            &pkg_dir,
+            &npm_dir.join(format!("goodfetch-{folder}-{semver}.tgz")),
+        )?;
+    }
 
     for product in Product::ALL {
         let key = product.key();
@@ -568,12 +574,12 @@ fn stage_npm_package(
     if let Some(deps) = manifest
         .get_mut("dependencies")
         .and_then(Value::as_object_mut)
-        && deps.contains_key("@goodfetch/collie-client")
     {
-        deps.insert(
-            "@goodfetch/collie-client".to_owned(),
-            Value::String(semver.to_owned()),
-        );
+        for internal in ["@goodfetch/collie-client", "@goodfetch/collie-live-view"] {
+            if deps.contains_key(internal) {
+                deps.insert(internal.to_owned(), Value::String(semver.to_owned()));
+            }
+        }
     }
     if let Some(optional) = optional_deps {
         manifest.insert("optionalDependencies".to_owned(), Value::Object(optional));

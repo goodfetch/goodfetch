@@ -9,6 +9,8 @@ import { crawl, listing } from "../tests/programs/two-page-types.ts";
 import {
   AttemptEndedError,
   Crawl,
+  ResponseNotDocumentError,
+  ResponsesNotKeptError,
   RetryRequestedError,
   seed,
   type CrawlRun,
@@ -448,6 +450,322 @@ describe("a crawl's Run", () => {
           data: { code: "retry_requested", retryable: true },
         },
       });
+    },
+  );
+
+  test(
+    "handles crawl.content_types response_not_document and keptResponse/keptResponses with responses_not_kept",
+    { tags: ["story:11-1030", "story:11-1031"] },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let emit: ((chunk: Uint8Array) => void) | undefined;
+      let closeReadable: (() => void) | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          emit = (chunk) => controller.enqueue(chunk);
+          closeReadable = () => controller.close();
+        },
+      });
+      const send = (message: Record<string, unknown>): void => {
+        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+      const replies = new Map<string, Record<string, unknown>>();
+      let startParams: Record<string, unknown> | undefined;
+      let resolveHandled: (() => void) | undefined;
+      const allHandled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const pdfBytes = encoder.encode("%PDF-1.7\nbody");
+      const jsonBytes = encoder.encode('{"items":[1,2]}');
+      const tmp = await import("node:fs/promises");
+      const os = await import("node:os");
+      const path = await import("node:path");
+      const dir = await tmp.mkdtemp(path.join(os.tmpdir(), "gf-ts-1476-"));
+      const pdfPath = path.join(dir, "report.pdf");
+      const jsonPath = path.join(dir, "data.json");
+      await tmp.writeFile(pdfPath, pdfBytes);
+      await tmp.writeFile(jsonPath, jsonBytes);
+
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline < 0) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            const id = parsed["id"];
+            const method = parsed["method"];
+            const params = isRecord(parsed["params"]) ? parsed["params"] : undefined;
+            if (method === "hello") {
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocol_version: "0.1",
+                  product: "foxhound",
+                  product_version: "0.0.0",
+                  engine_instance: "inst",
+                },
+              });
+            } else if (method === "crawl.start") {
+              startParams = params;
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  run_id: "run-1476",
+                  lifecycle: "running",
+                  needs: "foxhound",
+                  started_as: "new",
+                },
+              });
+              for (const [reqId, label, url, ct] of [
+                ["req-pdf", "pdf", "https://files.test/report.pdf", "application/pdf"],
+                ["req-keep", "keeping", "https://access.test/page-events", "text/html"],
+                ["req-none", "not_keeping", "https://access.test/plain", "text/html"],
+              ] as const) {
+                send({
+                  jsonrpc: "2.0",
+                  id: `srv-${reqId}`,
+                  method: "crawl_request.handle",
+                  params: {
+                    run_id: "run-1476",
+                    crawl_request: {
+                      id: reqId,
+                      url,
+                      label,
+                      method: "GET",
+                      depth: 0,
+                    },
+                    attempt: 1,
+                    lease_epoch: 1,
+                    page_id: `page-${reqId}`,
+                    session: { id: "session-1", proxy_tier: "none", revalidate: false },
+                    tier: label === "pdf" ? "http" : "browser",
+                    response: {
+                      url,
+                      status: 200,
+                      status_text: "OK",
+                      headers: { "content-type": ct },
+                      encoding: null,
+                      request_id: `doc-${reqId}`,
+                      from_service_worker: false,
+                      redirect_chain: [],
+                    },
+                  },
+                });
+              }
+            } else if (method === "page.content" || method === "locator.wait_for") {
+              send({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: `\`${method}\` reads the page's document, but its response is \`application/pdf\`, which holds none.`,
+                  data: {
+                    code: "response_not_document",
+                    group: "program",
+                    retryable: false,
+                    content_type: "application/pdf",
+                    call: method,
+                    fix: "Read the body from the handler's response (`ctx.response`); its page holds no document.",
+                  },
+                },
+              });
+            } else if (method === "response.body") {
+              const reqId = params?.["request_id"];
+              const isPdf = reqId === "doc-req-pdf";
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  run_id: "run-1476",
+                  body: isPdf ? "a".repeat(64) : "b".repeat(64),
+                  path: isPdf ? pdfPath : jsonPath,
+                  size: isPdf ? pdfBytes.byteLength : jsonBytes.byteLength,
+                },
+              });
+            } else if (method === "crawl_request.kept_response") {
+              if (params?.["crawl_request_id"] === "req-none") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32000,
+                    message: "The Label `not_keeping` keeps no responses.",
+                    data: {
+                      code: "responses_not_kept",
+                      group: "program",
+                      retryable: false,
+                      label: "not_keeping",
+                      fix: "set `fetch.kept_responses.urls` on the Label `not_keeping` or on the Run",
+                    },
+                  },
+                });
+              } else {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    url: "https://access.test/page-events/data.json",
+                    status: 200,
+                    status_text: "OK",
+                    headers: { "content-type": "application/json" },
+                    encoding: "UTF-8",
+                    request_id: "kept-json-1",
+                    from_service_worker: false,
+                    redirect_chain: [],
+                  },
+                });
+              }
+            } else if (method === "crawl_request.kept_responses") {
+              if (params?.["crawl_request_id"] === "req-none") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32000,
+                    message: "The Label `not_keeping` keeps no responses.",
+                    data: {
+                      code: "responses_not_kept",
+                      group: "program",
+                      retryable: false,
+                      label: "not_keeping",
+                      fix: "set `fetch.kept_responses.urls` on the Label `not_keeping` or on the Run",
+                    },
+                  },
+                });
+              } else {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    responses: [
+                      {
+                        url: "https://access.test/page-events/data.json",
+                        status: 200,
+                        status_text: "OK",
+                        headers: { "content-type": "application/json" },
+                        encoding: "UTF-8",
+                        request_id: "kept-json-1",
+                        from_service_worker: false,
+                        redirect_chain: [],
+                      },
+                    ],
+                  },
+                });
+              }
+            } else if (method === "run.abort") {
+              send({ jsonrpc: "2.0", id, result: {} });
+            } else if (method === undefined && typeof id === "string") {
+              replies.set(id, parsed);
+              if (replies.size === 3) resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const c = new Crawl();
+      const pdf = c.label("pdf", {
+        settings: { crawl: { contentTypes: ["application/pdf"] } },
+      });
+      const keeping = c.label("keeping", {
+        settings: {
+          fetch: {
+            tier: "browser",
+            keptResponses: { urls: ["**/page-events/data.json"] },
+          },
+        },
+      });
+      const notKeeping = c.label("not_keeping", {
+        settings: { fetch: { tier: "browser" } },
+      });
+
+      let readPdf: Uint8Array | undefined;
+      const docErrors: ResponseNotDocumentError[] = [];
+      let keptJson: unknown;
+      let listedCount = 0;
+      const notKeptErrors: ResponsesNotKeptError[] = [];
+
+      c.handle(pdf, async (ctx) => {
+        readPdf = await ctx.response.body();
+        for (const call of [() => ctx.page.content(), () => ctx.page.locator("body").waitFor()]) {
+          try {
+            await call();
+          } catch (err) {
+            if (!(err instanceof ResponseNotDocumentError)) throw err;
+            docErrors.push(err);
+          }
+        }
+      });
+      c.handle(keeping, async (ctx) => {
+        const resp = await ctx.keptResponse({ kind: "glob", pattern: "**/page-events/data.json" });
+        keptJson = await resp.json();
+        const listed = await ctx.keptResponses();
+        listedCount = listed.length;
+      });
+      c.handle(notKeeping, async (ctx) => {
+        for (const call of [
+          () => ctx.keptResponse({ kind: "glob", pattern: "**/page-events/data.json" }),
+          () => ctx.keptResponses(),
+        ]) {
+          try {
+            await call();
+          } catch (err) {
+            if (!(err instanceof ResponsesNotKeptError)) throw err;
+            notKeptErrors.push(err);
+          }
+        }
+      });
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://files.test/report.pdf", pdf)],
+        runId: "run-1476",
+      });
+      await allHandled;
+      await run.close();
+      await foxhound.close();
+      await tmp.rm(dir, { recursive: true, force: true });
+
+      expect(startParams).toMatchObject({
+        labels: {
+          pdf: { settings: { crawl: { content_types: ["application/pdf"] } } },
+          keeping: {
+            settings: {
+              fetch: {
+                tier: "browser",
+                kept_responses: { urls: ["**/page-events/data.json"] },
+              },
+            },
+          },
+        },
+      });
+      expect(readPdf).toBeInstanceOf(Uint8Array);
+      expect(Array.from(readPdf ?? [])).toEqual(Array.from(pdfBytes));
+      expect(docErrors).toHaveLength(2);
+      for (const err of docErrors) {
+        expect(err).toBeInstanceOf(ResponseNotDocumentError);
+        expect(err.typedDetails?.contentType).toBe("application/pdf");
+        expect(err.fix).toContain("ctx.response");
+      }
+      expect(keptJson).toEqual({ items: [1, 2] });
+      expect(listedCount).toBe(1);
+      expect(notKeptErrors).toHaveLength(2);
+      for (const err of notKeptErrors) {
+        expect(err).toBeInstanceOf(ResponsesNotKeptError);
+        expect(err.typedDetails?.label).toBe("not_keeping");
+        expect(err.fix).toContain("fetch.kept_responses.urls");
+      }
     },
   );
 });

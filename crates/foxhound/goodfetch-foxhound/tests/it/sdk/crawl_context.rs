@@ -35,13 +35,19 @@ use std::time::Duration;
 
 use goodfetch_collie::Page as ColliePage;
 use goodfetch_foxhound::settings::crawl::handler;
-use goodfetch_foxhound::settings::{Settings, crawl as crawl_settings, fetch, politeness};
+use goodfetch_foxhound::settings::{
+    Settings, crawl as crawl_settings, fetch, politeness, site_preferences,
+};
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
-    FetchTier, Foxhound, Label, LabelDeclaration, RunId, Seed,
+    FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed, SkipReason, error_code,
 };
 use goodfetch_protocol::connection::DaemonEndpoint;
+use goodfetch_protocol::foxhound::crawl::ResponsesNotKeptDetails;
+use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
+use goodfetch_protocol::foxhound::outcomes::Ending;
 use goodfetch_protocol::home::DaemonFile;
+use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
@@ -738,4 +744,368 @@ fn protocol_counts_for_document_tier_request_and_records_read() {
     });
 
     insta::assert_snapshot!("crawl_context_document_tier_protocol_counts", summary);
+}
+
+/// A Label listing `application/pdf` receives PDF bytes in `ctx.response().body()`;
+/// unlisted types end `skipped`/`content_type`; document calls on `ctx.page()`
+/// (`content()`, locator wait, `evaluate`) fail `response_not_document` naming
+/// the type and pointing at `ctx.response` without escalating under `auto`; and
+/// a handler's own `goto` to a PDF is not skipped by `crawl.content_types`
+/// (Area 6's ADR 0119 answer), returning its bytes and leaving `page` with no
+/// document until navigating back to HTML.
+///
+/// Covers: story:11-1030, setting:crawl.content_types, error:response_not_document, operation:page.content, operation:response.body, operation:page.goto
+#[rstest::rstest]
+#[case::http(fetch::Tier::Http, FetchTier::Http)]
+#[case::auto(fetch::Tier::Auto, FetchTier::Http)]
+#[case::browser(fetch::Tier::Browser, FetchTier::Browser)]
+fn content_types_pdf_reads_bytes_skips_others_and_fails_document_calls(
+    #[case] configured_tier: fetch::Tier,
+    #[case] expected_tier: FetchTier,
+) {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+
+    let pdf_url = site.url("files.test", "/files/report.pdf");
+    let zip_url = site.url("files.test", "/files/archive.zip");
+    let json_url = site.url("files.test", "/files/data.json");
+    let html_url = site.url("files.test", "/files");
+
+    let pdf_observations = Arc::new(Mutex::new(Vec::<(FetchTier, Vec<u8>)>::new()));
+    let pdf_errors = Arc::new(Mutex::new(
+        Vec::<(String, ResponseNotDocumentDetails)>::new(),
+    ));
+    let goto_observations = Arc::new(Mutex::new(Vec::<(
+        Vec<u8>,
+        ResponseNotDocumentDetails,
+        String,
+    )>::new()));
+
+    let mut crawl = Crawl::new();
+    let pdf_label = crawl
+        .label(LabelDeclaration::<()>::new("pdf").settings(
+            Settings::new().set(fetch::TIER, configured_tier).set(
+                crawl_settings::CONTENT_TYPES,
+                vec!["application/pdf".to_owned()],
+            ),
+        ))
+        .unwrap();
+    let html_label = crawl
+        .label(
+            LabelDeclaration::<()>::new("html")
+                .settings(Settings::new().set(fetch::TIER, configured_tier)),
+        )
+        .unwrap();
+
+    let obs_pdf = Arc::clone(&pdf_observations);
+    let errs_pdf = Arc::clone(&pdf_errors);
+    crawl
+        .handle(&pdf_label, move |ctx: CrawlContext<()>| {
+            let obs_pdf = Arc::clone(&obs_pdf);
+            let errs_pdf = Arc::clone(&errs_pdf);
+            async move {
+                assert_eq!(ctx.response().status(), 200);
+                let bytes = ctx.response().body().await?;
+                obs_pdf.lock().unwrap().push((ctx.tier().clone(), bytes));
+
+                let page = ctx.page()?;
+                let checks: [(&str, Error); 3] = [
+                    ("page.content", page.content().await.unwrap_err()),
+                    (
+                        "locator.wait_for",
+                        page.locator("body").wait_for().await.unwrap_err(),
+                    ),
+                    ("page.evaluate", page.evaluate("() => 1").await.unwrap_err()),
+                ];
+                for (expected_call, err) in checks {
+                    assert_eq!(err.code(), error_code::RESPONSE_NOT_DOCUMENT, "{err}");
+                    assert!(!err.retryable(), "{err}");
+                    let details = err
+                        .details::<ResponseNotDocumentDetails>()
+                        .unwrap_or_else(|| panic!("missing ResponseNotDocumentDetails: {err}"));
+                    assert_eq!(details.content_type, "application/pdf");
+                    assert_eq!(details.call, expected_call);
+                    assert!(
+                        details.fix.contains("ctx.response"),
+                        "expected fix pointing at ctx.response: {}",
+                        details.fix
+                    );
+                    errs_pdf
+                        .lock()
+                        .unwrap()
+                        .push((expected_call.to_owned(), details));
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let obs_goto = Arc::clone(&goto_observations);
+    let goto_pdf_url = pdf_url.clone();
+    let goto_html_url = html_url.clone();
+    crawl
+        .handle(&html_label, move |ctx: CrawlContext<()>| {
+            let obs_goto = Arc::clone(&obs_goto);
+            let goto_pdf_url = goto_pdf_url.clone();
+            let goto_html_url = goto_html_url.clone();
+            async move {
+                let page = ctx.page()?;
+                let nav_pdf = page
+                    .goto(&goto_pdf_url)
+                    .await?
+                    .expect("handler goto to PDF returns Response");
+                assert_eq!(nav_pdf.status(), 200);
+                let bytes = nav_pdf.body().await?;
+                let content_err = page.content().await.unwrap_err();
+                assert_eq!(
+                    content_err.code(),
+                    error_code::RESPONSE_NOT_DOCUMENT,
+                    "{content_err}"
+                );
+                let details = content_err
+                    .details::<ResponseNotDocumentDetails>()
+                    .expect("ResponseNotDocumentDetails after handler goto to PDF");
+                assert_eq!(details.content_type, "application/pdf");
+                assert!(details.fix.contains("ctx.response"));
+
+                let nav_back = page
+                    .goto(&goto_html_url)
+                    .await?
+                    .expect("handler goto back to HTML returns Response");
+                assert_eq!(nav_back.status(), 200);
+                let restored_html = page.content().await?;
+                obs_goto
+                    .lock()
+                    .unwrap()
+                    .push((bytes, details, restored_html));
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    let outcomes = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(&pdf_url, &pdf_label, ()),
+                    Seed::new(&zip_url, &pdf_label, ()),
+                    Seed::new(&json_url, &pdf_label, ()),
+                    Seed::new(&html_url, &html_label, ()),
+                ],
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let mut outcomes = Vec::new();
+        let mut stream = run.outcomes();
+        while let Some(item) = stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        foxhound.close().await.unwrap();
+        outcomes
+    });
+
+    let pdf_obs = pdf_observations.lock().unwrap();
+    assert_eq!(pdf_obs.len(), 1, "only report.pdf should reach pdf handler");
+    assert_eq!(pdf_obs[0].0, expected_tier);
+    assert!(
+        pdf_obs[0].1.starts_with(b"%PDF-"),
+        "expected PDF bytes, got {:?}",
+        &pdf_obs[0].1[..pdf_obs[0].1.len().min(16)]
+    );
+    assert_eq!(pdf_errors.lock().unwrap().len(), 3);
+
+    let goto_obs = goto_observations.lock().unwrap();
+    // Under `auto`, the HTML index is sampled on both `http` and `browser`
+    // (ADR 0020), while the PDF Label runs once with no browser sample (ADR 0119).
+    if configured_tier == fetch::Tier::Auto {
+        assert!(!goto_obs.is_empty());
+    } else {
+        assert_eq!(goto_obs.len(), 1);
+    }
+    for (bytes, _, restored) in goto_obs.iter() {
+        assert_eq!(bytes, &pdf_obs[0].1);
+        assert!(restored.contains("files") || restored.contains("<html"));
+    }
+
+    let mut by_path = BTreeMap::new();
+    for outcome in outcomes {
+        let path = outcome
+            .request
+            .url
+            .splitn(4, '/')
+            .nth(3)
+            .unwrap_or_default()
+            .to_owned();
+        let summary = match outcome.ending {
+            Ending::Succeeded { .. } => (OutcomeKind::Succeeded, None),
+            Ending::Skipped { reason, .. } => (OutcomeKind::Skipped, Some(reason)),
+            Ending::Failed { .. } => (OutcomeKind::Failed, None),
+            Ending::Blocked { .. } => (OutcomeKind::Blocked, None),
+            Ending::Unchanged => (OutcomeKind::Unchanged, None),
+            other => panic!("unexpected ending: {other:?}"),
+        };
+        by_path.insert(format!("/{path}"), summary);
+    }
+    assert_eq!(
+        by_path.get("/files/report.pdf"),
+        Some(&(OutcomeKind::Succeeded, None))
+    );
+    assert_eq!(
+        by_path.get("/files/archive.zip"),
+        Some(&(OutcomeKind::Skipped, Some(SkipReason::ContentType)))
+    );
+    assert_eq!(
+        by_path.get("/files/data.json"),
+        Some(&(OutcomeKind::Skipped, Some(SkipReason::ContentType)))
+    );
+    assert_eq!(by_path.get("/files"), Some(&(OutcomeKind::Succeeded, None)));
+}
+
+/// A Label with `fetch.kept_responses.urls` reads the JSON a Proving ground
+/// page fetched through `kept_response` and `kept_responses` with its body,
+/// and a Label without `fetch.kept_responses.urls` fails `responses_not_kept`
+/// with `{ label }` and a `fix` naming `fetch.kept_responses.urls`.
+///
+/// Covers: story:11-1031, setting:fetch.kept_responses.urls, error:responses_not_kept, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:response.body
+#[test]
+fn kept_responses_reads_page_json_and_refuses_label_without_urls() {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+
+    let page_events_url = site.url("access.test", "/page-events");
+    let keeping_seen = Arc::new(Mutex::new(Vec::<(Value, usize)>::new()));
+    let not_keeping_errors = Arc::new(Mutex::new(Vec::<ResponsesNotKeptDetails>::new()));
+
+    let mut crawl = Crawl::new();
+    let keeping = crawl
+        .label(LabelDeclaration::<()>::new("keeping").settings(
+            Settings::new().set(fetch::TIER, fetch::Tier::Browser).set(
+                fetch::kept_responses::URLS,
+                vec![KeptResponseUrl::Glob("**/page-events/data.json".to_owned())],
+            ),
+        ))
+        .unwrap();
+    let not_keeping = crawl
+        .label(
+            LabelDeclaration::<()>::new("not_keeping")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Browser)),
+        )
+        .unwrap();
+
+    let seen_out = Arc::clone(&keeping_seen);
+    crawl
+        .handle(&keeping, move |ctx: CrawlContext<()>| {
+            let seen_out = Arc::clone(&seen_out);
+            async move {
+                let waited = ctx
+                    .kept_response(UrlMatcher::Glob {
+                        pattern: "**/page-events/data.json".to_owned(),
+                    })
+                    .timeout(Duration::from_secs(15))
+                    .await?;
+                assert_eq!(waited.status(), 200);
+                assert!(waited.url().ends_with("/page-events/data.json"));
+                let json_body: Value = waited.json().await?;
+                let raw_body = waited.body().await?;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&raw_body).unwrap(),
+                    json_body
+                );
+
+                let all = ctx.kept_responses(None).await?;
+                let filtered = ctx
+                    .kept_responses(Some(UrlMatcher::Glob {
+                        pattern: "**/page-events/*.json".to_owned(),
+                    }))
+                    .await?;
+                assert_eq!(all.len(), 1);
+                assert_eq!(filtered.len(), 1);
+                assert_eq!(filtered[0].url(), waited.url());
+                assert_eq!(filtered[0].json::<Value>().await?, json_body);
+
+                seen_out.lock().unwrap().push((json_body, all.len()));
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let errs_out = Arc::clone(&not_keeping_errors);
+    crawl
+        .handle(&not_keeping, move |ctx: CrawlContext<()>| {
+            let errs_out = Arc::clone(&errs_out);
+            async move {
+                for err in [
+                    ctx.kept_response(UrlMatcher::Glob {
+                        pattern: "**/page-events/data.json".to_owned(),
+                    })
+                    .await
+                    .unwrap_err(),
+                    ctx.kept_responses(None).await.unwrap_err(),
+                ] {
+                    assert_eq!(err.code(), error_code::RESPONSES_NOT_KEPT, "{err}");
+                    assert!(!err.retryable(), "{err}");
+                    let details = err
+                        .details::<ResponsesNotKeptDetails>()
+                        .unwrap_or_else(|| panic!("missing ResponsesNotKeptDetails: {err}"));
+                    assert_eq!(details.label, "not_keeping");
+                    assert!(
+                        details.fix.contains("fetch.kept_responses.urls"),
+                        "expected fix naming fetch.kept_responses.urls: {}",
+                        details.fix
+                    );
+                    errs_out.lock().unwrap().push(details);
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(&page_events_url, &keeping, ()),
+                    Seed::new(format!("{page_events_url}?unkept=1"), &not_keeping, ()),
+                ],
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        foxhound.close().await.unwrap();
+    });
+
+    let kept = keeping_seen.lock().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept[0].0.is_object(),
+        "expected JSON object: {:?}",
+        kept[0].0
+    );
+    assert_eq!(kept[0].1, 1);
+    assert_eq!(not_keeping_errors.lock().unwrap().len(), 2);
 }

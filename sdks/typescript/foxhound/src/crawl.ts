@@ -516,6 +516,16 @@ export interface CrawlContext<P extends object | undefined = undefined> {
    * `browser.block_resources`, which acts before each navigation (ADR 0117).
    *
    * The work item's page: a Collie `Page`, on every fetch tier (ADR 0093).
+   *
+   * When the Label's `crawl.content_types` accepts a non-document type (such
+   * as `application/pdf`), `page` holds no document: document calls (locators,
+   * `content()`, `evaluate`, screenshots, AI verbs) fail at once with
+   * `response_not_document` naming the type and pointing at `ctx.response`,
+   * never escalating, while `ctx.response.body()` holds the bytes and no
+   * download starts (ADR 0119). A handler's own `goto` or `reload` is not
+   * checked by `crawl.content_types`: navigating to a non-document response
+   * returns its `Response` with its body, starts no download, and leaves
+   * `page` holding no document until another navigation loads HTML or XHTML.
    */
   readonly page: Page;
   /**

@@ -1050,9 +1050,16 @@ class AsyncCrawlContext(Generic[P]):
         0117). The work item's page: a Collie `AsyncPage`, on every fetch
         tier (ADR 0093).
 
-        Raises:
-            ResponseNotDocumentError: The response is not a document, such
-                as a PDF its Label's `crawl.content_types` lists.
+        When the Label's `crawl.content_types` accepts a non-document type
+        (such as `application/pdf`), the page holds no document: document
+        calls (locators, `content()`, `evaluate`, screenshots, AI verbs)
+        fail at once with `ResponseNotDocumentError` naming the type and
+        pointing at `ctx.response`, never escalating, while
+        `ctx.response.body()` holds the bytes and no download starts
+        (ADR 0119). A handler's own `goto` or `reload` is not checked by
+        `crawl.content_types`: navigating to a non-document response returns
+        its response with its body, starts no download, and leaves the page
+        holding no document until another navigation loads HTML or XHTML.
         """
         return self._page
 
@@ -1438,9 +1445,16 @@ class CrawlContext(Generic[P]):
         0117). The work item's page: a Collie `Page`, on every fetch tier
         (ADR 0093).
 
-        Raises:
-            ResponseNotDocumentError: The response is not a document, such
-                as a PDF its Label's `crawl.content_types` lists.
+        When the Label's `crawl.content_types` accepts a non-document type
+        (such as `application/pdf`), the page holds no document: document
+        calls (locators, `content()`, `evaluate`, screenshots, AI verbs)
+        fail at once with `ResponseNotDocumentError` naming the type and
+        pointing at `ctx.response`, never escalating, while
+        `ctx.response.body()` holds the bytes and no download starts
+        (ADR 0119). A handler's own `goto` or `reload` is not checked by
+        `crawl.content_types`: navigating to a non-document response returns
+        its response with its body, starts no download, and leaves the page
+        holding no document until another navigation loads HTML or XHTML.
         """
         return self._page
 

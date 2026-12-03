@@ -2596,6 +2596,24 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1030
+title = "As a developer, I want `crawl.content_types` per Label to skip other types as `skipped` with reason `content_type`, and a listed non-document type to give a `page` with no document where a locator, `content()`, `evaluate`, screenshot or AI verb fails `response_not_document` naming the type and pointing at `ctx.response`, so that a PDF Label reads its bytes without a browser download (ADR 0119; D04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1031
+title = "As a developer, I want `keptResponse(url)` and `keptResponses(url?)` to read the responses the Label's `fetch.kept_responses.urls` kept, with bodies, and `responses_not_kept` with `{ label }` when none were asked for, so that a handler reads the JSON a page fetched without waiting for it (ADR 0110; P30)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1032
 title = "As a developer, I want the context to have no `log`, `session`, `sendRequest`, selector API or `extendTimeout()`, the docs pointing at my own logger, `page.session()`, `page.request`, `page.locator` and the Label's `timeout.handler`, so that one way exists for each task (ADR 0093; S2, G4)."
 milestone = "M2 Client surfaces"

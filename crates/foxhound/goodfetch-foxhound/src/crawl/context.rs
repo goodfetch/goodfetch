@@ -310,10 +310,23 @@ impl<P> CrawlContext<P> {
     /// lease and count in the crawl's own Run; the handler reads it, or
     /// finds links on it for [`CrawlContext::enqueue_links`], as any page.
     ///
+    /// When the Label's `crawl.content_types` accepts a non-document type
+    /// (such as `application/pdf`), the page holds no document: calls that
+    /// read, wait on or act on the document (locators, `content()`,
+    /// `evaluate`, screenshots, AI verbs) fail at once with
+    /// `response_not_document` naming the type and pointing at
+    /// [`CrawlContext::response`], never escalating, while
+    /// `ctx.response().body()` holds the bytes and no download starts
+    /// (ADR 0119). A handler's own `goto` or `reload` is not checked by
+    /// `crawl.content_types`: navigating to a non-document response returns
+    /// its `Response` with its body, starts no download, and leaves the page
+    /// holding no document until another navigation loads HTML or XHTML.
+    ///
     /// # Errors
     ///
-    /// `response_not_document` when the request's response is no document
-    /// the engine serves as a page.
+    /// Always succeeds for a live attempt; document calls on the returned
+    /// [`Page`] fail with `response_not_document` when the page holds no
+    /// document (ADR 0119).
     pub fn page(&self) -> Result<&Page, Error> {
         Ok(&self.attempt.page)
     }

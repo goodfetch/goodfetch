@@ -742,7 +742,7 @@ fn a_push_of_a_head_a_green_run_holds_checks_its_commits_and_runs_no_quick() {
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {first}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -780,7 +780,7 @@ fn a_held_push_whose_commits_fail_a_check_is_refused(#[case] failing: &str) {
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {first}\n"),
     );
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
@@ -805,7 +805,7 @@ fn a_push_whose_commits_fail_a_check_is_refused_before_quick_runs(#[case] failin
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {first}\n"),
     );
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
@@ -823,13 +823,15 @@ fn a_push_of_two_branches_checks_the_commits_of_each_and_runs_quick_once() {
         &workspace,
         &stand_in,
         &format!(
-            "refs/heads/other {first} refs/heads/other {NO_COMMIT}\nrefs/heads/ticket {head} refs/heads/ticket {first}\n"
+            "refs/heads/other {first} refs/heads/other {NO_COMMIT}\nrefs/heads/ticket {head} refs/heads/main {first}\n"
         ),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let mut calls = commit_checks(&first).to_vec();
     calls.extend(commit_checks(&head));
+    calls.push(format!("floor-guard origin/main {first} base=unset"));
+    calls.push(format!("commit-leaks  {first} base=unset"));
     calls.push(format!("quick base={first}"));
     assert_eq!(run.calls, calls);
 }
@@ -843,7 +845,7 @@ fn a_push_of_another_tree_runs_quick_against_the_commit_the_remote_ref_holds() {
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {first}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -858,15 +860,20 @@ fn a_push_of_another_tree_runs_quick_against_the_commit_the_remote_ref_holds() {
     assert_eq!(layer.trim(), "pre-push");
 }
 
-/// A run's ticket ends with no `just quick` of its own (Checks by role, the
-/// owner's decision of 2026-11-23): its push to `spec/<n>` judges the pushed
-/// commits' sign-offs and subjects and runs the seconds-long static steps a
-/// batch's `just batch-check` would otherwise fail on — the floor guard, the
-/// commit-leaks scan, the module check, `received-requests`, and
-/// `mask-writers` — and the batch runs `just quick` once on the combined
-/// tree that merges.
-#[test]
-fn a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick() {
+/// Every non-`main` pull-request branch (`spec/*`, `fix/*`, `feat/*`,
+/// `chore/*`, `docs/*`, etc.) takes the fast static-only pre-push path and
+/// runs no `just quick`: `just merge` always runs the authoritative T1/T2 gate
+/// locally, whereas `just quick` writes only to `quick-runs` which `just merge`
+/// never reads.
+#[rstest]
+#[case::spec("spec/607")]
+#[case::fix("fix/foo")]
+#[case::feat("feat/harness")]
+#[case::chore("chore/cleanup")]
+#[case::docs("docs/guide")]
+fn a_push_to_a_pr_branch_checks_its_commits_and_static_steps_and_runs_no_quick(
+    #[case] branch: &str,
+) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in(&workspace);
     let (first, head) = two_commits(&workspace);
@@ -874,14 +881,20 @@ fn a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/spec/607 {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/{branch} {first}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let mut calls = commit_checks(&head).to_vec();
     calls.extend(spec_static_steps(&head));
     assert_eq!(run.calls, calls);
-    assert!(run.stdout.contains("spec/607"), "{}", run.stdout);
+    assert!(
+        quick_runs(&stand_in).is_empty(),
+        "{:?}",
+        quick_runs(&stand_in)
+    );
+    assert!(run.stdout.contains(branch), "{}", run.stdout);
+    assert!(run.stdout.contains("just merge"), "{}", run.stdout);
 }
 
 /// A red static step refuses a push to `spec/<n>`, after every check has
@@ -933,8 +946,8 @@ fn a_push_to_a_spec_branch_of_another_commit_than_the_checkouts_runs_no_module_c
     assert_eq!(run.calls, calls);
 }
 
-/// The push's other refs still take `just quick`: only `spec/<n>` leaves it
-/// to the batch.
+/// A push that includes `main` alongside a PR branch still runs `just quick`
+/// for `main` while the PR branch takes the static-only path.
 #[test]
 fn a_push_of_a_spec_branch_and_another_runs_quick_for_the_other() {
     let workspace = Workspace::from_fixture("empty");
@@ -945,7 +958,7 @@ fn a_push_of_a_spec_branch_and_another_runs_quick_for_the_other() {
         &workspace,
         &stand_in,
         &format!(
-            "refs/heads/ticket {head} refs/heads/spec/607 {first}\nrefs/heads/ticket {head} refs/heads/ticket {first}\n"
+            "refs/heads/ticket {head} refs/heads/spec/607 {first}\nrefs/heads/ticket {head} refs/heads/main {first}\n"
         ),
     );
 
@@ -958,10 +971,11 @@ fn a_push_of_a_spec_branch_and_another_runs_quick_for_the_other() {
 }
 
 /// A push of a batch's branch with an open pull request to `main`, while the
-/// pull-request workflow is active, judges its commits and runs no `just
-/// quick`: the hosted run the push starts runs the Quick suite (ADR 0135's
-/// amendment of 2026-11-22). Without the pull request, with the workflow off,
-/// or when GitHub cannot say, `just quick` runs as before.
+/// pull-request workflow is active, judges its commits and runs no static
+/// steps or `just quick`: the hosted run the push starts runs the Quick suite
+/// (ADR 0135's amendment of 2026-11-22). Without the pull request, with the
+/// workflow off, or when GitHub cannot say, it falls back to the non-`main`
+/// static-only path (still without `just quick`).
 #[rstest]
 #[case::served("1", "active", false)]
 #[case::without_a_pull_request("0", "active", true)]
@@ -970,7 +984,7 @@ fn a_push_of_a_spec_branch_and_another_runs_quick_for_the_other() {
 fn a_push_of_a_branch_the_hosted_tier_serves_judges_its_commits_alone(
     #[case] open: &str,
     #[case] state: &str,
-    #[case] quick: bool,
+    #[case] static_steps: bool,
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in(&workspace);
@@ -996,8 +1010,8 @@ fn a_push_of_a_branch_the_hosted_tier_serves_judges_its_commits_alone(
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let mut calls = commit_checks(&head).to_vec();
-    if quick {
-        calls.push(format!("quick base={first}"));
+    if static_steps {
+        calls.extend(spec_static_steps(&head));
     }
     assert_eq!(run.calls, calls);
     let asked = std::fs::read_to_string(stand_in.join("gh-calls")).unwrap();
@@ -1010,7 +1024,7 @@ fn a_push_of_a_branch_the_hosted_tier_serves_judges_its_commits_alone(
     assert_eq!(
         run.stdout
             .contains("the hosted tier serves, so its hosted run runs the Quick suite"),
-        !quick,
+        !static_steps,
         "{}",
         run.stdout
     );
@@ -1057,7 +1071,7 @@ fn a_push_after_the_branch_took_its_bases_commits_runs_quick_against_its_own_bas
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {pushed}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {pushed}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -1092,7 +1106,7 @@ fn a_push_after_a_merge_of_the_integration_branch_runs_quick_against_it() {
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {merged} refs/heads/ticket {pushed}\n"),
+        &format!("refs/heads/ticket {merged} refs/heads/main {pushed}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -1125,7 +1139,7 @@ fn a_base_the_pusher_names_reaches_quick_unless_the_remote_refs_commit_is_the_ba
     let run = pre_push_with_env(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {pushed}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {pushed}\n"),
         &[("GOODFETCH_QUICK_BASE", "origin/main")],
     );
 
@@ -1155,7 +1169,7 @@ fn a_push_runs_its_checks_without_the_git_dir_git_gives_the_hook() {
     let run = pre_push_with_env(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {first}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {first}\n"),
         &[("GIT_DIR", &git_dir)],
     );
 
@@ -1175,7 +1189,7 @@ fn a_push_of_a_new_branch_runs_quick_against_its_own_base() {
     let run = pre_push(
         &workspace,
         &stand_in,
-        &format!("refs/heads/ticket {head} refs/heads/ticket {NO_COMMIT}\n"),
+        &format!("refs/heads/ticket {head} refs/heads/main {NO_COMMIT}\n"),
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);

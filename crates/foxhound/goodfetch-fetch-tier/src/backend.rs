@@ -821,14 +821,7 @@ impl Transport for FetchBackendTransport {
             let params = FetchRequestParams {
                 url: hop.url.as_str().to_owned(),
                 method: hop.method.as_str().to_owned(),
-                headers: hop
-                    .headers
-                    .iter()
-                    .map(|(name, value)| NetFetchHeader {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                    })
-                    .collect(),
+                headers: forwarded_headers(&hop.headers),
                 body: hop
                     .body
                     .as_ref()
@@ -876,6 +869,37 @@ impl Transport for FetchBackendTransport {
     fn proxy(&self) -> Option<url::Url> {
         self.fallback.proxy()
     }
+}
+
+/// Connection and framing headers the engine owns itself on `net.fetch`
+/// (matching `goodfetch_engine::plugin_gate::ENGINE_HEADERS`): stripped before
+/// passing `hop.headers` into a Fetch backend's `fetch.request` call so a
+/// backend forwarding headers back to `net.fetch` is not refused with
+/// `plugin_call_back_refused` (ADR 0033; issue 2536).
+const ENGINE_FRAMING_HEADERS: [&str; 8] = [
+    "connection",
+    "content-length",
+    "host",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn forwarded_headers(headers: &crate::headers::Headers) -> Vec<NetFetchHeader> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !ENGINE_FRAMING_HEADERS
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header))
+        })
+        .map(|(name, value)| NetFetchHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        })
+        .collect()
 }
 
 /// Whether `resolved` configures a logged-in Session (`session.source`) or

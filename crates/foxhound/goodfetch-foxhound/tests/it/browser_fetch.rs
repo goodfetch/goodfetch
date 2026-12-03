@@ -167,6 +167,7 @@ fn a_session_on_the_browser_fetch_tier_moves_off_its_recycled_browser(#[case] li
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let mut settings = settings(&proving_ground, "browser_fetch");
+    settings["consent"] = json!({ "handling": "off" });
     settings["governor"] = json!({ "browser": limit });
     settings["browser"]["cdp_command_log"] = json!(true);
 

@@ -1665,7 +1665,11 @@ impl On<'_> {
                     return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
                 }
             }
-            Err(Unserved { answer, .. }) if browser_could_not_start(&answer) => (None, true),
+            Err(Unserved { answer, .. })
+                if browser_could_not_start(&answer) || is_non_consent_block(&answer) =>
+            {
+                (None, true)
+            }
             Err(Unserved { answer, .. }) => return (answer, None, false),
         };
         self.lease.renew(self.lease.length());
@@ -3262,6 +3266,19 @@ fn is_consent_wall(answer: &Answer) -> bool {
     matches!(
         answer,
         Answer::Failed(failure) if failure.block_cause() == Some(&BlockCause::ConsentRequired)
+    )
+}
+
+/// Whether `answer` failed with a non-consent Block cause (such as a Challenge
+/// or captcha) during the forced-tier consent wall probe: the probe only checks
+/// for a consent wall, so non-consent blocks fall through to the forced tier,
+/// which applies `fetch.block_classification` and records its own Provenance
+/// (ADRs 0048 and 0138).
+fn is_non_consent_block(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(failure.block_cause(), Some(cause) if *cause != BlockCause::ConsentRequired)
     )
 }
 

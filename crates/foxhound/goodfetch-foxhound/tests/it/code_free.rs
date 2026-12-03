@@ -796,6 +796,14 @@ fn marked_run(
     let seeds: Vec<Value> = (1..=5)
         .map(|mark| json!({ "url": format!("{origin}{page}?mark={prefix}-{mark}"), "label": "page" }))
         .collect();
+    let mut more = json!({
+        "fetch": fetch,
+        "politeness": { "domain": { "concurrency": 1 } },
+        "frontier": { "learning": false },
+    });
+    if fetch.get("tier").and_then(Value::as_str) == Some("http") {
+        more["consent"] = json!({ "handling": "off" });
+    }
     let (started, records) = crawl(
         engine,
         proving_ground,
@@ -805,11 +813,7 @@ fn marked_run(
             "follow": "none",
             "fields": { "title": { "locator": { "kind": "css", "selector": "h1" } } },
         }),
-        &json!({
-            "fetch": fetch,
-            "politeness": { "domain": { "concurrency": 1 } },
-            "frontier": { "learning": false },
-        }),
+        &more,
     );
     assert!(started.get("result").is_some(), "{started}");
     assert_eq!(records.len(), 5, "{run_id}");
@@ -1752,7 +1756,10 @@ fn every_site_file_leaves_from_a_sessions_own_transport(
             &[json!({ "url": document, "label": "page" })],
         ),
         &extraction,
-        &json!({ "fetch": { "tier": "http" } }),
+        &json!({
+            "fetch": { "tier": "http" },
+            "consent": { "handling": "off" },
+        }),
     );
     assert!(started.get("result").is_some(), "{started}");
     assert!(engine.finished());

@@ -431,7 +431,9 @@ impl ResponseObserver for KeptResponses {
 #[derive(Clone, Debug)]
 pub(crate) struct CombinedObserver {
     capture: Option<Capture>,
+    capture_cap: usize,
     kept: Option<KeptResponses>,
+    kept_cap: usize,
     warc: Option<WarcCapture>,
 }
 
@@ -450,11 +452,17 @@ impl CombinedObserver {
             (Some(capture), None, None) => Some(Observer::new(capture)),
             (None, Some(kept), None) => Some(Observer::new(kept)),
             (None, None, Some(warc)) => Some(Observer::new(warc)),
-            (capture, kept, warc) => Some(Observer::new(Self {
-                capture,
-                kept,
-                warc,
-            })),
+            (capture, kept, warc) => {
+                let capture_cap = capture.as_ref().map_or(0, |c| c.kept().byte_cap);
+                let kept_cap = kept.as_ref().map_or(0, |k| k.kept().byte_cap);
+                Some(Observer::new(Self {
+                    capture,
+                    capture_cap,
+                    kept,
+                    kept_cap,
+                    warc,
+                }))
+            }
         }
     }
 }
@@ -497,15 +505,27 @@ impl ResponseObserver for CombinedObserver {
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
         if let Some(capture) = &self.capture {
-            let cap = capture.kept().byte_cap;
+            let cap = self.capture_cap;
             capture.on_response(response, body.map(|b| &b[..b.len().min(cap)]));
         }
         if let Some(kept) = &self.kept {
-            let cap = kept.kept().byte_cap;
+            let cap = self.kept_cap;
             kept.on_response(response, body.map(|b| &b[..b.len().min(cap)]));
         }
         if let Some(warc) = &self.warc {
             warc.on_response(response, body);
+        }
+    }
+
+    fn on_page_request(
+        &self,
+        request: &goodfetch_engine::response_cache::CacheRequest,
+        head: &goodfetch_engine::response_cache::ResponseHead,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        if let Some(warc) = &self.warc {
+            warc.on_page_request(request, head, body, truncated);
         }
     }
 }

@@ -1202,6 +1202,19 @@ pub trait ResponseObserver: Debug + Send + Sync {
     /// when the browser no longer held it, or it was past the Run's
     /// `network.max_body_size` or `network.max_decompression_ratio`.
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>);
+
+    /// Receives one completed or cut `page.request` hop (including redirect
+    /// hops) sent through `browser_fetch` on this page, with decoded body
+    /// bytes and wire content-encoding/length headers already stripped when
+    /// `!truncated`.
+    fn on_page_request(
+        &self,
+        _request: &goodfetch_engine::response_cache::CacheRequest,
+        _head: &goodfetch_engine::response_cache::ResponseHead,
+        _body: &[u8],
+        _truncated: bool,
+    ) {
+    }
 }
 
 /// A registered [`ResponseObserver`], which every page of its Session
@@ -1230,6 +1243,17 @@ impl Observer {
     /// none when it is unavailable.
     pub(crate) fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
         self.0.on_response(response, body);
+    }
+
+    /// Passes it one completed or cut `page.request` hop.
+    pub(crate) fn on_page_request(
+        &self,
+        request: &goodfetch_engine::response_cache::CacheRequest,
+        head: &goodfetch_engine::response_cache::ResponseHead,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        self.0.on_page_request(request, head, body, truncated);
     }
 }
 

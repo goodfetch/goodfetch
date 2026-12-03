@@ -1665,7 +1665,11 @@ impl On<'_> {
                     return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
                 }
             }
-            Err(Unserved { answer, .. }) if browser_could_not_start(&answer) => (None, true),
+            Err(Unserved { answer, .. })
+                if browser_could_not_start(&answer) || is_non_consent_block(&answer) =>
+            {
+                (None, true)
+            }
             Err(Unserved { answer, .. }) => return (answer, None, false),
         };
         self.lease.renew(self.lease.length());
@@ -1763,6 +1767,28 @@ impl On<'_> {
     /// `http` run differed runs once more on `browser_fetch`, and one whose
     /// replay differed from the transport replays once more from the
     /// browser ([`Self::replays`]).
+    /// Converts an `IpBlock` failure from a sample's initial HTTP run into an
+    /// unhandled `HttpRun` so the sample falls through to `browser_sample()`
+    /// and `aside()` without running the handler on the 403.
+    fn sample_ip_blocked_fallback(answer: Answer) -> Result<HttpRun, Answer> {
+        if matches!(
+            &answer,
+            Answer::Failed(f) if f.block_cause() == Some(&BlockCause::IpBlock)
+        ) {
+            Ok(HttpRun {
+                answer,
+                escalated: None,
+                document: true,
+                encoding: None,
+                url: None,
+                removed_fields: RemovedFields::EMPTY,
+                lesson: None,
+            })
+        } else {
+            Err(answer)
+        }
+    }
+
     async fn sample(
         &self,
         tiering: &Tiering,
@@ -1781,6 +1807,7 @@ impl On<'_> {
                 Chosen::Sample(None),
             )
             .await
+            .or_else(Self::sample_ip_blocked_fallback)
         {
             Ok(ran) => ran,
             Err(answer) => return (answer, None),
@@ -2336,7 +2363,7 @@ impl On<'_> {
     ) -> Option<Result<HttpRun, Answer>> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
-        match self.found(tiering, page_id, facts, (choice, how)).await {
+        match self.found(tiering, page_id, facts).await {
             Found::Unreadable(call) => {
                 tiers.close(page_id);
                 record_tier(
@@ -2412,18 +2439,11 @@ impl On<'_> {
         }
     }
 
-    /// What the run `how` names on `choice` finds of its served page
-    /// `page_id`, whose `facts` it read as it was served, before the
-    /// Frontier learns from it or its handler runs, checked in one order on
-    /// every document tier, a tier race's first request included
-    /// ([`Found`]).
-    async fn found(
-        &self,
-        tiering: &Tiering,
-        page_id: &PageId,
-        facts: &PageFacts,
-        (choice, how): (&TierChoice, Chosen),
-    ) -> Found {
+    /// What an attempt finds of its served page `page_id`, whose `facts` it
+    /// read as it was served, before the Frontier learns from it or its
+    /// handler runs, checked in one order on every document tier, a tier
+    /// race's first request included ([`Found`]).
+    async fn found(&self, tiering: &Tiering, page_id: &PageId, facts: &PageFacts) -> Found {
         if let Some(call) = facts.escalated {
             return Found::Unreadable(call);
         }
@@ -2439,7 +2459,6 @@ impl On<'_> {
                         | BlockCause::ConsentRequired
                         | BlockCause::Decoy
                 )
-                || escalation::on_block(&cause, &self.met(choice, how)) == Action::Sample
             {
                 return Found::Blocked(cause, error);
             }
@@ -3262,6 +3281,19 @@ fn is_consent_wall(answer: &Answer) -> bool {
     matches!(
         answer,
         Answer::Failed(failure) if failure.block_cause() == Some(&BlockCause::ConsentRequired)
+    )
+}
+
+/// Whether `answer` failed with a non-consent Block cause (such as a Challenge
+/// or captcha) during the forced-tier consent wall probe: the probe only checks
+/// for a consent wall, so non-consent blocks fall through to the forced tier,
+/// which applies `fetch.block_classification` and records its own Provenance
+/// (ADRs 0048 and 0138).
+fn is_non_consent_block(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(failure.block_cause(), Some(cause) if *cause != BlockCause::ConsentRequired)
     )
 }
 

@@ -796,6 +796,14 @@ fn marked_run(
     let seeds: Vec<Value> = (1..=5)
         .map(|mark| json!({ "url": format!("{origin}{page}?mark={prefix}-{mark}"), "label": "page" }))
         .collect();
+    let mut more = json!({
+        "fetch": fetch,
+        "politeness": { "domain": { "concurrency": 1 } },
+        "frontier": { "learning": false },
+    });
+    if fetch.get("tier").and_then(Value::as_str) == Some("http") {
+        more["consent"] = json!({ "handling": "off" });
+    }
     let (started, records) = crawl(
         engine,
         proving_ground,
@@ -805,11 +813,7 @@ fn marked_run(
             "follow": "none",
             "fields": { "title": { "locator": { "kind": "css", "selector": "h1" } } },
         }),
-        &json!({
-            "fetch": fetch,
-            "politeness": { "domain": { "concurrency": 1 } },
-            "frontier": { "learning": false },
-        }),
+        &more,
     );
     assert!(started.get("result").is_some(), "{started}");
     assert_eq!(records.len(), 5, "{run_id}");
@@ -1219,8 +1223,8 @@ fn proxy_tiers(env: &TestEnv, run_id: &str) -> BTreeMap<String, String> {
 /// requests are samples, whose comparison moves the Label to
 /// `browser_fetch`; every page commits its Record, the refused one once
 /// retried, and the proxy tier stays where it was. Where the browser's
-/// run of such a sample is refused too, the proxy tier moves up and the
-/// request ends `blocked`.
+/// run of such a sample is refused too, without a proxy ladder configured
+/// the domain stays at `none` and the request ends `blocked`.
 ///
 /// Covers: setting:fetch.http_from, story:6-251
 #[test]
@@ -1290,7 +1294,10 @@ fn under_learned_a_refusal_of_the_transport_resamples_its_label_before_moving_th
                 BTreeSet::from(["browser_fetch".to_owned(), "http".to_owned()])
             )]),
             BTreeSet::new(),
-            BTreeSet::from(["datacenter".to_owned()]),
+            // Without a paid proxy ladder configured (ADR 0128 / story:8-221),
+            // a block that also refuses the browser spends nothing and keeps
+            // the domain at `none`.
+            BTreeSet::new(),
             3,
             vec!["succeeded", "succeeded", "succeeded", "blocked"],
         ),
@@ -1752,7 +1759,10 @@ fn every_site_file_leaves_from_a_sessions_own_transport(
             &[json!({ "url": document, "label": "page" })],
         ),
         &extraction,
-        &json!({ "fetch": { "tier": "http" } }),
+        &json!({
+            "fetch": { "tier": "http" },
+            "consent": { "handling": "off" },
+        }),
     );
     assert!(started.get("result").is_some(), "{started}");
     assert!(engine.finished());

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::SettingScope;
+use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
     RECORDING_INVALID, RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_START, Recording,
@@ -204,55 +205,65 @@ impl IntoFuture for Start {
             .settings
             .within(SettingScope::Run)
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
-        Box::pin(async move {
-            let (settings, timeout) = checked?;
-            let recording = self.params.recording.take();
-            start_recorded(
-                self.core,
-                RUN_START.name,
-                recording,
-                false,
-                |recording, recording_bytes, project| {
-                    self.params.settings = settings;
-                    self.params.timeout = timeout;
-                    self.params.project = project;
-                    self.params.recording = recording;
-                    self.params.recording_bytes = recording_bytes;
-                    self.params
-                },
-            )
-            .await
-        })
+        let recording = self.params.recording.take();
+        Box::pin(start_recorded(
+            self.core,
+            RUN_START.name,
+            recording,
+            false,
+            checked,
+            move |(settings, timeout), recording, recording_bytes, project| {
+                self.params.settings = settings;
+                self.params.timeout = timeout;
+                self.params.project = project;
+                self.params.recording = recording;
+                self.params.recording_bytes = recording_bytes;
+                self.params
+            },
+        ))
     }
 }
 
 /// Prepares `recording` (reading any replay file on `core`'s blocking pool and
 /// deriving any Daemon record path), builds the opener params with the resolved
 /// recording and project fields, and starts the Run on `core`.
-pub(crate) async fn start_recorded<P>(
+///
+/// Captures `engine_log_level()` synchronously on the calling thread before
+/// returning the future so blocking starts on an owned Tokio runtime follow the
+/// caller's subscriber level (ADR 0078).
+pub(crate) fn start_recorded<C, P>(
     core: Core,
     opener: &'static str,
     recording: Option<Recording>,
     detached: bool,
-    build_params: impl FnOnce(Option<Recording>, Option<String>, Option<ProjectSettings>) -> P,
-) -> Result<Run, Error>
+    checked: Result<C, Error>,
+    build_params: impl FnOnce(C, Option<Recording>, Option<String>, Option<ProjectSettings>) -> P
+    + Send
+    + 'static,
+) -> impl Future<Output = Result<Run, Error>> + Send + 'static
 where
+    C: Send + 'static,
     P: Serialize + Send + 'static,
 {
-    let (recording, recording_bytes) = prepare_recording(&core, recording).await?;
-    let record_path = daemon_record_path(&core, recording.as_ref());
-    let project = core.project().cloned();
-    let params = build_params(recording, recording_bytes, project);
-    start_on_core(
-        core,
-        opener,
-        params,
-        detached,
-        record_path,
-        |started: RunStarted| (started, ()),
-    )
-    .await
-    .map(|(run, ())| run)
+    let log_level = engine_log_level();
+    async move {
+        let checked = checked?;
+        let (recording, recording_bytes) = prepare_recording(&core, recording).await?;
+        let record_path = daemon_record_path(&core, recording.as_ref());
+        let project = core.project().cloned();
+        let params = build_params(checked, recording, recording_bytes, project);
+        start_on_core(
+            core,
+            opener,
+            params,
+            detached,
+            record_path,
+            log_level,
+            |started: RunStarted| (started, ()),
+        )
+        .await
+        .map(|(run, ())| run)
+    }
 }
 
 /// Returns the local file path to stream on Run end when `recording` is in
@@ -311,14 +322,15 @@ async fn prepare_recording(
     Ok((Some(recording), Some(encoded)))
 }
 
-/// Starts a Run on `core` with `opener`, `params`, `detached`, and optional
-/// Daemon `record_path`.
+/// Starts a Run on `core` with `opener`, `params`, `detached`, optional
+/// Daemon `record_path`, and `log_level` captured on the calling thread.
 async fn start_on_core<T, U, F>(
     core: Core,
     opener: &'static str,
     params: impl Serialize + Send + 'static,
     detached: bool,
     record_path: Option<PathBuf>,
+    log_level: LogLevel,
     split: F,
 ) -> Result<(Run, U), Error>
 where
@@ -326,7 +338,6 @@ where
     U: Send + 'static,
     F: FnOnce(T) -> (RunStarted, U) + Send + 'static,
 {
-    let log_level = engine_log_level();
     core.follow_log_level(log_level).await?;
     let answer: T = core.call(opener, &params).no_timeout().await?;
     let (started, extra) = split(answer);
@@ -417,7 +428,8 @@ impl ClientConnection {
         F: FnOnce(T) -> (RunStarted, U) + Send + 'static,
     {
         let core = self.core().clone();
-        start_on_core(core, opener, params, detached, None, split)
+        let log_level = engine_log_level();
+        start_on_core(core, opener, params, detached, None, log_level, split)
     }
 }
 

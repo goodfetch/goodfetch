@@ -161,7 +161,10 @@ fn a_domain_within_its_delay_holds_its_next_request_under_domain_delay() {
             format!("{STATUSES}/articles/A-0001"),
             format!("{STATUSES}/articles/A-0002"),
         ],
-        &json!({ "politeness": { "domain": { "delay": 3_600_000 } } }),
+        &json!({
+            "politeness": { "domain": { "delay": 3_600_000 } },
+            "site_preferences": { "respect_robots_txt": false },
+        }),
         "domain_delay",
         Handling::Answers,
     );

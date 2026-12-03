@@ -94,8 +94,10 @@ fn crawl_routes(label: &Value, run_id: &str) -> (Vec<Handled>, usize, Vec<String
 /// With `crawl.keep_url_fragment` on the Label, `#/a` and `#/b` are two
 /// requests and `#/a` again a duplicate; each is handled in the browser,
 /// forced or chosen under `auto` (never sampled on `http`), on its own
-/// view, and the site receives `/routes` once per request, the fragment
-/// never sent (the browser's own `/favicon.ico` aside).
+/// view, and under ADR 0143's default `crawl.browser.page_reuse: true` and
+/// `spare_page: live`, navigating `#/b` on the reused page is a same-document
+/// fragment navigation so the site receives `/routes` once with no fragment
+/// sent (the browser's own `/favicon.ico` aside).
 ///
 /// Covers: story:6-221, setting:crawl.keep_url_fragment, operation:page.evaluate
 #[rstest]
@@ -116,7 +118,7 @@ fn a_label_keeping_fragments_makes_each_route_a_request_the_browser_handles(#[ca
                 (false, json!("browser"), json!("view b")),
             ],
             2,
-            vec![ROUTES.to_owned(), ROUTES.to_owned()],
+            vec![ROUTES.to_owned()],
         )
     );
 }

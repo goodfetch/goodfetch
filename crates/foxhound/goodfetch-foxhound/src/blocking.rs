@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::ProductConnection;
-use goodfetch_collie_client::{Error, blocking};
+use goodfetch_collie_client::{Error, SecretRequest, blocking};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
@@ -191,6 +191,16 @@ impl Foxhound {
     #[must_use]
     pub fn identities(&self) -> Identities {
         self.connection.identities()
+    }
+
+    /// The engine's `secrets.resolve` requests as a blocking iterator, as
+    /// [`crate::Foxhound::secret_requests`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Foxhound::secret_requests`].
+    pub fn secret_requests(&self) -> Result<EventIter<SecretRequest>, Error> {
+        self.connection.secret_requests()
     }
 
     /// Shows each setting's effective value, the layer that set it and the

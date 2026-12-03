@@ -40,9 +40,11 @@ from goodfetch_collie import (
     StartedAs,
 )
 from goodfetch_test_support import (
+    REPLAY_WARC,
     ClientCaseRecord,
     TestEnv,
     Way,
+    replay_warc_script,
     scripted_engine_env,
     start_scripted_daemon,
     three_ways,
@@ -88,60 +90,79 @@ async def test_a_handlerless_start_takes_every_option_and_leaves_its_detached_ru
 ) -> None:
     """Each start sends every option given, and closing stops no detached Run."""
     caplog.set_level(logging.INFO, logger=START_LOGGER)
-    daemon = start_scripted_daemon(
-        test_env, "sdk-python/run/detached-starts-from-a-daemon.json", "socket"
+    replay_path = (test_env.folder / f"{way.value}-detached-shop.warc").resolve()
+    replay_path.write_bytes(REPLAY_WARC)
+    script = replay_warc_script(
+        test_env, "sdk-python/run/detached-starts-from-a-daemon.json", replay_path
     )
-    collie = await open_collie(way, test_env.env, engine="daemon")
-
-    recipe = await collie.start_recipe(
-        "shop-prices",
-        run_id="nightly-prices",
-        tags=["nightly", "prices"],
-        limits=Limits(requests=500),
-        settings={"timeout": {"wait": timedelta(seconds=5)}},
-        recording=Recording(mode=RecordingMode.replay, path="recordings/shop.warc"),
-        timeout=timedelta(hours=1),
-        detached=True,
-    )
-    extract = await collie.start_catalog_run(
-        ExtractTarget(
-            url=PRODUCTS.url,
-            schema=PRODUCTS.schema,
-            instruction="Read each product's name.",
-        ),
-        run_id="extract-products",
-        detached=True,
-    )
-    resumed = await collie.start_recipe(
-        "shop-prices", run_id="weekly-prices", detached=True
-    )
-    ended = await collie.start_catalog_run(
-        PlanReplayTarget(plan="plans/checkout.json"),
-        run_id="checkout-done",
-        detached=True,
-    )
-    agent = await collie.start_catalog_run(
-        AgentTarget(
-            url="https://shop.example/",
-            task="Find the cheapest kettle.",
-            expect={"found": True},
-            schema={"type": "object", "properties": {"unitPrice": {"type": "number"}}},
-            max_steps=20,
-        ),
-        run_id="cheapest-kettle",
-        timeout=None,
-        detached=True,
-    )
-    replay = await collie.start_catalog_run(
-        PlanReplayTarget(plan="plans/checkout.json"),
-        run_id="checkout-replay",
-        recording=Recording(mode=RecordingMode.record, path="recordings/checkout.warc"),
-        detached=True,
-    )
-    await recipe.close()
-    view = await collie.open_run("checkout-replay")
-    await view.close()
-    await collie.close()
+    daemon = start_scripted_daemon(test_env, script, "socket")
+    collie = None
+    completed = False
+    try:
+        collie = await open_collie(way, test_env.env, engine="daemon")
+        recipe = await collie.start_recipe(
+            "shop-prices",
+            run_id="nightly-prices",
+            tags=["nightly", "prices"],
+            limits=Limits(requests=500),
+            settings={"timeout": {"wait": timedelta(seconds=5)}},
+            recording=Recording(mode=RecordingMode.replay, path=str(replay_path)),
+            timeout=timedelta(hours=1),
+            detached=True,
+        )
+        extract = await collie.start_catalog_run(
+            ExtractTarget(
+                url=PRODUCTS.url,
+                schema=PRODUCTS.schema,
+                instruction="Read each product's name.",
+            ),
+            run_id="extract-products",
+            detached=True,
+        )
+        resumed = await collie.start_recipe(
+            "shop-prices", run_id="weekly-prices", detached=True
+        )
+        ended = await collie.start_catalog_run(
+            PlanReplayTarget(plan="plans/checkout.json"),
+            run_id="checkout-done",
+            detached=True,
+        )
+        agent = await collie.start_catalog_run(
+            AgentTarget(
+                url="https://shop.example/",
+                task="Find the cheapest kettle.",
+                expect={"found": True},
+                schema={
+                    "type": "object",
+                    "properties": {"unitPrice": {"type": "number"}},
+                },
+                max_steps=20,
+            ),
+            run_id="cheapest-kettle",
+            timeout=None,
+            detached=True,
+        )
+        replay = await collie.start_catalog_run(
+            PlanReplayTarget(plan="plans/checkout.json"),
+            run_id="checkout-replay",
+            recording=Recording(
+                mode=RecordingMode.record, path="recordings/checkout.warc"
+            ),
+            detached=True,
+        )
+        await recipe.close()
+        view = await collie.open_run("checkout-replay")
+        await view.close()
+        await collie.close()
+        collie = None
+        completed = True
+    finally:
+        try:
+            if collie is not None:
+                await collie.close()
+        finally:
+            if not completed:
+                daemon.kill()
     code = await exit_code(daemon.wait)
 
     with client_case.check("each start answers its Run as the engine started it"):
@@ -184,27 +205,31 @@ async def test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_clos
 ) -> None:
     """A start not detached is aborted on close; a resume and an end are logged."""
     caplog.set_level(logging.INFO, logger=START_LOGGER)
-    env = scripted_engine_env(
-        test_env, product, "sdk-python/run/handlerless-starts.json"
+    replay_path = (test_env.folder / f"{way.value}-attached-shop.warc").resolve()
+    replay_path.write_bytes(REPLAY_WARC)
+    script = replay_warc_script(
+        test_env, "sdk-python/run/handlerless-starts.json", replay_path
     )
+    env = scripted_engine_env(test_env, product, script)
     collie = await open_collie(way, env)
-
-    begun = await collie.start_recipe(
-        "shop-prices",
-        run_id="nightly-prices",
-        tags=["nightly", "prices"],
-        limits=Limits(requests=500),
-        settings={"timeout": {"wait": timedelta(seconds=5)}},
-        recording=Recording(mode=RecordingMode.replay, path="recordings/shop.warc"),
-        timeout=timedelta(hours=1),
-    )
-    await begun.close()
-    resumed = await collie.start_recipe("shop-prices", run_id="nightly-prices")
-    await resumed.finish()
-    ended = await collie.start_catalog_run(PRODUCTS, run_id="extract-products")
-    view = await collie.open_run("checkout-replay")
-    await view.close()
-    await collie.close()
+    try:
+        begun = await collie.start_recipe(
+            "shop-prices",
+            run_id="nightly-prices",
+            tags=["nightly", "prices"],
+            limits=Limits(requests=500),
+            settings={"timeout": {"wait": timedelta(seconds=5)}},
+            recording=Recording(mode=RecordingMode.replay, path=str(replay_path)),
+            timeout=timedelta(hours=1),
+        )
+        await begun.close()
+        resumed = await collie.start_recipe("shop-prices", run_id="nightly-prices")
+        await resumed.finish()
+        ended = await collie.start_catalog_run(PRODUCTS, run_id="extract-products")
+        view = await collie.open_run("checkout-replay")
+        await view.close()
+    finally:
+        await collie.close()
 
     with client_case.check("each start answers its Run as the engine started it"):
         assert [(run.id, run.started_as) for run in (begun, resumed, ended)] == [

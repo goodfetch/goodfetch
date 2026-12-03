@@ -821,14 +821,7 @@ impl Transport for FetchBackendTransport {
             let params = FetchRequestParams {
                 url: hop.url.as_str().to_owned(),
                 method: hop.method.as_str().to_owned(),
-                headers: hop
-                    .headers
-                    .iter()
-                    .map(|(name, value)| NetFetchHeader {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                    })
-                    .collect(),
+                headers: forwarded_headers(&hop.headers),
                 body: hop
                     .body
                     .as_ref()
@@ -876,6 +869,41 @@ impl Transport for FetchBackendTransport {
     fn proxy(&self) -> Option<url::Url> {
         self.fallback.proxy()
     }
+}
+
+/// Connection, framing, and `proxy-*` headers the engine owns itself on
+/// `net.fetch` (matching `goodfetch_engine::plugin_gate::ENGINE_HEADERS` and
+/// its `proxy-` prefix check): stripped before passing `hop.headers` into a
+/// Fetch backend's `fetch.request` call so a backend forwarding headers back
+/// to `net.fetch` is not refused with `plugin_call_back_refused` (ADR 0033;
+/// issue 2536).
+const ENGINE_FRAMING_HEADERS: [&str; 8] = [
+    "connection",
+    "content-length",
+    "host",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn forwarded_headers(headers: &crate::headers::Headers) -> Vec<NetFetchHeader> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !ENGINE_FRAMING_HEADERS
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header))
+                && !name
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("proxy-"))
+        })
+        .map(|(name, value)| NetFetchHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        })
+        .collect()
 }
 
 /// Whether `resolved` configures a logged-in Session (`session.source`) or
@@ -1912,5 +1940,31 @@ mod tests {
         )
         .unwrap();
         assert!(super::resolved_carries_session_credentials(&with_creds));
+    }
+
+    #[test]
+    fn forwarded_headers_strips_engine_owned_framing_headers() {
+        let mut headers = crate::headers::Headers::new();
+        headers.push("Content-Length", "4");
+        headers.push("Host", "pacing.test");
+        headers.push("Transfer-Encoding", "chunked");
+        headers.push("Connection", "keep-alive");
+        headers.push("Keep-Alive", "timeout=5");
+        headers.push("TE", "trailers");
+        headers.push("Trailer", "expires");
+        headers.push("Upgrade", "h2c");
+        headers.push("Proxy-Connection", "keep-alive");
+        headers.push("Content-Type", "application/json");
+        headers.push("X-Custom", "value");
+
+        let forwarded = super::forwarded_headers(&headers);
+        let pairs: Vec<(&str, &str)> = forwarded
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("content-type", "application/json"), ("x-custom", "value")]
+        );
     }
 }

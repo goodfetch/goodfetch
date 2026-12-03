@@ -107,10 +107,7 @@ impl On<'_> {
             // wins: the browser reads it (ADR 0119). Nor does a Challenge:
             // the navigation meets it in the browser, and the domain
             // learns the move (`escalation`).
-            let passed = match first
-                .found(tiering, served.page_id(), &facts, (&FETCHED, Chosen::Raced))
-                .await
-            {
+            let passed = match first.found(tiering, served.page_id(), &facts).await {
                 Found::Unreadable(_) => false,
                 Found::Blocked(cause, _) => {
                     first.on_block(&cause, &FETCHED, Chosen::Raced);

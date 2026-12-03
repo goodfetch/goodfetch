@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::home::{RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS};
-use goodfetch_test_client::{HomeLayout, robots_txt_read};
+use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache, cli};
 #[cfg(unix)]
 use rstest::rstest;
@@ -318,10 +318,9 @@ fn another_local_process_without_the_sessions_credentials_is_refused_and_the_ses
         .and_then(|rest| rest.split('/').next())
         .unwrap()
         .to_owned();
-    // The document's robots.txt read, which its navigation never waits
-    // for (ADR 0086), has reached the site: what the site sees from here
-    // on came through the relay from the other process.
-    robots_txt_read(&env, "relayed");
+    // With `site_preferences.read_robots_txt_for_navigation` off by default
+    // (#2448), no background robots.txt read follows the navigation: anything
+    // the site sees from here on came through the relay from the other process.
     let before = requests(&proving_ground).len();
 
     let answers: Vec<String> = [

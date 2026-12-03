@@ -358,6 +358,7 @@ fn private_gates_passes_candidate_when_private_component_run_succeeded() {
     );
 }
 
+/// Covers: story:4-93
 #[test]
 fn private_gates_passes_patch_even_when_fuzz_crash_is_open() {
     let workspace = Workspace::from_fixture("empty");
@@ -388,6 +389,7 @@ fn private_gates_passes_patch_even_when_fuzz_crash_is_open() {
     assert_eq!(github.writes(), Vec::new());
 }
 
+/// Covers: story:4-93
 #[test]
 fn private_gates_holds_minor_promotion_on_open_fuzz_crash_without_leaking_reason() {
     let workspace = Workspace::from_fixture("empty");

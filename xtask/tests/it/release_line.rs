@@ -847,6 +847,7 @@ fn live_check(created_at: &str, comments: &str) -> Vec<(String, String)> {
 
 const FUZZ_CRASH: &str = r#"[{"number": 5, "title": "Crash in protocol_frame (2026-11-20)"}, {"number": 6, "title": "Fuzzing runner setup"}]"#;
 
+/// Covers: story:4-93
 #[rstest]
 #[case::live_check_unexplained(
     live_check("2026-11-18T09:00:00Z", r#"[{"body": "Looking."}]"#),
@@ -912,6 +913,7 @@ fn patch(edit: impl FnOnce(&Workspace)) -> Workspace {
     workspace
 }
 
+/// Covers: story:4-93
 #[test]
 fn check_holds_a_patch_by_neither_live_checks_nor_fuzz_crashes() {
     let workspace = patch(|_| {});

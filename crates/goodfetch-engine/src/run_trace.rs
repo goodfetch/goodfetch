@@ -811,28 +811,81 @@ impl CallLog {
     /// full, and with a `debug` one once the Run has ended; a call that ends
     /// its Run writes its [`RawCallLine`] before that end.
     pub fn raw_call(&self, operation: &str, arrived_at: Timestamp, ended: Result<(), &str>) {
+        let _ = self.try_enqueue(operation, arrived_at, ended, None);
+    }
+
+    /// Records a raw call of `operation` that arrived at `arrived_at` and
+    /// ended as `ended`, waiting until the Run trace writer flushes the line
+    /// to `trace/calls.jsonl` (ADR 0099).
+    ///
+    /// Enqueueing stays non-blocking (`try_send`): when the writer's mailbox
+    /// is full, the line is dropped with a `warn` event rather than blocking
+    /// the call (ADR 0099 Note 3), and once the Run has ended it logs at
+    /// `debug`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already accepted by the
+    /// writer is still written.
+    pub async fn write_flushed(
+        &self,
+        operation: &str,
+        arrived_at: Timestamp,
+        ended: Result<(), &str>,
+    ) {
+        let (written, wrote) = oneshot::channel();
+        if !self.try_enqueue(operation, arrived_at, ended, Some(written)) {
+            return;
+        }
+        match wrote.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                %error,
+                operation,
+                "a raw call could not be written to the Run trace"
+            ),
+            Err(_) => tracing::debug!(
+                operation,
+                "a raw call is not in the Run trace: its Run has ended"
+            ),
+        }
+    }
+
+    fn try_enqueue(
+        &self,
+        operation: &str,
+        arrived_at: Timestamp,
+        ended: Result<(), &str>,
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    ) -> bool {
         let line = match encode_raw_call_line(operation, arrived_at, ended) {
             Ok(line) => line,
             Err(error) => {
                 tracing::warn!(%error, "a raw call line of the Run trace cannot be encoded");
-                return;
+                return false;
             }
         };
         let sent = self.0.try_send(Entry::Append {
             log: Log::Calls,
             line,
-            written: None,
+            written,
         });
         match sent {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => tracing::warn!(
-                operation,
-                "a raw call is not in the Run trace: its writer's mailbox is full"
-            ),
-            Err(TrySendError::Closed(_)) => tracing::debug!(
-                operation,
-                "a raw call is not in the Run trace: its Run has ended"
-            ),
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(
+                    operation,
+                    "a raw call is not in the Run trace: its writer's mailbox is full"
+                );
+                false
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    operation,
+                    "a raw call is not in the Run trace: its Run has ended"
+                );
+                false
+            }
         }
     }
 }
@@ -877,6 +930,21 @@ impl RawCallLine {
     pub fn write(&self, ended: Result<(), &str>) {
         if self.written.set(()).is_ok() {
             self.log.raw_call(self.operation, self.arrived_at, ended);
+        }
+    }
+
+    /// Writes the line, the call `ended` as it says, unless it was written,
+    /// and waits until the Run trace writer flushes it to `trace/calls.jsonl`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already accepted by the
+    /// writer is still written.
+    pub async fn write_flushed(&self, ended: Result<(), &str>) {
+        if self.written.set(()).is_ok() {
+            self.log
+                .write_flushed(self.operation, self.arrived_at, ended)
+                .await;
         }
     }
 }

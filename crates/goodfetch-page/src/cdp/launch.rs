@@ -54,8 +54,8 @@ use goodfetch_engine::sandbox_probe::{self, Probed};
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
 use goodfetch_protocol::browser_cache::{
-    BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
-    READ_ONLY, VERIFY,
+    ArtifactKind, BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails,
+    MissingBrowser, READ_ONLY, VERIFY,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::page::BROWSER_HEADLESS;
@@ -490,7 +490,7 @@ pub(crate) async fn launch(
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
     if let Launcher::CdpEndpoint(endpoint) = launcher {
-        return launch_cdp_endpoint((run, on), endpoint, window, stopping).await;
+        return launch_cdp_endpoint((run, on), (endpoint, home, pins), window, stopping).await;
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
     let headless = window == Window::Headless;
@@ -602,20 +602,45 @@ async fn check_sandbox_probe(
 }
 
 /// Connects a Run's pooled browser to a loopback CDP WebSocket endpoint via
-/// `cdp::borrowed::open_local_ws` (validating `ip.is_loopback()`). `stopping`
-/// asks it to close within the Run's `timeout.close`, draining both the CDP
-/// driver and WebSocket bridge tasks on shutdown (issue 2594).
+/// `cdp::borrowed::open_local_ws` (validating `ip.is_loopback()`). When `pins`
+/// carries a platform-independent browser fixture (as B2's pool cells do,
+/// #2180), prepares and holds it through [`BrowserCache::prepare`] so
+/// `browser_cache.verify` and `C7.cache_digests` are exercised on the pool
+/// launch path. `stopping` asks it to close within the Run's `timeout.close`,
+/// draining both the CDP driver and WebSocket bridge tasks on shutdown
+/// (issue 2594).
 ///
 /// # Errors
 ///
+/// The Browser cache's codes when preparing a pinned fixture build fails, or
 /// `browser_launch_failed` when `endpoint.url()` is not a loopback `ws://`
 /// address, refuses the connection, or the Run trace's CDP log cannot start.
 async fn launch_cdp_endpoint(
     (run, on): (&BrowserRun, &RunIdentity),
-    endpoint: &CdpEndpoint,
+    (endpoint, home, pins): (&CdpEndpoint, &Home, &Pins),
     window: Window,
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
+    let held = if let Some(pinned) = pins
+        .for_platform(None)
+        .find(|artifact| artifact.id.kind == ArtifactKind::Browser)
+    {
+        let cache = browser_cache(on, home);
+        let fetching = fetching(on).await;
+        let prepared = cache
+            .prepare(
+                pinned,
+                &pins.pinned_by,
+                &fetching,
+                on.clock().timestamp(),
+                &mut |_progress| {},
+            )
+            .await
+            .map_err(|error| error.to_call_error())?;
+        Some(prepared.artifact)
+    } else {
+        None
+    };
     let executable = Path::new(endpoint.url());
     let socket = super::borrowed::open_local_ws(endpoint.url()).await?;
     let log = command_log(run, executable).await?;
@@ -635,7 +660,7 @@ async fn launch_cdp_endpoint(
         on.clone(),
         (connection.clone(), driver, bridge, stop_transport),
         stopping,
-        (exits, released.clone()),
+        (exits, released.clone(), held),
     ));
     Ok(Launched {
         connection,
@@ -661,7 +686,11 @@ async fn supervise_cdp_endpoint(
         CancellationToken,
     ),
     stopping: CancellationToken,
-    (exits, released): (watch::Sender<Option<BrowserExit>>, CancellationToken),
+    (exits, released, held): (
+        watch::Sender<Option<BrowserExit>>,
+        CancellationToken,
+        Option<HeldArtifact>,
+    ),
 ) {
     let close = Deadline::of_resolved(on.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
     let closed = async {
@@ -691,7 +720,7 @@ async fn supervise_cdp_endpoint(
             (&mut bridge).await;
         }
     }
-    drop(connection);
+    drop((connection, held));
     exits.send_replace(Some(BrowserExit {
         code: stopping.is_cancelled().then_some(0),
         signal: None,
@@ -1303,7 +1332,7 @@ mod tests {
                     live.run.identity.clone(),
                     (connection.clone(), driver, bridge, stop_transport),
                     stopping,
-                    (exits, released.clone()),
+                    (exits, released.clone(), None),
                 ),
                 async move {
                     let res = connection

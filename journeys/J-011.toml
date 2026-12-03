@@ -25,7 +25,7 @@ tasks = [
 ]
 
 [surfaces]
-cli = "M1"
+cli = "M4"
 sdk-rust = "M2"
 sdk-typescript = "M2"
 sdk-python = "M2"

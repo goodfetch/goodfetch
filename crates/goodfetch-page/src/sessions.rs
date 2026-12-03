@@ -569,35 +569,40 @@ const POOL_BORROWED: Attributes = Attributes {
 /// (`BrowserPages::open`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageRole {
-    /// Interactive caller page: always opened shown (`Visibility::Visible`).
+    /// Interactive caller page: opened visible (`Visibility::Visible`).
     Interactive,
-    /// Crawl browser-tier pool page: opened hidden (`Visibility::Hidden`) when
-    /// headless, non-stealth, and engine-launched so Chromium skips
-    /// `/favicon.ico` fetches (#1608, #2100), and may reuse a Spare page held
-    /// by the Session first when `reuse_spare` is true (ADR 0143; #2182).
+    /// Crawl browser-tier pool page: opened visible (`Visibility::Visible`) so
+    /// `window.innerHeight` and `IntersectionObserver` work, while headless,
+    /// non-stealth, engine-launched pool Sessions suppress `/favicon.ico` in
+    /// interception (#2100), and may reuse a Spare page held by the Session
+    /// first when `reuse_spare` is true (ADR 0143; #2182).
     Pool { reuse_spare: bool },
 }
 
-/// Target visibility for a Foxhound browser-tier pool page (#2100).
+/// Whether a Foxhound browser-tier pool Session suppresses Chromium's implicit
+/// `/favicon.ico` subresource probes in interception (#2100).
 ///
-/// Headless, non-stealth, engine-launched pool pages open with
-/// `Target.createTarget { hidden: true }` so Chromium has no tab UI icon to
-/// draw and never issues extra `/favicon.ico` requests. Headful, `stealth`,
-/// and Borrowed-browser Sessions stay `Visibility::Visible`.
-fn pool_page_visibility(open: &Session) -> Visibility {
-    let settings = SessionSettings::new(
-        &open.settings,
-        open.run.identity.settings().map(RunSettings::resolved),
-    );
-    let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
-    if headless
-        && open.access_mode != crate::access_mode::AccessMode::Stealth
-        && open.borrowed_source.is_none()
+/// Headless, non-stealth, engine-launched pool Sessions suppress default
+/// `/favicon.ico` requests so pool pages stay visible (`Visibility::Visible`,
+/// keeping `window.innerHeight` and `IntersectionObserver` functional) without
+/// sending spurious favicon traffic to target sites. Headful, `stealth`,
+/// Borrowed-browser, and interactive (`Opener::Default`) Sessions leave
+/// `/favicon.ico` untouched.
+fn pool_suppresses_favicon(
+    opener: &Opener,
+    own: &Values,
+    run: &BrowserRun,
+    access_mode: crate::access_mode::AccessMode,
+    borrowed: Option<&BorrowedTarget>,
+) -> bool {
+    if !matches!(opener, Opener::Pool { .. })
+        || access_mode == crate::access_mode::AccessMode::Stealth
+        || borrowed.is_some()
     {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
+        return false;
     }
+    let settings = SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
+    value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0)
 }
 
 /// Who opens a Session no `run.new_session` call opens.
@@ -1443,7 +1448,7 @@ impl Sessions {
             );
             let session = session_id(run.identity.id(), position);
             let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 borrowed,
                 (relay.is_some(), proxy.is_some()),
@@ -1455,7 +1460,7 @@ impl Sessions {
                 saved_identity_name.as_deref(),
                 Some((&self.approvals, context)),
                 (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            );
+            ));
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState {
                     storage: carried.storage_map(),
@@ -1813,18 +1818,22 @@ impl Sessions {
         // The Run may have stopped while its record was written: a Session
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
-        let interception = session_interception(
-            (&session, run),
-            borrowed,
-            (relay.is_some(), proxy.is_some()),
-            signing,
-            gpc.header_only(),
-            identity.mode == crate::access_mode::AccessMode::Identified,
-            own.clone(),
-            resolved.source_domains.clone(),
-            saved_identity_name.as_deref(),
-            Some((&self.approvals, context)),
-            (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+        let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
+        let interception = Arc::new(
+            session_interception(
+                (&session, run),
+                borrowed,
+                (relay.is_some(), proxy.is_some()),
+                signing,
+                gpc.header_only(),
+                identity.mode == crate::access_mode::AccessMode::Identified,
+                own.clone(),
+                resolved.source_domains.clone(),
+                saved_identity_name.as_deref(),
+                Some((&self.approvals, context)),
+                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+            )
+            .with_suppress_favicon(suppress_favicon),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState {
@@ -2003,10 +2012,10 @@ impl Sessions {
         let open_session = Arc::clone(&open);
         let clock = run.identity.clock();
         let mut budget = OpenBudget::new(page_open_deadline(&run.identity), clock);
-        let visibility = match role {
-            PageRole::Interactive => Visibility::Visible,
-            PageRole::Pool { .. } => pool_page_visibility(&open),
-        };
+        // Interactive and pool pages both open visible (`Visibility::Visible`)
+        // so `window.innerHeight` and `IntersectionObserver` work; only
+        // engine-only `browser_fetch` hops open `Visibility::Hidden` (#1608,
+        // #2100).
         // The whole non-launch opening of a page — making or moving its
         // Session's browser context (with recycle carry-over), creating and
         // preparing its target, and taking it into the Session — is bounded
@@ -2014,11 +2023,11 @@ impl Sessions {
         // `timeout.launch` (ADR 0080, #2683, #2813).
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match Box::pin(open.seat.new_page(visibility, &mut budget)).await
-        {
-            Ok(opened) => opened,
-            Err(error) => return Err(open_session.life.settled(error).await),
-        };
+        let (driver, in_browser) =
+            match Box::pin(open.seat.new_page(Visibility::Visible, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(open_session.life.settled(error).await),
+            };
         let driver = driver
             .with_value(value, clock)
             .with_progress(run.progress.clone(), clock)
@@ -2131,7 +2140,7 @@ impl Sessions {
                 TaskStarter::clone(&owner),
             );
             let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 None,
                 (false, false),
@@ -2143,7 +2152,7 @@ impl Sessions {
                 None,
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
-            );
+            ));
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
@@ -4322,7 +4331,7 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let interception = session_interception(
+    let interception = Arc::new(session_interception(
         (&session, run),
         borrowed.as_ref(),
         (relay.is_some(), proxy.is_some()),
@@ -4334,7 +4343,7 @@ async fn reopened_session(
         reopened_source.saved_identity_name.as_deref(),
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-    );
+    ));
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -5604,7 +5613,7 @@ fn session_interception(
         Option<&FingerprintPlan>,
         &SessionEmulation,
     ),
-) -> Arc<SessionInterception> {
+) -> SessionInterception {
     let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
     let replay_script = run
         .engine
@@ -5653,19 +5662,17 @@ fn session_interception(
             caller_actor_label(context, run.identity.is_recipe_run()),
         )
     });
-    Arc::new(
-        SessionInterception::new(
-            session.clone(),
-            lookups,
-            signing,
-            send_gpc_header,
-            identified,
-            own_settings,
-        )
-        .with_caching(caching)
-        .with_source_domains(source_domains, approval_ctx)
-        .with_replay_script(replay_script),
+    SessionInterception::new(
+        session.clone(),
+        lookups,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
     )
+    .with_caching(caching)
+    .with_source_domains(source_domains, approval_ctx)
+    .with_replay_script(replay_script)
 }
 
 /// Forgets what `open`, the Session `session` that ended, kept in its own
@@ -6047,4 +6054,105 @@ fn action_timeout(identity: &RunIdentity) -> (SettingLimit, Duration) {
         &TIMEOUT_ACTION,
     );
     (action.limit().clone(), action.duration())
+}
+
+#[cfg(test)]
+mod favicon_suppression_tests {
+    use super::{
+        BorrowedTarget, CdpUrl, CdpUrlOrigin, Opener, SettingsLayer, pool_suppresses_favicon,
+    };
+    use crate::access_mode::AccessMode;
+    use crate::live_run::LiveRun;
+    use goodfetch_engine::settings::Values;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Map, json};
+
+    fn pool_opener() -> Opener {
+        Opener::Pool {
+            address_ordinal: None,
+            proxy_kind: None,
+            local_cdp: None,
+        }
+    }
+
+    fn borrowed_target() -> BorrowedTarget {
+        BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: "http://127.0.0.1:9222".to_owned(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+            exclusive: false,
+        }
+    }
+
+    #[test]
+    fn pool_suppresses_favicon_only_for_headless_non_stealth_engine_launched_pool_sessions() {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+            let run = &live.run;
+            let own = Values::default();
+            let borrowed = borrowed_target();
+
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Identified,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Stealth,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                Some(&borrowed)
+            ));
+            assert!(!pool_suppresses_favicon(
+                &Opener::Default,
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+
+            drop(live);
+            engine.await;
+
+            // Headful pool Session does not suppress `/favicon.ico`.
+            let headful_env = TestEnv::new();
+            let headful_settings =
+                Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+            let (headful_live, headful_engine) =
+                LiveRun::start_with_settings(&headful_env, headful_settings).await;
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                &headful_live.run,
+                AccessMode::Standard,
+                None
+            ));
+            drop(headful_live);
+            headful_engine.await;
+        });
+    }
 }

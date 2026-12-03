@@ -44,8 +44,9 @@ pub const CACHE_DROP_UNAPPROVED_METHOD: &str = "$/cache_drop_unapproved";
 /// headroom under [`crate::framing::MAX_MESSAGE_BYTES`]).
 pub const MAX_REMOTE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Headroom reserved for the JSON-RPC envelope around `params` or `result`.
-const FRAME_ENVELOPE_HEADROOM: usize = 4096;
+/// Maximum serialized JSON payload bytes allowed for a reverse cache RPC
+/// frame (16 MiB JSON-RPC message ceiling minus 4 KiB envelope headroom).
+const MAX_REMOTE_WIRE_BYTES: usize = 16 * 1024 * 1024 - 4096;
 
 /// Link-derived security and resource scope enforced by [`handle_remote_request`]
 /// for every reverse `$/cache_*` request arriving from a Browser host (ADRs 0046,
@@ -98,8 +99,7 @@ fn fits_wire_frame(value: &impl Serialize) -> bool {
     }
 
     let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).is_ok()
-        && counter.0 < crate::framing::MAX_MESSAGE_BYTES.saturating_sub(FRAME_ENVELOPE_HEADROOM)
+    serde_json::to_writer(&mut counter, value).is_ok() && counter.0 < MAX_REMOTE_WIRE_BYTES
 }
 
 /// Decoupled reverse JSON-RPC transport used by a Browser host's
@@ -408,19 +408,12 @@ impl WireStale {
         }
     }
 
-    fn into_stale_scoped(
+    fn into_stale_with(
         self,
-        scope: &RemoteCacheScope,
-        translate_session: &impl Fn(&str) -> Option<SessionId>,
+        convert_partition: impl FnOnce(WirePartition, &str) -> Option<Partition>,
     ) -> Option<Stale> {
         let e = self.entry;
-        let partition = e
-            .partition
-            .into_partition_scoped(scope, translate_session)?;
-        let keeper_partition = partition.keeper.as_ref().and_then(Keeper::partition);
-        if e.kept_in != PUBLIC && keeper_partition.as_deref() != Some(e.kept_in.as_str()) {
-            return None;
-        }
+        let partition = convert_partition(e.partition, &e.kept_in)?;
         let run_id = match e.run_id {
             Some(raw) => Some(RunId::parse(&raw).ok()?),
             None => None,
@@ -447,32 +440,23 @@ impl WireStale {
         })
     }
 
-    fn into_stale_unscoped(self) -> Option<Stale> {
-        let e = self.entry;
-        let run_id = match e.run_id {
-            Some(raw) => Some(RunId::parse(&raw).ok()?),
-            None => None,
-        };
-        Some(Stale {
-            conditions: self.conditions,
-            entry: Box::new(Entry {
-                partition: e.partition.into_partition_unscoped()?,
-                kept_in: e.kept_in,
-                vary_key: e.vary_key,
-                replay_key: e.replay_key,
-                stored: Stored {
-                    method: e.stored.method,
-                    url: e.stored.url,
-                    request_headers: e.stored.request_headers,
-                    head: e.stored.head.into(),
-                    fetched_at: decode_time(e.stored.fetched_at)?,
-                },
-                body_sha256: e.body_sha256,
-                body_size: e.body_size,
-                run_id,
-                scope: e.scope.into(),
-            }),
+    fn into_stale_scoped(
+        self,
+        scope: &RemoteCacheScope,
+        translate_session: &impl Fn(&str) -> Option<SessionId>,
+    ) -> Option<Stale> {
+        self.into_stale_with(|wire_partition, kept_in| {
+            let partition = wire_partition.into_partition_scoped(scope, translate_session)?;
+            let keeper_partition = partition.keeper.as_ref().and_then(Keeper::partition);
+            if kept_in != PUBLIC && keeper_partition.as_deref() != Some(kept_in) {
+                return None;
+            }
+            Some(partition)
         })
+    }
+
+    fn into_stale_unscoped(self) -> Option<Stale> {
+        self.into_stale_with(|wire_partition, _| wire_partition.into_partition_unscoped())
     }
 }
 

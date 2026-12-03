@@ -2968,3 +2968,383 @@ fn shared_politeness_cache_hit_raises_reported_timeout() {
         owner.wait().await;
     });
 }
+
+/// Reads one RESP2 array command from `reader`, returning `None` on EOF.
+async fn read_resp_array(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut header = String::new();
+    let n = reader.read_line(&mut header).await.ok()?;
+    if n == 0 {
+        return None;
+    }
+    let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut len_line = String::new();
+        reader.read_line(&mut len_line).await.ok()?;
+        let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+        let mut buf = vec![0u8; len + 2];
+        reader.read_exact(&mut buf).await.ok()?;
+        buf.truncate(len);
+        parts.push(buf);
+    }
+    Some(parts)
+}
+
+/// Formats a RESP2 `CLUSTER SLOTS` reply advertising `[0..=16383]` on `127.0.0.1:port`.
+fn resp_single_shard_slots(port: u16) -> Vec<u8> {
+    format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n").into_bytes()
+}
+
+/// Runs a minimal loopback RESP2 cluster node for testing `MOVED` -> `NOSCRIPT`
+/// recovery. When `redirect_to` is `Some(port)`, `EVALSHA`/`EVAL` answer
+/// `-MOVED 0 127.0.0.1:<port>`; otherwise the node serves scripts from its own
+/// SHA1 cache (answering `-NOSCRIPT` on unknown `EVALSHA` and caching on
+/// `SCRIPT LOAD` / `EVAL`, matching Valkey).
+async fn serve_fake_cluster_node(
+    listener: tokio::net::TcpListener,
+    advertised_seed_port: u16,
+    redirect_to: Option<u16>,
+    loaded_scripts: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    owner: TaskOwner,
+) {
+    let token = owner.token().clone();
+    loop {
+        let accepted = tokio::select! {
+            () = token.cancelled() => break,
+            res = listener.accept() => res,
+        };
+        let Ok((socket, _)) = accepted else {
+            break;
+        };
+        let loaded = Arc::clone(&loaded_scripts);
+        let conn_token = token.clone();
+        owner.spawn(async move {
+            let (read_half, mut write_half) = socket.into_split();
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let cmd = tokio::select! {
+                    () = conn_token.cancelled() => break,
+                    cmd = read_resp_array(&mut reader) => cmd,
+                };
+                let Some(args) = cmd else {
+                    break;
+                };
+                let verb = args
+                    .first()
+                    .map(|b| String::from_utf8_lossy(b).to_ascii_uppercase())
+                    .unwrap_or_default();
+                let reply: Vec<u8> = match verb.as_str() {
+                    "PING" => b"+PONG\r\n".to_vec(),
+                    "CLUSTER" => resp_single_shard_slots(advertised_seed_port),
+                    "SCRIPT" => {
+                        let sub = args
+                            .get(1)
+                            .map(|b| String::from_utf8_lossy(b).to_ascii_uppercase())
+                            .unwrap_or_default();
+                        if sub == "LOAD" {
+                            let source = args
+                                .get(2)
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_default();
+                            let sha = redis::Script::new(&source).get_hash().to_owned();
+                            loaded.lock().await.insert(sha.clone());
+                            format!("${}\r\n{sha}\r\n", sha.len()).into_bytes()
+                        } else {
+                            b"+OK\r\n".to_vec()
+                        }
+                    }
+                    "EVALSHA" => {
+                        if let Some(target_port) = redirect_to {
+                            format!("-MOVED 0 127.0.0.1:{target_port}\r\n").into_bytes()
+                        } else {
+                            let sha = args
+                                .get(1)
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_default();
+                            if loaded.lock().await.contains(&sha) {
+                                b"*2\r\n:1\r\n:1\r\n".to_vec()
+                            } else {
+                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n".to_vec()
+                            }
+                        }
+                    }
+                    "EVAL" => {
+                        if let Some(target_port) = redirect_to {
+                            format!("-MOVED 0 127.0.0.1:{target_port}\r\n").into_bytes()
+                        } else {
+                            let source = args
+                                .get(1)
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_default();
+                            let sha = redis::Script::new(&source).get_hash().to_owned();
+                            loaded.lock().await.insert(sha);
+                            b"*2\r\n:1\r\n:1\r\n".to_vec()
+                        }
+                    }
+                    _ => b"+OK\r\n".to_vec(),
+                };
+                if write_half.write_all(&reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// When a Cluster `EVALSHA` is redirected via `MOVED` to a shard that was
+/// absent from the client's cached `CLUSTER SLOTS` view (and therefore skipped
+/// by `AllNodes` `SCRIPT LOAD`), `PolitenessStore` falls back to key-routed
+/// `EVAL`, populates that shard's script cache, counts one
+/// `Row::PolitenessScriptSends`, and serves subsequent calls via `EVALSHA`
+/// without returning `StoreError::Unrecognized(Server(NoScript))` (ADRs 0053
+/// and 0140).
+///
+/// Covers: story:3-83
+#[test]
+fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_script_load() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let seed_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let seed_port = seed_listener.local_addr().unwrap().port();
+        let target_port = target_listener.local_addr().unwrap().port();
+
+        let seed_scripts = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let target_scripts = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+
+        let seed_owner = owner.child();
+        let target_owner = owner.child();
+        owner.spawn(serve_fake_cluster_node(
+            seed_listener,
+            seed_port,
+            Some(target_port),
+            Arc::clone(&seed_scripts),
+            seed_owner,
+        ));
+        owner.spawn(serve_fake_cluster_node(
+            target_listener,
+            seed_port,
+            None,
+            Arc::clone(&target_scripts),
+            target_owner,
+        ));
+
+        let config = PolitenessStoreConfiguration::read(&json!({
+            "namespace": "cluster-moved-noscript",
+            "addressing": {
+                "kind": "cluster",
+                "nodes": [format!("redis://127.0.0.1:{seed_port}")],
+            },
+        }))
+        .unwrap();
+        let work = CountedWork::default();
+        let store = PolitenessStore::connect(&config, None)
+            .await
+            .unwrap()
+            .with_work(work.clone());
+
+        assert!(
+            target_scripts.lock().await.is_empty(),
+            "target shard omitted from stale CLUSTER SLOTS must start with an empty script cache"
+        );
+
+        let first = store
+            .take("redirected.example", "h1", 1, LONG_LEASE)
+            .await
+            .expect("MOVED + NOSCRIPT must recover via key-routed EVAL");
+        assert_eq!(first, Lease::Granted { in_flight: 1 });
+        assert_eq!(
+            work.read(Row::PolitenessScriptSends),
+            1,
+            "NOSCRIPT fallback must count exactly one Row::PolitenessScriptSends"
+        );
+        assert_eq!(
+            target_scripts.lock().await.len(),
+            1,
+            "EVAL fallback must populate the target shard's script cache"
+        );
+
+        let second = store
+            .take("redirected.example", "h2", 2, LONG_LEASE)
+            .await
+            .expect("second call must hit the cached script via EVALSHA");
+        assert_eq!(second, Lease::Granted { in_flight: 1 });
+        assert_eq!(
+            work.read(Row::PolitenessScriptSends),
+            1,
+            "cached EVALSHA hit must not increment Row::PolitenessScriptSends again"
+        );
+
+        owner.cancel();
+        owner.wait().await;
+    });
+}
+
+/// Picks one Politeness key per primary slot range of a 3-primary Valkey Cluster.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test inspects CLUSTER SLOTS and CLUSTER KEYSLOT on its Valkey Cluster container"
+)]
+async fn find_keys_across_cluster_primaries(seed_url: &str, namespace: &str) -> Vec<String> {
+    let seed_client = redis::Client::open(seed_url).unwrap();
+    let mut seed_conn = seed_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let raw_slots: redis::Value = redis::cmd("CLUSTER")
+        .arg("SLOTS")
+        .query_async(&mut seed_conn)
+        .await
+        .unwrap();
+    let redis::Value::Array(ranges) = raw_slots else {
+        panic!("expected CLUSTER SLOTS array, got {raw_slots:?}");
+    };
+    let mut slot_ranges: Vec<(u16, u16)> = ranges
+        .iter()
+        .map(|entry| {
+            let redis::Value::Array(items) = entry else {
+                panic!("expected slot range array");
+            };
+            let redis::Value::Int(start) = items[0] else {
+                panic!("expected slot range start");
+            };
+            let redis::Value::Int(end) = items[1] else {
+                panic!("expected slot range end");
+            };
+            (u16::try_from(start).unwrap(), u16::try_from(end).unwrap())
+        })
+        .collect();
+    slot_ranges.sort_unstable();
+    assert_eq!(slot_ranges.len(), 3, "expected 3 cluster primaries");
+
+    let mut chosen: Vec<Option<String>> = vec![None; 3];
+    for candidate_idx in 0u32..1000 {
+        let key = format!("shard-{candidate_idx}.example");
+        let tagged = format!("{namespace}:politeness:0:{{{key}}}:permits");
+        let slot: u16 = redis::cmd("CLUSTER")
+            .arg("KEYSLOT")
+            .arg(&tagged)
+            .query_async(&mut seed_conn)
+            .await
+            .unwrap();
+        for (shard_idx, (start, end)) in slot_ranges.iter().enumerate() {
+            if chosen[shard_idx].is_none() && (*start..=*end).contains(&slot) {
+                chosen[shard_idx] = Some(key.clone());
+            }
+        }
+        if chosen.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|k| k.expect("found key for every primary slot range"))
+        .collect()
+}
+
+/// Flushes the Lua script cache on every primary in a Valkey Cluster container.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test runs SCRIPT FLUSH against each primary in its Valkey Cluster container"
+)]
+async fn flush_cluster_scripts(urls: &[String]) {
+    for url in urls {
+        let client = redis::Client::open(url.as_str()).unwrap();
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .exec_async(&mut conn)
+            .await
+            .unwrap();
+    }
+}
+
+/// Against a real 3-primary Valkey Cluster container on Linux, flushing the
+/// script cache across every primary recovers cleanly across keys hashing to
+/// all three primaries with zero `NoScript` errors, increments
+/// `Row::PolitenessScriptSends` during recovery, and returns to zero
+/// additional script sends once each primary caches the scripts again (ADRs
+/// 0053 and 0140).
+///
+/// Covers: story:3-83
+#[cfg(target_os = "linux")]
+#[test]
+fn cluster_store_recovers_across_all_primaries_after_script_flush() {
+    let env = TestEnv::new();
+    let cluster = ValkeyCluster::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let urls = cluster.urls();
+        let config = PolitenessStoreConfiguration::read(&json!({
+            "namespace": "cluster-flush-test",
+            "addressing": { "kind": "cluster", "nodes": &urls },
+        }))
+        .unwrap();
+        let work = CountedWork::default();
+        let store = PolitenessStore::connect(&config, None)
+            .await
+            .unwrap()
+            .with_work(work.clone());
+
+        let keys_per_primary =
+            find_keys_across_cluster_primaries(&urls[0], "cluster-flush-test").await;
+
+        // Steady state after connect: zero script sends across all 3 primaries.
+        for key in &keys_per_primary {
+            let lease = store.take(key, "steady", 1, LONG_LEASE).await.unwrap();
+            assert_eq!(lease, Lease::Granted { in_flight: 1 });
+            store.give_back(key, "steady").await.unwrap();
+        }
+        assert_eq!(
+            work.read(Row::PolitenessScriptSends),
+            0,
+            "steady-state Cluster EVALSHA calls must send zero scripts"
+        );
+
+        flush_cluster_scripts(&urls).await;
+
+        // First pass after SCRIPT FLUSH: every primary recovers with zero NoScript errors.
+        for key in &keys_per_primary {
+            let lease = store.take(key, "after-flush", 1, LONG_LEASE).await.unwrap();
+            assert_eq!(lease, Lease::Granted { in_flight: 1 });
+            assert!(store.renew(key, "after-flush", LONG_LEASE).await.unwrap());
+            store.give_back(key, "after-flush").await.unwrap();
+            let paced = store
+                .pace(key, Duration::from_millis(200), 0)
+                .await
+                .unwrap();
+            assert_eq!(paced, Pace::Now);
+        }
+        let sends_after_recovery = work.read(Row::PolitenessScriptSends);
+        let expected_sends = u64::try_from(keys_per_primary.len()).unwrap() * 4;
+        assert_eq!(
+            sends_after_recovery, expected_sends,
+            "NOSCRIPT recovery across all 3 flushed primaries x 4 scripts must count exact Row::PolitenessScriptSends"
+        );
+
+        // Second pass on all 3 primaries: scripts are cached again, so zero new sends.
+        for key in &keys_per_primary {
+            let lease = store.take(key, "cached-again", 1, LONG_LEASE).await.unwrap();
+            assert_eq!(lease, Lease::Granted { in_flight: 1 });
+            assert!(store.renew(key, "cached-again", LONG_LEASE).await.unwrap());
+            store.give_back(key, "cached-again").await.unwrap();
+            let paced = store
+                .pace(key, Duration::from_millis(200), 0)
+                .await
+                .unwrap();
+            assert!(matches!(paced, Pace::Wait(_) | Pace::Now));
+        }
+        assert_eq!(
+            work.read(Row::PolitenessScriptSends),
+            sends_after_recovery,
+            "post-recovery EVALSHA calls must hit cached scripts on every primary with zero extra sends"
+        );
+    });
+}

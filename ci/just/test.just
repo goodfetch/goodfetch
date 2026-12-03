@@ -955,7 +955,15 @@ test suite *packages:
           bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
           cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
           lpt_cfg="${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-}"
-          if [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+          meta_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE:-}"
+          meta_cargo_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE:-}"
+          meta_profile_ok=false
+          if [[ "$meta_profile" == ci || "$meta_profile" == default || "$meta_profile" == t3 || "$meta_profile" == "$nextest_profile" ]]; then
+            if [[ -z "$meta_cargo_profile" || "$meta_cargo_profile" == "{{ test_profile }}" ]]; then
+              meta_profile_ok=true
+            fi
+          fi
+          if $meta_profile_ok && [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
             nextest_prebuilt_args=(--binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" --profile "$nextest_profile")
             if [[ -n "$lpt_cfg" && -s "$lpt_cfg" ]]; then
               nextest_prebuilt_args+=(--tool-config-file "goodfetch:$lpt_cfg")
@@ -989,7 +997,7 @@ test suite *packages:
                 if [[ "${packages[0]}" == -p ]]; then
                   {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${pkg_names[@]}" || unref_status=$?
                 else
-                  all_pkgs=$(jq -r '.packages[] | select(.source == null) | .name' "$cargo_meta")
+                  all_pkgs=$(jq -r '.workspace_members as $m | .packages[] | select(.id as $id | $m | index($id)) | .name' "$cargo_meta")
                   mapfile -t ws_pkgs <<< "$all_pkgs"
                   {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${ws_pkgs[@]}" || unref_status=$?
                 fi
@@ -1268,7 +1276,11 @@ _repeat count *selection:
             bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
             cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
             lpt_cfg="${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-}"
-            if [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+            meta_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE:-}"
+            meta_cargo_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE:-}"
+            if [[ "$meta_profile" == ci || "$meta_profile" == default || "$meta_profile" == t3 ]] \
+              && [[ -z "$meta_cargo_profile" || "$meta_cargo_profile" == "{{ test_profile }}" ]] \
+              && [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
               repeat_meta_args=(--binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" --profile ci)
               if [[ -n "$lpt_cfg" && -s "$lpt_cfg" ]]; then
                 repeat_meta_args+=(--tool-config-file "goodfetch:$lpt_cfg")
@@ -1675,6 +1687,12 @@ _test-nextest-prepare nextest_profile out_dir:
     cargo nextest list --list-type binaries-only --message-format json --workspace \
       --profile "$nextest_profile" --cargo-profile {{ test_profile }} > "$out_dir/binaries-metadata.json"
     printf '%s\n' "$nextest_profile" > "$out_dir/profile.txt"
+    printf '%s\n' '{{ test_profile }}' > "$out_dir/cargo-profile.txt"
+    if head_oid=$(git rev-parse --verify --quiet HEAD 2>/dev/null); then
+      printf '%s\n' "$head_oid" > "$out_dir/head.txt"
+    else
+      rm -f "$out_dir/head.txt"
+    fi
     if ! {{ _xtask }} gate nextest-lpt \
       --binaries-metadata "$out_dir/binaries-metadata.json" \
       --out "$out_dir/lpt-priority.toml"; then

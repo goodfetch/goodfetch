@@ -34,10 +34,10 @@ pub(crate) struct CleanHeadCache {
 
 impl CleanHeadCache {
     /// Probes `root` for a clean git worktree with a valid `HEAD`. Returns
-    /// `None` when `GOODFETCH_LISTING_CACHE=0`, when `root` is not a git
-    /// worktree, or when any tracked or untracked change is present.
+    /// `None` when `GOODFETCH_GATE_RUNTIME_LISTING_CACHE=0`, when `root` is not
+    /// a git worktree, or when any tracked or untracked change is present.
     pub(crate) fn probe(root: &Path) -> Option<Self> {
-        if std::env::var_os("GOODFETCH_LISTING_CACHE")
+        if std::env::var_os("GOODFETCH_GATE_RUNTIME_LISTING_CACHE")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
         {
             return None;

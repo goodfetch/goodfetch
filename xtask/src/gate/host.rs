@@ -498,7 +498,7 @@ const HOST_PROBES: [&[&str]; 11] = [
 /// services, linters, or tests actually depend on (#4387). Unrelated system
 /// packages (such as `libsqlite3-0`, `vim`, or `tzdata`) are excluded so
 /// unattended OS security updates stop invalidating every gate record.
-const DECLARED_DPKG_PACKAGES: [&str; 90] = [
+const DECLARED_DPKG_PACKAGES: &[&str] = &[
     // C/C++/LLVM/bindgen/linker toolchain and libc
     "binutils",
     "binutils-aarch64-linux-gnu",
@@ -522,6 +522,7 @@ const DECLARED_DPKG_PACKAGES: [&str; 90] = [
     "mold",
     "pkg-config",
     "pkgconf",
+    "zlib1g",
     // OS services, confinement, networking, FUSE, and profiling
     "apparmor",
     "ca-certificates",
@@ -531,6 +532,8 @@ const DECLARED_DPKG_PACKAGES: [&str; 90] = [
     "gnome-keyring",
     "iproute2",
     "libcap2-bin",
+    "libdbus-1-3",
+    "libdbus-1-dev",
     "libfuse3-dev",
     "libpam-systemd",
     "libsecret-1-0",
@@ -559,6 +562,8 @@ const DECLARED_DPKG_PACKAGES: [&str; 90] = [
     "chromium",
     "chromium-browser",
     "containerd",
+    "containerd.io",
+    "docker-ce",
     "docker.io",
     "nodejs",
     "podman",
@@ -582,29 +587,46 @@ const DECLARED_DPKG_PACKAGES: [&str; 90] = [
     "libcups2",
     "libcups2t64",
     "libdrm2",
+    "libexpat1",
+    "libfontconfig1",
     "libgbm1",
+    "libglib2.0-0",
+    "libglib2.0-0t64",
     "libgtk-3-0",
     "libgtk-3-0t64",
+    "libnspr4",
     "libnss3",
     "libpango-1.0-0",
     "libx11-6",
+    "libx11-xcb1",
     "libxcb1",
     "libxcomposite1",
     "libxdamage1",
+    "libxext6",
     "libxfixes3",
     "libxkbcommon0",
     "libxrandr2",
 ];
 
 /// Versioned/ABI-suffixed Debian/Ubuntu package prefixes for declared gate
-/// dependencies (such as `libclang-21-dev`, `libfuse3-4`, `openjdk-21-jre-headless`).
-const DECLARED_DPKG_PREFIXES: [&str; 6] = [
+/// dependencies (such as `clang-21`, `gcc-15`, `libllvm21`, `libclang-21-dev`,
+/// `libfuse3-4`, `openjdk-21-jre-headless`).
+const DECLARED_DPKG_PREFIXES: &[&str] = &[
+    "binutils-",
+    "clang-",
+    "g++-",
+    "gcc-",
     "libclang-",
     "libclang1-",
     "libfuse3-",
     "libgcc-",
+    "libllvm",
     "libstdc++-",
+    "libxml2",
+    "lld-",
     "openjdk-",
+    "postgresql-",
+    "python3.",
 ];
 
 fn is_declared_dpkg_package(package: &str) -> bool {
@@ -1122,5 +1144,68 @@ mod tests {
             fp1.digest, fp3.digest,
             "declared libc6 update must change probe:dpkg-query digest"
         );
+    }
+
+    #[test]
+    fn dpkg_filter_tracks_versioned_compilers_llvm_and_runtime_libs() {
+        let packages = concat!(
+            "binutils-x86-64-linux-gnu=2.45-1ubuntu1\n",
+            "bubblewrap=0.11.0-1\n",
+            "clang-21=1:21.1.8-6ubuntu1\n",
+            "containerd.io=1.7.25-1\n",
+            "docker-ce=5:28.0.0-1\n",
+            "g++-15=15.2.0-16ubuntu1\n",
+            "gcc-15=15.2.0-16ubuntu1\n",
+            "gcc-mingw-w64-x86-64-posix=14.2.0-1\n",
+            "libdbus-1-3=1.16.2-1\n",
+            "libexpat1=2.7.1-1\n",
+            "libfontconfig1=2.15.0-1\n",
+            "libglib2.0-0t64=2.84.0-1\n",
+            "libllvm21=1:21.1.8-6ubuntu1\n",
+            "libnspr4=2:4.36-1\n",
+            "libseccomp2=2.5.5-1\n",
+            "libx11-xcb1=2:1.8.10-1\n",
+            "libxext6=2:1.3.4-1\n",
+            "libxml2-16=2.14.3-1\n",
+            "lld-21=1:21.1.8-6ubuntu1\n",
+            "postgresql-17=17.4-1\n",
+            "python3.13=3.13.2-1\n",
+            "zlib1g=1:1.3.dfsg-1\n",
+        );
+
+        let filtered = filter_dpkg_packages(packages);
+        for expected in [
+            "binutils-x86-64-linux-gnu=",
+            "clang-21=",
+            "containerd.io=",
+            "docker-ce=",
+            "g++-15=",
+            "gcc-15=",
+            "gcc-mingw-w64-x86-64-posix=",
+            "libdbus-1-3=",
+            "libexpat1=",
+            "libfontconfig1=",
+            "libglib2.0-0t64=",
+            "libllvm21=",
+            "libnspr4=",
+            "libx11-xcb1=",
+            "libxext6=",
+            "libxml2-16=",
+            "lld-21=",
+            "postgresql-17=",
+            "python3.13=",
+            "zlib1g=",
+        ] {
+            assert!(
+                filtered.contains(expected),
+                "expected versioned/runtime dependency `{expected}` to be tracked: {filtered}"
+            );
+        }
+        for dropped in ["bubblewrap=", "libseccomp2="] {
+            assert!(
+                !filtered.contains(dropped),
+                "disproved non-dependency `{dropped}` must remain excluded: {filtered}"
+            );
+        }
     }
 }

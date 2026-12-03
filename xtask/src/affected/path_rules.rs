@@ -18,11 +18,7 @@ const PROMPT_FOLDERS: [&str; 2] = ["skills", CATALOG_CRATE];
 /// samples are generated too.
 pub(super) const CATALOG_CRATE: &str = "crates/goodfetch-protocol";
 
-/// Internal `docs/` directories excluded from Docusaurus publishing
-/// (matching `docs_site::UNPUBLISHED`): editing them must not trigger
-/// `Job::Docs` or `docs-site-*` steps (#4387).
-pub(crate) const UNPUBLISHED_DOCS_FOLDERS: [&str; 3] =
-    ["docs/adr/", "docs/agents/", "docs/testing/"];
+pub(crate) use crate::tree::UNPUBLISHED_DOCS_FOLDERS;
 
 /// Whether `path` (repository-relative, forward slashes) lives under `docs/`
 /// and feeds the Docusaurus docs site.

@@ -214,6 +214,7 @@ struct ProcessStepExecutor {
     t2_smoke_evidence: Arc<Mutex<Option<String>>>,
     docs_site_build_reused: bool,
     vitest_t2_tags_filter: Option<String>,
+    head_oid: Option<String>,
 }
 
 struct ComputeLeaseGuard {
@@ -435,7 +436,17 @@ impl ProcessStepExecutor {
             extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
         }
         if matches!(step_name, "t2-suite" | "pre-merge" | "smoke-journeys") {
-            append_prebuilt_nextest_env(&self.root.join("target/t2-metadata"), &mut extra_env);
+            let required_profile = match step_name {
+                "t2-suite" => Some("t2"),
+                "pre-merge" => Some("ci"),
+                _ => None,
+            };
+            append_prebuilt_nextest_env(
+                &self.root.join("target/t2-metadata"),
+                self.head_oid.as_deref(),
+                required_profile,
+                &mut extra_env,
+            );
         }
         let extra_env_refs: Vec<(&str, &str)> = extra_env
             .iter()
@@ -626,6 +637,7 @@ impl ProcessStepExecutor {
             "pre-merge" | "t2-suite" => {
                 let _ = std::fs::remove_dir_all(target.join("t2-junit"));
                 let _ = std::fs::remove_dir_all(target.join("t2-smoke-evidence"));
+                let _ = std::fs::remove_dir_all(target.join("t2-metadata"));
                 let _ = std::fs::remove_dir_all(target.join("docs-samples-counts"));
                 let _ = std::fs::remove_file(target.join("nextest/t2/junit.xml"));
                 for xml in sorted_xml_files(&target.join("junit")) {
@@ -1335,7 +1347,13 @@ impl ProcessStepExecutor {
             nextest_profile.to_owned(),
             rel_dir,
         ];
-        let (prep_status, _) = self.run_timed(step_name, None, &prep_args, &[], None)?;
+        let (prep_status, _) = self.run_timed(
+            &format!("{step_name}-nextest-prepare"),
+            None,
+            &prep_args,
+            &[],
+            None,
+        )?;
         Ok(prep_status)
     }
 
@@ -1352,7 +1370,13 @@ impl ProcessStepExecutor {
             tool_args.push("--engine".to_owned());
             tool_args.push(engine);
         }
-        let (tools_status, _) = self.run_timed(step_name, None, &tool_args, &[], None)?;
+        let (tools_status, _) = self.run_timed(
+            &format!("{step_name}-test-tools"),
+            None,
+            &tool_args,
+            &[],
+            None,
+        )?;
         if self.interrupted() || tools_status != 0 {
             return Ok(tools_status);
         }
@@ -1364,9 +1388,13 @@ impl ProcessStepExecutor {
             .then(resolve_cgroup_dir)
             .flatten();
         let cg_before = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
+        let quarantine_label = format!("{step_name}-quarantine-exclude");
         self.emit_line(
             None,
-            &format!("Gate step {step_name}: started at {}", Self::utc_now()),
+            &format!(
+                "Gate step {quarantine_label}: started at {}",
+                Self::utc_now()
+            ),
         );
         let output = self
             .build_just_command(&["_quarantine-exclude".to_owned()], &[])
@@ -1386,7 +1414,7 @@ impl ProcessStepExecutor {
         self.emit_line(
             None,
             &format!(
-                "Gate step {step_name}: ended at {} after {elapsed} s, exit status {quarantine_status}",
+                "Gate step {quarantine_label}: ended at {} after {elapsed} s, exit status {quarantine_status}",
                 Self::utc_now()
             ),
         );
@@ -1431,8 +1459,13 @@ impl ProcessStepExecutor {
                 ("GOODFETCH_DOCS_SAMPLES_COUNTS_DIR", counts_str.as_str()),
                 ("GOODFETCH_DOCS_SAMPLES_RUN_ID", paths.docs_run_id),
             ];
-            let (doc_status, _) =
-                self.run_timed(step_name, None, &doc_args, &doc_env, Some(&doc_log))?;
+            let (doc_status, _) = self.run_timed(
+                &format!("{step_name}-doctests"),
+                None,
+                &doc_args,
+                &doc_env,
+                Some(&doc_log),
+            )?;
             if doc_status != 0 {
                 append_non_junit_failure(&target, &format!("doctests:{doc_status}"));
                 state.doctests_failed = true;
@@ -1467,8 +1500,13 @@ impl ProcessStepExecutor {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let (unref_status, _) =
-                self.run_timed(step_name, None, &unref_args, &unref_env, None)?;
+            let (unref_status, _) = self.run_timed(
+                &format!("{step_name}-unreferenced-snapshots"),
+                None,
+                &unref_args,
+                &unref_env,
+                None,
+            )?;
             if unref_status != 0 {
                 append_non_junit_failure(
                     &target,
@@ -1881,6 +1919,7 @@ impl ProcessStepExecutor {
             &chunk_label,
             &chunk_ev_dir,
             chunked_rust,
+            self.head_oid.as_deref(),
             extra_env,
             paths,
         );
@@ -2212,33 +2251,65 @@ fn prepare_chunked_dirs(target: &Path, step_name: &str) -> OwnedChunkedPaths {
     }
 }
 
-fn append_prebuilt_nextest_env(metadata_dir: &Path, env_owned: &mut Vec<(String, String)>) {
+fn append_prebuilt_nextest_env(
+    metadata_dir: &Path,
+    expected_head: Option<&str>,
+    required_profile: Option<&str>,
+    env_owned: &mut Vec<(String, String)>,
+) {
+    let Some(expected_head) = expected_head.filter(|head| !head.is_empty()) else {
+        return;
+    };
     let bin_meta = metadata_dir.join("binaries-metadata.json");
     let cargo_meta = metadata_dir.join("cargo-metadata.json");
-    if bin_meta.is_file() && cargo_meta.is_file() {
+    if !bin_meta.is_file() || !cargo_meta.is_file() {
+        return;
+    }
+    let Ok(stamped_head) = std::fs::read_to_string(metadata_dir.join("head.txt")) else {
+        return;
+    };
+    if stamped_head.trim() != expected_head {
+        return;
+    }
+    let Ok(profile) = std::fs::read_to_string(metadata_dir.join("profile.txt")) else {
+        return;
+    };
+    let built_profile = profile.trim();
+    if built_profile.is_empty() {
+        return;
+    }
+    if let Some(required) = required_profile
+        && !matches!(built_profile, "ci" | "default" | "t3")
+        && built_profile != required
+    {
+        return;
+    }
+    env_owned.push((
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA".to_owned(),
+        bin_meta.display().to_string(),
+    ));
+    env_owned.push((
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA".to_owned(),
+        cargo_meta.display().to_string(),
+    ));
+    let lpt_cfg = metadata_dir.join("lpt-priority.toml");
+    if std::fs::metadata(&lpt_cfg).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         env_owned.push((
-            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA".to_owned(),
-            bin_meta.display().to_string(),
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG".to_owned(),
+            lpt_cfg.display().to_string(),
         ));
-        env_owned.push((
-            "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA".to_owned(),
-            cargo_meta.display().to_string(),
-        ));
-        let lpt_cfg = metadata_dir.join("lpt-priority.toml");
-        if std::fs::metadata(&lpt_cfg).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+    }
+    env_owned.push((
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE".to_owned(),
+        built_profile.to_owned(),
+    ));
+    if let Ok(cargo_profile) = std::fs::read_to_string(metadata_dir.join("cargo-profile.txt")) {
+        let trimmed = cargo_profile.trim();
+        if !trimmed.is_empty() {
             env_owned.push((
-                "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG".to_owned(),
-                lpt_cfg.display().to_string(),
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE".to_owned(),
+                trimmed.to_owned(),
             ));
-        }
-        if let Ok(profile) = std::fs::read_to_string(metadata_dir.join("profile.txt")) {
-            let trimmed = profile.trim();
-            if !trimmed.is_empty() {
-                env_owned.push((
-                    "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE".to_owned(),
-                    trimmed.to_owned(),
-                ));
-            }
         }
     }
 }
@@ -2248,6 +2319,7 @@ fn build_rust_chunk_env(
     chunk_label: &str,
     chunk_ev_dir: &str,
     chunked_rust: bool,
+    expected_head: Option<&str>,
     extra_env: &[(&str, &str)],
     paths: &ChunkedPaths<'_>,
 ) -> Vec<(String, String)> {
@@ -2307,7 +2379,13 @@ fn build_rust_chunk_env(
             ));
         }
     }
-    append_prebuilt_nextest_env(paths.t2_metadata_dir, &mut env_owned);
+    let required_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+    append_prebuilt_nextest_env(
+        paths.t2_metadata_dir,
+        expected_head,
+        Some(required_profile),
+        &mut env_owned,
+    );
     env_owned
 }
 
@@ -3060,6 +3138,8 @@ impl ProcessStepExecutor {
         if step == "stress" {
             append_prebuilt_nextest_env(
                 &self.root.join("target/t2-metadata"),
+                self.head_oid.as_deref(),
+                Some("ci"),
                 &mut extra_env_owned,
             );
         }
@@ -3779,6 +3859,11 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
     } else {
         std::env::current_dir().map_or_else(|_| root.to_path_buf(), |cwd| cwd.join(root))
     };
+    let _ = std::fs::remove_dir_all(abs_root.join("target/t2-metadata"));
+    let head_oid = crate::git::text(&abs_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let executor = Arc::new(ProcessStepExecutor {
         root: abs_root,
         form: arguments.form,
@@ -3803,6 +3888,7 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         t2_smoke_evidence: Arc::new(Mutex::new(None)),
         docs_site_build_reused,
         vitest_t2_tags_filter,
+        head_oid,
     });
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;
@@ -3885,4 +3971,92 @@ fn conclude_run(
         output::error(&format!("  {step}: exit status {status}"));
     }
     ExitCode::from(u8::try_from(verdict).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_prebuilt_nextest_env;
+
+    fn write_metadata_dir(
+        dir: &std::path::Path,
+        head: Option<&str>,
+        profile: Option<&str>,
+        cargo_profile: Option<&str>,
+    ) {
+        std::fs::write(dir.join("binaries-metadata.json"), "{}").unwrap();
+        std::fs::write(dir.join("cargo-metadata.json"), "{}").unwrap();
+        if let Some(h) = head {
+            std::fs::write(dir.join("head.txt"), format!("{h}\n")).unwrap();
+        }
+        if let Some(p) = profile {
+            std::fs::write(dir.join("profile.txt"), format!("{p}\n")).unwrap();
+        }
+        if let Some(cp) = cargo_profile {
+            std::fs::write(dir.join("cargo-profile.txt"), format!("{cp}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn append_prebuilt_nextest_env_rejects_stale_or_unstamped_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let head_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Stamped with commit A, queried on commit B -> refused.
+        write_metadata_dir(dir.path(), Some(head_a), Some("ci"), Some("test"));
+        let mut env = Vec::new();
+        append_prebuilt_nextest_env(dir.path(), Some(head_b), Some("ci"), &mut env);
+        assert!(
+            env.is_empty(),
+            "stale commit-A metadata must not be exported on commit B: {env:?}"
+        );
+
+        // Unstamped (no head.txt) -> refused.
+        std::fs::remove_file(dir.path().join("head.txt")).unwrap();
+        append_prebuilt_nextest_env(dir.path(), Some(head_a), Some("ci"), &mut env);
+        assert!(
+            env.is_empty(),
+            "unstamped metadata without head.txt must be refused: {env:?}"
+        );
+    }
+
+    #[test]
+    fn append_prebuilt_nextest_env_enforces_profile_and_exports_cargo_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        // Built for `t2`, requested for `ci` (stress) -> refused.
+        write_metadata_dir(dir.path(), Some(head), Some("t2"), Some("test"));
+        let mut env = Vec::new();
+        append_prebuilt_nextest_env(dir.path(), Some(head), Some("ci"), &mut env);
+        assert!(
+            env.is_empty(),
+            "t2-profile metadata must not be exported for stress (--profile ci): {env:?}"
+        );
+
+        // Built for `t2`, requested for `t2` -> accepted with cargo-profile exported.
+        append_prebuilt_nextest_env(dir.path(), Some(head), Some("t2"), &mut env);
+        assert!(
+            env.iter()
+                .any(|(k, _)| k == "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA"),
+            "matching head and profile must export binaries metadata: {env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE" && v == "test"),
+            "cargo-profile.txt must be exported as GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE: {env:?}"
+        );
+
+        // Built for `ci`, requested for `t2` -> accepted (ci is a superset).
+        let dir_ci = tempfile::tempdir().unwrap();
+        write_metadata_dir(dir_ci.path(), Some(head), Some("ci"), Some("test"));
+        let mut env_ci = Vec::new();
+        append_prebuilt_nextest_env(dir_ci.path(), Some(head), Some("t2"), &mut env_ci);
+        assert!(
+            env_ci
+                .iter()
+                .any(|(k, v)| k == "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE" && v == "ci"),
+            "ci-profile metadata must be reusable for t2: {env_ci:?}"
+        );
+    }
 }

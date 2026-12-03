@@ -228,6 +228,13 @@ fn prebuilt_nextest_metadata(options: &ListingOptions<'_>) -> Option<(PathBuf, P
     if !bin.is_file() || !cargo_meta.is_file() {
         return None;
     }
+    if let Some(requested_cargo_profile) = options.cargo_profile {
+        let built_cargo_profile =
+            cache::resolve_env(options, "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE")?;
+        if built_cargo_profile != requested_cargo_profile {
+            return None;
+        }
+    }
     let compatible = matches!(built_profile.as_str(), "ci" | "default" | "t3")
         || options.nextest_profile == Some(built_profile.as_str());
     compatible.then_some((bin, cargo_meta))
@@ -848,7 +855,7 @@ echo "tests/test_a.py::test_one"
         let bin_str = bin_meta.display().to_string();
         let cargo_str = cargo_meta.display().to_string();
 
-        // Compatible: built for t2, requesting t2 -> uses --binaries-metadata & omits --workspace.
+        // Compatible: built for t2 + test cargo-profile, requesting t2 + test -> uses --binaries-metadata & omits --workspace.
         let env_t2 = [
             (
                 "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
@@ -859,6 +866,7 @@ echo "tests/test_a.py::test_one"
                 cargo_str.as_str(),
             ),
             ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE", "test"),
         ];
         let opts_t2 = ListingOptions {
             cargo_profile: Some("test"),
@@ -899,6 +907,92 @@ echo "tests/test_a.py::test_one"
         assert!(
             args_full.contains(&"--workspace"),
             "fallback listing must include --workspace: {args_full:?}"
+        );
+    }
+
+    #[test]
+    fn nextest_build_command_checks_cargo_profile_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin_meta = root.join("binaries-metadata.json");
+        let cargo_meta = root.join("cargo-metadata.json");
+        std::fs::write(&bin_meta, "{}").unwrap();
+        std::fs::write(&cargo_meta, "{}").unwrap();
+        let bin_str = bin_meta.display().to_string();
+        let cargo_str = cargo_meta.display().to_string();
+
+        let env_t2 = [
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+                bin_str.as_str(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+                cargo_str.as_str(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE", "test"),
+        ];
+
+        // Incompatible: cargo_profile mismatch (built for test, requesting release) -> falls back to --workspace.
+        let opts_wrong_cargo = ListingOptions {
+            cargo_profile: Some("release"),
+            nextest_profile: Some("t2"),
+            extra_env: &env_t2,
+            ..ListingOptions::default()
+        };
+        let (cmd_wrong_cargo, _, _) = build_command(
+            Runner::Nextest,
+            root,
+            OsStr::new("cargo"),
+            &opts_wrong_cargo,
+        )
+        .unwrap();
+        let args_wrong_cargo: Vec<&str> = cmd_wrong_cargo
+            .get_args()
+            .filter_map(OsStr::to_str)
+            .collect();
+        assert!(
+            !args_wrong_cargo.contains(&"--binaries-metadata"),
+            "mismatched cargo_profile metadata must not be reused: {args_wrong_cargo:?}"
+        );
+        assert!(
+            args_wrong_cargo.contains(&"--workspace"),
+            "mismatched cargo_profile fallback must include --workspace: {args_wrong_cargo:?}"
+        );
+
+        // Incompatible: missing GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE when cargo_profile is requested -> falls back.
+        let env_missing_cargo = [
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+                bin_str.as_str(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+                cargo_str.as_str(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+        ];
+        let opts_missing_cargo = ListingOptions {
+            cargo_profile: Some("test"),
+            nextest_profile: Some("t2"),
+            extra_env: &env_missing_cargo,
+            ..ListingOptions::default()
+        };
+        let (cmd_missing_cargo, _, _) = build_command(
+            Runner::Nextest,
+            root,
+            OsStr::new("cargo"),
+            &opts_missing_cargo,
+        )
+        .unwrap();
+        let args_missing_cargo: Vec<&str> = cmd_missing_cargo
+            .get_args()
+            .filter_map(OsStr::to_str)
+            .collect();
+        assert!(
+            !args_missing_cargo.contains(&"--binaries-metadata"),
+            "missing cargo_profile env must fail closed when cargo_profile is requested: {args_missing_cargo:?}"
         );
     }
 

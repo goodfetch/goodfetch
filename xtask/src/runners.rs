@@ -6,7 +6,7 @@
 //! `xtask repeat` all name tests this way.
 #![expect(
     clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+    reason = "xtask is synchronous; the blocking-fs, process, and std::env::var* (ADR 0059) bans target async/library crates (STYLE.md)"
 )]
 
 mod cache;

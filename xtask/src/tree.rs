@@ -36,6 +36,11 @@ pub(crate) const FIXTURES: &str = "fixtures";
 /// it is a fixture.
 pub(crate) const PROOFS: &str = "ci/proofs";
 
+/// Internal `docs/` directories excluded from Docusaurus publishing: the
+/// decisions, the agents' configuration, and `TESTING.md`'s sections (#4387).
+pub(crate) const UNPUBLISHED_DOCS_FOLDERS: [&str; 3] =
+    ["docs/adr/", "docs/agents/", "docs/testing/"];
+
 /// The protocol crate's folder of the files `xtask codegen` writes, from
 /// the root, as a literal `concat!` extends into a file's path.
 macro_rules! protocol_generated {

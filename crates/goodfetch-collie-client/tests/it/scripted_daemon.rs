@@ -66,18 +66,31 @@ pub(crate) fn scripted_daemon(
 
 /// Starts the Scripted engine as [`scripted_daemon`] does, expecting
 /// `hello` in place of the TypeScript SDK's.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
-)]
 pub(crate) fn scripted_daemon_hearing(
     env: &TestEnv,
     script: &str,
     hello: &HelloParams,
 ) -> (goodfetch_test_support::Process, DaemonEndpoint) {
+    scripted_daemon_hearing_patched(env, script, hello, |_| {})
+}
+
+/// Starts the Scripted engine as [`scripted_daemon_hearing`] does, after
+/// applying `transform` to the parsed script JSON (for example, to substitute
+/// a test-local replay WARC path and its Base64 `recording_bytes`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
+)]
+pub(crate) fn scripted_daemon_hearing_patched(
+    env: &TestEnv,
+    script: &str,
+    hello: &HelloParams,
+    transform: impl FnOnce(&mut Value),
+) -> (goodfetch_test_support::Process, DaemonEndpoint) {
     let mut played: Value =
         serde_json::from_slice(&std::fs::read(engine_script(script)).unwrap()).unwrap();
     played["steps"][0]["expect"]["params"] = serde_json::to_value(hello).unwrap();
+    transform(&mut played);
     let path = env.folder().join("script.json");
     std::fs::write(&path, serde_json::to_vec(&played).unwrap()).unwrap();
     let scripted = tools()

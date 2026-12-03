@@ -15,9 +15,11 @@ may send, to an Attached engine and to the Daemon of the executable of the
 same commit. TypeScript's `handlerless-starts.test.ts` is its twin.
 """
 
+import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from collie_calls import (
@@ -55,6 +57,23 @@ PRODUCTS = ExtractTarget(
 )
 """The Extraction both scripts start, its instruction aside."""
 
+CORPUS = (
+    Path(__file__).resolve().parents[5] / "test-support" / "fixtures" / "engine-scripts"
+)
+REPLAY_WARC = b"WARC/1.1\r\n"
+REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg=="
+
+
+def _script_with_replay_warc(test_env: TestEnv, script: str, replay_path: Path) -> str:
+    parsed = json.loads((CORPUS / script).read_text("utf-8"))
+    params = parsed["steps"][2]["expect"]["params"]
+    params["recording"]["path"] = str(replay_path)
+    params["recording_bytes"] = REPLAY_WARC_BASE64
+    target = test_env.folder / "recording-scripts" / replay_path.stem / script
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(parsed), "utf-8")
+    return str(target)
+
 
 def resumed_and_ended(resumed: str, ended: str) -> list[tuple[int, str, str, str]]:
     """The lines a resume of `resumed` and an end of `ended` log."""
@@ -88,60 +107,77 @@ async def test_a_handlerless_start_takes_every_option_and_leaves_its_detached_ru
 ) -> None:
     """Each start sends every option given, and closing stops no detached Run."""
     caplog.set_level(logging.INFO, logger=START_LOGGER)
-    daemon = start_scripted_daemon(
-        test_env, "sdk-python/run/detached-starts-from-a-daemon.json", "socket"
+    replay_path = (test_env.folder / f"{way.value}-detached-shop.warc").resolve()
+    replay_path.write_bytes(REPLAY_WARC)
+    script = _script_with_replay_warc(
+        test_env, "sdk-python/run/detached-starts-from-a-daemon.json", replay_path
     )
-    collie = await open_collie(way, test_env.env, engine="daemon")
-
-    recipe = await collie.start_recipe(
-        "shop-prices",
-        run_id="nightly-prices",
-        tags=["nightly", "prices"],
-        limits=Limits(requests=500),
-        settings={"timeout": {"wait": timedelta(seconds=5)}},
-        recording=Recording(mode=RecordingMode.replay, path="recordings/shop.warc"),
-        timeout=timedelta(hours=1),
-        detached=True,
-    )
-    extract = await collie.start_catalog_run(
-        ExtractTarget(
-            url=PRODUCTS.url,
-            schema=PRODUCTS.schema,
-            instruction="Read each product's name.",
-        ),
-        run_id="extract-products",
-        detached=True,
-    )
-    resumed = await collie.start_recipe(
-        "shop-prices", run_id="weekly-prices", detached=True
-    )
-    ended = await collie.start_catalog_run(
-        PlanReplayTarget(plan="plans/checkout.json"),
-        run_id="checkout-done",
-        detached=True,
-    )
-    agent = await collie.start_catalog_run(
-        AgentTarget(
-            url="https://shop.example/",
-            task="Find the cheapest kettle.",
-            expect={"found": True},
-            schema={"type": "object", "properties": {"unitPrice": {"type": "number"}}},
-            max_steps=20,
-        ),
-        run_id="cheapest-kettle",
-        timeout=None,
-        detached=True,
-    )
-    replay = await collie.start_catalog_run(
-        PlanReplayTarget(plan="plans/checkout.json"),
-        run_id="checkout-replay",
-        recording=Recording(mode=RecordingMode.record, path="recordings/checkout.warc"),
-        detached=True,
-    )
-    await recipe.close()
-    view = await collie.open_run("checkout-replay")
-    await view.close()
-    await collie.close()
+    daemon = start_scripted_daemon(test_env, script, "socket")
+    collie = None
+    completed = False
+    try:
+        collie = await open_collie(way, test_env.env, engine="daemon")
+        recipe = await collie.start_recipe(
+            "shop-prices",
+            run_id="nightly-prices",
+            tags=["nightly", "prices"],
+            limits=Limits(requests=500),
+            settings={"timeout": {"wait": timedelta(seconds=5)}},
+            recording=Recording(mode=RecordingMode.replay, path=str(replay_path)),
+            timeout=timedelta(hours=1),
+            detached=True,
+        )
+        extract = await collie.start_catalog_run(
+            ExtractTarget(
+                url=PRODUCTS.url,
+                schema=PRODUCTS.schema,
+                instruction="Read each product's name.",
+            ),
+            run_id="extract-products",
+            detached=True,
+        )
+        resumed = await collie.start_recipe(
+            "shop-prices", run_id="weekly-prices", detached=True
+        )
+        ended = await collie.start_catalog_run(
+            PlanReplayTarget(plan="plans/checkout.json"),
+            run_id="checkout-done",
+            detached=True,
+        )
+        agent = await collie.start_catalog_run(
+            AgentTarget(
+                url="https://shop.example/",
+                task="Find the cheapest kettle.",
+                expect={"found": True},
+                schema={
+                    "type": "object",
+                    "properties": {"unitPrice": {"type": "number"}},
+                },
+                max_steps=20,
+            ),
+            run_id="cheapest-kettle",
+            timeout=None,
+            detached=True,
+        )
+        replay = await collie.start_catalog_run(
+            PlanReplayTarget(plan="plans/checkout.json"),
+            run_id="checkout-replay",
+            recording=Recording(
+                mode=RecordingMode.record, path="recordings/checkout.warc"
+            ),
+            detached=True,
+        )
+        await recipe.close()
+        view = await collie.open_run("checkout-replay")
+        await view.close()
+        await collie.close()
+        collie = None
+        completed = True
+    finally:
+        if collie is not None:
+            await collie.close()
+        if not completed:
+            daemon.kill()
     code = await exit_code(daemon.wait)
 
     with client_case.check("each start answers its Run as the engine started it"):
@@ -184,27 +220,31 @@ async def test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_clos
 ) -> None:
     """A start not detached is aborted on close; a resume and an end are logged."""
     caplog.set_level(logging.INFO, logger=START_LOGGER)
-    env = scripted_engine_env(
-        test_env, product, "sdk-python/run/handlerless-starts.json"
+    replay_path = (test_env.folder / f"{way.value}-attached-shop.warc").resolve()
+    replay_path.write_bytes(REPLAY_WARC)
+    script = _script_with_replay_warc(
+        test_env, "sdk-python/run/handlerless-starts.json", replay_path
     )
+    env = scripted_engine_env(test_env, product, script)
     collie = await open_collie(way, env)
-
-    begun = await collie.start_recipe(
-        "shop-prices",
-        run_id="nightly-prices",
-        tags=["nightly", "prices"],
-        limits=Limits(requests=500),
-        settings={"timeout": {"wait": timedelta(seconds=5)}},
-        recording=Recording(mode=RecordingMode.replay, path="recordings/shop.warc"),
-        timeout=timedelta(hours=1),
-    )
-    await begun.close()
-    resumed = await collie.start_recipe("shop-prices", run_id="nightly-prices")
-    await resumed.finish()
-    ended = await collie.start_catalog_run(PRODUCTS, run_id="extract-products")
-    view = await collie.open_run("checkout-replay")
-    await view.close()
-    await collie.close()
+    try:
+        begun = await collie.start_recipe(
+            "shop-prices",
+            run_id="nightly-prices",
+            tags=["nightly", "prices"],
+            limits=Limits(requests=500),
+            settings={"timeout": {"wait": timedelta(seconds=5)}},
+            recording=Recording(mode=RecordingMode.replay, path=str(replay_path)),
+            timeout=timedelta(hours=1),
+        )
+        await begun.close()
+        resumed = await collie.start_recipe("shop-prices", run_id="nightly-prices")
+        await resumed.finish()
+        ended = await collie.start_catalog_run(PRODUCTS, run_id="extract-products")
+        view = await collie.open_run("checkout-replay")
+        await view.close()
+    finally:
+        await collie.close()
 
     with client_case.check("each start answers its Run as the engine started it"):
         assert [(run.id, run.started_as) for run in (begun, resumed, ended)] == [

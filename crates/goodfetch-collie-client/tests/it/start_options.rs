@@ -24,11 +24,15 @@ use goodfetch_protocol::run::{Recording, RecordingMode, RunId, StartedAs};
 use goodfetch_test_support::{TestEnv, case_logs, real_time_runtime};
 use serde_json::json;
 
-use crate::scripted_daemon::scripted_daemon;
+use crate::scripted_daemon::{daemon_hello, scripted_daemon_hearing_patched};
 use crate::start::failure;
 
 /// The crate's copy of the corpus's script of the case.
 const SCRIPT: &str = "sdk-rust/run/start-takes-every-option.json";
+
+/// Minimal WARC header bytes written to the temp replay file and sent as Base64.
+const REPLAY_WARC: &[u8] = b"WARC/1.1\r\n";
+const REPLAY_WARC_BASE64: &str = "V0FSQy8xLjENCg==";
 
 /// How long the program waits before it drops the start it sent.
 const SOON: Duration = Duration::from_millis(50);
@@ -40,13 +44,13 @@ struct Played {
 }
 
 /// Plays the script's starts on a Connection to the Daemon at `endpoint`.
-async fn play(endpoint: DaemonEndpoint) -> Played {
+async fn play(endpoint: DaemonEndpoint, replay_path: &str) -> Played {
     let id = |text: &str| RunId::parse(text).unwrap();
     let (connection, _said) = ClientConnection::open(
         ConnectionRuntime::driven(tokio::runtime::Handle::current()),
         &Network::Os,
         &Endpoint::Daemon(endpoint),
-        crate::scripted_daemon::daemon_hello(),
+        daemon_hello(),
     )
     .await
     .unwrap();
@@ -59,7 +63,7 @@ async fn play(endpoint: DaemonEndpoint) -> Played {
         .plan("plans/nightly.json")
         .recording(Recording {
             mode: RecordingMode::Replay,
-            path: "recordings/nightly.warc".to_owned(),
+            path: replay_path.to_owned(),
         })
         .accept_plugin_change("shop-prices")
         .await
@@ -94,6 +98,10 @@ async fn play(endpoint: DaemonEndpoint) -> Played {
 /// Each start sends every option it is given, `null` for no timeout; a
 /// zero timeout sends nothing; and a dropped start is given up with no
 /// `$/cancel`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a temp WARC fixture file before starting the async runtime"
+)]
 #[test]
 fn a_start_sends_every_option_refuses_a_zero_timeout_and_gives_up_when_dropped() {
     let mut case = ClientCaseRun::start(
@@ -103,8 +111,16 @@ fn a_start_sends_every_option_refuses_a_zero_timeout_and_gives_up_when_dropped()
     )
     .unwrap();
     let env = TestEnv::new();
-    let (process, endpoint) = scripted_daemon(&env, SCRIPT);
-    let played = real_time_runtime().block_on(play(endpoint));
+    let replay_file = env.folder().join("nightly.warc");
+    std::fs::write(&replay_file, REPLAY_WARC).unwrap();
+    let replay_path = replay_file.to_string_lossy().into_owned();
+    let (process, endpoint) =
+        scripted_daemon_hearing_patched(&env, SCRIPT, &daemon_hello(), |played| {
+            let params = &mut played["steps"][2]["expect"]["params"];
+            params["recording"]["path"] = json!(replay_path);
+            params["recording_bytes"] = json!(REPLAY_WARC_BASE64);
+        });
+    let played = real_time_runtime().block_on(play(endpoint, &replay_path));
 
     case.check("a resume honours the start's options", || {
         assert_eq!(played.started_as, [StartedAs::Resumed, StartedAs::Ended]);

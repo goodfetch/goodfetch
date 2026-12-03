@@ -1532,8 +1532,10 @@ impl Page {
     /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
     /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
     /// ordered chain of composition steps resolved in one page read. Whether it
-    /// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-    /// and `getBy*` reach open roots only today.
+    /// reaches inside a closed shadow root depends on the browser (ADR 0121): on
+    /// Chromium CSS and `getBy*` also reach closed author shadow roots (never
+    /// user-agent roots, never through XPath), so a locator unique on Firefox or
+    /// WebKit can raise `target_not_unique` there.
     ///
     /// Built without a call (ADR 0099).
     #[must_use]
@@ -1702,6 +1704,27 @@ impl Locator {
                 force: None,
             },
         )
+    }
+
+    /// Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn count(&self) -> crate::Query<u64, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.count", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::waits::Counted,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.count",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.count)
     }
 
     /// Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).

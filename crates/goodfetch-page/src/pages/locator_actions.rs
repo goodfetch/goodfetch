@@ -19,7 +19,7 @@ use goodfetch_protocol::page::actions::{
     SetCheckedParams, SetInputFilesParams,
 };
 use goodfetch_protocol::page::{
-    Acted, ClickParams, FillParams, LOCATOR_CLICK, LOCATOR_FILL, LOCATOR_IS_HIDDEN,
+    Acted, ClickParams, FillParams, LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_FILL, LOCATOR_IS_HIDDEN,
     LOCATOR_IS_VISIBLE, LOCATOR_PRESS, LocatorQueryParams, PressParams,
 };
 
@@ -451,19 +451,33 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
             },
         ))
     };
+    let contribution = {
+        let pages = pages.clone();
+        contribution.with_handler(Handler::new(
+            &LOCATOR_IS_HIDDEN,
+            move |params: LocatorQueryParams, context: CallContext| {
+                let pages = pages.clone();
+                in_call((LOCATOR_IS_HIDDEN.name, context.form()), async move {
+                    pages
+                        .ask(
+                            LOCATOR_IS_HIDDEN.name,
+                            params.locator,
+                            guard::Question::IsHidden,
+                            &context,
+                        )
+                        .await
+                })
+            },
+        ))
+    };
     let pages = pages.clone();
     contribution.with_handler(Handler::new(
-        &LOCATOR_IS_HIDDEN,
+        &LOCATOR_COUNT,
         move |params: LocatorQueryParams, context: CallContext| {
             let pages = pages.clone();
-            in_call((LOCATOR_IS_HIDDEN.name, context.form()), async move {
+            in_call((LOCATOR_COUNT.name, context.form()), async move {
                 pages
-                    .ask(
-                        LOCATOR_IS_HIDDEN.name,
-                        params.locator,
-                        guard::Question::IsHidden,
-                        &context,
-                    )
+                    .count(LOCATOR_COUNT.name, params.locator, &context)
                     .await
             })
         },

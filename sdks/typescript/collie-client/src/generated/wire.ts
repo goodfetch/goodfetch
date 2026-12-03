@@ -750,6 +750,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.check": { type: "ForceLocatorParams" },
     "locator.clear": { type: "ForceLocatorParams" },
     "locator.click": { type: "ClickParams" },
+    "locator.count": { type: "LocatorQueryParams" },
     "locator.dblclick": { type: "DblclickParams" },
     "locator.drag_to": { type: "DragToParams" },
     "locator.evaluate_all": { type: "LocatorEvaluateAllParams" },

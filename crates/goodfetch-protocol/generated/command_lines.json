@@ -562,6 +562,10 @@
           {
             "commands": [],
             "name": "is-hidden"
+          },
+          {
+            "commands": [],
+            "name": "count"
           }
         ],
         "name": "locator"
@@ -1307,6 +1311,10 @@
           {
             "commands": [],
             "name": "is-hidden"
+          },
+          {
+            "commands": [],
+            "name": "count"
           }
         ],
         "name": "locator"

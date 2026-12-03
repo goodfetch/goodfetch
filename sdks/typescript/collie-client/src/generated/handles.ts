@@ -865,8 +865,10 @@ export class Page extends Handle implements AsyncDisposable {
    * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
    * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
    * ordered chain of composition steps resolved in one page read. Whether it
-   * reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-   * and `getBy*` reach open roots only today.
+   * reaches inside a closed shadow root depends on the browser (ADR 0121): on
+   * Chromium CSS and `getBy*` also reach closed author shadow roots (never
+   * user-agent roots, never through XPath), so a locator unique on Firefox or
+   * WebKit can raise `target_not_unique` there.
    *
    * Built without a call (ADR 0099).
    */
@@ -938,6 +940,16 @@ export class Locator extends Handle {
   async click(options: { readonly button?: types.ClickParams["button"] | undefined; readonly clickCount?: types.ClickParams["clickCount"] | undefined; readonly delay?: types.ClickParams["delay"] | undefined; readonly force?: types.ClickParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.click");
     return this.#host.call("locator.click", defined({ locator: this.#host.id, button: options.button, clickCount: options.clickCount, delay: options.delay, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+   *
+   * @experimental
+   */
+  async count(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Counted["count"]> {
+    warnExperimental("locator.count");
+    return (await this.#host.call("locator.count", { locator: this.#host.id }, { signal: options.signal })).count;
   }
 
   /**

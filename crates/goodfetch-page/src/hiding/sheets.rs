@@ -94,7 +94,11 @@ impl Sheets {
                         None => break,
                     },
                 };
-                let outcome = sender.apply(change).await;
+                let outcome = tokio::select! {
+                    biased;
+                    () = live.cancelled() => break,
+                    outcome = sender.apply(change) => outcome,
+                };
                 // A caller that went waits for no outcome.
                 let _ = sent.send(outcome);
             }

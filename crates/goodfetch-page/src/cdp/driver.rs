@@ -2939,26 +2939,29 @@ impl PageDriver {
                 opening,
             )
             .await?;
-        let navigated = browser
-            .send(
-                Some(&session),
-                &page::NavigateParams {
-                    url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
-                    referrer: None,
-                    transition_type: None,
-                    frame_id: None,
-                    referrer_policy: None,
-                },
-                opening,
-            )
-            .await?;
-        if let Some(error_text) = navigated.error_text {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("relay auth priming navigation failed: {error_text}"),
-            ));
-        }
         let deadline = browser.deadlines.navigation.duration();
+        let navigate = async {
+            let navigated = browser
+                .send(
+                    Some(&session),
+                    &page::NavigateParams {
+                        url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
+                        referrer: None,
+                        transition_type: None,
+                        frame_id: None,
+                        referrer_policy: None,
+                    },
+                    opening,
+                )
+                .await?;
+            if let Some(error_text) = navigated.error_text {
+                return Err(CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("relay auth priming navigation failed: {error_text}"),
+                ));
+            }
+            Ok(())
+        };
         let probe = async {
             let mut auth_answered = false;
             while let Some(event) = events.next().await {
@@ -3006,12 +3009,15 @@ impl PageDriver {
                 "relay auth priming event stream ended before authentication completed",
             ))
         };
-        tokio::time::timeout(deadline, probe).await.map_err(|_| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                "relay auth priming timed out waiting for authentication",
-            )
-        })?
+        let ((), ()) = tokio::time::timeout(deadline, async { tokio::try_join!(navigate, probe) })
+            .await
+            .map_err(|_| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    "relay auth priming timed out waiting for authentication",
+                )
+            })??;
+        Ok(())
     }
 
     /// The credentials the engine answers the browser's proxy's 407 with:

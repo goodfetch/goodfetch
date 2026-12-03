@@ -163,6 +163,7 @@ fn pitfall_u14_crawls_script_only_links_whole_escalating_from_http_under_auto() 
         &proving_ground,
         &json!({
             "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } },
+            "consent": { "handling": "off" },
             "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
         }),
     );

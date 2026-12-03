@@ -43,15 +43,18 @@ fn seeds(proving_ground: &ProvingGround, paths: &[&str]) -> Vec<Value> {
 
 /// The settings of a crawl on `tier`, its Label sampling one request and
 /// its HTTP sent from the browser (`fetch.http_from: browser`), with one
-/// Session in each pool at a time.
+/// Session in each pool at a time. Forced non-browser tiers disable the
+/// ADR 0048 consent wall probe so the test asserts exact single-fetch and
+/// Session-numbering behaviour.
 fn crawl_settings(proving_ground: &ProvingGround, tier: &str) -> Value {
-    settings(
-        proving_ground,
-        &json!({
-            "fetch": { "tier": tier, "http_from": "browser", "sample": { "count": 1 } },
-            "session": { "pool": { "max_size": 1 } },
-        }),
-    )
+    let mut more = json!({
+        "fetch": { "tier": tier, "http_from": "browser", "sample": { "count": 1 } },
+        "session": { "pool": { "max_size": 1 } },
+    });
+    if tier == "http" {
+        more["consent"] = json!({ "handling": "off" });
+    }
+    settings(proving_ground, &more)
 }
 
 /// Each handler request as the handler saw it: the path, the pool Session
@@ -265,6 +268,7 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
             &proving_ground,
             &json!({
                 "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
+                "consent": { "handling": "off" },
                 "session": { "pool": { "max_size": 1 } },
             }),
         ),
@@ -294,6 +298,59 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
             1,
         )
     );
+}
+
+/// With `fetch.block_classification` off and `consent.handling` left on its
+/// default (`answer`), the ADR 0048 forced-tier consent probe does not
+/// short-circuit on a non-consent Challenge block: the forced `http` tier
+/// still serves the page to its handler and the request succeeds.
+///
+/// Covers: story:8-210, setting:fetch.block_classification
+#[test]
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut handled_by = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "unclassified-with-probe",
+        &seeds(&proving_ground, &["/corpus/interstitial"]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
+                "session": { "pool": { "max_size": 1 } },
+            }),
+        ),
+        &mut |_, handle| {
+            handled_by.push(seen(handle));
+            json!({ "result": {} })
+        },
+    );
+    let ended = ended(&mut engine, "unclassified-with-probe");
+    assert!(engine.finished());
+
+    assert_eq!(
+        (&finished["result"]["lifecycle"], handled_by.len(), ended),
+        (
+            &json!("finished"),
+            1,
+            vec![(
+                "/corpus/interstitial".to_owned(),
+                json!("succeeded"),
+                Value::Null
+            )],
+        )
+    );
+    assert_eq!(handled_by[0].0, "/corpus/interstitial");
+    assert_eq!(handled_by[0].2, json!("http"));
 }
 
 /// A Challenge the program's own code names on a page served over HTTP,

@@ -1063,7 +1063,10 @@ fn goto_declaring(host: &str, path: &str, site_preferences: &Value) -> (Value, V
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let reserved = proving_ground.url(host, path);
-    let more = json!({ "site_preferences": site_preferences });
+    let more = json!({
+        "site_preferences": site_preferences,
+        "consent": { "handling": "off" },
+    });
 
     let (mut went, mut text) = (Value::Null, Value::Null);
     let report = crawl_with(
@@ -1200,7 +1203,10 @@ fn on_the_served_page(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
-    let more = json!({ "site_preferences": site_preferences });
+    let more = json!({
+        "site_preferences": site_preferences,
+        "consent": { "handling": "off" },
+    });
     let calls = calls(&proving_ground);
 
     let (mut answers, mut blank) = (Vec::new(), Value::Null);

@@ -46,7 +46,11 @@ fn start(engine: &mut Attached, site: &Site, run_id: &str, hosts: &[&str]) {
         &json!({
             "run_id": run_id,
             "seeds": seeds,
-            "settings": { "crawl": { "handler": { "concurrency": 3 } } },
+            "settings": {
+                "crawl": { "handler": { "concurrency": 3 } },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            },
             "labels": { "page": {} },
         }),
         &mut |_| Some(json!({ "result": {} })),

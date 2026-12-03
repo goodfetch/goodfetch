@@ -62,8 +62,13 @@ use crate::runtime::{self, Threads};
 /// belongs exclusively to the other Product.
 const EMBEDDED_DOC_PAGES: &[(&str, &str)] = &[
     ("cache.md", include_str!("../../../../docs/cache.md")),
+    ("effects.md", include_str!("../../../../docs/effects.md")),
     ("index.md", include_str!("../../../../docs/index.md")),
     ("install.md", include_str!("../../../../docs/install.md")),
+    (
+        "lent-page-commands.md",
+        include_str!("../../../../docs/lent-page-commands.md"),
+    ),
     (
         "mcp-frameworks.md",
         include_str!("../../../../docs/mcp-frameworks.md"),
@@ -82,6 +87,7 @@ const EMBEDDED_DOC_PAGES: &[(&str, &str)] = &[
         "start-a-project.md",
         include_str!("../../../../docs/start-a-project.md"),
     ),
+    ("testing.md", include_str!("../../../../docs/testing.md")),
     (
         "throughput.md",
         include_str!("../../../../docs/throughput.md"),

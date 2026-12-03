@@ -45,6 +45,23 @@ pub(super) struct Named {
 pub(super) fn foxhound_only(command: &Command, arguments: &[OsString]) -> Option<Named> {
     let words = words(arguments);
     let (first, second) = (words.first()?, words.get(1));
+    let subcommand = foxhound_names::COMMANDS
+        .iter()
+        .filter_map(|path| {
+            let parts: Vec<&str> = path.split('.').collect();
+            (parts.len() > 2
+                && words.len() >= parts.len()
+                && parts.iter().zip(&words).all(|(part, word)| part == word))
+            .then_some((*path, parts.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+        .map(|(path, _)| path);
+    if let Some(path) = subcommand {
+        return Some(Named {
+            name: path.to_owned(),
+            operation: false,
+        });
+    }
     let operation = foxhound_names::OPERATIONS.iter().find(|name| {
         let (namespace, member) = name.split_once('.').unwrap_or((name, ""));
         spelled(namespace) == *first && second.is_some_and(|word| spelled(member) == *word)
@@ -55,13 +72,19 @@ pub(super) fn foxhound_only(command: &Command, arguments: &[OsString]) -> Option
             operation: true,
         });
     }
-    let path = foxhound_names::COMMANDS.iter().find(|path| {
-        let parts: Vec<&str> = path.split('.').collect();
-        words.len() >= parts.len() && parts.iter().zip(&words).all(|(part, word)| part == word)
-    });
+    let path = foxhound_names::COMMANDS
+        .iter()
+        .filter_map(|path| {
+            let parts: Vec<&str> = path.split('.').collect();
+            (words.len() >= parts.len()
+                && parts.iter().zip(&words).all(|(part, word)| part == word))
+            .then_some((*path, parts.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+        .map(|(path, _)| path);
     if let Some(path) = path {
         return Some(Named {
-            name: (*path).to_owned(),
+            name: path.to_owned(),
             operation: false,
         });
     }

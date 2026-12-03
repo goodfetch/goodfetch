@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
-use goodfetch_test_client::robots_txt_read;
 use goodfetch_test_support::{
     Answer, BROWSERS_PATH_VARIABLE, Outcome, ProvingGround, Refusal, Route, Runner, SsrfCase,
     SsrfTable, TestEnv, browser_cache,
@@ -279,8 +278,8 @@ fn requests(proving_ground: &ProvingGround) -> Vec<(String, String)> {
 }
 
 /// How many requests for a page, not the browser's own for an icon, the
-/// Proving ground received: a robots.txt read included, so a count taken
-/// after [`robots_txt_read`] still sees one a later navigation started.
+/// Proving ground received: any robots.txt read included, so a count taken
+/// before a navigation still sees any request it starts.
 fn pages_requested(proving_ground: &ProvingGround) -> usize {
     proving_ground
         .received_requests()
@@ -995,10 +994,8 @@ fn a_javascript_url_runs_in_a_frame_the_policy_allows_and_opens_no_connection(
     let page = program.new_page("scripts");
     let went = program.goto(&page, &proving_ground.url("catalog.test", "/catalog/1"));
     assert!(went.get("result").is_some(), "{went}");
-    // The document's robots.txt read, which its `goto` never waits for,
-    // has sent its request once the Run recorded its reading: no request
-    // the document's load started comes after the count.
-    robots_txt_read(&env, "scripts");
+    // With `site_preferences.read_robots_txt_for_navigation` off by default
+    // (#2448), no background robots.txt read follows the document's load.
     let before = pages_requested(&proving_ground);
 
     let ran = program.goto(&page, &script);

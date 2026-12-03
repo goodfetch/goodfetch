@@ -243,11 +243,11 @@ pub(crate) fn plan(arguments: &Arguments, ctx: &SliceContext) -> Result<Vec<Invo
     {
         invocations.push(inv);
     }
-    if wants_vitest && let Some(inv) = plan_vitest(arguments, wants_collie, wants_foxhound) {
-        invocations.push(inv);
+    if wants_vitest {
+        invocations.extend(plan_vitest(arguments, wants_collie, wants_foxhound));
     }
-    if wants_pytest && let Some(inv) = plan_pytest(arguments, wants_collie, wants_foxhound) {
-        invocations.push(inv);
+    if wants_pytest {
+        invocations.extend(plan_pytest(arguments, wants_collie, wants_foxhound));
     }
     if wants_playwright && let Some(inv) = plan_playwright(arguments, wants_collie) {
         invocations.push(inv);
@@ -405,21 +405,36 @@ fn nextest_packages_and_surface_filters(
     ctx: &SliceContext,
     wants_collie: bool,
     wants_foxhound: bool,
-) -> (BTreeSet<String>, Vec<String>) {
+) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
     let mut packages: BTreeSet<String> = BTreeSet::new();
+    let mut base_filters: Vec<String> = Vec::new();
     let mut name_filters: Vec<String> = Vec::new();
     if arguments.conformance {
+        let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
         if wants_collie {
             packages.insert("goodfetch-conformance".to_owned());
         }
         if wants_foxhound {
             packages.insert("goodfetch-foxhound".to_owned());
-            if !wants_collie {
-                name_filters.push("test(/client_conformance/)".to_owned());
-            }
         }
-        if arguments.surfaces.contains(&SliceSurface::Mcp) {
+        if include_mcp {
             packages.insert("goodfetch-mcp".to_owned());
+        }
+        if wants_foxhound {
+            if wants_collie || include_mcp {
+                let mut clauses = Vec::new();
+                if wants_collie {
+                    clauses.push("package(goodfetch-conformance)".to_owned());
+                }
+                clauses
+                    .push("(package(goodfetch-foxhound) & test(/client_conformance/))".to_owned());
+                if include_mcp {
+                    clauses.push("package(goodfetch-mcp)".to_owned());
+                }
+                base_filters.push(format!("({})", clauses.join(" | ")));
+            } else {
+                base_filters.push("test(/client_conformance/)".to_owned());
+            }
         }
     } else if !arguments.surfaces.is_empty() {
         for surface in &arguments.surfaces {
@@ -462,7 +477,7 @@ fn nextest_packages_and_surface_filters(
         };
         packages.extend(source.iter().cloned());
     }
-    (packages, name_filters)
+    (packages, base_filters, name_filters)
 }
 
 fn plan_nextest(
@@ -471,7 +486,7 @@ fn plan_nextest(
     wants_collie: bool,
     wants_foxhound: bool,
 ) -> Result<Option<Invocation>> {
-    let (mut packages, mut name_filters) =
+    let (mut packages, base_filters, mut name_filters) =
         nextest_packages_and_surface_filters(arguments, ctx, wants_collie, wants_foxhound);
 
     // Apply `--module` / `--area`: known workspace crates narrow `-p`, while
@@ -523,6 +538,8 @@ fn plan_nextest(
         filter_parts.push(format!("({})", union.join(" | ")));
     }
 
+    filter_parts.extend(base_filters);
+
     if !name_filters.is_empty() {
         filter_parts.push(format!("({})", name_filters.join(" | ")));
     }
@@ -561,80 +578,28 @@ fn plan_nextest(
     }))
 }
 
-fn plan_vitest(
+fn build_vitest_invocation(
     arguments: &Arguments,
-    wants_collie: bool,
-    wants_foxhound: bool,
+    targets: Vec<String>,
+    extra_tags_filter: Option<&str>,
 ) -> Option<Invocation> {
-    // If every `--module` is a Rust crate name (`goodfetch-*`) and no TS
-    // surface was requested, do not run Vitest.
-    if arguments.surfaces.is_empty()
-        && !arguments.modules.is_empty()
-        && arguments
-            .modules
-            .iter()
-            .all(|m| m.starts_with("goodfetch-"))
-    {
-        return None;
-    }
-
-    let mut targets: Vec<String> = Vec::new();
-    let mut args = vec!["exec".to_owned(), "vitest".to_owned(), "run".to_owned()];
-
-    if arguments.conformance {
-        let include_mcp =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::Mcp);
-        let include_ts_sdk =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
-        if include_mcp {
-            targets.push("conformance/mcp/tests".to_owned());
-        }
-        if include_ts_sdk {
-            if wants_collie {
-                targets.push("sdks/typescript/collie".to_owned());
-                targets.push("sdks/typescript/collie-client".to_owned());
-            }
-            if wants_foxhound {
-                targets.push("sdks/typescript/foxhound".to_owned());
-            }
-        }
-    } else {
-        let include_ts_sdk =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
-        let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
-        let include_website = arguments.surfaces.contains(&SliceSurface::Website);
-        if include_ts_sdk {
-            if wants_collie {
-                targets.push("sdks/typescript/collie".to_owned());
-                targets.push("sdks/typescript/collie-client".to_owned());
-            }
-            if wants_foxhound {
-                targets.push("sdks/typescript/foxhound".to_owned());
-            }
-        }
-        if include_mcp {
-            targets.push("conformance/mcp/tests".to_owned());
-        }
-        if include_website && wants_collie {
-            targets.push("website".to_owned());
-        }
-    }
-
     if targets.is_empty() {
         return None;
     }
-
-    if let Some(tags_filter) = CostTier::vitest_tags_filter(&arguments.costs) {
+    let mut args = vec!["exec".to_owned(), "vitest".to_owned(), "run".to_owned()];
+    let combined_tags_filter = match (
+        extra_tags_filter,
+        CostTier::vitest_tags_filter(&arguments.costs),
+    ) {
+        (Some(extra), Some(cost)) => Some(format!("({extra}) && ({cost})")),
+        (Some(extra), None) => Some(extra.to_owned()),
+        (None, Some(cost)) => Some(cost),
+        (None, None) => None,
+    };
+    if let Some(tags_filter) = combined_tags_filter {
         args.push(format!("--tags-filter={tags_filter}"));
     }
     args.extend(targets);
-
-    if arguments.conformance
-        && (arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs))
-        && !arguments.surfaces.contains(&SliceSurface::Mcp)
-    {
-        args.extend(["-t".to_owned(), "client_case".to_owned()]);
-    }
 
     for module in &arguments.modules {
         if !module.starts_with("goodfetch-") {
@@ -660,11 +625,9 @@ fn plan_vitest(
     })
 }
 
-fn plan_pytest(
-    arguments: &Arguments,
-    wants_collie: bool,
-    wants_foxhound: bool,
-) -> Option<Invocation> {
+fn plan_vitest(arguments: &Arguments, wants_collie: bool, wants_foxhound: bool) -> Vec<Invocation> {
+    // If every `--module` is a Rust crate name (`goodfetch-*`) and no TS
+    // surface was requested, do not run Vitest.
     if arguments.surfaces.is_empty()
         && !arguments.modules.is_empty()
         && arguments
@@ -672,75 +635,85 @@ fn plan_pytest(
             .iter()
             .all(|m| m.starts_with("goodfetch-"))
     {
-        return None;
+        return Vec::new();
     }
 
-    if !arguments.costs.is_empty()
-        && arguments
-            .costs
-            .iter()
-            .all(|tier| *tier == CostTier::Registry)
-    {
-        return None;
+    let mut invocations = Vec::new();
+    if arguments.conformance {
+        let include_mcp =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::Mcp);
+        let include_ts_sdk =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
+        // MCP conformance tests (`conformance/mcp/tests`) carry cost tags only
+        // (no `client_case/*` tag), while TypeScript SDK client conformance
+        // tests carry `client_case/*` tags. Emit separate invocations when both
+        // are selected so neither filters out the other.
+        if include_mcp
+            && let Some(inv) =
+                build_vitest_invocation(arguments, vec!["conformance/mcp/tests".to_owned()], None)
+        {
+            invocations.push(inv);
+        }
+        if include_ts_sdk {
+            let mut sdk_targets = Vec::new();
+            if wants_collie {
+                sdk_targets.push("sdks/typescript/collie".to_owned());
+                sdk_targets.push("sdks/typescript/collie-client".to_owned());
+            }
+            if wants_foxhound {
+                sdk_targets.push("sdks/typescript/foxhound".to_owned());
+            }
+            if let Some(inv) =
+                build_vitest_invocation(arguments, sdk_targets, Some("client_case/*"))
+            {
+                invocations.push(inv);
+            }
+        }
+        return invocations;
     }
 
     let mut targets: Vec<String> = Vec::new();
-    let mut args = vec!["run".to_owned(), "pytest".to_owned()];
+    let include_ts_sdk =
+        arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
+    let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
+    let include_website = arguments.surfaces.contains(&SliceSurface::Website);
+    if include_ts_sdk {
+        if wants_collie {
+            targets.push("sdks/typescript/collie".to_owned());
+            targets.push("sdks/typescript/collie-client".to_owned());
+        }
+        if wants_foxhound {
+            targets.push("sdks/typescript/foxhound".to_owned());
+        }
+    }
+    if include_mcp {
+        targets.push("conformance/mcp/tests".to_owned());
+    }
+    if include_website && wants_collie {
+        targets.push("website".to_owned());
+    }
 
+    if let Some(inv) = build_vitest_invocation(arguments, targets, None) {
+        invocations.push(inv);
+    }
+    invocations
+}
+
+fn build_pytest_invocation(
+    arguments: &Arguments,
+    targets: Vec<String>,
+    marker_expr: Option<&str>,
+) -> Option<Invocation> {
+    if targets.is_empty() {
+        return None;
+    }
+    let mut args = vec!["run".to_owned(), "pytest".to_owned()];
     if arguments.costs.len() == 1 && arguments.costs[0] == CostTier::Hermetic {
         args.push("--ignore-glob=*/tests/integration/*".to_owned());
         args.push("--ignore-glob=*/tests/journeys/*".to_owned());
     }
-
-    if let Some(test) = &arguments.test
-        && is_python_test_path(test)
-    {
-        args.push(test.clone());
-        return Some(Invocation {
-            runner: Runner::Pytest,
-            program: "uv".to_owned(),
-            args,
-        });
-    }
-
-    let hermetic_only = arguments.costs == [CostTier::Hermetic];
-    if arguments.conformance {
-        let include_mcp =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::Mcp);
-        let include_py_sdk =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy);
-        if include_mcp && !hermetic_only {
-            targets.push("conformance/mcp/python".to_owned());
-        }
-        if include_py_sdk {
-            if wants_collie {
-                targets.push("sdks/python/collie".to_owned());
-                targets.push("sdks/python/collie-client".to_owned());
-            }
-            if wants_foxhound {
-                targets.push("sdks/python/foxhound".to_owned());
-            }
-        }
-    } else {
-        let include_py_sdk =
-            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy);
-        let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
-        if include_py_sdk {
-            if wants_collie {
-                targets.push("sdks/python/collie".to_owned());
-                targets.push("sdks/python/collie-client".to_owned());
-            }
-            if wants_foxhound {
-                targets.push("sdks/python/foxhound".to_owned());
-            }
-        }
-        if include_mcp && !hermetic_only {
-            targets.push("conformance/mcp/python".to_owned());
-        }
-    }
-
-    if targets.is_empty() {
-        return None;
+    if let Some(marker) = marker_expr {
+        args.extend(["-m".to_owned(), marker.to_owned()]);
     }
     args.extend(targets);
 
@@ -750,12 +723,6 @@ fn plan_pytest(
         .filter(|m| !m.starts_with("goodfetch-"))
         .cloned()
         .collect();
-    if arguments.conformance
-        && (arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy))
-        && !arguments.surfaces.contains(&SliceSurface::Mcp)
-    {
-        k_terms.push("client_conformance".to_owned());
-    }
     if let Some(test) = &arguments.test {
         k_terms.push(test.clone());
     }
@@ -768,6 +735,100 @@ fn plan_pytest(
         program: "uv".to_owned(),
         args,
     })
+}
+
+fn plan_pytest(arguments: &Arguments, wants_collie: bool, wants_foxhound: bool) -> Vec<Invocation> {
+    if arguments.surfaces.is_empty()
+        && !arguments.modules.is_empty()
+        && arguments
+            .modules
+            .iter()
+            .all(|m| m.starts_with("goodfetch-"))
+    {
+        return Vec::new();
+    }
+
+    if !arguments.costs.is_empty()
+        && arguments
+            .costs
+            .iter()
+            .all(|tier| *tier == CostTier::Registry)
+    {
+        return Vec::new();
+    }
+
+    if let Some(test) = &arguments.test
+        && is_python_test_path(test)
+    {
+        let mut args = vec!["run".to_owned(), "pytest".to_owned()];
+        if arguments.costs.len() == 1 && arguments.costs[0] == CostTier::Hermetic {
+            args.push("--ignore-glob=*/tests/integration/*".to_owned());
+            args.push("--ignore-glob=*/tests/journeys/*".to_owned());
+        }
+        args.push(test.clone());
+        return vec![Invocation {
+            runner: Runner::Pytest,
+            program: "uv".to_owned(),
+            args,
+        }];
+    }
+
+    let hermetic_only = arguments.costs == [CostTier::Hermetic];
+    let mut invocations = Vec::new();
+    if arguments.conformance {
+        let include_mcp =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::Mcp);
+        let include_py_sdk =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy);
+        // Python MCP conformance tests (`conformance/mcp/python`) carry no
+        // `client_case` marker, while Python SDK client conformance tests use
+        // `@pytest.mark.client_case(...)`. Emit separate invocations when both
+        // are selected so neither deselects the other.
+        if include_mcp
+            && !hermetic_only
+            && let Some(inv) =
+                build_pytest_invocation(arguments, vec!["conformance/mcp/python".to_owned()], None)
+        {
+            invocations.push(inv);
+        }
+        if include_py_sdk {
+            let mut sdk_targets = Vec::new();
+            if wants_collie {
+                sdk_targets.push("sdks/python/collie".to_owned());
+                sdk_targets.push("sdks/python/collie-client".to_owned());
+            }
+            if wants_foxhound {
+                sdk_targets.push("sdks/python/foxhound".to_owned());
+            }
+            if let Some(inv) = build_pytest_invocation(arguments, sdk_targets, Some("client_case"))
+            {
+                invocations.push(inv);
+            }
+        }
+        return invocations;
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let include_py_sdk =
+        arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy);
+    let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
+    if include_py_sdk {
+        if wants_collie {
+            targets.push("sdks/python/collie".to_owned());
+            targets.push("sdks/python/collie-client".to_owned());
+        }
+        if wants_foxhound {
+            targets.push("sdks/python/foxhound".to_owned());
+        }
+    }
+    if include_mcp && !hermetic_only {
+        targets.push("conformance/mcp/python".to_owned());
+    }
+
+    if let Some(inv) = build_pytest_invocation(arguments, targets, None) {
+        invocations.push(inv);
+    }
+    invocations
 }
 
 fn plan_playwright(arguments: &Arguments, wants_collie: bool) -> Option<Invocation> {
@@ -1038,12 +1099,27 @@ mod tests {
             runners,
             BTreeSet::from([Runner::Nextest, Runner::Vitest, Runner::Pytest])
         );
-        assert!(invs[0].args.contains(&"goodfetch-conformance".to_owned()));
-        assert!(invs[0].args.contains(&"goodfetch-mcp".to_owned()));
+        let nextest = invs.iter().find(|i| i.runner == Runner::Nextest).unwrap();
+        assert!(nextest.args.contains(&"goodfetch-conformance".to_owned()));
+        assert!(nextest.args.contains(&"goodfetch-mcp".to_owned()));
+        assert!(
+            nextest.render().contains(
+                "(package(goodfetch-conformance) | (package(goodfetch-foxhound) & test(/client_conformance/)) | package(goodfetch-mcp))"
+            ),
+            "unexpected MCP nextest conformance filter: {}",
+            nextest.render()
+        );
+        let vitest = invs.iter().find(|i| i.runner == Runner::Vitest).unwrap();
+        assert!(vitest.args.contains(&"conformance/mcp/tests".to_owned()));
+        assert!(!vitest.render().contains("client_case"));
+        let pytest = invs.iter().find(|i| i.runner == Runner::Pytest).unwrap();
+        assert!(pytest.args.contains(&"conformance/mcp/python".to_owned()));
+        assert!(!pytest.render().contains("client_conformance"));
+        assert!(!pytest.render().contains("client_case"));
     }
 
     #[test]
-    fn conformance_without_surface_runs_nextest_vitest_and_pytest() {
+    fn conformance_without_surface_selects_both_mcp_and_sdk_without_excluding_either() {
         let args = Arguments {
             conformance: true,
             ..Arguments::default()
@@ -1054,6 +1130,72 @@ mod tests {
             runners,
             BTreeSet::from([Runner::Nextest, Runner::Vitest, Runner::Pytest])
         );
+
+        let nextest = invs.iter().find(|i| i.runner == Runner::Nextest).unwrap();
+        assert!(
+            nextest.render().contains(
+                "(package(goodfetch-conformance) | (package(goodfetch-foxhound) & test(/client_conformance/)))"
+            ),
+            "default conformance nextest must scope goodfetch-foxhound to client_conformance: {}",
+            nextest.render()
+        );
+
+        let vitest_invs: Vec<&Invocation> =
+            invs.iter().filter(|i| i.runner == Runner::Vitest).collect();
+        assert_eq!(
+            vitest_invs.len(),
+            2,
+            "expected separate MCP and SDK Vitest invocations"
+        );
+        let mcp_vitest = vitest_invs
+            .iter()
+            .find(|i| i.args.contains(&"conformance/mcp/tests".to_owned()))
+            .expect("MCP Vitest invocation");
+        assert!(
+            !mcp_vitest.render().contains("client_case"),
+            "MCP Vitest must not pass client_case filter: {}",
+            mcp_vitest.render()
+        );
+        let sdk_vitest = vitest_invs
+            .iter()
+            .find(|i| i.args.contains(&"sdks/typescript/collie".to_owned()))
+            .expect("SDK Vitest invocation");
+        assert!(
+            sdk_vitest
+                .args
+                .contains(&"--tags-filter=client_case/*".to_owned()),
+            "SDK Vitest must filter by client_case/* tags, not -t: {}",
+            sdk_vitest.render()
+        );
+        assert!(!sdk_vitest.args.contains(&"-t".to_owned()));
+
+        let pytest_invs: Vec<&Invocation> =
+            invs.iter().filter(|i| i.runner == Runner::Pytest).collect();
+        assert_eq!(
+            pytest_invs.len(),
+            2,
+            "expected separate MCP and SDK pytest invocations"
+        );
+        let mcp_pytest = pytest_invs
+            .iter()
+            .find(|i| i.args.contains(&"conformance/mcp/python".to_owned()))
+            .expect("MCP pytest invocation");
+        assert!(
+            !mcp_pytest.render().contains("client_conformance")
+                && !mcp_pytest.render().contains("client_case"),
+            "MCP pytest must not pass client_conformance/client_case filter: {}",
+            mcp_pytest.render()
+        );
+        let sdk_pytest = pytest_invs
+            .iter()
+            .find(|i| i.args.contains(&"sdks/python/collie".to_owned()))
+            .expect("SDK pytest invocation");
+        assert!(
+            sdk_pytest.render().contains("-m client_case"),
+            "SDK pytest must filter by -m client_case, not -k client_conformance: {}",
+            sdk_pytest.render()
+        );
+        assert!(!sdk_pytest.render().contains("client_conformance"));
     }
 
     #[test]
@@ -1070,6 +1212,11 @@ mod tests {
             invs[0]
                 .args
                 .contains(&"sdks/typescript/foxhound".to_owned())
+        );
+        assert!(
+            invs[0]
+                .args
+                .contains(&"--tags-filter=client_case/*".to_owned())
         );
         assert!(!invs[0].args.contains(&"conformance/mcp/tests".to_owned()));
     }

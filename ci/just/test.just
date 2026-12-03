@@ -163,7 +163,7 @@ test-slice *arguments:
 # as `just test-slice` and `just journeys` (spec #4187, #4208).
 [positional-arguments]
 conformance *arguments:
-    cargo run --quiet --bin xtask -- test-slice --conformance "$@"
+    {{ _xtask }} test-slice --conformance "$@"
 
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
 # 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3`,
@@ -1319,6 +1319,7 @@ test suite *packages:
         fi
         if [[ "${GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-0}" != 1 ]] \
           && [[ -z "${GOODFETCH_DOCS_SAMPLES_DEFER_CHECK:-}" ]] \
+          && [[ -z "${GOODFETCH_TEST_SELECTION:-}" ]] \
           && ! $vitest_only && ! $playwright_only && ! $pytest_only \
           && [[ -f "target/docs-samples/manifest.json" ]] \
           && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then

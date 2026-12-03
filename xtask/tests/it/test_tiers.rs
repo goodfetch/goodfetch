@@ -410,6 +410,42 @@ fn test_slice_conformance_dry_run_resolves_nextest_conformance_command() {
         conf_out.contains("nextest\tcargo nextest run -P hermetic -p goodfetch-conformance"),
         "unexpected conformance slice output:\n{conf_out}"
     );
+    assert!(
+        conf_out.contains(
+            "(package(goodfetch-conformance) | (package(goodfetch-foxhound) & test(/client_conformance/)))"
+        ),
+        "expected scoped goodfetch-foxhound client_conformance filter:\n{conf_out}"
+    );
+
+    let full_conf = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args(["test-slice", "--conformance", "--dry-run"])
+        .output()
+        .expect("running xtask test-slice --conformance --dry-run");
+    assert!(
+        full_conf.status.success(),
+        "xtask test-slice --conformance failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&full_conf.stderr)
+    );
+    let full_out = String::from_utf8_lossy(&full_conf.stdout);
+    assert!(
+        full_out.contains("vitest\tpnpm exec vitest run conformance/mcp/tests"),
+        "expected unfiltered MCP Vitest invocation:\n{full_out}"
+    );
+    assert!(
+        full_out.contains(
+            "vitest\tpnpm exec vitest run --tags-filter=client_case/* sdks/typescript/collie"
+        ),
+        "expected tagged TS SDK conformance invocation:\n{full_out}"
+    );
+    assert!(
+        full_out.contains("pytest\tuv run pytest conformance/mcp/python"),
+        "expected unfiltered MCP pytest invocation:\n{full_out}"
+    );
+    assert!(
+        full_out.contains("pytest\tuv run pytest -m client_case sdks/python/collie"),
+        "expected marked Python SDK conformance invocation:\n{full_out}"
+    );
 }
 
 #[test]

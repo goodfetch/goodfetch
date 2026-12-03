@@ -729,6 +729,10 @@ fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
     not_ok_error(fetched.url.as_str(), fetched.status, reason)
 }
 
+/// The `fix` of a redirect whose `Retry-After` asks for a wait further away
+/// than `politeness.retry_after.max` (ADR 0118).
+const RETRY_AFTER_FIX: &str = "The site asked for no request to its domain before `retry_after`, further away than `politeness.retry_after.max`: re-admit the request with `run.retry_failed` once the site is back, or raise `politeness.retry_after.max` for the crawl to wait that long.";
+
 /// `response_unavailable` for a redirect at `url` with `status` whose
 /// `Retry-After` asks for `until`, further away than the crawl waits (ADR 0118).
 pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> CallError {
@@ -742,6 +746,7 @@ pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> Ca
             "url": url,
             "status": status,
             "retry_after": retry_after::detail(until),
+            "fix": RETRY_AFTER_FIX,
         }),
     )
 }

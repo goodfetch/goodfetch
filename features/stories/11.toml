@@ -2650,6 +2650,24 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1036
+title = "As a developer, I want a response to reach my handler only after the status rules (a Block cause ends `blocked`; 5xx and 408 retry, then `response_unavailable` with a nullable `status` and `retryAfter` as a point in time; other 4xx `response_not_ok` naming `crawl.handle_statuses`), so that a handler never sees a soft failure it did not ask for (ADRs 0093, 0118; U12, U13, H24)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1037
+title = "As a developer, I want redirects followed up to `fetch.redirect.max` (20) and then `too_many_redirects` whose details carry `max` and whose `limit` names the setting, a redirect status listed in `crawl.handle_statuses` to reach the handler unfollowed, and a cut body to fail `response_truncated`, retried and never handed over whole, so that a link checker and a crawler of listings both see the truth (ADR 0118; H02, H05, H07, H15)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

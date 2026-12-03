@@ -2100,6 +2100,10 @@ impl Fetching<'_> {
                 .labels
                 .settings
                 .content_types(label, &self.run_content_types),
+            handle_statuses: self
+                .labels
+                .settings
+                .handle_statuses(label, &of_run.following.handled),
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
             kept_config: {

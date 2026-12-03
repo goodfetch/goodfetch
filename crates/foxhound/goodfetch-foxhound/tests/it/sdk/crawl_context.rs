@@ -40,14 +40,19 @@ use goodfetch_foxhound::settings::{
 };
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
-    FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed, SkipReason, error_code,
+    ErrorCode, FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed, SkipReason,
+    error_code,
 };
 use goodfetch_protocol::connection::DaemonEndpoint;
+use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
 use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
-use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::foxhound::outcomes::{Ending, ResponseUnavailableDetails};
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::page::{
+    BlockedDetails, RedirectLimit, ResponseTruncatedDetails, TooManyRedirectsDetails,
+};
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
@@ -1788,4 +1793,416 @@ fn handler_past_timeout_ends_attempt_and_retried_commit_counts() {
         .expect("attempt 1 must observe its late push refusal");
     assert_eq!(code, error_code::ATTEMPT_ENDED.as_str());
     assert_eq!(reason.as_deref(), Some("lease_lost"));
+}
+
+/// Proving ground HTTP-incident pages obey every status rule and Fetch edge
+/// case before reaching a handler (ADRs 0093 and 0118; #1478):
+/// - 404 and 410 fail immediately with `response_not_ok` naming
+///   `crawl.handle_statuses`, and reach the handler when listed there;
+/// - 408 retries under `crawl.retry.max`, then fails `response_unavailable`;
+/// - a Challenge page ends `blocked` with `cause: challenge`;
+/// - a redirect loop stops at `fetch.redirect.max` with `too_many_redirects`
+///   carrying `RedirectLimit::Setting { name: "fetch.redirect.max", count }`;
+/// - a 302 listed in `crawl.handle_statuses` reaches the handler unfollowed;
+/// - a truncated body retries and fails `response_truncated`, never reaching
+///   the handler whole;
+/// - a bad `Content-Encoding` fails `navigation_failed`;
+/// - a 503 with `Retry-After` past `politeness.retry_after.max` fails
+///   `response_unavailable` carrying `status: 503` and a `SystemTime`
+///   `retry_after`, and a second request held unsent ends
+///   `response_unavailable` with `status: null` and the same `retry_after`
+///   (and `fix` naming `politeness.retry_after.max`).
+///
+/// Covers: story:11-1036, story:11-1037
+#[test]
+fn status_rules_redirects_truncated_and_bad_encoding_reach_handler_honestly() {
+    use std::time::SystemTime;
+
+    type HandledStatus = (u16, usize, Option<String>);
+
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+
+    let url_404 = site.url("statuses.test", "/errors/404");
+    let url_410 = site.url("statuses.test", "/errors/410");
+    let url_408 = site.url("statuses.test", "/errors/408");
+    let url_challenge = site.url("access.test", "/corpus/interstitial");
+    let url_loop = site.url("fetch-edge.test", "/redirect/loop");
+    let url_302 = site.url("fetch-edge.test", "/redirect/302");
+    let url_cut = site.url("fetch-edge.test", "/cut/content-length");
+    let url_bad_encoding = site.url("1.content-coding.test", "/page");
+    let url_503_long = site.url("fetch-edge.test", "/retry-after/503/long");
+    let url_held_target = site.url("fetch-edge.test", "/target");
+
+    let connect_settings = Settings::new()
+        .set(fetch::TIER, fetch::Tier::Http)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(politeness::domain::CONCURRENCY, 4_u64)
+        .set(site_preferences::RESPECT_ROBOTS_TXT, false);
+
+    // Run 1: default status rules (no `crawl.handle_statuses`) — none of these
+    // incident pages may reach the handler.
+    let run1_handled: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let run2_handled: Arc<Mutex<BTreeMap<String, HandledStatus>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let run3_handled: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let (run1_outcomes, run2_outcomes, run3_outcomes) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+
+        let mut crawl1 = Crawl::new();
+        let page1 = crawl1.label::<()>("page").unwrap();
+        let h1 = Arc::clone(&run1_handled);
+        crawl1
+            .handle(&page1, move |ctx: CrawlContext<()>| {
+                let h1 = Arc::clone(&h1);
+                async move {
+                    h1.lock().unwrap().push(ctx.url().to_owned());
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let run1 = foxhound
+            .start_crawl(
+                &crawl1,
+                [
+                    Seed::new(&url_404, &page1, ()),
+                    Seed::new(&url_410, &page1, ()),
+                    Seed::new(&url_408, &page1, ()),
+                    Seed::new(&url_challenge, &page1, ()),
+                    Seed::new(&url_loop, &page1, ()),
+                    Seed::new(&url_cut, &page1, ()),
+                    Seed::new(&url_bad_encoding, &page1, ()),
+                ],
+            )
+            .settings(
+                Settings::new()
+                    .set(crawl_settings::retry::MAX, 1_u64)
+                    .set(fetch::redirect::MAX, 3_u64),
+            )
+            .await
+            .unwrap();
+        let report1 = crawl1.serve(&run1).await.unwrap();
+        assert_eq!(report1.report.lifecycle, Lifecycle::Finished);
+        let mut out1 = BTreeMap::new();
+        let mut s1 = run1.outcomes();
+        while let Some(item) = s1.next().await {
+            let o = item.unwrap();
+            out1.insert(o.request.url.clone(), o);
+        }
+
+        // Run 2: Label-level `crawl.handle_statuses: [404, 410, 302]` delivers
+        // 404, 410, and the unfollowed 302 directly to the handler.
+        let mut crawl2 = Crawl::new();
+        let checker = crawl2
+            .label(
+                LabelDeclaration::<()>::new("checker").settings(
+                    Settings::new()
+                        .set(crawl_settings::HANDLE_STATUSES, vec![404, 410, 302])
+                        .set(crawl_settings::CONTENT_TYPES, vec!["*/*".to_owned()]),
+                ),
+            )
+            .unwrap();
+        let h2 = Arc::clone(&run2_handled);
+        crawl2
+            .handle(&checker, move |ctx: CrawlContext<()>| {
+                let h2 = Arc::clone(&h2);
+                async move {
+                    let resp = ctx.response();
+                    h2.lock().unwrap().insert(
+                        ctx.url().to_owned(),
+                        (
+                            resp.status(),
+                            resp.redirect_chain().len(),
+                            resp.headers().get("location").cloned(),
+                        ),
+                    );
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let run2 = foxhound
+            .start_crawl(
+                &crawl2,
+                [
+                    Seed::new(&url_404, &checker, ()),
+                    Seed::new(&url_410, &checker, ()),
+                    Seed::new(&url_302, &checker, ()),
+                ],
+            )
+            .await
+            .unwrap();
+        let report2 = crawl2.serve(&run2).await.unwrap();
+        assert_eq!(report2.report.lifecycle, Lifecycle::Finished);
+        let mut out2 = BTreeMap::new();
+        let mut s2 = run2.outcomes();
+        while let Some(item) = s2.next().await {
+            let o = item.unwrap();
+            out2.insert(o.request.url.clone(), o);
+        }
+
+        // Run 3: 503 with `Retry-After` past `politeness.retry_after.max`
+        // fails `response_unavailable` (status 503, `retry_after` SystemTime)
+        // and holds the domain so the second request fails unsent with
+        // `status: null` and the same `retry_after`.
+        let mut crawl3 = Crawl::new();
+        let page3 = crawl3.label::<()>("page").unwrap();
+        let h3 = Arc::clone(&run3_handled);
+        crawl3
+            .handle(&page3, move |ctx: CrawlContext<()>| {
+                let h3 = Arc::clone(&h3);
+                async move {
+                    h3.lock().unwrap().push(ctx.url().to_owned());
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let run3 = foxhound
+            .start_crawl(
+                &crawl3,
+                [
+                    Seed::new(&url_503_long, &page3, ()).priority(1),
+                    Seed::new(&url_held_target, &page3, ()),
+                ],
+            )
+            .settings(
+                Settings::new()
+                    .set(politeness::domain::CONCURRENCY, 1_u64)
+                    .set(crawl_settings::retry::MAX, 1_u64),
+            )
+            .await
+            .unwrap();
+        let report3 = crawl3.serve(&run3).await.unwrap();
+        assert_eq!(report3.report.lifecycle, Lifecycle::Finished);
+        let mut out3 = BTreeMap::new();
+        let mut s3 = run3.outcomes();
+        while let Some(item) = s3.next().await {
+            let o = item.unwrap();
+            out3.insert(o.request.url.clone(), o);
+        }
+
+        foxhound.close().await.unwrap();
+        (out1, out2, out3)
+    });
+
+    // Run 1: none of the incident pages ever reached the handler.
+    assert!(
+        run1_handled.lock().unwrap().is_empty(),
+        "incident pages must not reach handler: {:?}",
+        *run1_handled.lock().unwrap()
+    );
+
+    // 404 & 410 -> `response_not_ok`, 1 attempt (not retried), fix names `crawl.handle_statuses`.
+    for (url, expected_status) in [(&url_404, 404_u64), (&url_410, 410_u64)] {
+        let outcome = &run1_outcomes[url];
+        assert_eq!(outcome.attempts, 1, "4xx must not retry: {outcome:?}");
+        let Ending::Failed { error } = &outcome.ending else {
+            panic!("expected Failed for {url}: {outcome:?}");
+        };
+        assert_eq!(error.code, error_code::RESPONSE_NOT_OK.as_str());
+        assert_eq!(error.details.get("status"), Some(&json!(expected_status)));
+        assert!(
+            error
+                .details
+                .get("fix")
+                .and_then(Value::as_str)
+                .is_some_and(|fix| fix.contains("crawl.handle_statuses")),
+            "fix must name crawl.handle_statuses: {error:?}"
+        );
+    }
+
+    // 408 -> retried (`attempts == 2`), then `response_unavailable` with status 408.
+    {
+        let outcome = &run1_outcomes[&url_408];
+        assert_eq!(outcome.attempts, 2, "408 must retry: {outcome:?}");
+        let Ending::Failed { error } = &outcome.ending else {
+            panic!("expected Failed for 408: {outcome:?}");
+        };
+        assert_eq!(error.code, error_code::RESPONSE_UNAVAILABLE.as_str());
+        let details: ResponseUnavailableDetails =
+            serde_json::from_value(Value::Object(error.details.clone())).unwrap();
+        assert_eq!(details.status, Some(408));
+        assert_eq!(details.retry_after, None);
+        assert!(
+            details
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("politeness.retry_after.max")),
+            "fix must name politeness.retry_after.max: {details:?}"
+        );
+    }
+
+    // Challenge -> `blocked` with `BlockCause::Challenge`.
+    {
+        let outcome = &run1_outcomes[&url_challenge];
+        assert_eq!(outcome.attempts, 1, "{outcome:?}");
+        let Ending::Blocked { cause } = &outcome.ending else {
+            panic!("expected Blocked for challenge page: {outcome:?}");
+        };
+        assert_eq!(*cause, BlockCause::Challenge);
+    }
+
+    // Redirect loop -> `too_many_redirects` (not retried), `limit` names `fetch.redirect.max` + count 3.
+    {
+        let outcome = &run1_outcomes[&url_loop];
+        assert_eq!(
+            outcome.attempts, 1,
+            "too_many_redirects must not retry: {outcome:?}"
+        );
+        let Ending::Failed { error } = &outcome.ending else {
+            panic!("expected Failed for redirect loop: {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TOO_MANY_REDIRECTS.as_str());
+        let details: TooManyRedirectsDetails =
+            serde_json::from_value(Value::Object(error.details.clone())).unwrap();
+        assert_eq!(details.hops.len(), 3);
+        assert_eq!(
+            details.limit,
+            RedirectLimit::Setting {
+                name: "fetch.redirect.max".to_owned(),
+                count: 3,
+            }
+        );
+    }
+
+    // Truncated body -> retried (`attempts == 2`), `response_truncated` with received < expected.
+    {
+        let outcome = &run1_outcomes[&url_cut];
+        assert_eq!(
+            outcome.attempts, 2,
+            "truncated body must retry: {outcome:?}"
+        );
+        let Ending::Failed { error } = &outcome.ending else {
+            panic!("expected Failed for truncated body: {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::RESPONSE_TRUNCATED.as_str());
+        let details: ResponseTruncatedDetails =
+            serde_json::from_value(Value::Object(error.details.clone())).unwrap();
+        assert!(
+            details
+                .expected
+                .is_some_and(|expected| details.received < expected),
+            "expected cut body details: {details:?}"
+        );
+    }
+
+    // Bad `Content-Encoding` -> `navigation_failed` carrying `net::ERR_CONTENT_DECODING_FAILED`.
+    {
+        let outcome = &run1_outcomes[&url_bad_encoding];
+        assert_eq!(
+            outcome.attempts, 2,
+            "navigation_failed retries: {outcome:?}"
+        );
+        let Ending::Failed { error } = &outcome.ending else {
+            panic!("expected Failed for bad Content-Encoding: {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::NAVIGATION_FAILED.as_str());
+        assert_eq!(
+            error.details.get("error").and_then(Value::as_str),
+            Some("net::ERR_CONTENT_DECODING_FAILED")
+        );
+    }
+
+    // Run 2: 404, 410, and 302 listed in `crawl.handle_statuses` reach the handler unfollowed.
+    let handled2 = run2_handled.lock().unwrap();
+    assert_eq!(handled2[&url_404].0, 404);
+    assert_eq!(handled2[&url_410].0, 410);
+    assert_eq!(handled2[&url_302].0, 302);
+    assert_eq!(
+        handled2[&url_302].1, 0,
+        "302 in handle_statuses must reach handler unfollowed"
+    );
+    assert!(
+        handled2[&url_302]
+            .2
+            .as_deref()
+            .is_some_and(|loc| loc.ends_with("/target")),
+        "302 response must carry Location header: {:?}",
+        handled2[&url_302]
+    );
+    assert!(matches!(
+        run2_outcomes[&url_404].ending,
+        Ending::Succeeded { .. }
+    ));
+    assert!(matches!(
+        run2_outcomes[&url_410].ending,
+        Ending::Succeeded { .. }
+    ));
+    assert!(matches!(
+        run2_outcomes[&url_302].ending,
+        Ending::Succeeded { .. }
+    ));
+
+    // Run 3: 503 with long Retry-After + held-unsent request both end `response_unavailable`.
+    assert!(
+        run3_handled.lock().unwrap().is_empty(),
+        "503 past bound and held request must not reach handler: {:?}",
+        *run3_handled.lock().unwrap()
+    );
+    let Ending::Failed { error: err_503 } = &run3_outcomes[&url_503_long].ending else {
+        panic!(
+            "expected Failed for 503/long: {:?}",
+            run3_outcomes[&url_503_long]
+        );
+    };
+    assert_eq!(err_503.code, error_code::RESPONSE_UNAVAILABLE.as_str());
+    let details_503: ResponseUnavailableDetails =
+        serde_json::from_value(Value::Object(err_503.details.clone())).unwrap();
+    assert_eq!(details_503.status, Some(503));
+    assert!(
+        details_503
+            .retry_after
+            .is_some_and(|at| at > SystemTime::now()),
+        "503 retry_after must deserialize as future SystemTime: {details_503:?}"
+    );
+    assert!(
+        details_503
+            .fix
+            .as_deref()
+            .is_some_and(|fix| fix.contains("politeness.retry_after.max")),
+        "{details_503:?}"
+    );
+
+    let Ending::Failed { error: err_held } = &run3_outcomes[&url_held_target].ending else {
+        panic!(
+            "expected Failed for held target: {:?}",
+            run3_outcomes[&url_held_target]
+        );
+    };
+    assert_eq!(err_held.code, error_code::RESPONSE_UNAVAILABLE.as_str());
+    let details_held: ResponseUnavailableDetails =
+        serde_json::from_value(Value::Object(err_held.details.clone())).unwrap();
+    assert_eq!(
+        details_held.status, None,
+        "held request must have status null"
+    );
+    assert!(
+        details_held
+            .retry_after
+            .is_some_and(|at| at > SystemTime::now()),
+        "held retry_after must deserialize as future SystemTime: {details_held:?}"
+    );
+    assert!(
+        details_held
+            .fix
+            .as_deref()
+            .is_some_and(|fix| fix.contains("politeness.retry_after.max")),
+        "{details_held:?}"
+    );
+
+    // Rust typed `BlockedDetails` also parses RFC 3339 `retry_after` into `SystemTime`.
+    let blocked_details: BlockedDetails = serde_json::from_value(json!({
+        "cause": "rate_limit",
+        "url": "https://access.test/corpus/rate-limit",
+        "status": 429,
+        "retry_after": "2026-11-21T10:00:00+02:00",
+    }))
+    .unwrap();
+    assert_eq!(
+        blocked_details.retry_after,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_hours(498_680))
+    );
 }

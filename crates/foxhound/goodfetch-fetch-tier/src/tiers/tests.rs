@@ -872,6 +872,7 @@ fn test_hand_over(
         extractor: None,
         encoding: None,
         content_types: ContentTypes::default(),
+        handle_statuses: of_run.following.handled.clone(),
         untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
         capture: None,
         kept_config: None,
@@ -1603,6 +1604,7 @@ mod replayed_tests {
             extractor: None,
             encoding: None,
             content_types: ContentTypes::of(&json!(["text/html"])).unwrap(),
+            handle_statuses: std::collections::BTreeSet::new(),
             untouched: Arc::new(UntouchedReaders::of(
                 UntouchedDemand::default(),
                 &CountedWork::default(),

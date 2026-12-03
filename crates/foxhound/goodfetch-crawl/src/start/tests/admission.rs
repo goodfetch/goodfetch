@@ -744,19 +744,16 @@ fn crawled_at(
     let sent = crawl(
         || dependencies(env, RunStateOptions::default()),
         async |client| {
-            client
+            let started = client
                 .call(
                     "crawl.start",
-                    json!({ "run_id": run_id, "seeds": seeds, "settings": { "crawl": { "handler": { "concurrency": 1 } } }, "labels": { "page": {} } }),
+                    json!({ "run_id": run_id, "seeds": seeds, "settings": { "crawl": { "handler": { "concurrency": 1 }, "handle_statuses": [503] } }, "labels": { "page": {} } }),
                     &mut |_| Reply::Silent,
                 )
                 .await;
-            let mut handler = |params: &Value| {
-                if page_of(params) == url {
-                    id = params["crawl_request"]["id"].clone();
-                }
-                Reply::Records(vec![json!({ "page": page_of(params) })])
-            };
+            id = started["result"]["seeds"][0]["id"].clone();
+            let mut handler =
+                |params: &Value| Reply::Records(vec![json!({ "page": page_of(params) })]);
             client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handler)
                 .await;

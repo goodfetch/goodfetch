@@ -209,7 +209,16 @@ impl On<'_> {
                     None,
                 )
                 .await;
-                let answer = self.handle(&page_id, FetchTier::Browser, response).await;
+                let forwarded = match &response {
+                    Some(response) => tiers.browser_forwarded(&page_id, response).await,
+                    None => false,
+                };
+                let answer =
+                    if let Some(ended) = self.status_rejected(response.as_ref(), forwarded).await {
+                        ended
+                    } else {
+                        self.handle(&page_id, FetchTier::Browser, response).await
+                    };
                 tiers
                     .release_browser(
                         &run.browser.identity,
@@ -238,6 +247,13 @@ impl On<'_> {
         // abandons it, closes its page as it drops, so the page never holds
         // the Run's handles past the Run.
         let page_id = served.page_id();
+        if let Some(ended) = first
+            .status_rejected(facts.response.as_ref(), facts.forwarded)
+            .await
+        {
+            let _ = served.close();
+            return (ended, true);
+        }
         tiers.commit_cached(page_id).await;
         if matches!(
             facts.origin,

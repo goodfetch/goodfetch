@@ -395,10 +395,10 @@ fn a_failing_site_backs_its_domain_off_and_a_500_does_not(
 
 /// A crawl on each tier of a page whose 503 asks, in `Retry-After`, for no
 /// request in the next hour, then of another page of its domain: the
-/// domain is held for that hour, past the crawl's backoff, and the second
-/// request, admitted while the site's time is further away than
-/// `politeness.retry_after.max`, ends `failed` with `response_unavailable`,
-/// never sent (ADR 0118).
+/// domain is held for that hour, past the crawl's backoff, and both the 503
+/// and the second request, admitted while the site's time is further away than
+/// `politeness.retry_after.max`, end `failed` with `response_unavailable` (the
+/// second never sent, ADR 0118).
 ///
 /// Covers: story:5-132, setting:politeness.retry_after.max, error:response_unavailable
 #[cfg(unix)]
@@ -446,7 +446,7 @@ fn the_sites_retry_after_holds_its_domain_and_nothing_is_sent_before_it(
             targets,
             finished["result"]["requests"]["failed"].clone(),
         ),
-        (true, Vec::new(), json!(1)),
+        (true, Vec::new(), json!(2)),
         "{finished}"
     );
 }

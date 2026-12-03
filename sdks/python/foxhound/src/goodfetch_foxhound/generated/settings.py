@@ -5752,6 +5752,12 @@ class LabelCrawlSettings(TypedDict):
     `crawl.content_types`.
     """
 
+    handle_statuses: NotRequired[list[int]]
+    """Statuses whose responses go to the handler as they are: a redirect status listed here is not followed, and the handler gets the 3xx as its response. None by default.
+
+    `crawl.handle_statuses`.
+    """
+
     keep_url_fragment: NotRequired[bool]
     """Whether a crawl request's identity keeps its URL's fragment, so a hash-routed app's views (`#/a`, `#/b`) are separate requests, set for the Run or for one of its Labels, whose own value wins for its requests (Crawlee's `keepUrlFragment`). Off by default: one URL with two fragments is one request. Only the tiers that run the page's scripts serve such a request: under `fetch.tier: auto` it runs on `browser`, and forcing `http`, `browser_fetch` or `discovered_api` where it is on fails the crawl's start with `setting_not_applicable`. Fixed for a Run's life: a start under the Run's ID that changes it is refused with `setting_not_applicable`.
 

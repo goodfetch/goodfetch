@@ -19,7 +19,9 @@ use crate::foxhound::continuous::{
     REVISIT_SITE_HINTS_EXPIRES, REVISIT_SITE_HINTS_LASTMOD, REVISIT_SITE_HINTS_PRIORITY,
     REVISIT_SITE_HINTS_RETRY_AFTER,
 };
-use crate::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_RETRY_HANDLER_FAILED};
+use crate::foxhound::crawl::{
+    CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_RETRY_HANDLER_FAILED,
+};
 use crate::foxhound::fetch::{
     FETCH_ENCODING, FETCH_HTTP_FROM, FETCH_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_URLS,
     FETCH_TIER,
@@ -78,13 +80,14 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 25] = [
+pub const LABEL_SETTINGS: [&Setting; 26] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
     &FETCH_KEPT_RESPONSES_URLS,
     &FETCH_KEPT_RESPONSES_MAX_SIZE,
     &CRAWL_CONTENT_TYPES,
+    &CRAWL_HANDLE_STATUSES,
     &CRAWL_KEEP_URL_FRAGMENT,
     &CRAWL_TRAP_LINKS_AVOID,
     &CRAWL_RETRY_HANDLER_FAILED,

@@ -1721,13 +1721,11 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
         } else if cell.handler {
             handled_once(cell, &crawled, pages);
         } else {
-            extracted_once(
-                &crawled,
-                pages / passes(cell.name),
-                &started,
-                &work,
-                planted,
-            );
+            // `escalating_403` answers `/page-0` with a bare 403, which the
+            // status rules end `response_not_ok` without extracting a Record.
+            let expected_records =
+                pages / passes(cell.name) - usize::from(cell.name == ESCALATING_403_CELL);
+            extracted_once(&crawled, expected_records, &started, &work, planted);
         }
         let baseline = (!matches!(watched, Watched::Traced { .. })).then(|| baseline_of(cell));
         let planted_intercept = planted_intercept_row(planted);

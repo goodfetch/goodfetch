@@ -494,11 +494,10 @@ pub(super) fn held_past_the_bound(
     let mut handled = Vec::new();
     let finished = served(connection, others, RUN_FINISH.name, run_id, &mut handled)?;
     checks.check(
-        "the Run finishes `incomplete`, its handler asked for the 503 alone",
+        "the Run finishes `incomplete`, neither the 503 nor the held request reaching the handler",
         finished["result"]["lifecycle"] == json!("finished")
             && finished["result"]["completeness"] == json!("incomplete")
-            && handled.len() == 1
-            && handled[0].0 == json!(urls[0]),
+            && handled.is_empty(),
     );
     let failed = failed_requests(connection, run_id)?;
     let unavailable = |url: &str, status: &Value| {

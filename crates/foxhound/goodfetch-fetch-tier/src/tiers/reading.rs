@@ -140,8 +140,9 @@ impl DocumentReader for BrowserReader {
             .learn_browser_ended_at(&self.hand_over, document.page_id, document.url);
         let following = &self.hand_over.of_run.following;
         let parsed_url = Url::parse(document.url).ok();
-        let refresh_allowed =
-            document.own && following.refresh && !following.handled.contains(&document.status);
+        let refresh_allowed = document.own
+            && following.refresh
+            && !self.hand_over.handle_statuses.contains(&document.status);
         let header = document
             .headers
             .iter()
@@ -163,7 +164,7 @@ impl DocumentReader for BrowserReader {
             }
             let accepts = Accepts {
                 types: self.hand_over.content_types.clone(),
-                handled: following.handled.clone(),
+                handled: self.hand_over.handle_statuses.clone(),
             };
             if let Some(refused) = accepts.refused(document.status, &essence) {
                 self.served

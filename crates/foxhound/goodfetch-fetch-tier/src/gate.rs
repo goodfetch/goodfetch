@@ -223,6 +223,9 @@ pub struct HandOver {
     /// document be, its Label's else the Run's (ADR 0119); none of the
     /// handler's own navigations is judged by them.
     pub content_types: ContentTypes,
+    /// The statuses `crawl.handle_statuses` hands to the handler as they are,
+    /// its Label's else the Run's (ADRs 0093 and 0118).
+    pub handle_statuses: std::collections::BTreeSet<u16>,
     /// The readers of the untouched page its crawl request's Label reads
     /// each document it is served with, built once per Run (ADR 0138).
     pub untouched: Arc<crate::untouched::UntouchedReaders>,
@@ -1184,7 +1187,7 @@ impl NavigationGate for Gate {
     fn judge_redirect<'a>(&'a self, response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
         Box::pin(async move {
             let following = &self.0.of_run.following;
-            if following.handled.contains(&response.status) {
+            if self.0.handle_statuses.contains(&response.status) {
                 return RedirectAction::Handle;
             }
             let Ok(url) = Url::parse(response.url) else {

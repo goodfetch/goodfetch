@@ -905,6 +905,77 @@ async fn note_unparsable_retry_after(
     }
 }
 
+/// The `fix` of a response status a handler is not handed (ADR 0093).
+const NOT_OK_FIX: &str =
+    "List the status in `crawl.handle_statuses` for the handler to be given the response as it is.";
+
+/// The `fix` of a 5xx or 408 response that stayed unavailable after retries,
+/// or whose `Retry-After` asked for a wait past `politeness.retry_after.max`
+/// (ADRs 0093 and 0118).
+const UNAVAILABLE_FIX: &str = "The site is failing for now: re-admit the request with `run.retry_failed` once the site is back, or raise `politeness.retry_after.max` if it asked for a longer `Retry-After`.";
+
+/// The failure of a crawl request's own document response under the crawl's
+/// status rules (ADRs 0093 and 0118).
+fn status_failure(
+    response: &PageResponse,
+    forwarded: bool,
+    handled: &BTreeSet<u16>,
+    wall: SystemTime,
+) -> Option<AttemptFailure> {
+    let status = response.status;
+    if (200..300).contains(&status) || handled.contains(&status) {
+        return None;
+    }
+    if (500..600).contains(&status) || status == 408 {
+        let asked = document_answer::asked(response, forwarded, wall);
+        let retry_after = match asked.retry_after {
+            Some((_, RetryAfter::Until(until))) => {
+                serde_json::Value::from(goodfetch_engine::retry_after::detail(until))
+            }
+            _ => serde_json::Value::Null,
+        };
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "url".to_owned(),
+            serde_json::Value::from(response.url.as_str()),
+        );
+        details.insert("status".to_owned(), serde_json::Value::from(status));
+        details.insert(super::failure::RETRY_AFTER.to_owned(), retry_after);
+        details.insert("fix".to_owned(), serde_json::Value::from(UNAVAILABLE_FIX));
+        let failure = AttemptFailure::entered(
+            goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE
+                .name
+                .to_owned(),
+            goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE.retryable,
+            format!(
+                "{} answered {status}, which is unavailable for now.",
+                response.url
+            ),
+            details,
+        );
+        return Some(
+            if asked.class == goodfetch_frontier::backoff_classes::Class::ProxyRefusal {
+                failure.with_why(Why::Proxy)
+            } else {
+                failure
+            },
+        );
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "url".to_owned(),
+        serde_json::Value::from(response.url.as_str()),
+    );
+    details.insert("status".to_owned(), serde_json::Value::from(status));
+    details.insert("fix".to_owned(), serde_json::Value::from(NOT_OK_FIX));
+    Some(AttemptFailure::entered(
+        RESPONSE_NOT_OK.name.to_owned(),
+        RESPONSE_NOT_OK.retryable,
+        format!("{} answered {status}.", response.url),
+        details,
+    ))
+}
+
 /// What a run on a document tier finds of its served page before the
 /// Frontier learns from it or its handler runs, in the one order every
 /// run checks it: a document only a guess could read first (ADR 0119), then
@@ -2309,6 +2380,13 @@ impl On<'_> {
             None,
         )
         .await;
+        if let Some(ended) = self
+            .status_rejected(navigated.response.as_ref(), false)
+            .await
+        {
+            served.close().await;
+            return Err(ended);
+        }
         self.in_flight
             .lock()
             .await
@@ -2430,6 +2508,24 @@ impl On<'_> {
                 .charging
                 .reclassify_request_as_cache_hit()
                 .await;
+        }
+        if let Some(ended) = self
+            .revisit_gone(
+                facts.response.as_ref().map(|r| r.status),
+                choice.tier.clone(),
+                how,
+            )
+            .await
+        {
+            tiers.close(page_id);
+            return Some(Err(ended));
+        }
+        if let Some(ended) = self
+            .status_rejected(facts.response.as_ref(), facts.forwarded)
+            .await
+        {
+            tiers.close(page_id);
+            return Some(Err(ended));
         }
         match judged(&run.browser.identity, tiering, page_id).await {
             Some(Judged::Passed) | None => None,
@@ -2987,7 +3083,7 @@ impl On<'_> {
         )
         .await;
         let answer = self
-            .browser_revisit_or_handle(tiers, &page_id, navigated.response, how)
+            .browser_revisit_or_handle(tiers, &page_id, navigated.response, forwarded, how)
             .await;
         if matches!(answer, Answer::Handled(_)) {
             self.note_redirects(&hand_over.browser_chain.redirects(), how);
@@ -3007,21 +3103,33 @@ impl On<'_> {
         }
     }
 
+    /// Ends the attempt when `response`'s HTTP status fails the crawl's
+    /// status rules (ADRs 0093 and 0118): 5xx and 408 fail
+    /// `response_unavailable`, other non-2xx statuses fail `response_not_ok`
+    /// naming `crawl.handle_statuses`, and 2xx or statuses listed in
+    /// `crawl.handle_statuses` reach the handler.
+    pub(super) async fn status_rejected(
+        &self,
+        response: Option<&PageResponse>,
+        forwarded: bool,
+    ) -> Option<Answer> {
+        let response = response?;
+        let wall = self.run.browser.identity.clock().wall();
+        let failure = status_failure(response, forwarded, &self.hand_over.handle_statuses, wall)?;
+        *self.sent_at.lock().await = Some(wall);
+        Some(Answer::failed(failure))
+    }
+
     /// Records Continuous crawl revisit metadata on a document tier and
-    /// returns an early [`Answer`] when the revisit ends `gone`, fails below
-    /// `revisit.gone_after`, or skips an unchanged page (ADR 0139).
+    /// returns an early [`Answer`] when the revisit skips an unchanged page
+    /// (ADR 0139). `revisit_gone` runs earlier inside `ended_unhandled` before
+    /// the generic status rules.
     async fn http_revisit_ending(
         &self,
         facts: &PageFacts,
         tier: FetchTier,
         how: Chosen,
     ) -> Option<Answer> {
-        if let Some(ended) = self
-            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier.clone(), how)
-            .await
-        {
-            return Some(ended);
-        }
         if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
             return None;
         }
@@ -3053,19 +3161,23 @@ impl On<'_> {
             .then_some(Answer::Unchanged)
     }
 
-    /// Runs Continuous crawl gone/unchanged checks on a browser page or hands
-    /// the page to the handler (ADR 0139).
+    /// Runs Continuous crawl gone/unchanged checks and status rules on a
+    /// browser page or hands the page to the handler (ADRs 0093, 0118, 0139).
     async fn browser_revisit_or_handle(
         &self,
         tiers: &FetchTiers,
         page_id: &PageId,
         response: Option<PageResponse>,
+        forwarded: bool,
         how: Chosen,
     ) -> Answer {
         if let Some(ended) = self
             .revisit_gone(response.as_ref().map(|r| r.status), FetchTier::Browser, how)
             .await
         {
+            return ended;
+        }
+        if let Some(ended) = self.status_rejected(response.as_ref(), forwarded).await {
             return ended;
         }
         match self

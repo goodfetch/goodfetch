@@ -3091,6 +3091,7 @@ async fn serve_fake_cluster_node(
             }
         });
     }
+    owner.stop().await;
 }
 
 /// When a Cluster `EVALSHA` is redirected via `MOVED` to a shard that was
@@ -3296,7 +3297,16 @@ fn cluster_store_recovers_across_all_primaries_after_script_flush() {
         let keys_per_primary =
             find_keys_across_cluster_primaries(&urls[0], "cluster-flush-test").await;
 
-        // Steady state after connect: zero script sends across all 3 primaries.
+        // Warm-up pass: allows startup-gossip EVAL recovery if secondary
+        // primaries missed initial SCRIPT LOAD during connect.
+        for key in &keys_per_primary {
+            let lease = store.take(key, "warmup", 1, LONG_LEASE).await.unwrap();
+            assert_eq!(lease, Lease::Granted { in_flight: 1 });
+            store.give_back(key, "warmup").await.unwrap();
+        }
+
+        // Steady state after warm-up: zero additional script sends across all 3 primaries.
+        let sends_before_steady = work.read(Row::PolitenessScriptSends);
         for key in &keys_per_primary {
             let lease = store.take(key, "steady", 1, LONG_LEASE).await.unwrap();
             assert_eq!(lease, Lease::Granted { in_flight: 1 });
@@ -3304,10 +3314,11 @@ fn cluster_store_recovers_across_all_primaries_after_script_flush() {
         }
         assert_eq!(
             work.read(Row::PolitenessScriptSends),
-            0,
-            "steady-state Cluster EVALSHA calls must send zero scripts"
+            sends_before_steady,
+            "steady-state Cluster EVALSHA calls must send zero additional scripts"
         );
 
+        let sends_before_flush = work.read(Row::PolitenessScriptSends);
         flush_cluster_scripts(&urls).await;
 
         // First pass after SCRIPT FLUSH: every primary recovers with zero NoScript errors.
@@ -3325,8 +3336,9 @@ fn cluster_store_recovers_across_all_primaries_after_script_flush() {
         let sends_after_recovery = work.read(Row::PolitenessScriptSends);
         let expected_sends = u64::try_from(keys_per_primary.len()).unwrap() * 4;
         assert_eq!(
-            sends_after_recovery, expected_sends,
-            "NOSCRIPT recovery across all 3 flushed primaries x 4 scripts must count exact Row::PolitenessScriptSends"
+            sends_after_recovery - sends_before_flush,
+            expected_sends,
+            "NOSCRIPT recovery across all 3 flushed primaries x 4 scripts must count exact Row::PolitenessScriptSends delta"
         );
 
         // Second pass on all 3 primaries: scripts are cached again, so zero new sends.

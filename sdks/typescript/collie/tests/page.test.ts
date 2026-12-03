@@ -157,6 +157,76 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
       );
     },
   );
+
+  test(
+    "fills and reads the dependent-fields quotes/1 form without a sleep and passes the oracle",
+    {
+      tags: [
+        "attached",
+        "story:11-78",
+        "story:11-79",
+        "story:11-80",
+        "operation:locator.select_option",
+        "operation:locator.fill",
+        "operation:locator.click",
+        "operation:locator.count",
+      ],
+    },
+    async ({ env, provingGround }) => {
+      const search = await taskStartUrl(provingGround, "quotes/1");
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const page = await run.newPage();
+      await page.goto(search);
+
+      await page.getByLabel("Author").selectOption([{ value: "Cleo Marsh" }]);
+      await page.getByLabel("Tag", { exact: true }).selectOption([{ value: "inspirational" }]);
+      await page.getByLabel("Confirm the tag").fill("inspirational");
+      await page.getByRole("button", { name: "Search" }).click();
+
+      const alert = page.getByRole("alert");
+      await alert.waitFor();
+      const alertText = await alert.evaluateAll("(els) => els[0]?.textContent?.trim() ?? ''");
+      const match =
+        typeof alertText === "string" ? /^Type (.+) to confirm the tag\.$/.exec(alertText) : null;
+      const code = match?.[1];
+      if (!code) {
+        throw new Error(`unexpected alert text: ${JSON.stringify(alertText)}`);
+      }
+
+      await page.getByLabel("Confirm the tag").fill(code);
+      await page.getByRole("button", { name: "Search" }).click();
+
+      await page.getByRole("heading", { name: /Quotes by Cleo Marsh/ }).waitFor();
+
+      const quotes = page.locator("ul.quotes li.quote");
+      const count = await quotes.count();
+      const items = await quotes.all();
+      expect(count).toBeGreaterThanOrEqual(1);
+      expect(items).toHaveLength(count);
+
+      const evaluated: unknown = await quotes.evaluateAll(
+        "(els) => els.map((el) => ({ id: el.dataset.id, text: el.querySelector('.text')?.textContent ?? '', author: el.querySelector('.author')?.textContent ?? '', tag: el.querySelector('.tag')?.textContent ?? '' }))",
+      );
+      if (!Array.isArray(evaluated)) {
+        throw new Error(`expected quote records array, got: ${JSON.stringify(evaluated)}`);
+      }
+      const records: Record<string, unknown>[] = evaluated.map((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null) {
+          throw new Error(`expected quote record object, got: ${JSON.stringify(entry)}`);
+        }
+        return Object.fromEntries(Object.entries(entry));
+      });
+      await run.finish();
+
+      const answer = await judgeTask(provingGround, {
+        task: "quotes/1",
+        records,
+      });
+      expect(answer.outcome).toBe("verified");
+    },
+  );
 });
 
 /** The Proving ground's host of edge cases of the HTTP layer. */

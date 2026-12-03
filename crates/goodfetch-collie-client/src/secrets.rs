@@ -275,6 +275,12 @@ impl From<&str> for TextInput {
     }
 }
 
+impl From<&String> for TextInput {
+    fn from(value: &String) -> Self {
+        Self(TextInputInner::Plain(value.clone()))
+    }
+}
+
 impl From<String> for TextInput {
     fn from(value: String) -> Self {
         Self(TextInputInner::Plain(value))

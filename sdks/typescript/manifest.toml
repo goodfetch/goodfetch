@@ -4584,3 +4584,240 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a semantic locator constructor or filter: a string or a `RegExp` (ADR 0085)."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "RoleOptions"
+entry = "none"
+reason = "Options for `getByRole(role, options)` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["role", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "TextOptions"
+entry = "none"
+reason = "Options for `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, and `getByTitle` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["text", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "LocatorFilterOptions"
+entry = "none"
+reason = "Options for `Locator.filter(options)` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["locator", "filter", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByRole"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByText"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByLabel"
+entry = "none"
+reason = "Builds a lazy semantic locator matching form controls by associated label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByPlaceholder"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByAltText"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByTitle"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Page"
+member = "getByTestId"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "locator"
+entry = "none"
+reason = "Chains a nested CSS or XPath locator scoped under each match without I/O (ADR 0085)."
+words = ["locator"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByRole"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByText"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByLabel"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendant form controls by label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByPlaceholder"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByAltText"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByTitle"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "getByTestId"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "filter"
+entry = "none"
+reason = "Appends a declarative filter step narrowing matches by text, descendant locator, or visibility without I/O (ADR 0085)."
+words = ["filter"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "and"
+entry = "none"
+reason = "Appends a declarative intersection step keeping only elements matching both locators without I/O (ADR 0085)."
+words = ["and"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "or"
+entry = "none"
+reason = "Appends a declarative union step matching elements from either locator in document order without I/O (ADR 0085)."
+words = ["or"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "first"
+entry = "none"
+reason = "Appends a step picking the first matched element without I/O (ADR 0085)."
+words = ["first"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "last"
+entry = "none"
+reason = "Appends a step picking the last matched element without I/O (ADR 0085)."
+words = ["last"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "nth"
+entry = "none"
+reason = "Appends a step picking the zero-based indexed match without I/O (ADR 0085)."
+words = ["nth"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Locator"
+member = "all"
+entry = "none"
+reason = "Reads `count()` once without waiting or timeout and returns one `nth(i)` locator per match (ADR 0085)."
+words = ["all"]
+form = "round_trip"

@@ -101,6 +101,7 @@ const RAW_CALL_MODULE: &str = "goodfetch_collie_client.raw_call";
 const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
+const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -184,6 +185,7 @@ struct Imports {
     response: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
     secrets: bool,
+    locator_bases: BTreeSet<&'static str>,
 }
 
 impl Imports {
@@ -911,11 +913,32 @@ fn classes(
             text.push_str(&member(layer, held, &handle.id, mode, imports)?);
         }
     }
+    let base = match handle.namespace {
+        "page" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncPageLocators"
+            } else {
+                "PageLocators"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        "locator" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncLocatorMethods"
+            } else {
+                "LocatorMethods"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        _ => mode.base,
+    };
     let own_constructor = holders::constructor(handle, &host, mode, imports);
     let _ = write!(
         text,
-        "\n\nclass {class}({}):\n    \"\"\"A `{}` a program holds: the members the catalog gives it (ADR 0099).\"\"\"\n{own_constructor}\n        super().__init__(host, {:?}, {:?})\n",
-        mode.base, handle.namespace, handle.namespace, handle.id.param
+        "\n\nclass {class}({base}):\n    \"\"\"A `{}` a program holds: the members the catalog gives it (ADR 0099).\"\"\"\n{own_constructor}\n        super().__init__(host, {:?}, {:?})\n",
+        handle.namespace, handle.namespace, handle.id.param
     );
     for sub_object in &handle.sub_objects {
         let _ = writeln!(
@@ -949,6 +972,24 @@ fn classes(
     for built in &handle.builders {
         text.push('\n');
         text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
+    }
+    if handle.namespace == "page" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let _ = write!(
+            text,
+            "\n    def _page_id(self) -> models.PageId:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n"
+        );
+    } else if handle.namespace == "locator" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let Mode {
+            asynchronous,
+            awaits,
+            ..
+        } = mode;
+        let _ = write!(
+            text,
+            "\n    def _locator_id(self) -> models.Locator:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n\n    {asynchronous}def _count_matches(self) -> int:\n        return {awaits}self.count()\n"
+        );
     }
     if handle.closes() {
         let Mode {
@@ -1020,6 +1061,10 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     }
     if imports.secrets {
         let _ = writeln!(text, "from {SECRETS_MODULE} import SecretPlaceholder");
+    }
+    if !imports.locator_bases.is_empty() {
+        let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

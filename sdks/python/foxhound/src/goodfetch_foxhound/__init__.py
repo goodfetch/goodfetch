@@ -27,6 +27,15 @@ The Connection reaches a Daemon or finds Foxhound's executable, reading
 reads, starts, patches and logs nothing (ADR 0078).
 """
 
+from goodfetch_collie_client.generated.closed_values import AriaRoleName
+from goodfetch_collie_client.generated.handles import (
+    AsyncLocator,
+    AsyncPage,
+    Locator,
+    Page,
+)
+from goodfetch_collie_client.generated.models import AriaRole
+from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
 from goodfetch_collie_client.secrets import SecretPlaceholder, secret
 
@@ -74,6 +83,8 @@ from goodfetch_foxhound.handlers import (
 )
 
 __all__ = [
+    "AriaRole",
+    "AriaRoleName",
     "AsyncAttemptRun",
     "AsyncCrawl",
     "AsyncCrawlContext",
@@ -82,6 +93,8 @@ __all__ = [
     "AsyncExport",
     "AsyncFetchBackendHandler",
     "AsyncFoxhound",
+    "AsyncLocator",
+    "AsyncPage",
     "AsyncSinkHandler",
     "AttemptError",
     "AttemptRun",
@@ -109,14 +122,17 @@ __all__ = [
     "FetchBackendHandler",
     "Foxhound",
     "Label",
+    "Locator",
     "NothingCommitted",
     "OutcomeKind",
     "OutcomeRequest",
+    "Page",
     "SecretPlaceholder",
     "SinkDelivery",
     "SinkHandler",
     "SinkSettings",
     "SkipReason",
+    "TextMatch",
     "secret",
     "seed",
     "sitemap",

@@ -2,6 +2,7 @@
 
 import { typedBy, type TypedBy } from "../field-values.ts";
 import { defined, timeoutOf, type HandleHost, type Listener, type OpenedEvents, type Opens, type Subscription } from "../handle.ts";
+import { LocatorMethods, PageLocators } from "../locator.ts";
 import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
 import { Response } from "../response.ts";
@@ -612,7 +613,7 @@ export function idOfPage(handle: Page): types.PageId {
 }
 
 /** A `page` a program holds: the members the catalog gives it (ADR 0099). */
-export class Page extends Handle implements AsyncDisposable {
+export class Page extends PageLocators implements AsyncDisposable {
   static {
     idInPage = (handle) => handle.#host.id;
   }
@@ -877,6 +878,14 @@ export class Page extends Handle implements AsyncDisposable {
     return new Locator(this.#host.child<types.Locator>({ pageId: this.#host.id, selector }));
   }
 
+  protected override pageId(): types.PageId {
+    return this.#host.id;
+  }
+
+  protected override makeLocator(value: types.Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(value));
+  }
+
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
@@ -890,7 +899,7 @@ export function idOfLocator(handle: Locator): types.Locator {
 }
 
 /** A `locator` a program holds: the members the catalog gives it (ADR 0099). */
-export class Locator extends Handle {
+export class Locator extends LocatorMethods {
   static {
     idInLocator = (handle) => handle.#host.id;
   }
@@ -1161,6 +1170,18 @@ export class Locator extends Handle {
   async waitForFunction(function_: types.LocatorWaitForFunctionParams["function"], options: { readonly arg?: types.LocatorWaitForFunctionParams["arg"] | undefined; readonly pollingInterval?: types.LocatorWaitForFunctionParams["pollingInterval"] | undefined; readonly timeout?: types.LocatorWaitForFunctionParams["timeout"] | undefined; readonly world?: types.LocatorWaitForFunctionParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.Evaluated["value"]> | null> {
     warnExperimental("locator.wait_for_function");
     return (await this.#host.call("locator.wait_for_function", defined({ locator: this.#host.id, function: function_, arg: options.arg, pollingInterval: options.pollingInterval, timeout: timeoutOf(options.timeout, "timeout.wait"), world: options.world }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } })).value ?? null;
+  }
+
+  protected override locatorId(): types.Locator {
+    return this.#host.id;
+  }
+
+  protected override makeLocator(value: types.Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(value));
+  }
+
+  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {
+    return this.count(options);
   }
 }
 

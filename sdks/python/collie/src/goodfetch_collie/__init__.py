@@ -53,6 +53,7 @@ from goodfetch_collie_client.effect import (
     EffectSourceUnknown,
 )
 from goodfetch_collie_client.engine_choice import EngineChoice, RemoteDaemon
+from goodfetch_collie_client.generated.closed_values import AriaRoleName
 from goodfetch_collie_client.generated.errors import (
     AddressFamilyUnavailableError,
     ArtifactDownloadFailedError,
@@ -261,7 +262,14 @@ from goodfetch_collie_client.generated.errors import (
     ValueInvalidError,
     WebhookInvalidError,
 )
+from goodfetch_collie_client.generated.handles import (
+    AsyncLocator,
+    AsyncPage,
+    Locator,
+    Page,
+)
 from goodfetch_collie_client.generated.models import (
+    AriaRole,
     BrowserLaunchParams,
     BrowserLaunchResult,
     ChallengeSolveParams,
@@ -361,6 +369,7 @@ from goodfetch_collie_client.key_value_store import (
     StoredBytes,
 )
 from goodfetch_collie_client.limits import Limits, Money, Prices
+from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run import AsyncRun, Run
@@ -395,6 +404,8 @@ __all__ = [
     "AIWorkResult",
     "AddressFamilyUnavailableError",
     "AgentTarget",
+    "AriaRole",
+    "AriaRoleName",
     "ArtifactDownloadFailedError",
     "ArtifactUnavailableOfflineError",
     "AsyncBrowserHandler",
@@ -408,8 +419,10 @@ __all__ = [
     "AsyncIdentities",
     "AsyncKeyValueStore",
     "AsyncKeyValueStoreView",
+    "AsyncLocator",
     "AsyncModelHandler",
     "AsyncNotificationHandler",
+    "AsyncPage",
     "AsyncProxyHandler",
     "AsyncResponse",
     "AsyncRun",
@@ -553,6 +566,7 @@ __all__ = [
     "ListenerFailedError",
     "LiveViewViewerLimitError",
     "LocalAddressUnavailableError",
+    "Locator",
     "LoggedOutError",
     "ModelCompleteParams",
     "ModelCompleteResult",
@@ -576,6 +590,7 @@ __all__ = [
     "NotificationPayload",
     "NotificationSendParams",
     "NotificationSendResult",
+    "Page",
     "PageCheckFailedError",
     "PageCrashedError",
     "PageError",
@@ -728,6 +743,7 @@ __all__ = [
     "Subscription",
     "TargetNotUniqueError",
     "TargetUnsupportedError",
+    "TextMatch",
     "TooManyCallsError",
     "TooManyRedirectsError",
     "TraceSaved",

@@ -20,20 +20,6 @@ recorded_at = "2026-11-30"
 reason = "Pre-existing features-audit error[unreached] declarations in pre-merge captured in D9 diagnostic baseline."
 
 [[failure]]
-runner = "journeys-check"
-id = "nextest goodfetch-collie::it journeys::j125::peer_refused_without_reply_rejects_timeouts_and_non_empty_replies"
-issue = "#4263"
-recorded_at = "2026-11-30"
-reason = "Pre-existing unlisted J-125 variant exposed once docs-samples.test.ts Vitest listing was fixed in D9 diagnostic baseline."
-
-[[failure]]
-runner = "journeys-check"
-id = "nextest goodfetch-foxhound::it journeys::j115::fetch_backend_retry_rules_and_detach_refusal"
-issue = "#4263"
-recorded_at = "2026-11-30"
-reason = "Pre-existing unlisted J-115 variant exposed once docs-samples.test.ts Vitest listing was fixed in D9 diagnostic baseline."
-
-[[failure]]
 runner = "semver-checks"
 id = "rust goodfetch-collie constructible_struct_adds_field"
 issue = "#4261"
@@ -102,13 +88,6 @@ id = "rust goodfetch-foxhound auto_trait_impl_removed"
 issue = "#4261"
 recorded_at = "2026-11-30"
 reason = "Pre-existing unannounced semver break on main captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "simulation"
-id = "goodfetch-engine::it simulation::group::group_partitions_and_restarts_fault_plans"
-issue = "#4260"
-recorded_at = "2026-11-30"
-reason = "Pre-existing simulation fault-plan failure captured in D9 diagnostic baseline."
 
 [[failure]]
 runner = "simulation"

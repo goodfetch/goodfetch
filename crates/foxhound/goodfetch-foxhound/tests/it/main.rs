@@ -194,6 +194,7 @@ mod export_formats;
 mod exports;
 mod extra_loopback;
 mod fetch_backend;
+mod fetch_backend_retry;
 mod fetch_tiers;
 mod frontier;
 mod governor;

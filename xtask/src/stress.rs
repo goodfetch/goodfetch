@@ -215,8 +215,10 @@ impl Narrowing {
     fn holds(&self, location: &Location) -> bool {
         let member = match location {
             Location::Target { package, .. } => Some(package.clone()),
-            Location::File(Some(file)) => self.members.owner(file),
-            Location::File(None) => None,
+            Location::File {
+                path: Some(file), ..
+            } => self.members.owner(file),
+            Location::File { path: None, .. } => None,
         };
         self.within.contains(member.as_deref().unwrap_or(UNOWNED))
     }
@@ -579,7 +581,7 @@ fn ids(runner: Runner, root: &Path, output: &[u8]) -> Result<BTreeSet<TestId>> {
 /// A test's file, `/`-separated from the workspace's canonical folder.
 fn file(root: &Path, packages: &[Package], location: &Location, test: &TestId) -> Option<String> {
     match location {
-        Location::File(file) => file.clone(),
+        Location::File { path, .. } => path.clone(),
         Location::Target {
             package,
             kind,
@@ -1009,7 +1011,10 @@ reason = "Pre-existing baseline failure"
     fn owed_count_uses_20x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
         let light = Listed {
             test: TestId::parse(Runner::Nextest, "goodfetch-engine::it router::matches").unwrap(),
-            location: Location::File(None),
+            location: Location::File {
+                path: None,
+                line: None,
+            },
             tags: Vec::new(),
         };
         let heavy = Listed {
@@ -1018,7 +1023,10 @@ reason = "Pre-existing baseline failure"
                 "goodfetch-foxhound::it exports::whole_after_kill",
             )
             .unwrap(),
-            location: Location::File(None),
+            location: Location::File {
+                path: None,
+                line: None,
+            },
             tags: Vec::new(),
         };
         let empty = BTreeSet::new();

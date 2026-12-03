@@ -424,10 +424,10 @@ fn try_listed_since(
         let output = result?;
         for Listed { test, location, .. } in listing::parse(runner, &canonical, &output)? {
             let member = match &location {
-                Location::File(Some(file)) => {
-                    members.owner(file).unwrap_or_else(|| UNOWNED.to_owned())
-                }
-                Location::File(None) | Location::Target { .. } => UNOWNED.to_owned(),
+                Location::File {
+                    path: Some(file), ..
+                } => members.owner(file).unwrap_or_else(|| UNOWNED.to_owned()),
+                Location::File { path: None, .. } | Location::Target { .. } => UNOWNED.to_owned(),
             };
             reached.entry(member).or_insert_with(|| {
                 format!(

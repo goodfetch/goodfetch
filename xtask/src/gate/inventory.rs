@@ -690,8 +690,10 @@ fn member_for_location(
 ) -> String {
     match location {
         Location::Target { package, .. } => package.clone(),
-        Location::File(Some(path)) => member_for_file(runner, path, members),
-        Location::File(None) => UNOWNED.to_owned(),
+        Location::File {
+            path: Some(path), ..
+        } => member_for_file(runner, path, members),
+        Location::File { path: None, .. } => UNOWNED.to_owned(),
     }
 }
 

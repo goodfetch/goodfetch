@@ -535,3 +535,53 @@ fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
         "expected GOODFETCH_GATE_NO_RESUME=1 to disable resume:\n{via_env}"
     );
 }
+
+#[test]
+fn t3_run_sources_output_value_and_parses_phase_plan_and_checkpoint_outputs() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let t3_script = std::fs::read_to_string(repo_root.join("ci/t3-run.sh")).unwrap();
+    assert!(
+        t3_script.contains("source \"$here/output-value.sh\""),
+        "ci/t3-run.sh must source ci/output-value.sh instead of executing it"
+    );
+    assert!(
+        !t3_script.contains("\noutput_value() {"),
+        "ci/t3-run.sh must not define a shadowing output_value() wrapper"
+    );
+    for (idx, line) in t3_script.lines().enumerate() {
+        assert!(
+            !line.contains("output_value \"$"),
+            "ci/t3-run.sh:{} passes output before key; ci/output-value.sh takes `output_value <key> <output>`: {line}",
+            idx + 1
+        );
+    }
+
+    let probe = format!(
+        concat!(
+            "set -euo pipefail\n",
+            "source \"{}/ci/output-value.sh\"\n",
+            "plan_out=$'action=run\\nreused=1\\nmissing=1\\nrestored_junit_files=1\\nmissing_crates=crate-b\\nresume_exclude_expr=not (test(=t1))\\nreason=1 uncached'\n",
+            "test \"$(output_value action \"$plan_out\")\" = \"run\"\n",
+            "test \"$(output_value missing_crates \"$plan_out\")\" = \"crate-b\"\n",
+            "test \"$(output_value resume_exclude_expr \"$plan_out\")\" = \"not (test(=t1))\"\n",
+            "test \"$(output_value reason \"$plan_out\")\" = \"1 uncached\"\n",
+            "ck_miss=$'hit=false\\nreason=no checkpoint recorded'\n",
+            "ck_hit=$(output_value hit \"$ck_miss\")\n",
+            "test \"$ck_hit\" = \"false\"\n",
+            "ck_ok=$'hit=true\\nhead=abc\\ntree=def\\nmode=quiet-window\\nphase=counts-deep\\nat=1\\nrestored_junit_files=3'\n",
+            "ck_hit=$(output_value hit \"$ck_ok\")\n",
+            "test \"$ck_hit\" = \"true\"\n",
+            "test \"$(output_value restored_junit_files \"$ck_ok\")\" = \"3\"\n",
+        ),
+        repo_root.display()
+    );
+    let out = Command::new("bash").args(["-c", &probe]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "output-value.sh probe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -202,10 +202,8 @@ run_xtask() {
   fi
 }
 
-output_value() {
-  local text=$1 key=$2
-  printf '%s\n' "$text" | "$here/output-value.sh" "$key"
-}
+# shellcheck source=ci/output-value.sh
+source "$here/output-value.sh"
 
 # Build test executables once for the integration phases (`nextest-t3`,
 # `docker-sinks`, `daemon-soak`), matching `just test pre-merge`.
@@ -365,10 +363,10 @@ run_nextest_t3() {
   local dest="$t3_junit_dir/nextest-t3"
   local plan_out="" action="run" missing_crates="" exclude_expr="" reason=""
   if plan_out=$(t3_phase_plan "nextest-t3" "$dest"); then
-    action=$(output_value "$plan_out" action)
-    missing_crates=$(output_value "$plan_out" missing_crates)
-    exclude_expr=$(output_value "$plan_out" resume_exclude_expr)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    missing_crates=$(output_value missing_crates "$plan_out")
+    exclude_expr=$(output_value resume_exclude_expr "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 nextest-t3 resume plan failed; running full workspace fresh" >&2
   fi
@@ -406,8 +404,8 @@ run_ts_python() {
   local dest="$t3_junit_dir/ts-python"
   local plan_out="" action="run" reason=""
   if plan_out=$(t3_phase_plan "ts-python" "$dest"); then
-    action=$(output_value "$plan_out" action)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 ts-python resume plan failed; running fresh" >&2
   fi
@@ -426,8 +424,8 @@ run_journeys() {
   local dest="$t3_junit_dir/journeys"
   local plan_out="" action="run" reason=""
   if plan_out=$(t3_phase_plan "journeys" "$dest"); then
-    action=$(output_value "$plan_out" action)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 journeys resume plan failed; running fresh" >&2
   fi
@@ -447,8 +445,8 @@ run_visual_docs() {
   local s=0 vs=0 ls=0
   local v_plan="" v_action="run" v_reason=""
   if v_plan=$(t3_phase_plan "visual" "$dest"); then
-    v_action=$(output_value "$v_plan" action)
-    v_reason=$(output_value "$v_plan" reason)
+    v_action=$(output_value action "$v_plan")
+    v_reason=$(output_value reason "$v_plan")
   fi
   if [[ $v_action == reuse ]]; then
     echo "=== T3 sub-phase visual: reused ($v_reason) ==="
@@ -463,8 +461,8 @@ run_visual_docs() {
 
   local l_plan="" l_action="run" l_reason=""
   if l_plan=$(t3_phase_plan "lint-docs" ""); then
-    l_action=$(output_value "$l_plan" action)
-    l_reason=$(output_value "$l_plan" reason)
+    l_action=$(output_value action "$l_plan")
+    l_reason=$(output_value reason "$l_plan")
   fi
   if [[ $l_action == reuse ]]; then
     echo "=== T3 sub-phase lint-docs: reused ($l_reason) ==="
@@ -482,10 +480,10 @@ run_docker_sinks() {
   local dest="$t3_junit_dir/docker-sinks"
   local plan_out="" action="run" missing_crates="" exclude_expr="" reason=""
   if plan_out=$(t3_phase_plan "docker-sinks" "$dest"); then
-    action=$(output_value "$plan_out" action)
-    missing_crates=$(output_value "$plan_out" missing_crates)
-    exclude_expr=$(output_value "$plan_out" resume_exclude_expr)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    missing_crates=$(output_value missing_crates "$plan_out")
+    exclude_expr=$(output_value resume_exclude_expr "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 docker-sinks resume plan failed; running full workspace fresh" >&2
   fi
@@ -519,8 +517,8 @@ run_conformance() {
   local dest="$t3_junit_dir/conformance"
   local plan_out="" action="run" reason=""
   if plan_out=$(t3_phase_plan "conformance" "$dest"); then
-    action=$(output_value "$plan_out" action)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 conformance resume plan failed; running fresh" >&2
   fi
@@ -597,8 +595,8 @@ run_heavy_stress() {
   local dest="$t3_junit_dir/heavy-stress"
   local plan_out="" action="run" reason=""
   if plan_out=$(t3_phase_plan "heavy-stress" "$dest" "$base"); then
-    action=$(output_value "$plan_out" action)
-    reason=$(output_value "$plan_out" reason)
+    action=$(output_value action "$plan_out")
+    reason=$(output_value reason "$plan_out")
   else
     echo "warning: T3 heavy-stress resume plan failed; running fresh" >&2
   fi
@@ -666,8 +664,10 @@ run_phase() {
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"
     if ck_out=$(checkpoint_check "$name"); then
-      ck_hit=$(output_value "$ck_out" hit)
-      ck_restored=$(output_value "$ck_out" restored_junit_files || printf '0')
+      ck_hit=$(output_value hit "$ck_out")
+      if [[ $ck_hit == true ]]; then
+        ck_restored=$(output_value restored_junit_files "$ck_out")
+      fi
     else
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi

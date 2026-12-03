@@ -19,7 +19,7 @@ import signal
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import anyio
 import anyio.lowlevel
@@ -30,14 +30,10 @@ from goodfetch_collie_client.generated.errors import CallCancelledError
 from goodfetch_collie_client.portal import PrivateLoop
 
 if TYPE_CHECKING:
-    import concurrent.futures
-    from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
+    from collections.abc import Generator, Iterator, Mapping
     from types import FrameType
 
-    from anyio.from_thread import BlockingPortal
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
-
-_T = TypeVar("_T")
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="it signals the main thread, which needs POSIX"
@@ -210,42 +206,39 @@ async def _set(event: anyio.Event) -> None:
     event.set()
 
 
+class _Trace(Protocol):
+    def __call__(self, frame: FrameType, event: str, arg: object) -> _Trace | None: ...
+
+
 @contextlib.contextmanager
-def _interrupt_during_start(
-    loop: PrivateLoop, ready: threading.Event | None
-) -> Generator[None]:
-    """Delivers `SIGUSR1` to the calling thread before `start_task_soon` returns.
+def _interrupt_during_start(ready: threading.Event | None) -> Generator[None]:
+    """Delivers `SIGUSR1` to the calling thread as `start_task_soon` returns.
 
     Simulates the OS resuming the caller only after the event loop has already
     started the call (and, when `ready` is given, written its request) and
     Ctrl+C landed while `start_task_soon` was still unwinding.
     """
-    portal = cast("BlockingPortal", vars(loop)["_portal"])
-    portal_vars = vars(portal)
-    original = cast(
-        "Callable[..., concurrent.futures.Future[object]]",
-        portal.start_task_soon,
-    )
     caller = cast("int", threading.main_thread().ident)
+    previous = sys.gettrace()
     armed = True
 
-    def intercepted(
-        func: Callable[[], Awaitable[_T]], *args: object, **kwargs: object
-    ) -> concurrent.futures.Future[object]:
+    def trace(frame: FrameType, event: str, arg: object) -> _Trace | None:
         nonlocal armed
-        future = original(func, *args, **kwargs)
-        if armed:
+        del arg
+        if armed and event == "return" and frame.f_code.co_name == "start_task_soon":
             armed = False
+            sys.settrace(previous)
             if ready is not None:
                 assert ready.wait(WAIT_SECONDS)
             signal.pthread_kill(caller, signal.SIGUSR1)
-        return future
+            return None
+        return trace
 
-    portal_vars["start_task_soon"] = intercepted
+    sys.settrace(trace)
     try:
         yield
     finally:
-        portal_vars.pop("start_task_soon", None)
+        sys.settrace(previous)
 
 
 @pytest.mark.usefixtures("interruptible")
@@ -261,7 +254,7 @@ def test_sync_call_interrupted_while_starting_cancels_before_next_request() -> N
 
         engine, channel = loop.call(opening)
         loop.call(lambda: _set(engine.release))
-        with _interrupt_during_start(loop, engine.saw_slow):
+        with _interrupt_during_start(engine.saw_slow):
             with pytest.raises(_Interrupted):
                 loop.call(lambda: channel.call("slow.call", {}))
 
@@ -269,6 +262,7 @@ def test_sync_call_interrupted_while_starting_cancels_before_next_request() -> N
         loop.call(anyio.wait_all_tasks_blocked)
 
         assert answer == "answered"
+        assert engine.read.count("$/cancel") == 1
         assert engine.read.index("$/cancel") < engine.read.index("next.call")
         assert engine.read[0] == "slow.call"
     finally:
@@ -295,7 +289,7 @@ def test_a_sync_call_interrupted_before_sending_never_sends_its_request() -> Non
             await gate.wait()
             return await channel.call("slow.call", {})
 
-        with _interrupt_during_start(loop, None):
+        with _interrupt_during_start(None):
             with pytest.raises(_Interrupted):
                 loop.call(gated)
 

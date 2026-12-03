@@ -411,6 +411,7 @@ class AsyncFoxhound(AsyncConnection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> AsyncCrawlRun: ...
     @overload
@@ -424,6 +425,7 @@ class AsyncFoxhound(AsyncConnection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> AsyncCrawlRun: ...
     async def start_crawl(
@@ -436,6 +438,7 @@ class AsyncFoxhound(AsyncConnection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -474,6 +477,7 @@ class AsyncFoxhound(AsyncConnection):
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -513,6 +517,7 @@ class AsyncFoxhound(AsyncConnection):
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -877,6 +882,7 @@ class Foxhound(Connection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> CrawlRun: ...
     @overload
@@ -890,6 +896,7 @@ class Foxhound(Connection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> CrawlRun: ...
     def start_crawl(
@@ -902,6 +909,7 @@ class Foxhound(Connection):
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> CrawlRun:
@@ -940,6 +948,7 @@ class Foxhound(Connection):
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -967,6 +976,7 @@ class Foxhound(Connection):
             tags=None if tags is None else list(tags),
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )

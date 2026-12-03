@@ -1,0 +1,38 @@
+#:schema ./journey.schema.json
+# Spec #582, ticket #1072: archive a crawl as WARC and replay it as a recording.
+id = "J-165"
+title = "Archive a crawl as WARC and replay it as a recording"
+goal = """
+A crawl developer runs a crawl with `warc.enabled` set to true so the \
+engine archives its fetched responses as a WARC 1.1 file, then runs the \
+same crawl program again with that WARC file as its Response recording \
+in `replay` mode. The first Run MUST write a WARC file and commit its \
+Records, and the replayed Run MUST commit the exact same Records while \
+the Proving ground receives zero requests during replay (ADRs 0105 and \
+0122)."""
+area = 6
+product = "foxhound"
+status = "active"
+covers = [
+  "story:6-302",
+]
+
+[proving_ground]
+seed = 165
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Run a crawl against Proving ground pages with `warc.enabled` set to true and collect its committed Records and written WARC file"
+
+[[steps]]
+text = "Run the same crawl again with that WARC file as its Response recording in `replay` mode and collect its committed Records and the Proving ground's observed requests"
+
+[[expect]]
+text = "Both the live crawl and the replayed crawl finish and commit the exact same Records"
+
+[[expect]]
+text = "The Proving ground received requests during the live crawl and zero requests during replay"

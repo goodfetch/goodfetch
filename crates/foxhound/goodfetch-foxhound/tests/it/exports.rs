@@ -73,6 +73,7 @@ fn crawl_with(
     mut settings: Value,
 ) {
     settings["crawl"]["handler"] = json!({ "concurrency": 1 });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
     let seeds: Vec<Value> = (1..=pages)
         .map(|page| json!({ "url": site.page(&format!("/{page}")), "label": "page" }))
         .collect();

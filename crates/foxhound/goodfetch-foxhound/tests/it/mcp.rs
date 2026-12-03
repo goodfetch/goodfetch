@@ -61,7 +61,7 @@ fn write_config(env: &TestEnv, pg: Option<&ProvingGround>) {
         "version = \"0.1\"\n\n[settings.log]\nlevel = \"trace\"\n\n[settings.consent]\nhandling = \"off\"\n\n",
     );
     if let Some(pg) = pg {
-        let resolve = &pg.description().resolve;
+        let resolve = pg.description().resolve;
         let ranges: Vec<String> = resolve
             .keys()
             .map(|h| serde_json::to_string(h).unwrap())
@@ -72,7 +72,7 @@ fn write_config(env: &TestEnv, pg: Option<&ProvingGround>) {
             ranges.join(", ")
         );
         text.push_str("[settings.network.resolve]\n");
-        for (host, addr) in resolve {
+        for (host, addr) in &resolve {
             let _ = writeln!(
                 text,
                 "{} = [{}]",

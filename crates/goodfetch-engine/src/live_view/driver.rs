@@ -54,6 +54,58 @@ impl Watches {
         self.numbered += 1;
         self.numbered
     }
+
+    fn contains(&self, session: &SessionId) -> bool {
+        self.open.contains_key(session)
+    }
+
+    fn admit_existing(
+        &self,
+        session: &SessionId,
+        viewer: u64,
+        screen: LiveViewScreen,
+        limit: u64,
+    ) -> Option<Result<Viewing, NotWatched>> {
+        let watch = self.open.get(session)?;
+        let mut admitted = false;
+        watch.viewers.send_if_modified(|viewers| {
+            admitted = u64::try_from(viewers.len()).is_ok_and(|viewers| viewers < limit);
+            if admitted {
+                viewers.insert(viewer, screen);
+            }
+            admitted
+        });
+        Some(if admitted {
+            Ok(Viewing::new(viewer, watch))
+        } else {
+            Err(NotWatched::ViewerLimit)
+        })
+    }
+
+    fn insert(&mut self, session: SessionId, watch: Watch) {
+        self.open.insert(session, watch);
+    }
+
+    fn retire_if_unused(&mut self, session: &SessionId) -> bool {
+        let still_viewed = self
+            .open
+            .get(session)
+            .is_some_and(|watch| !watch.viewers.borrow().is_empty());
+        if !still_viewed {
+            self.open.remove(session);
+        }
+        !still_viewed
+    }
+
+    fn remove_feed(&mut self, session: &SessionId, feed: u64) {
+        if self
+            .open
+            .get(session)
+            .is_some_and(|watch| watch.feed == feed)
+        {
+            self.open.remove(session);
+        }
+    }
 }
 
 /// A watched Session: its feed's number, its viewers and what it shows.
@@ -119,6 +171,11 @@ impl Frame {
         }
     }
 
+    /// Whether this frame belongs to `page`.
+    fn is_for(&self, page: Option<&PageId>) -> bool {
+        page == Some(&self.page)
+    }
+
     /// Its message's text.
     pub(super) fn text(&self) -> Utf8Bytes {
         self.text
@@ -162,7 +219,7 @@ impl LiveView {
     /// Whether this Live view currently knows an open Session with ID `session`
     /// (already watched or offered by a [`WatchedSessions`] provider).
     pub(crate) fn has_session(&self, session: &SessionId) -> bool {
-        if self.0.watches().open.contains_key(session) {
+        if self.0.watches().contains(session) {
             return true;
         }
         self.0
@@ -186,20 +243,8 @@ impl LiveView {
     ) -> Result<Viewing, NotWatched> {
         let mut watches = self.0.watches();
         let viewer = watches.next_number();
-        if let Some(watch) = watches.open.get(session) {
-            let mut admitted = false;
-            watch.viewers.send_if_modified(|viewers| {
-                admitted = u64::try_from(viewers.len()).is_ok_and(|viewers| viewers < limit);
-                if admitted {
-                    viewers.insert(viewer, screen);
-                }
-                admitted
-            });
-            return if admitted {
-                Ok(Viewing::new(viewer, watch))
-            } else {
-                Err(NotWatched::ViewerLimit)
-            };
+        if let Some(admitted) = watches.admit_existing(session, viewer, screen, limit) {
+            return admitted;
         }
         let found = self
             .0
@@ -245,7 +290,7 @@ impl LiveView {
             viewers: watching,
             showing,
         };
-        watches.open.insert(session.clone(), watch);
+        watches.insert(session.clone(), watch);
         drop(watches);
         self.0.owner.spawn(feed.run());
         Ok(viewing)
@@ -275,15 +320,7 @@ impl Kept {
     /// Removes the entry while nobody watches; `false` when a viewer joined
     /// in the meantime, which the feed then goes on for.
     fn retire(&self) -> bool {
-        let mut watches = self.inner.watches();
-        let still_viewed = watches
-            .open
-            .get(&self.session)
-            .is_some_and(|watch| !watch.viewers.borrow().is_empty());
-        if !still_viewed {
-            watches.open.remove(&self.session);
-        }
-        !still_viewed
+        self.inner.watches().retire_if_unused(&self.session)
     }
 }
 
@@ -292,13 +329,7 @@ impl Drop for Kept {
         let Some(mut watches) = self.inner.watches.lock_on_drop() else {
             return;
         };
-        if watches
-            .open
-            .get(&self.session)
-            .is_some_and(|watch| watch.feed == self.feed)
-        {
-            watches.open.remove(&self.session);
-        }
+        watches.remove_feed(&self.session, self.feed);
     }
 }
 
@@ -409,7 +440,7 @@ impl Feed {
                 showing.shown.clone_from(&shown);
                 showing
                     .frame
-                    .take_if(|frame| showing.shown.as_ref() != Some(&frame.page));
+                    .take_if(|frame| !frame.is_for(showing.shown.as_ref()));
             }
             changed
         });

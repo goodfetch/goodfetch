@@ -127,7 +127,7 @@ fn the_resolve_mapping_reaches_catalog_test() {
 fn the_open_forward_proxy_reaches_catalog_test_and_the_connection_record_holds_its_relay() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, 341).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let url = proving_ground.url("catalog.test", "/catalog/1");
     let host = url.trim_start_matches("http://").split('/').next().unwrap();
 

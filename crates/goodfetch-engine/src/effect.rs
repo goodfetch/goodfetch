@@ -960,7 +960,7 @@ impl Shelf {
                 () = judged => {}
                 () = other.gone() => {}
                 () = clock.sleep(HOLD_CHECK) => {}
-                () = context.cancellation().cancelled() => return Err(cancelled()),
+                () = context.cancelled() => return Err(cancelled()),
                 () = context.client().gone() => return Err(cancelled()),
             }
         }

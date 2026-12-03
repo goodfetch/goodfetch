@@ -6,7 +6,12 @@ import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import { ProgramError, WebhookInvalidError } from "./generated/errors.ts";
 import type { NotificationPayload, WebhookInvalidReason } from "./generated/types.ts";
-import { verifyWebhook, type VerifyWebhookOptions } from "./webhook.ts";
+import {
+  checkStandardWebhookSignature,
+  verifyStandardWebhookSignature,
+  verifyWebhook,
+  type VerifyWebhookOptions,
+} from "./webhook.ts";
 
 interface SignedVector {
   readonly name: string;
@@ -412,5 +417,149 @@ describe("verifyWebhook", { tags: ["story:11-271"] }, () => {
     }
     expect(error.code).toBe("invalid_params");
     expect(error.details).toMatchObject({ operation: "verifyWebhook" });
+  });
+});
+
+describe("verifyStandardWebhookSignature", { tags: ["story:11-271"] }, () => {
+  test("verifies v1 whsec_ and v2a whpk_ Ed25519 signatures and rejects edge cases fail-closed", async () => {
+    const body = JSON.stringify({ type: "records.available", count: 3 });
+    const v1Headers = await signed(body, (message) => v1(current, message));
+
+    expect(
+      await verifyStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toBe(true);
+
+    // Empty or dotted webhook-id fails closed.
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: { ...v1Headers, "webhook-id": "" },
+        secret: current,
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "missing_header" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: { ...v1Headers, "webhook-id": "evt.dotted" },
+        secret: current,
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "missing_header" });
+
+    // Strict integer timestamp only (no decimals, signs, or whitespace).
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: { ...v1Headers, "webhook-timestamp": `${SIGNED_AT}.5` },
+        secret: current,
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "invalid_timestamp" });
+
+    // Out-of-tolerance, non-finite, and negative tolerance timestamps fail closed.
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT + 301,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: Number.NaN,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: Number.NaN,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: Number.POSITIVE_INFINITY,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current,
+        nowSeconds: SIGNED_AT,
+        toleranceSeconds: -1,
+      }),
+    ).toEqual({ ok: false, reason: "timestamp_out_of_range" });
+
+    // Strict prefix and canonical Base64 on secrets.
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: current.slice("whsec_".length),
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "invalid_secret" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v1Headers,
+        secret: "whsec_AB==",
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "invalid_secret" });
+
+    // v2a Ed25519 parity with endpoint binding.
+    const signing = signedVector("v2a_published");
+    const [secretKey = ""] = signing.keys;
+    const [publicKey = ""] = verification("v2a_published").trusted;
+    const endpoint = signing.endpoint ?? "";
+    const v2aHeaders = await signed(body, (message) =>
+      v2a(secretKey, publicKey, endpoint, message),
+    );
+
+    expect(
+      await verifyStandardWebhookSignature({
+        rawBody: body,
+        headers: v2aHeaders,
+        secret: publicKey,
+        endpoint,
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toBe(true);
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v2aHeaders,
+        secret: publicKey,
+        endpoint: "ep_wrong",
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "signature_mismatch" });
+    expect(
+      await checkStandardWebhookSignature({
+        rawBody: body,
+        headers: v2aHeaders,
+        secret: publicKey,
+        endpoint: "ep.invalid",
+        nowSeconds: SIGNED_AT,
+      }),
+    ).toEqual({ ok: false, reason: "invalid_endpoint" });
   });
 });

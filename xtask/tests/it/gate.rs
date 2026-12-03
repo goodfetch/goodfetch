@@ -598,8 +598,6 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_egress_endpoints("ci/egress/endpoints.toml", &["linux"], true)]
 #[case::ci_deslop_please_allow("ci/deslop-please.allow", &[], false)]
 #[case::ci_no_gate_step_runs("ci/coverage.sh", &[], false)]
-#[case::ci_backstop("ci/gate-backstop.sh", &[], false)]
-#[case::ci_backstop_switch("ci/gate-backstop.state", &[], false)]
 #[case::ci_read_by_a_step_every_run_reruns("ci/gitleaks.toml", &[], false)]
 #[case::ci_known_failures("ci/known-failures.toml", &[], false)]
 #[case::ci_proof("ci/proofs/msrv/Cargo.toml", &[], false)]

@@ -88,7 +88,7 @@ fn write_trace_config(env: &TestEnv, pg: Option<&ProvingGround>) {
     std::fs::create_dir_all(&config_dir).unwrap();
     let mut text = String::from("version = \"0.1\"\n\n[settings.log]\nlevel = \"trace\"\n\n");
     if let Some(pg) = pg {
-        let resolve = &pg.description().resolve;
+        let resolve = pg.description().resolve;
         let ranges: Vec<String> = resolve
             .keys()
             .map(|h| serde_json::to_string(h).unwrap())
@@ -99,7 +99,7 @@ fn write_trace_config(env: &TestEnv, pg: Option<&ProvingGround>) {
             ranges.join(", ")
         );
         text.push_str("[settings.network.resolve]\n");
-        for (host, addr) in resolve {
+        for (host, addr) in &resolve {
             let _ = writeln!(
                 text,
                 "{} = [{}]",

@@ -26,43 +26,48 @@ use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
-use goodfetch_engine::admission::{Journal, Keys, Waiting};
+use goodfetch_engine::admission::{Admission, Journal, Keys, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::ledger::{RunCharging, UnjournaledCharges};
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::{
     BatchRows as _, BatchWriter, RunStateError, SealedBatch, Syncing,
 };
 use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::ChainHop;
-use goodfetch_frontier::SharedBudget;
 use goodfetch_frontier::revisit::{self, DueEntry};
+use goodfetch_frontier::{Lookup, SharedBudget};
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
-use goodfetch_session_pool::{Changes, SessionPool};
+use goodfetch_session_pool::SessionPool;
 use rusqlite::Connection;
 
 /// An attempt-staged admission answer (`None` once the attempt ended).
 type StagedAnswer<T> = Option<Result<T, CallError>>;
 
-use super::admission::{self, Enqueue, LinksBatch};
+/// What a links batch's job answers.
+type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks>;
+
+use super::admission::{self, Enqueue, Link, LinksBatch};
 use super::asks::{self, Answering, Ask, HopAsk, Queued};
 use super::kept::Whole;
 use super::revisits::OpenedRevisits;
 use super::tally::Tally;
 use super::teacher::{Taught, Teacher};
-use super::{Counted, StateError};
+use super::{Claim, Counted, StateError};
 use crate::attempt_outcome::{self, Ended, Ending, Outcome, Written};
 use crate::completeness;
 use crate::intake::Intake;
 use crate::invariants::Invariants;
 use crate::staging::Staging;
 use crate::work_items::{
-    self, AttemptKey, Changed, Claiming, EndWrite, Failure, Leased, Positions, Unsuccessful,
+    self, AttemptKey, Changed, EndWrite, Failure, Leased, Positions, Unsuccessful,
 };
 
-mod lookup;
+/// How many unkeyed work items each round keys at once.
+const KEYED_AT_ONCE: usize = 1024;
 
 /// What an outcome's job answers: how its work item ended and what it
 /// changed of the crawl's requests by state, with the commits the writer
@@ -139,12 +144,14 @@ pub(crate) enum Unkeyed {
 }
 
 /// What a crawl's admissions are judged within and staged in: its domain
-/// policy, its invariants, its staging and its intake.
+/// policy, its invariants, its staging, its intake, and its optional response
+/// recorder (`mode: "record"`, ADR 0140).
 pub(crate) struct Within {
     pub(crate) egress: Arc<Policy>,
     pub(crate) invariants: Invariants,
     pub(crate) staging: Staging,
     pub(crate) intake: Intake,
+    pub(crate) recorder: Option<Arc<goodfetch_engine::response_recording::Recorder>>,
 }
 
 impl Stored {
@@ -164,6 +171,7 @@ impl Stored {
             invariants,
             staging,
             intake,
+            recorder,
         } = within;
         // Every admission of the Run, on any task, counts the evidence it
         // reads and writes on the Run's counted work (#2169).
@@ -205,30 +213,19 @@ impl Stored {
             keys,
             work,
             teacher,
-            recorder: None,
+            recorder,
         }
-    }
-
-    /// Attaches the Run's [`Recorder`] (`mode: "record"`) so each attempt's
-    /// staged responses commit inside the attempt outcome's own transaction
-    /// without adding a transaction to F2 (ADR 0140).
-    pub(crate) fn with_recorder(
-        mut self,
-        recorder: Option<Arc<goodfetch_engine::response_recording::Recorder>>,
-    ) -> Self {
-        self.recorder = recorder;
-        self
     }
 
     /// Where the delivery loop hears what the end of a batch moved of the
     /// crawl's pending requests.
-    pub(crate) fn taught(&self) -> Arc<Taught> {
+    pub(super) fn taught(&self) -> Arc<Taught> {
         self.teacher.taught()
     }
 
     /// The Frontier's invariants, where the crawl's pages note what they
     /// teach.
-    pub(crate) fn frontier(&self) -> Arc<goodfetch_frontier::Invariants> {
+    pub(super) fn frontier(&self) -> Arc<goodfetch_frontier::Invariants> {
         self.invariants.shared_frontier()
     }
 
@@ -240,7 +237,7 @@ impl Stored {
     /// items it added, each keyed as it was added, for the loop to offer
     /// their domains' queues, and what it changed of the crawl's requests
     /// by state.
-    pub(crate) async fn answer(&self, ask: Ask) -> Option<Given> {
+    pub(super) async fn answer(&self, ask: Ask) -> Option<Given> {
         // A program's links batch and a redirect hop promise nothing
         // outside: their attempt's outcome syncs them. A handler's enqueue
         // is synced as it was; #2168 answers it from memory.
@@ -437,9 +434,58 @@ impl Stored {
 
     /// Counts `pages` waits of a page for the run file's writer
     /// (`F2.page_waits`).
-    pub(crate) fn waited(&self, pages: usize) {
+    fn waited(&self, pages: usize) {
         self.work
             .count_many(Row::RunPageWaits, u64::try_from(pages).unwrap_or(u64::MAX));
+    }
+
+    /// The lookups of the URLs of `links` that memory does not hold:
+    /// none while it holds every visit, or the writer does not batch.
+    fn look_up(&self, links: &LinksBatch) -> Option<Lookup> {
+        let unwritten = self.invariants.frontier().unwritten()?;
+        unwritten.look_up(links.links.iter().filter_map(|link| match link {
+            Link::Keyed { keyed, .. } => keyed.plain(),
+            Link::NoHref | Link::Trap { .. } | Link::Skipped { .. } => None,
+        }))
+    }
+
+    /// The job of `links`, queued with the run-state writer, synced as
+    /// `syncing` says, once `lookup` read the URLs it reads, on a reader
+    /// in one transaction, and the other batches' reads it waits for
+    /// answered: its job reads none of them. The lookup's answers stand
+    /// until the job is written.
+    fn links_after_lookup(
+        &self,
+        links: LinksBatch,
+        mut lookup: Lookup,
+        syncing: Syncing,
+    ) -> Queued<Linked> {
+        let this = self.clone();
+        Box::pin(async move {
+            if lookup.reads() {
+                let reading = this.clone();
+                lookup = this
+                    .writer
+                    .read(move |connection| {
+                        let unwritten = reading.invariants.frontier().unwritten().expect(
+                            "invariant: a links batch looks its URLs up only beside the unwritten visits",
+                        );
+                        goodfetch_frontier::VisitedStore::new(connection)
+                            .read_lookup(unwritten, &lookup)?;
+                        Ok(lookup)
+                    })
+                    .await?;
+            }
+            lookup.wait().await;
+            let place = this.writer.reserve().await?;
+            let writing = this.clone();
+            let written = place
+                .write_with(syncing, move |connection| writing.links(connection, &links))
+                .await
+                .map_err(StateError::from);
+            drop(lookup);
+            written
+        })
     }
 
     /// Re-admits the failures, the blocked ones too when `blocked`, unless
@@ -631,11 +677,11 @@ impl Stored {
         })
     }
 
-    /// What the crawl's Run state starts from as it opens: the Session
-    /// pool the run file holds, drawing on `entropy`, its requests by
-    /// state, which it counts in memory from then on, and, at a level that
-    /// batches attempts, its pending work items whole when they fit within
-    /// the Run's memory budget beside the Frontier's visits (#2169).
+    /// What the crawl's Run state starts from as it opens: fills Frontier
+    /// memory first so `frontier_bytes()` reflects the memory budget share,
+    /// then reads the Session pool, the requests by state, the pending work
+    /// items whole when they fit within the Run's memory budget (#2169), and
+    /// the Continuous crawl revisit schedule.
     ///
     /// # Errors
     ///
@@ -645,6 +691,7 @@ impl Stored {
         entropy: Entropy,
         continuous: bool,
     ) -> Result<(SessionPool, Opening), StateError> {
+        self.fill_memory().await?;
         let budget = self.shared_budget();
         let beside = self.frontier_bytes();
         Ok(self
@@ -685,19 +732,13 @@ impl Stored {
             .map_or(0, goodfetch_frontier::UnwrittenVisits::bytes)
     }
 
-    /// Counts one read of the pending work items for a lease
-    /// (`F3.lease_reads`): they no longer fit in memory.
-    pub(super) fn lease_read(&self) {
-        self.work.count(Row::LeaseReads);
-    }
-
     /// The first `at_once` work items not keyed yet, in order: each one's
     /// URL, and how it waits once keyed, its key still empty.
     ///
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn unkeyed(
+    pub(super) async fn unkeyed(
         &self,
         at_once: usize,
     ) -> Result<Vec<(String, Waiting)>, StateError> {
@@ -718,7 +759,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn key(
+    pub(super) async fn key(
         &self,
         keys: Vec<(String, String)>,
         found: Unkeyed,
@@ -735,6 +776,47 @@ impl Stored {
             .await?)
     }
 
+    /// Keys every unkeyed pending work item in rounds of `KEYED_AT_ONCE`,
+    /// offers each to `admission`, and seals each keyed round (ADR 0142).
+    /// Returns whether any item was keyed.
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn key_unkeyed(
+        &self,
+        admission: &mut Admission,
+        found: Unkeyed,
+    ) -> Result<bool, StateError> {
+        let mut keyed = false;
+        loop {
+            let unkeyed = self.unkeyed(KEYED_AT_ONCE).await?;
+            let read = unkeyed.len();
+            if read > 0 {
+                let items: Vec<Waiting> = unkeyed
+                    .into_iter()
+                    .map(|(url, waiting)| Waiting {
+                        key: admission.key(&url),
+                        ..waiting
+                    })
+                    .collect();
+                let keys: Vec<(String, String)> = items
+                    .iter()
+                    .map(|waiting| (waiting.id.clone(), waiting.key.clone()))
+                    .collect();
+                self.key(keys, found).await?;
+                for waiting in items {
+                    admission.enqueue(waiting);
+                }
+                self.seal().await?;
+                keyed = true;
+            }
+            if read < KEYED_AT_ONCE {
+                return Ok(keyed);
+            }
+        }
+    }
+
     /// Has the Frontier's memory read the Scope's seeds and the visits the
     /// run file holds, then, on the writer, the learned rules and
     /// identities, the Bounds' counts and whether a trap mark is held, as
@@ -744,7 +826,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn fill_memory(&self) -> Result<(), StateError> {
+    async fn fill_memory(&self) -> Result<(), StateError> {
         if self.invariants.frontier().unwritten().is_none() {
             return Ok(());
         }
@@ -763,7 +845,7 @@ impl Stored {
 
     /// The pending work items of `key`, or of every key when `None`, at
     /// most `bound` of each key, in the order its per-domain queue admits
-    /// them.
+    /// them. Counts one `F3.lease_reads` when `for_lease` is true.
     ///
     /// # Errors
     ///
@@ -772,7 +854,11 @@ impl Stored {
         &self,
         key: Option<String>,
         bound: usize,
+        for_lease: bool,
     ) -> Result<Vec<Waiting>, StateError> {
+        if for_lease {
+            self.work.count(Row::LeaseReads);
+        }
         Ok(self
             .writer
             .read(move |connection| work_items::waiting(connection, key.as_deref(), bound))
@@ -787,29 +873,24 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn seal(&self) -> Result<(), StateError> {
+    pub(super) async fn seal(&self) -> Result<(), StateError> {
         Ok(self.writer.seal().await?)
     }
 
     /// How many commits the run file's writer acknowledged: a read that
     /// starts after sees them all.
-    pub(crate) fn commits(&self) -> u64 {
+    pub(super) fn commits(&self) -> u64 {
         *self.writer.commits().borrow()
     }
 
-    /// Whether each attempt's claim is in the run file before its fetch
-    /// (`run_state.batch.per_attempt`, at `full`, `fast` and `periodic`):
-    /// the crawl then waits for it (ADR 0142).
-    pub(crate) fn claims_first(&self) -> bool {
-        self.writer.per_attempt()
-    }
-
-    /// The IDs of at most `limit` pending work items.
+    /// The IDs of at most `limit` pending work items, counting one
+    /// `F3.lease_reads`.
     ///
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn pending(&self, limit: usize) -> Result<Vec<String>, StateError> {
+    pub(super) async fn pending(&self, limit: usize) -> Result<Vec<String>, StateError> {
+        self.work.count(Row::LeaseReads);
         Ok(self
             .writer
             .read(move |connection| work_items::pending(connection, limit))
@@ -817,13 +898,14 @@ impl Stored {
     }
 
     /// Each pending work item of `ids`, in that order, as its next lease
-    /// takes it, read in one read transaction beside the writer: what the
-    /// run file's committed state holds of it.
+    /// takes it, read in one read transaction beside the writer, counting one
+    /// `F3.lease_reads`: what the run file's committed state holds of it.
     ///
     /// # Errors
     ///
     /// The run file's.
     pub(super) async fn leasable(&self, ids: Vec<String>) -> Result<Vec<Leased>, StateError> {
+        self.work.count(Row::LeaseReads);
         Ok(self
             .writer
             .read(move |connection| work_items::leasable(connection, &ids))
@@ -866,29 +948,33 @@ impl Stored {
         Ok(self.writer.read(revisit::earliest_due).await?)
     }
 
-    /// The job of a claim: leases the work item of each attempt of `claims`
-    /// still pending (or due for revisit) under the lease epoch below the
-    /// attempt's, in that order, after writing the rows the draws before it
-    /// decided, what they changed in the Session pool, `changes`, and each
-    /// tier choice's count of requests served, `counted`. It answers the IDs
-    /// it did not lease.
-    pub(super) fn claim(
-        claims: Vec<Claiming>,
-        (changes, counted): (Changes, Counted),
-    ) -> impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static {
-        move |connection| {
-            if !changes.is_empty() {
-                changes.write(connection)?;
-            }
-            counted.write(&BatchWriter::over(connection))?;
-            work_items::claim(connection, &claims)
+    /// Queues a charged claim job on `charging` for `count` leased work items;
+    /// at `run_state.batch.per_attempt` levels (`full`, `fast`, `periodic`),
+    /// waits for the claim to land before returning and counts `F2.page_waits`
+    /// (ADR 0142).
+    pub(super) async fn queue_claim(
+        &self,
+        charging: &RunCharging,
+        charges: UnjournaledCharges,
+        count: usize,
+        job: impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static,
+    ) -> Result<Claim, StateError> {
+        let claim = charging.queue_charged(charges, job).await?;
+        if self.writer.per_attempt() {
+            // Each claim is in the file before its fetch, as each attempt's
+            // own batch promises: one page wait (`F2.page_waits.full`).
+            self.waited(count);
+            let answered = claim.await;
+            Ok(Box::pin(std::future::ready(answered)))
+        } else {
+            Ok(Box::pin(claim))
         }
     }
 
     /// Builds a [`crate::attempt_outcome::DiscoveredFeeds`] bundle for feeds
     /// discovered via `<link rel="alternate">` on a committed page, or `None`
     /// when none were discovered.
-    pub(crate) fn discovered_feeds(
+    pub(super) fn discovered_feeds(
         &self,
         feeds: Vec<String>,
         label: String,
@@ -906,7 +992,7 @@ impl Stored {
     /// its entries admitted under the Run's domain policy and within its
     /// invariants (ADR 0093), each keyed as it is added, in its outcome's
     /// one job, so its read asks the writer for no write of its own.
-    pub(crate) fn source_read(
+    pub(super) fn source_read(
         &self,
         attempt: AttemptKey<String>,
         document: crate::attempt_outcome::SourceDocument,
@@ -928,7 +1014,7 @@ impl Stored {
     /// which the loop waits for with the others it queued beside it. At a
     /// level that batches attempts, it rides the open batch and is
     /// answered once in it (ADR 0142).
-    pub(crate) async fn end(&self, outcome: Outcome) -> QueuedEnd {
+    pub(super) async fn end(&self, outcome: Outcome) -> QueuedEnd {
         let recorder = self.recorder.clone();
         match self.writer.reserve().await {
             Ok(place) => {
@@ -955,7 +1041,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn end_lost(
+    pub(super) async fn end_lost(
         &self,
         attempt: AttemptKey<String>,
         unsuccessful: Unsuccessful,
@@ -991,7 +1077,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn end_unsent(
+    pub(super) async fn end_unsent(
         &self,
         unsent: Vec<(String, Failure)>,
         ended_at: SystemTime,
@@ -1047,7 +1133,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn count(&self, counted: Counted) -> Result<(), StateError> {
+    pub(super) async fn count(&self, counted: Counted) -> Result<(), StateError> {
         Ok(self
             .writer
             .write_batch(Syncing::Deferred { charged: 0 }, SealedBatch::of(counted))
@@ -1072,7 +1158,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn close_if_drained(
+    pub(super) async fn close_if_drained(
         &self,
         counted: Counted,
         (unwritten, retry_max): (Failure, u32),
@@ -1110,7 +1196,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn release(&self) -> Result<(), StateError> {
+    pub(super) async fn release(&self) -> Result<(), StateError> {
         Ok(self.writer.write(work_items::release_leases).await?)
     }
 
@@ -1121,7 +1207,7 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn journal(&self, journal: Journal) -> Result<(), StateError> {
+    pub(super) async fn journal(&self, journal: Journal) -> Result<(), StateError> {
         Ok(self
             .writer
             .write_batch(Syncing::Deferred { charged: 0 }, journal)
@@ -1130,7 +1216,7 @@ impl Stored {
 
     /// Exports and removes moving `domains` from the sealed run file and
     /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
-    pub(crate) async fn export_and_remove_domains(
+    pub(super) async fn export_and_remove_domains(
         &self,
         domains: Vec<String>,
     ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
@@ -1148,13 +1234,13 @@ impl Stored {
 
     /// Lists every distinct domain key persisted in the sealed run file
     /// (ADR 0054 and ADR 0142).
-    pub(crate) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
+    pub(super) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
         Ok(self.writer.write(work_items::distinct_domains).await?)
     }
 
     /// The [`PartitionRouter`] attached to this crawl's invariants, if this Run
     /// is a Partition of a Partitioned crawl (ADR 0054).
-    pub(crate) fn partition_router(
+    pub(super) fn partition_router(
         &self,
     ) -> Option<&std::sync::Arc<dyn crate::partition::PartitionRouter>> {
         self.invariants.partition_router()
@@ -1162,7 +1248,7 @@ impl Stored {
 
     /// Installs a handed-off domain's seen fingerprints, pending URLs, and
     /// per-domain state into this Partition's run file (ADR 0054).
-    pub(crate) async fn install_domain_handoff(
+    pub(super) async fn install_domain_handoff(
         &self,
         snapshot: crate::partition::DomainHandoffSnapshot,
     ) -> Result<Given, StateError> {

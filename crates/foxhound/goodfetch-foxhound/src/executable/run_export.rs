@@ -224,7 +224,7 @@ fn run(
     };
     let command_call = CommandCall {
         method: call.operation().name,
-        params: Value::Object(call.params().clone()),
+        params: call.params_value(),
         cancellable: call.operation().cancellable,
         follower: Some(&mut write),
         pager: Some(&mut next),

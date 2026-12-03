@@ -10,16 +10,13 @@
 
 /// Gate-input paths verified by Guard v2 to be reached by zero gate steps and
 /// zero bootstrap recipes, with no mapped workspace member.
-pub(crate) const ZERO_STEP_NARROWED: [&str; 13] = [
+pub(crate) const ZERO_STEP_NARROWED: [&str; 10] = [
     "ci/just/dev.just",
     "ci/just/release.just",
     "ci/coverage.sh",
     "ci/mutants-typescript.sh",
     "ci/asan.sh",
-    "ci/gate-backstop.sh",
-    "ci/gate-backstop.state",
     "ci/t3-debt.sh",
-    "ci/merge-cap.sh",
     "ci/quick.sh",
     "ci/stop-format.sh",
     "ci/v8-corruption.sh",

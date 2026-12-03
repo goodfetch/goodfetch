@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::catalog::{Event, EventClass};
-use goodfetch_protocol::connection::EngineInstance;
+use goodfetch_protocol::catalog::{Event, EventClass, Product, ProtocolVersion};
+use goodfetch_protocol::connection::{EngineInstance, HelloResult, ProductVersion};
 use goodfetch_protocol::events::{LastRead, Position, RESYNC, Resync};
 use goodfetch_protocol::governor::SYSTEM_INFO;
 use goodfetch_protocol::needs_you::{NEEDS_YOU_CHANGED, NeedsYouChange, NeedsYouItem};
@@ -361,9 +361,32 @@ impl Events {
         }
     }
 
-    /// The engine instance whose positions it gives.
-    pub(crate) fn instance(&self) -> &EngineInstance {
-        &self.instance
+    /// The [`LastRead`] position on this engine instance at `position`.
+    pub(crate) fn last_read_at(&self, position: Position) -> LastRead {
+        LastRead {
+            engine_instance: self.instance.clone(),
+            position,
+        }
+    }
+
+    /// Builds a [`HelloResult`] stamped with this stream's engine instance.
+    pub(crate) fn hello_result(
+        &self,
+        protocol_version: ProtocolVersion,
+        product: Product,
+        product_version: ProductVersion,
+        max_calls_in_flight: Option<std::num::NonZero<u64>>,
+    ) -> HelloResult {
+        HelloResult {
+            protocol_version,
+            product,
+            product_version,
+            engine_instance: self.instance.clone(),
+            private_endpoint: None,
+            max_calls_in_flight,
+            // The Connection fills them once its settings resolve.
+            timeouts: Vec::new(),
+        }
     }
 
     /// Whether the stream holds a subscription. With none, a telemetry

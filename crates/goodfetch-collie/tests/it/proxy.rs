@@ -265,7 +265,7 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     // The wrong password the proxy refuses with its 407, a canary the
     // engine reads from its environment through the `env:` Secret provider.
     let mut canaries = Canaries::new(env.seed());
@@ -332,7 +332,7 @@ fn headless_shell_proxy_auth_failures_raise_proxy_auth_failed(#[case] failing: F
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let mut canaries = Canaries::new(env.seed());
     let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
     let (username, password) = match failing {
@@ -428,7 +428,7 @@ fn a_failing_socks5_proxy_raises_a_proxy_error_on_an_http_navigation(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let mut canaries = Canaries::new(env.seed());
     let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
     let (name, username, password) = match failing {
@@ -841,7 +841,7 @@ fn the_credentials_of_a_socks5_proxy_reach_it_through_the_sessions_loopback_rela
         let name = proving_ground
             .description()
             .resolve
-            .iter()
+            .into_iter()
             .find_map(|(host, mapped)| (mapped == ip).then_some(host))
             .unwrap();
         proxy["server"] = json!(format!("{scheme}://{name}:{port}"));
@@ -940,7 +940,7 @@ fn list_configuration(
     servers: &[Listed<'_>],
     price: Option<&str>,
 ) -> String {
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let servers: Vec<String> = servers
         .iter()
         .map(|listed| {
@@ -1863,7 +1863,7 @@ fn assert_each_sent_one_request(proving_ground: &ProvingGround, (went, sent): (&
 /// proxy account, its `endpoint` the Proving ground's residential proxy,
 /// which reads every provider's sticky username.
 pub(crate) fn adapter_configuration(proving_ground: &ProvingGround, name: &str) -> String {
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     format!(
         "[settings.proxy.providers.{name}]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nendpoint = \"http://{}\"\n",
         credentials.username,
@@ -2412,7 +2412,7 @@ fn a_socks5_list_servers_handshake_and_bytes_are_charged_ahead_and_all_pass() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let configuration = format!(
         "[settings.proxy.providers.list]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nservers = [{{ server = \"socks5://{}\", kind = \"isp\" }}]\n",
         credentials.username,

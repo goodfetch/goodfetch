@@ -52,7 +52,7 @@ fn fields_read() -> Value {
 /// User configuration declaring the `list` Proxy provider with the Proving
 /// ground's `datacenter`, `isp`, and `residential` forward proxies.
 fn list_configuration(proving_ground: &goodfetch_test_support::ProvingGround) -> String {
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",

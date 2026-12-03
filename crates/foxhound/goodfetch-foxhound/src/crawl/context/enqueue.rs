@@ -11,10 +11,8 @@ use std::sync::Arc;
 
 use goodfetch_collie_client::Error;
 use goodfetch_protocol::foxhound::frontier::{
-    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_ENQUEUE_LINKS, CRAWL_REQUEST_LINKS,
-    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks,
-    CrawlRequestLinksParams, Enqueued, EnqueuedLinks, HttpBody, HttpMethod, MatchedLink,
-    PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
+    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLinks, HttpBody,
+    HttpMethod, MatchedLink, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
 };
 use goodfetch_protocol::page::Locator;
 use serde::Serialize;
@@ -22,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::Attempt;
-use crate::crawl::{Label, label_unknown};
+use crate::crawl::Label;
 
 /// The Payload [`CrawlContext::enqueue_links`](crate::CrawlContext::enqueue_links)
 /// gives the links it adds: one Payload for every link, which any Payload
@@ -68,16 +66,6 @@ impl<Q: fmt::Debug> fmt::Debug for LinkPayload<Q> {
     }
 }
 
-/// `label`'s name when it is one of `attempt`'s crawl, or its
-/// `label_unknown`.
-fn own_label<Q>(attempt: &Attempt, label: &Label<Q>) -> Result<String, Error> {
-    if label.crawl == attempt.crawl {
-        Ok(label.name.to_string())
-    } else {
-        Err(label_unknown(&label.name, attempt.declared.to_vec()))
-    }
-}
-
 /// The enqueue of one request from inside a handler's attempt
 /// (`crawl_request.enqueue`), which awaiting sends. Each request option is
 /// a method named after it; nothing is sent until it is awaited.
@@ -98,27 +86,9 @@ impl Enqueue {
         label: &Label<Q>,
         payload: &Q,
     ) -> Self {
-        let params = own_label(attempt, label).and_then(|name| {
-            Ok(CrawlRequestEnqueueParams {
-                run_id: attempt.params.run_id.clone(),
-                crawl_request_id: attempt.params.crawl_request.id.clone(),
-                lease_epoch: attempt.params.lease_epoch,
-                url,
-                label: name,
-                payload: Some(label.encode(payload)?),
-                priority: 0,
-                forefront: false,
-                method: HttpMethod::default(),
-                headers: std::collections::BTreeMap::new(),
-                secret_headers: std::collections::BTreeMap::new(),
-                body: None,
-                key: None,
-                page_id: Some(attempt.params.page_id.clone()),
-            })
-        });
         Self {
+            params: attempt.enqueue_params(url, label, payload),
             attempt: Arc::clone(attempt),
-            params,
         }
     }
 
@@ -198,7 +168,7 @@ impl IntoFuture for Enqueue {
     type IntoFuture = Pin<Box<dyn Future<Output = Result<Enqueued, Error>> + Send + 'static>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.attempt.call(CRAWL_REQUEST_ENQUEUE.name, self.params))
+        Box::pin(self.attempt.enqueue(self.params))
     }
 }
 
@@ -230,32 +200,17 @@ impl EnqueueLinks {
         payload: LinkPayload<Q>,
     ) -> Self {
         let mut payload_of = None;
-        let params = own_label(attempt, label).and_then(|name| {
-            let payload = match payload.0 {
-                Given::Every(payload) => Some(label.encode(&payload)?),
-                Given::Each(mut each) => {
-                    let label = label.clone();
-                    let encoded: PayloadOf = Box::new(move |at, link| match each(link) {
-                        Some(payload) => kept_payload(&label, at, &payload),
-                        None => Ok(Value::Null),
-                    });
-                    payload_of = Some(encoded);
-                    None
-                }
-            };
-            Ok(CrawlRequestEnqueueLinksParams {
-                run_id: attempt.params.run_id.clone(),
-                crawl_request_id: attempt.params.crawl_request.id.clone(),
-                lease_epoch: attempt.params.lease_epoch,
-                locator: locator.clone(),
-                label: name,
-                payload,
-                payloads: None,
-                include: Vec::new(),
-                exclude: Vec::new(),
-                limit: None,
-                priority: 0,
-            })
+        let params = attempt.enqueue_links_params(locator, label, || match payload.0 {
+            Given::Every(payload) => label.encode(&payload).map(Some),
+            Given::Each(mut each) => {
+                let label = label.clone();
+                let encoded: PayloadOf = Box::new(move |at, link| match each(link) {
+                    Some(payload) => kept_payload(&label, at, &payload),
+                    None => Ok(Value::Null),
+                });
+                payload_of = Some(encoded);
+                Ok(None)
+            }
         });
         Self {
             attempt: Arc::clone(attempt),
@@ -335,14 +290,8 @@ impl IntoFuture for EnqueueLinks {
         Box::pin(async move {
             let mut params = params?;
             if let Some(mut payload_of) = payload_of {
-                let read = CrawlRequestLinksParams {
-                    run_id: params.run_id.clone(),
-                    crawl_request_id: params.crawl_request_id.clone(),
-                    lease_epoch: params.lease_epoch,
-                    locator: params.locator.clone(),
-                };
-                let read: CrawlRequestLinks = Arc::clone(&attempt)
-                    .call(CRAWL_REQUEST_LINKS.name, Ok(read))
+                let read = Arc::clone(&attempt)
+                    .read_links(params.locator.clone())
                     .await?;
                 let payloads = read
                     .links
@@ -352,9 +301,7 @@ impl IntoFuture for EnqueueLinks {
                     .collect::<Result<_, _>>()?;
                 params.payloads = Some(payloads);
             }
-            attempt
-                .call(CRAWL_REQUEST_ENQUEUE_LINKS.name, Ok(params))
-                .await
+            attempt.enqueue_links(params).await
         })
     }
 }

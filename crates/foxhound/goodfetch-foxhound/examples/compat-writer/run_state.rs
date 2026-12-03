@@ -144,6 +144,7 @@ fn scenario() -> Vec<Value> {
                     "product": {},
                     "guarded": {},
                     "listed": {},
+                    "archived": {},
                 },
                 "datasets": [
                     {

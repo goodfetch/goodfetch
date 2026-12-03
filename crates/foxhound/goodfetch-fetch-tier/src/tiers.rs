@@ -47,8 +47,8 @@ use goodfetch_extractor::fields::Found;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::page_value::{
-    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, HandlerPages,
-    Observer, OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, Reader,
+    BeforeNavigate, BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking,
+    HandlerPages, Observer, OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, Reader,
     ServedDocument,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -765,7 +765,15 @@ impl FetchTiers {
             local_cdp: Some(session.ws_url().to_owned()),
         };
         let opened = self
-            .browser_opening(hand_over, &light_pooled, request, context, false, false)
+            .browser_opening(
+                hand_over,
+                &light_pooled,
+                request,
+                context,
+                false,
+                false,
+                None,
+            )
             .await;
         match opened {
             Ok((page_id, navigated)) => {
@@ -1363,8 +1371,36 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false, false)
+        self.browser_opening(hand_over, pooled, request, context, false, false, None)
             .await
+    }
+
+    /// As [`FetchTiers::browser`], invoking `before_navigate` with the newly
+    /// opened page ID after settings-named `before_navigation` Hooks and before
+    /// the browser navigates (ADR 0104).
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::browser`], or the error returned by `before_navigate`.
+    pub async fn browser_with_before_navigation(
+        &self,
+        hand_over: &Arc<HandOver>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
+        filter_lists_off: bool,
+        before_navigate: Option<BeforeNavigate<'_>>,
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
+        self.browser_opening(
+            hand_over,
+            pooled,
+            request,
+            context,
+            false,
+            filter_lists_off,
+            before_navigate,
+        )
+        .await
     }
 
     /// As [`FetchTiers::browser`], disabling Filter-list blocking for the
@@ -1385,7 +1421,7 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false, true)
+        self.browser_opening(hand_over, pooled, request, context, false, true, None)
             .await
     }
 
@@ -1452,8 +1488,16 @@ impl FetchTiers {
         context: &CallContext,
         filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, true, filter_lists_off)
-            .await
+        self.browser_opening(
+            hand_over,
+            pooled,
+            request,
+            context,
+            true,
+            filter_lists_off,
+            None,
+        )
+        .await
     }
 
     /// Filter-list blocking counts and extraction removal fields recorded on
@@ -1469,6 +1513,10 @@ impl FetchTiers {
         pages.sample_facts(page_id).await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal browser-page opening path uniting normal, raced, light, and before_navigation Hook openings"
+    )]
     async fn browser_opening(
         &self,
         hand_over: &Arc<HandOver>,
@@ -1477,6 +1525,7 @@ impl FetchTiers {
         context: &CallContext,
         bypass_cache: bool,
         filter_lists_off: bool,
+        before_navigate: Option<BeforeNavigate<'_>>,
     ) -> Result<(PageId, Navigated), CallError> {
         let Some(pages) = self.served.browser() else {
             return Err(CallError::protocol(
@@ -1511,7 +1560,13 @@ impl FetchTiers {
             page_reuse: page_reuse_enabled(&hand_over.run().identity),
             attempt: Some(&attempt),
         };
-        let mut opened = pages.open(run_id, pooled, own, context).await?;
+        let mut opened = if before_navigate.is_some() {
+            pages
+                .open_with_before_navigation(run_id, pooled, own, before_navigate, context)
+                .await?
+        } else {
+            pages.open(run_id, pooled, own, context).await?
+        };
         let chain = hand_over.browser_chain.redirects();
         if !chain.is_empty()
             && let Some(response) = &mut opened.1.response

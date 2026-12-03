@@ -832,6 +832,13 @@ async fn validate_crawl_config(
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    hooks::validate(
+        &params.hooks,
+        &params.labels,
+        &datasets,
+        &labels.settings,
+        settings.resolved(),
+    )?;
     check_fetch_tiers(settings.resolved(), &labels.settings, context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()

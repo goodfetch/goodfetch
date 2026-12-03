@@ -15,11 +15,14 @@ use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, HandlerRequest, ProtocolVersion, Stability, schema_of,
 };
 use crate::connection::WaitedFor;
+use crate::foxhound::fetch::FetchTier;
 use crate::foxhound::frontier::CrawlRequest;
+use crate::foxhound::outcomes::AttemptError;
 use crate::foxhound::record::PushedRecord;
 use crate::hook::ReportedHookStage;
 use crate::open_value::UnknownValue;
 use crate::page::request::SecretHeader;
+use crate::page::{PageId, PageResponse};
 use crate::run::RunId;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -179,6 +182,25 @@ pub struct CrawlHookHandleParams {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub secret_headers: BTreeMap<String, SecretHeader>,
+    /// The Fetch tier running this attempt (`before_request`, and the page
+    /// stages when known; ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tier: Option<FetchTier>,
+    /// At `before_request`, the error of the attempt before; absent on the
+    /// first attempt (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub previous_error: Option<AttemptError>,
+    /// At `after_response`, the final response after redirects (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub response: Option<PageResponse>,
+    /// At `before_navigation`, `after_navigation` and `page_ready`, Collie's
+    /// page ID for this attempt (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: Option<PageId>,
 }
 
 /// What a Hook answers once it returned: at `before_request`, optional plain

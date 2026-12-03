@@ -35,6 +35,10 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             data: RecordData::of(&json!({ "name": "Kettle" })).unwrap(),
         }),
         secret_headers: std::collections::BTreeMap::new(),
+        tier: None,
+        previous_error: None,
+        response: None,
+        page_id: None,
     };
     let at_request_stage = CrawlHookHandleParams {
         stage: CrawlHookStage::BeforeRequest,
@@ -51,6 +55,10 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             lease_epoch: params.lease_epoch,
             record: params.record.as_ref(),
             secret_headers: &params.secret_headers,
+            tier: params.tier.as_ref(),
+            previous_error: params.previous_error.as_ref(),
+            response: params.response.as_ref(),
+            page_id: params.page_id.as_ref(),
         })
         .unwrap()
     };

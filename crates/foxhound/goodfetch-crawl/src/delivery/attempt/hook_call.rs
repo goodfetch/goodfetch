@@ -14,20 +14,34 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_counted_work::Row;
 use goodfetch_engine::client::ClientRequestError;
+use goodfetch_engine::plugin_kinds::hook::{HookDriver, hook_failed};
+use goodfetch_engine::plugin_kinds::run_plugins::StartError;
+use goodfetch_engine::run::accounts::RunAccounts;
+use goodfetch_engine::secrets::secret_error;
+use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, hostile_input};
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
     is_allowed_crawl_secret_header,
 };
+use goodfetch_protocol::foxhound::outcomes::AttemptError;
 use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HOOK_FAILED, HeaderForbiddenDetails, HookFailedDetails,
     is_forbidden_request_header,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
+use goodfetch_protocol::page::{PageId, PageResponse};
+use goodfetch_protocol::plugin::HookStageName;
+use goodfetch_protocol::plugin::hook::{HOOKS, HookCallParams, HookEntry};
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::{
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -60,6 +74,44 @@ pub(super) struct BeforeRequestChanges {
     pub(super) secret_headers: BTreeMap<String, SecretHeader>,
 }
 
+/// Stage-specific context passed to `crawl_hook.handle` (ADR 0104).
+#[derive(Clone, Copy, Default)]
+pub(super) struct StageContext<'a> {
+    pub(super) tier: Option<&'a FetchTier>,
+    pub(super) previous_error: Option<&'a AttemptError>,
+    pub(super) response: Option<&'a PageResponse>,
+    pub(super) page_id: Option<&'a PageId>,
+    /// Whether `goodfetch-page` already dispatched settings-named Hooks for
+    /// this stage (browser navigations run `before_navigation`,
+    /// `after_navigation`, and `page_ready` settings Hooks inside
+    /// `Pages::navigate`).
+    pub(super) settings_hooks_already_ran: bool,
+}
+
+impl<'a> StageContext<'a> {
+    pub(super) fn before_tier(tier: &'a FetchTier) -> Self {
+        Self {
+            tier: Some(tier),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn after_fetch(
+        tier: &'a FetchTier,
+        response: Option<&'a PageResponse>,
+        page_id: &'a PageId,
+        settings_hooks_already_ran: bool,
+    ) -> Self {
+        Self {
+            tier: Some(tier),
+            response,
+            page_id: Some(page_id),
+            settings_hooks_already_ran,
+            ..Self::default()
+        }
+    }
+}
+
 /// What one call of a Hook sends, borrowed from the attempt: written as
 /// `crawl_hook.handle`'s params are.
 #[derive(Serialize)]
@@ -74,16 +126,145 @@ struct Calling<'a> {
     record: Option<&'a PushedRecord>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     secret_headers: &'a BTreeMap<String, SecretHeader>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<&'a FetchTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_error: Option<&'a AttemptError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<&'a PageResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<&'a PageId>,
+}
+
+/// Maps a [`CrawlHookStage`] to its catalog [`HookStageName`].
+fn stage_name(stage: &CrawlHookStage) -> Option<HookStageName> {
+    match stage {
+        CrawlHookStage::Unknown(_) => None,
+        known => serde_json::from_value(Value::String(known.as_str().to_owned())).ok(),
+    }
+}
+
+/// Runs settings-named process-Plugin Hooks (`hooks` setting) for `stage` in
+/// layer order before the crawl's Hooks in code (ADR 0104).
+pub(super) async fn run_settings_hooks<'a>(
+    target: HookTarget<'_>,
+    stage: &CrawlHookStage,
+    entries: impl Iterator<Item = &'a HookEntry>,
+    url: &str,
+    page_id: Option<&PageId>,
+) -> Result<(), Answer> {
+    let entries: Vec<&HookEntry> = entries.collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let Some(stage_id) = stage_name(stage) else {
+        return Ok(());
+    };
+    let label = target.leased.crawl_request.label.as_str();
+    let settings = target
+        .run
+        .browser
+        .identity
+        .settings()
+        .map(RunSettings::resolved);
+    let clock = target.run.browser.identity.clock();
+    let deadline = target.hooks.deadline(label);
+    let accounts = RunAccounts {
+        identity: &target.run.browser.identity,
+        charging: &target.run.browser.charging,
+        trace: &target.run.browser.trace,
+    };
+    for entry in entries {
+        target
+            .run
+            .browser
+            .identity
+            .metrics()
+            .counted_work()
+            .count(Row::HookCalls);
+        let Some(plugin_name) = entry.plugin.as_deref() else {
+            let error = CallError::new(
+                &CAPABILITY_UNAVAILABLE,
+                format!(
+                    "Hook `{}` at stage `{}` uses a Script Hook, which this engine does not build yet (`script_hooks`)",
+                    entry.name,
+                    stage.as_str()
+                ),
+                &CapabilityUnavailableDetails {
+                    key: HOOKS.name.to_owned(),
+                    layer: SettingsLayer::Run,
+                    kind: "script_hooks".to_owned(),
+                    fix: "name a process Plugin with `plugin` instead of `script`".to_owned(),
+                },
+            );
+            return Err(failed(&error));
+        };
+        let hook = target
+            .run
+            .browser
+            .plugins
+            .hook_for_run(
+                plugin_name,
+                &entry.name,
+                &stage_id,
+                settings,
+                target.run.browser.keys.secrets(),
+            )
+            .await
+            .map_err(|error| match error {
+                StartError::Refused(error) => failed(&error),
+                StartError::Secret(error) => failed(&secret_error(&error)),
+            })?;
+        let params = HookCallParams {
+            stage: stage_id,
+            page: page_id.cloned(),
+            url: Some(url.to_owned()),
+            run: target.run.browser.identity.id().clone(),
+        };
+        let outcome = HookDriver::new(&entry.name, &hook, &accounts, &clock, deadline)
+            .call(&params, None)
+            .await;
+        if let Err(error) = outcome {
+            let mapped = if error.code() == "deadline_exceeded"
+                || error.code() == "limit_reached"
+                || error.code() == "hook_failed"
+            {
+                error
+            } else {
+                hook_failed(
+                    &stage_id,
+                    &entry.name,
+                    "PluginHookError",
+                    error.message(),
+                    Some(error.code().to_owned()),
+                )
+            };
+            return Err(failed(&mapped));
+        }
+    }
+    Ok(())
 }
 
 /// Runs the attempt's `before_request` Hook chain in declaration order,
-/// accumulating plain `headers` and Secret-placeholder `secret_headers`
-/// without resolving any Secret value (ADRs 0092 and 0104). Returns `Ok(None)`
-/// without cloning when no `before_request` Hook matches the request's Label.
+/// after any settings-named `before_request` Hooks, accumulating plain
+/// `headers` and Secret-placeholder `secret_headers` without resolving any
+/// Secret value (ADRs 0092 and 0104). Returns `Ok(None)` without cloning when
+/// no `before_request` Hook matches the request's Label.
 pub(super) async fn before_request(
     target: HookTarget<'_>,
+    stage_ctx: StageContext<'_>,
 ) -> Result<Option<BeforeRequestChanges>, Answer> {
     let label = target.leased.crawl_request.label.as_str();
+    run_settings_hooks(
+        target,
+        &CrawlHookStage::BeforeRequest,
+        target
+            .hooks
+            .settings_on_request(&CrawlHookStage::BeforeRequest, label),
+        &target.leased.crawl_request.url,
+        None,
+    )
+    .await?;
     let hooks: Vec<&CrawlHookDeclaration> = target
         .hooks
         .on_request(&CrawlHookStage::BeforeRequest, label)
@@ -94,7 +275,7 @@ pub(super) async fn before_request(
     let mut request = target.leased.crawl_request.clone();
     let mut secret_headers: BTreeMap<String, SecretHeader> = target.leased.secret_headers.clone();
     for hook in hooks {
-        let handled = call_hook(target, hook, &request, &secret_headers, None).await?;
+        let handled = call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await?;
         apply_before_request_headers(
             hook,
             label,
@@ -238,8 +419,21 @@ pub(super) async fn ended_in_stage(
     target: HookTarget<'_>,
     before: Option<BeforeRequestChanges>,
     stage: &CrawlHookStage,
+    stage_ctx: StageContext<'_>,
 ) -> Option<Answer> {
     let label = target.leased.crawl_request.label.as_str();
+    if !stage_ctx.settings_hooks_already_ran
+        && let Err(answer) = run_settings_hooks(
+            target,
+            stage,
+            target.hooks.settings_on_request(stage, label),
+            &target.leased.crawl_request.url,
+            stage_ctx.page_id,
+        )
+        .await
+    {
+        return Some(answer);
+    }
     let hooks: Vec<&CrawlHookDeclaration> = target.hooks.on_request(stage, label).collect();
     if hooks.is_empty() {
         return None;
@@ -258,7 +452,9 @@ pub(super) async fn ended_in_stage(
         ),
     };
     for hook in hooks {
-        if let Err(answer) = call_hook(target, hook, &request, &secret_headers, None).await {
+        if let Err(answer) =
+            call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await
+        {
             return Some(answer);
         }
     }
@@ -273,9 +469,16 @@ pub(super) async fn called(
     record: Option<&PushedRecord>,
 ) -> Option<Answer> {
     let empty = BTreeMap::new();
-    call_hook(target, hook, &target.leased.crawl_request, &empty, record)
-        .await
-        .err()
+    call_hook(
+        target,
+        hook,
+        &target.leased.crawl_request,
+        &empty,
+        record,
+        StageContext::default(),
+    )
+    .await
+    .err()
 }
 
 /// Sends one `crawl_hook.handle` call for `hook` with `crawl_request`,
@@ -286,7 +489,15 @@ async fn call_hook(
     crawl_request: &CrawlRequest,
     secret_headers: &BTreeMap<String, SecretHeader>,
     record: Option<&PushedRecord>,
+    stage_ctx: StageContext<'_>,
 ) -> Result<CrawlHookHandled, Answer> {
+    target
+        .run
+        .browser
+        .identity
+        .metrics()
+        .counted_work()
+        .count(Row::HookCalls);
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
@@ -298,6 +509,10 @@ async fn call_hook(
         lease_epoch: target.leased.lease_epoch,
         record,
         secret_headers,
+        tier: stage_ctx.tier,
+        previous_error: stage_ctx.previous_error,
+        response: stage_ctx.response,
+        page_id: stage_ctx.page_id,
     };
     let deadline = target.hooks.deadline(label);
     target

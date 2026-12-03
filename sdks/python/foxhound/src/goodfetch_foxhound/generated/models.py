@@ -4166,11 +4166,23 @@ class CrawlHookHandleParams(BaseModel):
     """The Hook's name, as the crawl declared it."""
     lease_epoch: Annotated[int, Field(ge=0)]
     """The lease's epoch, which only goes up (ADR 0003)."""
+    page_id: PageId | None = None
+    """
+    At `before_navigation`, `after_navigation` and `page_ready`, Collie's
+    page ID for this attempt (ADR 0104).
+    """
+    previous_error: AttemptError | None = None
+    """
+    At `before_request`, the error of the attempt before; absent on the
+    first attempt (ADR 0104).
+    """
     record: PushedRecord | None = None
     """
     At `before_record_commit`, the Record about to commit and its
     Dataset.
     """
+    response: PageResponse | None = None
+    """At `after_response`, the final response after redirects (ADR 0104)."""
     run_id: RunId
     """The crawl's Run."""
     secret_headers: dict[str, SecretHeader] | None = None
@@ -4181,6 +4193,11 @@ class CrawlHookHandleParams(BaseModel):
     """
     stage: CrawlHookStage
     """The stage it runs at."""
+    tier: FetchTier | None = None
+    """
+    The Fetch tier running this attempt (`before_request`, and the page
+    stages when known; ADR 0104).
+    """
 
 
 class CrawlRunProgress(RunProgress):

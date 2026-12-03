@@ -164,6 +164,10 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
             data: crate::foxhound::dataset::RecordData::of(&json!({ "name": "Kettle" })).unwrap(),
         }),
         secret_headers: std::collections::BTreeMap::new(),
+        tier: None,
+        previous_error: None,
+        response: None,
+        page_id: None,
     };
 
     assert_eq!(

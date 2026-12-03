@@ -174,3 +174,128 @@ fn a_navigation_or_after_response_hook_keeps_its_labels_from_racing() {
         (false, false, true, false)
     );
 }
+
+fn validation_fixture() -> (
+    BTreeMap<String, LabelDeclaration>,
+    LabelSettings,
+    goodfetch_dataset::Datasets,
+    Resolved,
+) {
+    use goodfetch_dataset::Datasets;
+    use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
+
+    let mut declared_labels = BTreeMap::new();
+    declared_labels.insert(
+        "http_only".to_owned(),
+        LabelDeclaration {
+            payload: None,
+            settings: json!({ "fetch": { "tier": "http" } })
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+    declared_labels.insert(
+        "browser_ok".to_owned(),
+        LabelDeclaration {
+            payload: None,
+            settings: json!({ "fetch": { "tier": "browser" } })
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+    let label_settings = LabelSettings::of(&declared_labels).unwrap();
+    let datasets = Datasets::declare(&[DatasetDeclaration {
+        name: "books".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    (
+        declared_labels,
+        label_settings,
+        datasets,
+        resolved(json!({})),
+    )
+}
+
+#[test]
+fn validate_refuses_duplicate_names_empty_scopes_and_unknown_handles() {
+    let (declared_labels, label_settings, datasets, run_settings) = validation_fixture();
+    let check = |hooks: &[CrawlHookDeclaration]| {
+        super::validate(
+            hooks,
+            &declared_labels,
+            &datasets,
+            &label_settings,
+            &run_settings,
+        )
+    };
+
+    assert_eq!(
+        check(&[
+            hook("sign", CrawlHookStage::BeforeRequest, None),
+            hook("sign", CrawlHookStage::AfterResponse, None),
+        ])
+        .unwrap_err()
+        .code(),
+        "hook_duplicate"
+    );
+    assert_eq!(
+        check(&[hook("empty", CrawlHookStage::BeforeRequest, Some(&[]))])
+            .unwrap_err()
+            .code(),
+        "hook_ineffective"
+    );
+    let mut empty_ds_hook = hook("empty_ds", CrawlHookStage::BeforeRecordCommit, None);
+    empty_ds_hook.datasets = Some(Vec::new());
+    assert_eq!(
+        check(&[empty_ds_hook]).unwrap_err().code(),
+        "hook_ineffective"
+    );
+    assert_eq!(
+        check(&[hook(
+            "bad_lbl",
+            CrawlHookStage::BeforeRequest,
+            Some(&["ghost"])
+        )])
+        .unwrap_err()
+        .code(),
+        "label_unknown"
+    );
+    let mut bad_ds = hook("bad_ds", CrawlHookStage::BeforeRecordCommit, None);
+    bad_ds.datasets = Some(vec!["ghost".to_owned()]);
+    assert_eq!(check(&[bad_ds]).unwrap_err().code(), "dataset_unknown");
+}
+
+#[test]
+fn validate_refuses_navigation_hooks_whose_labels_all_force_non_navigating_tiers() {
+    let (declared_labels, label_settings, datasets, run_settings) = validation_fixture();
+    let check = |hooks: &[CrawlHookDeclaration]| {
+        super::validate(
+            hooks,
+            &declared_labels,
+            &datasets,
+            &label_settings,
+            &run_settings,
+        )
+    };
+
+    assert_eq!(
+        check(&[hook(
+            "nav_http",
+            CrawlHookStage::BeforeNavigation,
+            Some(&["http_only"]),
+        )])
+        .unwrap_err()
+        .code(),
+        "hook_ineffective"
+    );
+    check(&[hook(
+        "nav_mixed",
+        CrawlHookStage::BeforeNavigation,
+        Some(&["http_only", "browser_ok"]),
+    )])
+    .unwrap();
+}

@@ -1448,21 +1448,54 @@ impl On<'_> {
     /// else how the first that did not ended the attempt. Stages before a
     /// request then take its Permit, in a crawl that takes it after them
     /// ([`On::permitted`]).
-    async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
+    async fn ended_in(
+        &self,
+        stages: &[CrawlHookStage],
+        stage_ctx: hook_call::StageContext<'_>,
+    ) -> Option<Answer> {
         let release_admission = stages.contains(&CrawlHookStage::BeforeRequest)
             && (self.permit.is_some() || self.hooks.before_request());
         let released = release_admission && self.hand_over.fetch_admission.give_back();
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
-                match hook_call::before_request(self.hook_target()).await {
+                let previous_error = if self.leased.attempt > 1 && self.hooks.before_request() {
+                    let id = self.leased.crawl_request.id.clone();
+                    self.run
+                        .browser
+                        .state
+                        .read(move |connection| {
+                            crate::work_items::last_attempt_error(connection, &id)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let ctx = hook_call::StageContext {
+                    previous_error: previous_error.as_ref(),
+                    ..stage_ctx
+                };
+                match hook_call::before_request(self.hook_target(), ctx).await {
                     Ok(Some(changes)) => *self.before_request.lock().await = Some(changes),
                     Ok(None) => {}
                     Err(ended) => return Some(ended),
                 }
             } else {
                 let before = self.before_request.lock().await.clone();
+                let page_stage_ran = stage_ctx.settings_hooks_already_ran
+                    && matches!(
+                        stage,
+                        CrawlHookStage::BeforeNavigation
+                            | CrawlHookStage::AfterNavigation
+                            | CrawlHookStage::PageReady
+                    );
+                let ctx = hook_call::StageContext {
+                    settings_hooks_already_ran: page_stage_ran,
+                    ..stage_ctx
+                };
                 if let Some(ended) =
-                    hook_call::ended_in_stage(self.hook_target(), before, stage).await
+                    hook_call::ended_in_stage(self.hook_target(), before, stage, ctx).await
                 {
                     return Some(ended);
                 }
@@ -1526,7 +1559,19 @@ impl On<'_> {
                 self.0.clear_active_page();
             }
         }
-        if let Some(ended) = self.ended_in(&[CrawlHookStage::PageReady]).await {
+        let browser_navigated = matches!(params.tier, FetchTier::Browser | FetchTier::LightBrowser);
+        if let Some(ended) = self
+            .ended_in(
+                &[CrawlHookStage::PageReady],
+                hook_call::StageContext {
+                    tier: Some(&params.tier),
+                    page_id: Some(&params.page_id),
+                    settings_hooks_already_ran: browser_navigated,
+                    ..hook_call::StageContext::default()
+                },
+            )
+            .await
+        {
             return ended;
         }
         let keeps_responses = self
@@ -2224,6 +2269,10 @@ impl On<'_> {
     /// anything judges the page; and page ready just before the handler.
     /// Answers the run or, when the attempt ended before its handler ran,
     /// its answer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single document-tier attempt lifecycle from before_request Hooks through fetch, after_response, and page_ready"
+    )]
     async fn on_http(
         &self,
         tiering: &Tiering,
@@ -2243,7 +2292,13 @@ impl On<'_> {
         // Lightpanda navigates to the request's URL; the other tiers fetch
         // it (ADR 0104).
         let navigates = choice.tier == FetchTier::LightBrowser;
-        if let Some(ended) = self.ended_in(before_fetch(navigates)).await {
+        if let Some(ended) = self
+            .ended_in(
+                before_fetch(navigates),
+                hook_call::StageContext::before_tier(&choice.tier),
+            )
+            .await
+        {
             return Err(ended);
         }
         // Lightpanda cannot send headers or before_request Hook secret headers;
@@ -2278,7 +2333,13 @@ impl On<'_> {
         // Its after-response Hooks see the response before anything judges
         // it; an attempt they end closes its page as `served` drops.
         let after = after_fetch(facts.response.is_some(), navigates);
-        if let Some(ended) = self.ended_in(after).await {
+        let after_ctx = hook_call::StageContext::after_fetch(
+            &choice.tier,
+            facts.response.as_ref(),
+            &page_id,
+            false,
+        );
+        if let Some(ended) = self.ended_in(after, after_ctx).await {
             return Err(ended);
         }
         // A `discovered_api` page replays its Label's calls (ADR 0020).
@@ -2355,7 +2416,8 @@ impl On<'_> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
         let http = &self.client(tiers, http);
-        if let Some(ended) = self.ended_in(before_fetch(true)).await {
+        let before_ctx = hook_call::StageContext::before_tier(&choice.tier);
+        if let Some(ended) = self.ended_in(before_fetch(true), before_ctx).await {
             return Err(ended);
         }
         let (request, hand_over) = self.effective_request(self.hand_over).await;
@@ -2376,6 +2438,7 @@ impl On<'_> {
             }
         };
         hand_over.fetch_admission.give_back();
+        let light_page_id = page_id.clone();
         let served = ServedLight::new(tiers, page_id);
         if let Some(redirects) = served.check_reached(&hand_over, &navigated).await {
             self.note_redirects(&redirects, how);
@@ -2385,7 +2448,13 @@ impl On<'_> {
             return Err(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
-        if let Some(ended) = self.ended_in(after).await {
+        let after_ctx = hook_call::StageContext::after_fetch(
+            &choice.tier,
+            navigated.response.as_ref(),
+            &light_page_id,
+            true,
+        );
+        if let Some(ended) = self.ended_in(after, after_ctx).await {
             served.close().await;
             return Err(ended);
         }
@@ -2975,7 +3044,10 @@ impl On<'_> {
     }
 
     /// Opens this attempt's browser page under its lease, with Filter-list
-    /// blocking disabled when `filter_lists_off` (issue 1637).
+    /// blocking disabled when `filter_lists_off` (issue 1637). When the crawl
+    /// declares `before_navigation` Hooks in code for this Label, runs them
+    /// right after settings-named `before_navigation` Hooks with the opened
+    /// `PageId` and before the browser navigates (ADR 0104).
     async fn open_browser_page(
         &self,
         tiers: &FetchTiers,
@@ -2987,10 +3059,55 @@ impl On<'_> {
             .await
             .map_err(Unserved::from)?;
         let _ = hand_over.browser_stop.take();
+        let has_before_nav = self.hooks.has_code_hook(
+            &CrawlHookStage::BeforeNavigation,
+            self.leased.crawl_request.label.as_str(),
+        );
+        let hook_ended: Mutex<Option<Answer>> = Mutex::new(None);
+        let before_nav_cb = |page_id: PageId| {
+            let ended_slot = &hook_ended;
+            Box::pin(async move {
+                let before = self.before_request.lock().await.clone();
+                let ctx = hook_call::StageContext {
+                    tier: Some(&FetchTier::Browser),
+                    page_id: Some(&page_id),
+                    settings_hooks_already_ran: true,
+                    ..hook_call::StageContext::default()
+                };
+                if let Some(answer) = hook_call::ended_in_stage(
+                    self.hook_target(),
+                    before,
+                    &CrawlHookStage::BeforeNavigation,
+                    ctx,
+                )
+                .await
+                {
+                    *ended_slot.lock().await = Some(answer);
+                    return Err(CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        "before_navigation Hook ended the attempt",
+                    ));
+                }
+                Ok(())
+            }) as goodfetch_fetch_tier::Opening<'_, Result<(), CallError>>
+        };
+        let before_nav_arg: Option<goodfetch_fetch_tier::BeforeNavigate<'_>> =
+            has_before_nav.then_some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
         tokio::select! {
             biased;
             opened = async {
-                if filter_lists_off {
+                if before_nav_arg.is_some() {
+                    tiers
+                        .browser_with_before_navigation(
+                            hand_over,
+                            self.in_browser,
+                            request,
+                            filter_lists_off,
+                            before_nav_arg,
+                            self.context,
+                        )
+                        .await
+                } else if filter_lists_off {
                     tiers
                         .browser_without_blocking(hand_over, self.in_browser, request, self.context)
                         .await
@@ -2999,9 +3116,16 @@ impl On<'_> {
                         .browser(hand_over, self.in_browser, request, self.context)
                         .await
                 }
-            } => opened.map_err(|error| {
-                self.map_browser_open_error(hand_over, &error, FetchTier::Browser)
-            }),
+            } => match opened {
+                Ok(opened) => Ok(opened),
+                Err(error) => {
+                    if let Some(answer) = hook_ended.lock().await.take() {
+                        Err(answer.into())
+                    } else {
+                        Err(self.map_browser_open_error(hand_over, &error, FetchTier::Browser))
+                    }
+                }
+            },
             _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
         }
     }
@@ -3029,7 +3153,16 @@ impl On<'_> {
             document: None,
         };
         let (run, leased, lease) = (self.run, self.leased, self.lease);
-        if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeRequest]).await {
+        if let Some(answer) = self
+            .ended_in(
+                &[CrawlHookStage::BeforeRequest],
+                hook_call::StageContext {
+                    tier: Some(&FetchTier::Browser),
+                    ..hook_call::StageContext::default()
+                },
+            )
+            .await
+        {
             return ended(answer);
         }
         if let Err(answer) = self.check_browser_start().await {
@@ -3043,9 +3176,6 @@ impl On<'_> {
         {
             tracing::debug!(run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
             return ended(decoy);
-        }
-        if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeNavigation]).await {
-            return ended(answer);
         }
         let (request, base_hand_over) = self.effective_request(self.hand_over).await;
         let (hand_over, _capture_scope) = match capture {
@@ -3078,7 +3208,19 @@ impl On<'_> {
             return ended(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
-        if let Some(answer) = self.ended_in(after).await {
+        if let Some(answer) = self
+            .ended_in(
+                after,
+                hook_call::StageContext {
+                    tier: Some(&FetchTier::Browser),
+                    response: navigated.response.as_ref(),
+                    page_id: Some(&page_id),
+                    settings_hooks_already_ran: true,
+                    ..hook_call::StageContext::default()
+                },
+            )
+            .await
+        {
             tiers.close_browser(&page_id).await;
             return ended(answer);
         }

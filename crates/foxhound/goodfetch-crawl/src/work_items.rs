@@ -1288,6 +1288,33 @@ pub(crate) fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Op
         .optional()
 }
 
+/// The most recent attempt error recorded for `work_item`, if any (used to
+/// populate `previous_error` on `before_request` Hooks on retry attempts,
+/// ADR 0104).
+pub(crate) fn last_attempt_error(
+    connection: &Connection,
+    work_item: &str,
+) -> rusqlite::Result<Option<AttemptError>> {
+    connection
+        .prepare_cached(
+            "SELECT attempt, code, message, details FROM attempt_errors
+             WHERE work_item = ?1
+             ORDER BY attempt DESC LIMIT 1",
+        )?
+        .query_row([work_item], |row| {
+            Ok(AttemptError {
+                attempt: row.get(0)?,
+                code: row.get(1)?,
+                message: row.get(2)?,
+                details: row
+                    .get::<_, Option<String>>(3)?
+                    .and_then(|details| serde_json::from_str(&details).ok())
+                    .unwrap_or_default(),
+            })
+        })
+        .optional()
+}
+
 /// Removes earlier outcome rows for `id`, keeping only the latest outcome row
 /// while `request_counts` and `revisits` keep the counters (ADR 0139).
 pub(crate) fn prune_old_outcomes(connection: &Connection, id: &str) -> rusqlite::Result<()> {

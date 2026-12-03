@@ -12,9 +12,10 @@
 //! A Run with no Hook at the Record stage sends no message here.
 
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
+use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 
 use super::Answer;
-use super::hook_call::{HookTarget, called};
+use super::hook_call::{HookTarget, called, run_settings_hooks};
 use crate::staging::SetAside;
 
 /// The answer of an attempt whose handler answered `handled`, once each
@@ -27,6 +28,18 @@ pub(super) async fn passed(target: HookTarget<'_>, handled: CrawlRequestHandled)
     let records = pushed.iter().flat_map(SetAside::records);
     let mut ended = None;
     'records: for record in records {
+        if let Err(answer) = run_settings_hooks(
+            target,
+            &CrawlHookStage::BeforeRecordCommit,
+            target.hooks.settings_on_record(label, &record.dataset),
+            &target.leased.crawl_request.url,
+            None,
+        )
+        .await
+        {
+            ended = Some(answer);
+            break 'records;
+        }
         for hook in target.hooks.on_record(label, &record.dataset) {
             if let Some(answer) = called(target, hook, Some(record)).await {
                 ended = Some(answer);

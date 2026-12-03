@@ -4724,6 +4724,30 @@
           "minimum": 0,
           "type": "integer"
         },
+        "page_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `before_navigation`, `after_navigation` and `page_ready`, Collie's\npage ID for this attempt (ADR 0104)."
+        },
+        "previous_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `before_request`, the error of the attempt before; absent on the\nfirst attempt (ADR 0104)."
+        },
         "record": {
           "anyOf": [
             {
@@ -4735,6 +4759,18 @@
           ],
           "arrived_in": "0.1",
           "description": "At `before_record_commit`, the Record about to commit and its\nDataset."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `after_response`, the final response after redirects (ADR 0104)."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -4753,6 +4789,18 @@
           "$ref": "#/$defs/CrawlHookStage",
           "arrived_in": "0.1",
           "description": "The stage it runs at."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Fetch tier running this attempt (`before_request`, and the page\nstages when known; ADR 0104)."
         }
       },
       "required": [

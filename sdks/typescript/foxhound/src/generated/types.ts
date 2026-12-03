@@ -1261,10 +1261,24 @@ export interface CrawlHookHandleParams {
    */
   leaseEpoch: number;
   /**
+   * At `before_navigation`, `after_navigation` and `page_ready`, Collie's
+   * page ID for this attempt (ADR 0104).
+   */
+  pageId?: PageId | null;
+  /**
+   * At `before_request`, the error of the attempt before; absent on the
+   * first attempt (ADR 0104).
+   */
+  previousError?: AttemptError | null;
+  /**
    * At `before_record_commit`, the Record about to commit and its
    * Dataset.
    */
   record?: PushedRecord | null;
+  /**
+   * At `after_response`, the final response after redirects (ADR 0104).
+   */
+  response?: PageResponse | null;
   /**
    * The crawl's Run.
    */
@@ -1281,6 +1295,11 @@ export interface CrawlHookHandleParams {
    * The stage it runs at.
    */
   stage: CrawlHookStage;
+  /**
+   * The Fetch tier running this attempt (`before_request`, and the page
+   * stages when known; ADR 0104).
+   */
+  tier?: FetchTier | null;
 }
 /**
  * One work item of a crawl as its handler receives it (ADR 0093).

@@ -54,7 +54,11 @@ impl On<'_> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         // The race is one fetch of the request: its before-request Hooks run
         // once, before either side leaves (ADR 0104).
-        if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeRequest]).await {
+        let before = super::hook_call::StageContext::before_tier(&FetchTier::Http);
+        if let Some(answer) = self
+            .ended_in(&[CrawlHookStage::BeforeRequest], before)
+            .await
+        {
             return (answer, (None, false));
         }
         let tiers = &tiering.tiers;

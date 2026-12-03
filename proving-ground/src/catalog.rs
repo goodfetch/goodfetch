@@ -161,7 +161,7 @@ fn product_page(seed: u64, number: u64) -> String {
     let Product { id, name, price } = product(seed, number);
     let page = (number - 1) / PRODUCTS_PER_PAGE + 1;
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>{name}</title></head>\n<body>\n<main>\n<article class=\"product\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n<p>Product ID: <span class=\"id\">{id}</span></p>\n<p>Price: <span class=\"price\" data-price=\"{price}\">${price}</span></p>\n</article>\n<a href=\"/catalog/{page}\">Back to page {page} of the catalog</a>\n</main>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"><title>{name}</title></head>\n<body>\n<main>\n<article class=\"product\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n<p>Product ID: <span class=\"id\">{id}</span></p>\n<p>Price: <span class=\"price\" data-price=\"{price}\">${price}</span></p>\n</article>\n<a href=\"/catalog/{page}\">Back to page {page} of the catalog</a>\n</main>\n</body>\n</html>\n"
     )
 }
 

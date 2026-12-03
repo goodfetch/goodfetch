@@ -1005,7 +1005,27 @@ fn live_listing_bytes(
 ) -> Result<Vec<u8>> {
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
     let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
-    let extra_args = selection.get(&runner).map_or(&[][..], Vec::as_slice);
+    let mut extra_args: Vec<String> = selection.get(&runner).cloned().unwrap_or_default();
+    if runner == Runner::Vitest
+        && step == "t2-suite"
+        && extra_args.is_empty()
+        && let Ok(filter) = std::env::var("GOODFETCH_VITEST_T2_TAGS_FILTER")
+        && !filter.trim().is_empty()
+    {
+        extra_args.push(format!("--tags-filter={}", filter.trim()));
+    }
+    let mut extra_env: Vec<(&str, &str)> = Vec::new();
+    if runner == Runner::Playwright && matches!(step, "t2-suite" | "pre-merge") {
+        extra_env.push(("GOODFETCH_DOCS_AXE_SEPARATE", "1"));
+        extra_env.push(("GOODFETCH_DOCS_LINKS_SEPARATE", "1"));
+        if environment
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file()
+        {
+            extra_env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1"));
+        }
+    }
     listing::output_with_options(
         runner,
         environment.root.as_path(),
@@ -1017,7 +1037,8 @@ fn live_listing_bytes(
             changed_since: None,
             test_suite: Some(test_suite_for_step(step)),
             quick: step == "quick",
-            extra_args,
+            extra_args: &extra_args,
+            extra_env: &extra_env,
         },
     )
 }
@@ -1607,5 +1628,26 @@ tests in `` modules: skipped, empty pattern ignored\n";
         assert_eq!(report.ok_count, 2, "{report:?}");
         assert_eq!(report.zero_tests_count, 0, "{report:?}");
         assert_eq!(report.missing_tests_count, 0, "{report:?}");
+    }
+
+    #[test]
+    fn parse_executable_excludes_skipped_and_todo_vitest_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("sdks/typescript/collie/tests/smoke.test.ts");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "// test").unwrap();
+        let json = format!(
+            r#"[
+              {{"name":"J-002@sdk-typescript","file":"{f}","mode":"run","tags":["J-002"]}},
+              {{"name":"filtered-out","file":"{f}","mode":"skip","tags":[]}},
+              {{"name":"planned-todo","file":"{f}","mode":"todo","tags":[]}},
+              {{"name":"legacy-no-mode","file":"{f}"}}
+            ]"#,
+            f = file.display()
+        );
+        let listed = parse_expected_listing(Runner::Vitest, root, json.as_bytes()).unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.test.as_str()).collect();
+        assert_eq!(names, vec!["J-002@sdk-typescript", "legacy-no-mode"]);
     }
 }

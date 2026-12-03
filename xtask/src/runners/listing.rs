@@ -89,6 +89,7 @@ pub(crate) struct ListingOptions<'a> {
     pub(crate) test_suite: Option<&'a str>,
     pub(crate) quick: bool,
     pub(crate) extra_args: &'a [String],
+    pub(crate) extra_env: &'a [(&'a str, &'a str)],
 }
 
 /// Like [`output`], additionally passing `--profile <nextest_profile>` to
@@ -184,6 +185,7 @@ pub(crate) fn build_command(
                 command.env("GOODFETCH_TEST_SUITE", suite);
             }
             command.args(options.extra_args);
+            command.envs(options.extra_env.iter().copied());
             command.current_dir(root);
             Ok((command, "playwright test --list", &[0]))
         }
@@ -231,18 +233,20 @@ pub(crate) fn pytest_collection(root: &Path) -> Result<Command> {
 pub(crate) fn parse(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
     match runner {
         Runner::Nextest => nextest(output, false),
-        Runner::Vitest => vitest(root, output),
+        Runner::Vitest => vitest(root, output, false),
         Runner::Playwright => playwright(root, output),
         Runner::Pytest => pytest(output),
     }
 }
 
-/// Like [`parse`], but for nextest keeps only test cases that are not ignored
-/// and whose `filter-match.status` (when present) is `"matches"`.
+/// Like [`parse`], but keeps only executable test cases: for nextest, tests
+/// that are not ignored and whose `filter-match.status` (when present) is
+/// `"matches"`; for Vitest, tests whose `mode` is not `"skip"` or `"todo"`
+/// (such as cases excluded by `--tags-filter`).
 pub(crate) fn parse_executable(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
     match runner {
         Runner::Nextest => nextest(output, true),
-        Runner::Vitest => vitest(root, output),
+        Runner::Vitest => vitest(root, output, true),
         Runner::Playwright => playwright(root, output),
         Runner::Pytest => pytest(output),
     }
@@ -320,14 +324,23 @@ struct VitestTest {
     file: PathBuf,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
-fn vitest(root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
+fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
     let tests: Vec<VitestTest> =
         serde_json::from_slice(output).context("reading vitest list's output")?;
     let root = canonical(root)?;
     Ok(tests
         .into_iter()
+        .filter(|test| {
+            !executable_only
+                || test
+                    .mode
+                    .as_deref()
+                    .is_none_or(|m| !matches!(m, "skip" | "todo"))
+        })
         .map(|test| Listed {
             test: TestId(test.name),
             location: Location::File(relative(&root, &test.file)),

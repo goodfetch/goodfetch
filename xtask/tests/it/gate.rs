@@ -594,6 +594,7 @@ const SHUFFLED: [&str; 4] = [
 #[rstest::rstest]
 #[case::xtask_test_file("xtask/tests/it/stress.rs", &["linux"], true)]
 #[case::xtask_fixture("xtask/tests/it/fixtures/empty/README.md", &["linux"], true)]
+#[case::xtask_modules("xtask/modules.toml", &["linux"], true)]
 #[case::ci_egress_endpoints("ci/egress/endpoints.toml", &["linux"], true)]
 #[case::ci_deslop_please_allow("ci/deslop-please.allow", &[], false)]
 #[case::ci_no_gate_step_runs("ci/coverage.sh", &[], false)]
@@ -701,7 +702,6 @@ fn a_ci_file_a_test_names_reaches_that_tests_member() {
 #[case::a_new_ci_folder("ci/a-new-folder/settings.toml")]
 #[case::xtask_source("xtask/src/gate/plan.rs")]
 #[case::xtask_manifest("xtask/Cargo.toml")]
-#[case::xtask_modules("xtask/modules.toml")]
 fn a_gate_input_the_map_does_not_name_reruns_every_step(#[case] path: &str) {
     let (workspace, _folder, records) = gated_repository(&[]);
     green_run_with_xtask(&workspace, &records);

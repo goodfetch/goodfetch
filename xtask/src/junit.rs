@@ -278,7 +278,26 @@ fn resolve(reference: &BytesRef<'_>) -> Result<String> {
     }
 }
 
+/// Strips the trailing `@stress-<digits>` suffix `cargo-nextest --stress-count`
+/// appends to `<testsuite name="...">` so every stress iteration maps to the
+/// same canonical `<binary> <test>` ID.
+pub(crate) fn strip_nextest_stress_suffix(suite: &str) -> &str {
+    match suite.rsplit_once("@stress-") {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => suite,
+    }
+}
+
 fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<TestCase> {
+    let suite = if runner == "nextest" {
+        strip_nextest_stress_suffix(suite)
+    } else {
+        suite
+    };
     let name = attribute(element, "name")?.context("a test case has no name")?;
     let class = attribute(element, "classname")?.unwrap_or_default();
     let test = match runner {
@@ -308,10 +327,22 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     })
 }
 
+/// Strips the `@<group>` suffix `pytest-xdist` (`--dist=loadgroup`) appends to
+/// JUnit `<testcase name="...">` outside `[...]` parametrization brackets so
+/// JUnit test IDs match `pytest --collect-only` node IDs.
+fn strip_pytest_xdist_group(name: &str) -> &str {
+    let search_start = name.rfind(']').map_or(0, |idx| idx + 1);
+    match name[search_start..].rfind('@') {
+        Some(rel) => &name[..search_start + rel],
+        None => name,
+    }
+}
+
 /// pytest's node ID from its JUnit class name: `tests.test_page` gives
 /// `tests/test_page.py::<name>`, and a last part in `CamelCase` is a class,
 /// so `tests.test_page.TestTitle` gives `tests/test_page.py::TestTitle::<name>`.
 fn pytest_node_id(class: &str, name: &str) -> String {
+    let clean_name = strip_pytest_xdist_group(name);
     let mut parts: Vec<&str> = class.split('.').collect();
     let mut classes = Vec::new();
     while parts.len() > 1
@@ -327,7 +358,7 @@ fn pytest_node_id(class: &str, name: &str) -> String {
         id.push_str("::");
         id.push_str(class);
     }
-    format!("{id}::{name}")
+    format!("{id}::{clean_name}")
 }
 
 fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
@@ -348,7 +379,7 @@ fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
 mod tests {
     use rstest::rstest;
 
-    use super::{file_runtime, pytest_node_id};
+    use super::{Ending, file_runtime, pytest_node_id, strip_nextest_stress_suffix, test_cases};
 
     #[rstest]
     #[case::module_function("tests.test_page", "test_title", "tests/test_page.py::test_title")]
@@ -361,6 +392,21 @@ mod tests {
         "tests.test_page.TestTitle.TestEmpty",
         "test_shown",
         "tests/test_page.py::TestTitle::TestEmpty::test_shown"
+    )]
+    #[case::xdist_group_suffix(
+        "tests.test_docs",
+        "test_static@docs-samples-foxhound",
+        "tests/test_docs.py::test_static"
+    )]
+    #[case::xdist_group_after_params(
+        "tests.test_docs",
+        "test_sample[docs/a.md:7]@docs-samples-collie",
+        "tests/test_docs.py::test_sample[docs/a.md:7]"
+    )]
+    #[case::at_inside_params_preserved(
+        "tests.test_urls",
+        "test_refuses[wss://user:pass@127.0.0.1:7878]",
+        "tests/test_urls.py::test_refuses[wss://user:pass@127.0.0.1:7878]"
     )]
     fn pytest_class_name_gives_its_node_id(
         #[case] class: &str,
@@ -377,5 +423,44 @@ mod tests {
     #[case::nextest_profile("nextest-ci.xml", None)]
     fn junit_file_name_gives_its_runtime(#[case] file: &str, #[case] expected: Option<&str>) {
         assert_eq!(file_runtime(file), expected);
+    }
+
+    #[rstest]
+    #[case::stress_zero("goodfetch-engine::it@stress-0", "goodfetch-engine::it")]
+    #[case::stress_multi_digit("goodfetch-engine::it@stress-19", "goodfetch-engine::it")]
+    #[case::no_suffix("goodfetch-engine::it", "goodfetch-engine::it")]
+    #[case::non_digit_preserved(
+        "goodfetch-engine::it@stress-abc",
+        "goodfetch-engine::it@stress-abc"
+    )]
+    #[case::empty_digits_preserved("goodfetch-engine::it@stress-", "goodfetch-engine::it@stress-")]
+    fn nextest_stress_suffix_is_stripped_only_for_numeric_iterations(
+        #[case] suite: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(strip_nextest_stress_suffix(suite), expected);
+    }
+
+    #[test]
+    fn nextest_junit_strips_stress_suffix_from_suite_and_test_id() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it@stress-0" tests="1" failures="0">
+    <testcase classname="goodfetch-engine::it" name="flaky::races" time="0.1"/>
+  </testsuite>
+  <testsuite name="goodfetch-engine::it@stress-1" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="flaky::races" time="0.2">
+      <failure message="timed out">race lost</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        let cases = test_cases("nextest", xml).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].suite, "goodfetch-engine::it");
+        assert_eq!(cases[0].test, "goodfetch-engine::it flaky::races");
+        assert_eq!(cases[0].ending, Ending::Passed);
+        assert_eq!(cases[1].suite, "goodfetch-engine::it");
+        assert_eq!(cases[1].test, "goodfetch-engine::it flaky::races");
+        assert_eq!(cases[1].ending, Ending::Failed);
     }
 }

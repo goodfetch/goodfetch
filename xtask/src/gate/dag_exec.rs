@@ -427,8 +427,16 @@ impl ProcessStepExecutor {
                 args.push(ev_dir.clone());
             }
         }
+        let mut extra_env: Vec<(&str, String)> = Vec::new();
+        if step_name == "t2-suite"
+            && let Some(filter) = &self.vitest_t2_tags_filter
+        {
+            extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
+        }
+        let extra_env_refs: Vec<(&str, &str)> =
+            extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let ok = self
-            .build_just_command(&args, &[])
+            .build_just_command(&args, &extra_env_refs)
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
@@ -921,28 +929,36 @@ impl ProcessStepExecutor {
         ev_dir: &str,
         suite_args: &[String],
     ) -> Vec<(&'static str, String)> {
-        let docs_counts_dir = self.root.join("target/docs-samples-counts");
-        let _ = std::fs::create_dir_all(&docs_counts_dir);
-        let docs_run_id = format!(
-            "gate-{}-{}-{step_name}",
-            jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
-            std::process::id()
-        );
         let mut env = vec![
             ("GOODFETCH_EVIDENCE_DIR", ev_dir.to_owned()),
             ("GOODFETCH_EVIDENCE_STEP", step_name.to_owned()),
-            (
-                "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR",
-                docs_counts_dir.display().to_string(),
-            ),
-            ("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id),
-            (
-                "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
-                expected_docs_products(suite_args).to_owned(),
-            ),
             ("GOODFETCH_DOCS_AXE_SEPARATE", "1".to_owned()),
             ("GOODFETCH_DOCS_LINKS_SEPARATE", "1".to_owned()),
         ];
+        if step_name == "smoke-journeys" {
+            // `just journeys --smoke` runs only journey tests (no rustdoc/docs-samples).
+            env.push((
+                "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK",
+                "1".to_owned(),
+            ));
+        } else {
+            let docs_counts_dir = self.root.join("target/docs-samples-counts");
+            let _ = std::fs::create_dir_all(&docs_counts_dir);
+            let docs_run_id = format!(
+                "gate-{}-{}-{step_name}",
+                jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+                std::process::id()
+            );
+            env.push((
+                "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR",
+                docs_counts_dir.display().to_string(),
+            ));
+            env.push(("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id));
+            env.push((
+                "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
+                expected_docs_products(suite_args).to_owned(),
+            ));
+        }
         if self
             .root
             .join("target/docs-site/build/sitemap.xml")

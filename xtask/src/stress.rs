@@ -4,7 +4,8 @@
 //!   changed, plus what Vitest's `--changed` and Playwright's
 //!   `--only-changed` reach) run 20 times; a test the change takes off the
 //!   quarantine list, on it at the base or at any of the change's commits and
-//!   not at the head, runs 200 times, whatever its file's state. A test still
+//!   not at the head, runs 50 times (lightweight) or 20 times (heavy `T3`),
+//!   whatever its file's state. A test still
 //!   on the list runs never, as in every suite. The base's listings are read
 //!   from those the cache-warming job saved for its commit, else listed from
 //!   a checkout of the base in the same job.
@@ -16,8 +17,9 @@
 //!   Stress runs are always scoped to the pull request's merge base (cumulative
 //!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
 //!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
-//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/integration
-//!   tests), with stratified quarantine exit (`200` lightweight / `50` heavy).
+//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/Valgrind/
+//!   harness tests 20x), with stratified quarantine exit (`50` lightweight /
+//!   `20` heavy; ADR 0064 amended 2026-12-02 in `#4368`).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
 //!   Floor; `deleted`).
@@ -44,6 +46,7 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::gate;
 use crate::git;
+use crate::known_failures;
 use crate::metadata::{self, Package};
 use crate::output;
 use crate::quarantine;
@@ -273,6 +276,26 @@ fn owed_count(
     (owed > 0).then_some(owed)
 }
 
+/// Pre-existing baseline failures listed in `ci/known-failures.toml` are
+/// excluded from synchronous `T2` stress (`--tier t2`, no-new-red ratchet mode)
+/// so a PR touching a shared test file is not blocked by an unrelated tracked
+/// baseline failure; `T3` and `all` stress runs still include them.
+fn read_t2_known_failures(
+    root: &Path,
+    tier: StressTier,
+) -> Result<BTreeMap<Runner, BTreeSet<String>>> {
+    let mut known: BTreeMap<Runner, BTreeSet<String>> = BTreeMap::new();
+    if tier != StressTier::T2 || !root.join(known_failures::MANIFEST).is_file() {
+        return Ok(known);
+    }
+    for entry in known_failures::read(root)? {
+        if let Some(runner) = Runner::from_name(&entry.runner) {
+            known.entry(runner).or_default().insert(entry.id);
+        }
+    }
+    Ok(known)
+}
+
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
 fn select(
@@ -301,6 +324,7 @@ fn select(
     } else {
         BTreeSet::new()
     };
+    let t2_known_failures = read_t2_known_failures(root, tier)?;
     let listed_in_the_change = quarantined(lists_in_the_change(root, &base)?);
     let base_listings = base_listings(root, runners, &base, saved, &lists)?;
     let packages = metadata::packages(runners.cargo, root)?;
@@ -328,7 +352,11 @@ fn select(
         };
         let listed_at_base = &base_listings[&runner];
         for listed in head {
-            if head_list.contains(&(runner, listed.test.clone())) {
+            if head_list.contains(&(runner, listed.test.clone()))
+                || t2_known_failures
+                    .get(&runner)
+                    .is_some_and(|ids| ids.contains(listed.test.as_str()))
+            {
                 continue;
             }
             let test_file = file(&root, &packages, &listed.location, &listed.test);
@@ -648,8 +676,8 @@ fn canonical(path: &Path) -> Result<PathBuf> {
 pub(crate) enum Command {
     /// Prints the tests a change stresses, as `<count>\t<runner>\t<test ID>`
     /// lines: each new or changed test 20 times, each test the change takes
-    /// off the quarantine list 200 times, less the clean passes `--earned`
-    /// gives it.
+    /// off the quarantine list 50 times (lightweight) or 20 times (heavy `T3`),
+    /// less the clean passes `--earned` gives it.
     Select {
         /// The commit the head is compared with: the change's base, or the
         /// head of the last full gate from `just merge`'s full gate.
@@ -810,5 +838,110 @@ mod tests {
                 "expected lightweight T2 classification for `{raw}`"
             );
         }
+    }
+
+    #[test]
+    fn t2_stress_excludes_known_failures_while_t3_and_all_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci = dir.path().join("ci");
+        std::fs::create_dir_all(&ci).unwrap();
+        std::fs::write(
+            ci.join("known-failures.toml"),
+            r##"[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing baseline failure"
+"##,
+        )
+        .unwrap();
+
+        let t2 = read_t2_known_failures(dir.path(), StressTier::T2).unwrap();
+        assert!(
+            t2.get(&Runner::Nextest).is_some_and(|ids| ids.contains(
+                "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+            ))
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::T3)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::All)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn owed_count_uses_20x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
+        let light = Listed {
+            test: TestId::parse(Runner::Nextest, "goodfetch-engine::it router::matches").unwrap(),
+            location: Location::File(None),
+            tags: Vec::new(),
+        };
+        let heavy = Listed {
+            test: TestId::parse(
+                Runner::Nextest,
+                "goodfetch-foxhound::it exports::whole_after_kill",
+            )
+            .unwrap(),
+            location: Location::File(None),
+            tags: Vec::new(),
+        };
+        let empty = BTreeSet::new();
+        let empty_files = BTreeSet::new();
+        let eval = |listed: &Listed,
+                    quarantined: &BTreeSet<(Runner, TestId)>,
+                    tier: StressTier,
+                    deferred: &mut usize| {
+            owed_count(
+                Runner::Nextest,
+                listed,
+                None,
+                quarantined,
+                &empty,
+                &empty,
+                &empty_files,
+                &empty_files,
+                None,
+                tier,
+                deferred,
+            )
+        };
+
+        let empty_q = BTreeSet::new();
+        let mut deferred = 0;
+        // New lightweight test: 20x in T2, skipped in T3.
+        assert_eq!(
+            eval(&light, &empty_q, StressTier::T2, &mut deferred),
+            Some(20)
+        );
+        assert_eq!(deferred, 0);
+        assert_eq!(eval(&light, &empty_q, StressTier::T3, &mut deferred), None);
+
+        // New HeavyT3 test (`exports::`): deferred in T2, selected at 20x in T3.
+        assert_eq!(eval(&heavy, &empty_q, StressTier::T2, &mut deferred), None);
+        assert_eq!(deferred, 1);
+        assert_eq!(
+            eval(&heavy, &empty_q, StressTier::T3, &mut deferred),
+            Some(20)
+        );
+
+        // Unquarantined tests: 50x lightweight in T2, 20x heavy in T3.
+        let quarantined = BTreeSet::from([
+            (Runner::Nextest, light.test.clone()),
+            (Runner::Nextest, heavy.test.clone()),
+        ]);
+        assert_eq!(
+            eval(&light, &quarantined, StressTier::T2, &mut deferred),
+            Some(50)
+        );
+        assert_eq!(
+            eval(&heavy, &quarantined, StressTier::T3, &mut deferred),
+            Some(20)
+        );
     }
 }

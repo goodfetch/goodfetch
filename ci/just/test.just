@@ -1050,16 +1050,17 @@ _repeat count *selection:
     # suite's unless GOODFETCH_TEST_SUITE names another), with the test tool
     # manifest, and in the order seeded from the tree under test.
     export GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-pre-merge}"
-    # `--until-red`, first (the stress run's): the run stops at the end of
-    # its first red iteration (ADR 0064's amendment of 2026-10-28). nextest
-    # runs its iterations one a command, each of its batches once, and after
-    # a red one no other iteration or runner runs. It lists each command that
-    # goes red, `<runner>\t<status>`, which `xtask gate record` judges the run
-    # by: nextest exits 100 for a failed test run, which a cancelled run also is,
+    # `--until-red`, first (the stress run's): the run stops on failure
+    # (ADR 0064's amendments of 2026-10-28 and 2026-12-02, #4368). nextest
+    # runs all `count` iterations natively via `--stress-count=<count>
+    # --fail-fast` inside each batch (instead of a serial bash loop of
+    # single-iteration invocations); after a red batch or runner, no later
+    # batch or runner runs. It lists each command that goes red,
+    # `<runner>\t<status>`, which `xtask gate record` judges the run by:
+    # nextest exits 100 for a failed test run, which a cancelled run also is,
     # so only a failing test in its files accounts for it.
-    iterations=1
     until_red=false
-    if [[ "${1:-}" == --until-red ]]; then iterations={{ count }} until_red=true; fi
+    if [[ "${1:-}" == --until-red ]]; then until_red=true; fi
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
@@ -1080,62 +1081,55 @@ _repeat count *selection:
         continue
       fi
       batches=$(jq --arg runner "$runner" '.[$runner] | length' <<< "$batched")
-      commands=1
-      [[ "$runner" != nextest ]] || commands=$iterations
-      # Each iteration after the first runs only while the run is green.
-      for (( iteration = 1; iteration <= commands && (iteration == 1 || status == 0); iteration++ )); do
-        for (( batch = 1; batch <= batches; batch++ )); do
-          selected=()
-          arguments=$(jq -r --arg runner "$runner" --argjson batch "$batch" '.[$runner][$batch - 1][]' <<< "$batched")
-          while IFS= read -r argument; do [[ -z "$argument" ]] || selected+=("$argument"); done <<< "$arguments"
-          ended=0
-          case "$runner" in
-            nextest)
-              cargo nextest run --workspace --profile ci --cargo-profile {{ test_profile }} "${selected[@]}" || ended=$?
-              report=target/nextest/ci/junit.xml name=nextest-ci ;;
-            vitest)
-              pnpm exec vitest run "${vitest_order[@]}" "${selected[@]}" || ended=$?
-              report=target/junit/vitest.xml name=vitest ;;
-            playwright)
-              pnpm exec playwright test "${playwright_order[@]}" "${selected[@]}" || ended=$?
-              report=target/junit/playwright.xml name=playwright ;;
-            pytest)
-              uv run pytest "${pytest_order[@]}" "${selected[@]}" || ended=$?
-              report=target/junit/pytest.xml name=pytest ;;
-          esac
-          if (( ended != 0 )); then
-            status=$ended
-            if $until_red; then
-              mkdir -p target
-              printf '%s\t%s\n' "$runner" "$ended" >> target/stress-red-commands.tsv
-            fi
+      for (( batch = 1; batch <= batches; batch++ )); do
+        if $until_red && (( status != 0 )); then
+          echo "Repeat run: batch $batch of $batches for $runner does not run after a red batch"
+          continue
+        fi
+        selected=()
+        arguments=$(jq -r --arg runner "$runner" --argjson batch "$batch" '.[$runner][$batch - 1][]' <<< "$batched")
+        while IFS= read -r argument; do [[ -z "$argument" ]] || selected+=("$argument"); done <<< "$arguments"
+        ended=0
+        case "$runner" in
+          nextest)
+            cargo nextest run --workspace --profile ci --cargo-profile {{ test_profile }} "${selected[@]}" || ended=$?
+            report=target/nextest/ci/junit.xml name=nextest-ci ;;
+          vitest)
+            pnpm exec vitest run "${vitest_order[@]}" "${selected[@]}" || ended=$?
+            report=target/junit/vitest.xml name=vitest ;;
+          playwright)
+            pnpm exec playwright test "${playwright_order[@]}" "${selected[@]}" || ended=$?
+            report=target/junit/playwright.xml name=playwright ;;
+          pytest)
+            uv run pytest "${pytest_order[@]}" "${selected[@]}" || ended=$?
+            report=target/junit/pytest.xml name=pytest ;;
+        esac
+        if (( ended != 0 )); then
+          status=$ended
+          if $until_red; then
+            mkdir -p target
+            printf '%s\t%s\n' "$runner" "$ended" >> target/stress-red-commands.tsv
           fi
-          if (( commands > 1 )) && [[ -f "$report" ]]; then
-            mkdir -p target/junit
-            mv "$report" "target/junit/$name.$batch.$iteration.xml"
-          elif (( batches > 1 )) && [[ -f "$report" ]]; then
-            mkdir -p target/junit
-            mv "$report" "target/junit/$name.$batch.xml"
-          fi
-        done
+        fi
+        if (( batches > 1 )) && [[ -f "$report" ]]; then
+          mkdir -p target/junit
+          mv "$report" "target/junit/$name.$batch.xml"
+        fi
       done
-      if (( commands > 1 && status != 0 )); then
-        echo "Repeat run: stopped at the end of red iteration $(( iteration - 1 )) of $commands"
-      fi
     done
     exit "$status"
 
 # The stress run before merge (ADR 0064): each lightweight test the change since
 # `base` (the merge base with `origin/main` by default) adds or changes runs 20
 # times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
-# quarantine list runs 200 times (lightweight) or 50 times (heavy), through
+# quarantine list runs 50 times (lightweight) or 20 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
 # chooses them; the base's listings are those the cache-warming job saved,
 # else listed from a checkout of the base. Each count's JUnit files go to
 # target/junit/repeat-<count>/, which the results store's ingest reads as run
 # that many times. Nothing skips it and no count is lowered; it counts
-# against the Pre-merge budget. A red run stops at the end of its first red
-# iteration (`just repeat --until-red`): one failure has failed it already.
+# against the Pre-merge budget. A red run stops early (`just repeat
+# --until-red`): one failure has failed it already.
 #
 # The incremental gate (ADR 0135) narrows it: with `within` workspace members (crates
 # by name, pnpm and uv packages by folder), only their new and changed
@@ -1146,12 +1140,12 @@ _repeat count *selection:
 # passes `merged`: every commit since `base` is on `main` already, each judged
 # by its own gate, so a test or member gone since is noted, not refused.
 #
-# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30;
-# spec #4186, #4205): defaults to `--tier t2` (lightweight hermetic tests of
-# the current PR diff against `git merge-base origin/main HEAD`, 20x
-# `--until-red`), deferring heavy browser/container/E2E tests to asynchronous
-# `T3` (`GOODFETCH_STRESS_TIER=t3`). Cumulative `stress.base` walkback is
-# retired.
+# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30 and
+# 2026-12-02; spec #4186/#4205, #4367/#4368): defaults to `--tier t2`
+# (lightweight hermetic tests of the current PR diff against `git merge-base
+# origin/main HEAD`, 20x `--until-red`), deferring heavy browser/container/E2E/
+# Valgrind/harness tests to asynchronous `T3` (`GOODFETCH_STRESS_TIER=t3`).
+# Cumulative `stress.base` walkback is retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.
 [positional-arguments]
 stress base="" since="" earned="" merged="" *within:

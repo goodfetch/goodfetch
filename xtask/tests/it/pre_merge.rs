@@ -402,6 +402,15 @@ if [ -f "{killing}" ] && [ "$*" = "$(cat "{killing}")" ]; then
   kill -KILL "$PPID"
   exit 0
 fi
+if [ -f "{orphan_step}" ] && [ "$*" = "$(cat "{orphan_step}")" ]; then
+  if [ -e /dev/fd/8 ] || perl -e 'open(my $fh, ">>&=", 8) or exit 1; exit 0' 2>/dev/null; then
+    echo "open" >"{fd8_state}"
+  else
+    echo "closed" >"{fd8_state}"
+  fi
+  sleep 30 </dev/null >/dev/null 2>&1 &
+  echo $! >"{orphan_pid}"
+fi
 "#,
         calls = folder.join("calls").display(),
         variables = folder.join("variables").display(),
@@ -418,6 +427,9 @@ fi
         leaving = folder.join("leaving").display(),
         holding = folder.join("holding").display(),
         held = folder.join("held").display(),
+        orphan_step = folder.join("orphan-step").display(),
+        orphan_pid = folder.join("orphan-pid").display(),
+        fd8_state = folder.join("fd8-state").display(),
         hold = folder.join("hold").display(),
         killing = folder.join("killing").display(),
         lingering = folder.join("lingering").display(),
@@ -3468,6 +3480,26 @@ esac
     (grants_log, overlap_flag, pw_overlap_flag)
 }
 
+/// Installs a deterministic 32-core / 122 GiB host fixture so budget tests
+/// never clamp against an enclosing merge-gate cgroup.
+fn install_fake_32_core_host(workspace: &Workspace, stand_in: &Path) -> (PathBuf, PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake_nproc = stand_in.join("nproc");
+        std::fs::write(&fake_nproc, "#!/bin/sh\necho 32\n").unwrap();
+        std::fs::set_permissions(&fake_nproc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cg_root = workspace.path().join("cg");
+    let cg_leaf = cg_root.join("gate.scope");
+    std::fs::create_dir_all(&cg_leaf).unwrap();
+    std::fs::write(cg_leaf.join("cpuset.cpus.effective"), "0-31\n").unwrap();
+    std::fs::write(cg_leaf.join("memory.high"), format!("{}\n", 122u64 << 30)).unwrap();
+    let proc_cg = workspace.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/gate.scope\n").unwrap();
+    (cg_root, proc_cg)
+}
+
 fn run_split_non_rust_overlap_probe(
     cores: usize,
     expect_overlap: bool,
@@ -3490,6 +3522,7 @@ fn run_split_non_rust_overlap_probe(
     );
     std::fs::write(stand_in.join("plan"), part_plan).unwrap();
     let (grants_log, overlap_flag, pw_overlap_flag) = install_overlap_probe_hook(&stand_in);
+    let (cg_root, proc_cg) = install_fake_32_core_host(&workspace, &stand_in);
 
     let cores_str = cores.to_string();
     let run = pre_merge_with_env(
@@ -3497,6 +3530,9 @@ fn run_split_non_rust_overlap_probe(
         &stand_in,
         &["t2"],
         &[
+            ("GOODFETCH_GATE_HOST_SHELL_ONLY", "1"),
+            ("GATE_CGROUP_ROOT", cg_root.to_str().unwrap()),
+            ("GATE_PROC_CGROUP", proc_cg.to_str().unwrap()),
             ("GOODFETCH_GATE_CGROUP", "off"),
             ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
             ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
@@ -6128,5 +6164,69 @@ fn dag_closes_record_on_normal_pass_and_fail() {
         fail_run.close,
         vec!["_gate-close planned".to_owned()],
         "failing planned run concluding normally must emit _gate-close"
+    );
+}
+/// `#4370` (AS3): `ci/pre-merge.sh` closes FD 8 on spawned child processes so
+/// a detached descendant that outlives the gate never holds the shared
+/// `quiet share` lock (`unknown holder` lockout).
+#[test]
+fn pre_merge_closes_quiet_share_lock_fd_8_for_spawned_children() {
+    struct KillPid(Option<String>);
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.as_deref() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+        }
+    }
+
+    let ws = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&ws);
+    let lock_path = ws.path().join("quiet-share.lock");
+    let lock_arg = lock_path.display().to_string();
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&ws, "planned")).unwrap();
+    std::fs::write(stand_in.join("orphan-step"), "lint").unwrap();
+
+    let run = pre_merge_with_env(
+        &ws,
+        &stand_in,
+        &["quick"],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg)],
+    );
+    let orphan_pid: Option<String> = std::fs::read_to_string(stand_in.join("orphan-pid"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _cleanup = KillPid(orphan_pid.clone());
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        orphan_pid.is_some(),
+        "stand-in lint step must have spawned the detached sleeper"
+    );
+    let fd8_state = std::fs::read_to_string(stand_in.join("fd8-state"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        fd8_state, "closed",
+        "gate child process inherited FD 8 from ci/pre-merge.sh"
+    );
+    let probe = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "quiet-share lock remained held after ci/pre-merge.sh exited (orphaned child leaked FD 8)"
     );
 }

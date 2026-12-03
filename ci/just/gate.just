@@ -196,8 +196,11 @@ _gate-validate-evidence dir:
 # Enforces expected runner listings against observed JUnit evidence per
 # `(runner, member)` (`E6`, #4308): fails closed on unexpected zero-test units,
 # missing/unmatched test IDs, or unreadable manifests/listings.
+[positional-arguments]
 _gate-inventory *args:
-    {{ _xtask }} gate inventory {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _xtask }} gate inventory "$@"
 
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,

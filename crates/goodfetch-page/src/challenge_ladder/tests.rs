@@ -430,3 +430,32 @@ fn late_solver_answer_after_human_pause_ended_changes_nothing() {
         }
     });
 }
+
+/// ADR 0128 static guard: the Challenge ladder state table matches `(state, event)`
+/// with no wildcard arms.
+///
+/// Covers: story:8-110
+#[test]
+fn the_challenge_ladder_table_matches_state_and_event_with_no_wildcard() {
+    assert_eq!(
+        goodfetch_test_support::refused_matches(include_str!("table.rs")),
+        Vec::<&str>::new()
+    );
+}
+
+/// On headless Linux (`is_linux && !host_has_display`), a `Window::Headful`
+/// session (such as `stealth` on Xvfb) is not a visible human channel, while
+/// a Borrowed browser, a Linux host with a display, or a non-Linux headful
+/// session is.
+#[test]
+fn headful_human_channel_excludes_linux_headless_xvfb() {
+    use crate::cdp::launch::Window;
+    use crate::sessions::is_visible_headful;
+
+    assert!(!is_visible_headful(false, Window::Headless, false, true));
+    assert!(!is_visible_headful(false, Window::Headful, true, false));
+    assert!(is_visible_headful(false, Window::Headful, true, true));
+    assert!(is_visible_headful(false, Window::Headful, false, false));
+    assert!(is_visible_headful(true, Window::Headless, true, false));
+    assert!(is_visible_headful(true, Window::Headful, true, false));
+}

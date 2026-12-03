@@ -188,16 +188,17 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
 
-    // 1. `timeout.navigation` (400 ms) is shorter than `timeout.challenge_wait`
-    // (900 ms): the ladder completes its timed wait and raises
+    // 1. `timeout.navigation` (500 ms) and per-call `timeout` (500 ms) are
+    // strictly shorter than `timeout.challenge_wait` (1200 ms): once the page
+    // is warm, the ladder completes its timed wait and raises
     // `challenge_unsolved` (not `deadline_exceeded` on `timeout.navigation`).
     let nav_short = Map::from_iter([
         ("egress".to_owned(), json!({ "offline": true })),
         (
             "timeout".to_owned(),
             json!({
-                "navigation": 2_000,
-                "challenge_wait": 600,
+                "navigation": 500,
+                "challenge_wait": 1_200,
                 "challenge": 5_000,
             }),
         ),
@@ -211,19 +212,32 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
         |_| {},
     );
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "nav-excl" }))).page_id;
-    let url = proving_ground.url("5.access.test", "/corpus/interstitial");
-    // Pass per-call `timeout` shorter than `timeout.challenge_wait` once loaded.
-    let reply = engine.ask(
+    // Warm the browser/page first with a generous per-call timeout so initial
+    // process startup does not race the 500 ms navigation deadline below.
+    let warm_url = proving_ground.url("5.access.test", "/version");
+    let warmed = engine.ask(
         3,
         "page.goto",
-        &json!({ "page_id": page, "url": url, "timeout": 1_500 }),
+        &json!({ "page_id": page, "url": warm_url, "timeout": 15_000 }),
+    );
+    assert_eq!(
+        warmed["result"]["response"]["status"],
+        json!(200),
+        "warm navigation failed: {warmed}"
+    );
+    let url = proving_ground.url("5.access.test", "/corpus/interstitial");
+    // Pass per-call `timeout` (500 ms) strictly shorter than `timeout.challenge_wait` (1200 ms).
+    let reply = engine.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": page, "url": url, "timeout": 500 }),
     );
     assert_eq!(
         reply["error"]["data"]["code"],
         json!("challenge_unsolved"),
         "expected challenge_unsolved rather than navigation deadline_exceeded: {reply}"
     );
-    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "nav-excl" }));
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "nav-excl" }));
     let _ = engine.finish();
 
     // 2. `timeout.challenge` (150 ms) shorter than `timeout.challenge_wait`
@@ -904,4 +918,383 @@ fn human_pause_decline_and_timeout_end_challenge_unsolved() {
         "expected timed_out human_pause step in {steps2:?}"
     );
     let _ = decl.call(7, "run.finish", &json!({ "run_id": "timeout-chal" }));
+}
+
+/// When `page.go_back()` lands on a Challenge, enters Human pause, and a
+/// person clears the clearance without navigating in the page
+/// (`take_unjudged() == None`), answering Done reloads the challenged URL
+/// rather than stepping back a second history entry (spec #599, #1067).
+///
+/// Covers: story:8-72, operation:page.go_back
+#[test]
+fn go_back_human_pause_reloads_challenged_page_instead_of_stepping_back_again() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+
+    let mut setup = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Rust)
+            .token(&token),
+    );
+    let started = setup.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "goback-chal",
+            "settings": {
+                "egress": { "offline": true },
+                "timeout": { "challenge_wait": 100, "challenge": 5_000, "human_pause": 60_000 },
+                "session": { "recovery": { "human_pause": true } },
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
+    let page = opened(&setup.call(2, "run.new_page", &json!({ "run_id": "goback-chal" })));
+    let session_id = page.session_id.clone();
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Cli)
+            .token(&token),
+    );
+    let mut person_id = 0_i64;
+
+    // Build a 3-entry history: `/version` -> `/turnstile` (with cookie) -> `/version`.
+    let version_url = proving_ground.url("5.access.test", "/version");
+    let turnstile_url = proving_ground.url("3.protection.test", "/turnstile");
+    let first = setup.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": version_url }),
+    );
+    assert_eq!(first["result"]["response"]["status"], json!(200), "{first}");
+
+    // Visit `/turnstile` without a clearance cookie and decline its Human pause
+    // so `/turnstile` enters browser history as an uncleared Challenge page
+    // (avoiding BFCache restoring a previously-cleared article on `go_back`).
+    let endpoint_init = endpoint.clone();
+    let token_init = token.clone();
+    let page_id_init = page.page_id.clone();
+    let turnstile_init = turnstile_url.clone();
+    let init_call = std::thread::spawn(move || {
+        let mut caller = DaemonClient::opened(
+            &endpoint_init,
+            &Hello::needing(Product::Collie)
+                .surface(Surface::Rust)
+                .token(&token_init),
+        );
+        caller.call(
+            1,
+            "page.goto",
+            &json!({ "page_id": page_id_init, "url": turnstile_init }),
+        )
+    });
+    let _ = wait_for_human_pause_item(&mut person, &mut person_id, "goback-seed", |item| {
+        item["details"]["page"] == json!(page.page_id)
+            && item["details"]["step"] == json!("challenge")
+    });
+    person_id += 1;
+    let declined = person.call(
+        person_id,
+        "page.pause_answer",
+        &json!({ "page_id": page.page_id, "answer": "decline" }),
+    );
+    assert_eq!(declined["result"]["accepted"], json!(true), "{declined}");
+    let seed_reply = init_call.join().expect("seed goto thread joins");
+    assert_eq!(
+        seed_reply["error"]["data"]["code"],
+        json!("challenge_unsolved"),
+        "{seed_reply}"
+    );
+
+    let end = setup.call(
+        6,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": version_url }),
+    );
+    assert_eq!(end["result"]["response"]["status"], json!(200), "{end}");
+
+    let endpoint_bg = endpoint.clone();
+    let token_bg = token.clone();
+    let page_id_bg = page.page_id.clone();
+    let back_call = std::thread::spawn(move || {
+        let mut caller = DaemonClient::opened(
+            &endpoint_bg,
+            &Hello::needing(Product::Collie)
+                .surface(Surface::Rust)
+                .token(&token_bg),
+        );
+        caller.call(1, "page.go_back", &json!({ "page_id": page_id_bg }))
+    });
+
+    let item = wait_for_human_pause_item(&mut person, &mut person_id, "goback-turnstile", |item| {
+        item["details"]["page"] == json!(page.page_id)
+            && item["details"]["step"] == json!("challenge")
+    });
+    assert_eq!(item["kind"], json!("human_pause"), "{item}");
+
+    // Restore clearance without navigating the page (`take_unjudged() == None`).
+    let cookie2 = solve_proving_ground_turnstile(&proving_ground);
+    let readded = setup.call(
+        8,
+        "session.add_cookies",
+        &json!({
+            "session_id": session_id,
+            "cookies": [{
+                "name": "turnstile",
+                "value": cookie2,
+                "url": proving_ground.url("3.protection.test", "/"),
+            }]
+        }),
+    );
+    assert!(readded["error"].is_null(), "add_cookies failed: {readded}");
+
+    person_id += 1;
+    let ans = person.call(
+        person_id,
+        "page.pause_answer",
+        &json!({ "page_id": page.page_id, "answer": "done" }),
+    );
+    assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+
+    let reply = back_call.join().expect("go_back thread joins");
+    assert_eq!(
+        reply["result"]["response"]["status"],
+        json!(200),
+        "expected go_back to reload /turnstile and pass: {reply}"
+    );
+    assert!(
+        reply["result"]["response"]["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/turnstile")),
+        "expected reload of /turnstile rather than stepping back again to /version: {reply}"
+    );
+    let article = setup.call(
+        9,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => document.querySelector('article.article')?.textContent ?? ''"
+        }),
+    );
+    assert!(
+        article["result"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("The article behind the widget.")),
+        "expected Turnstile article content after reload: {article}"
+    );
+    let _ = setup.call(10, "run.finish", &json!({ "run_id": "goback-chal" }));
+}
+
+/// A non-challenge 403 page that self-redirects via inline JS to `/login`
+/// must not be fabricated into `BlockCause::Challenge`, must not enter the
+/// Challenge ladder, and must settle on the replacement document instead.
+///
+/// Covers: story:8-66
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "local test HTTP server serves a non-challenge 403 JS redirect on loopback (ADR 0060)"
+)]
+fn non_challenge_403_js_redirect_does_not_enter_challenge_ladder() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status_line, body) = if path == "/denied" {
+                        (
+                            "HTTP/1.1 403 Forbidden",
+                            "<!doctype html><html><body><script>window.location.replace('/login');</script><p>Access denied</p></body></html>",
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "<!doctype html><html><head><title>Sign in</title></head><body><h1>Sign in</h1></body></html>",
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let settings = Map::from_iter([
+        (
+            "egress".to_owned(),
+            json!({ "private_ranges": ["127.0.0.1"] }),
+        ),
+        (
+            "timeout".to_owned(),
+            json!({ "challenge_wait": 1_500, "challenge": 5_000 }),
+        ),
+        (
+            "session".to_owned(),
+            json!({
+                "page_check": {
+                    "login_page": { "kind": "glob", "pattern": "**/login*" },
+                },
+                "recovery": { "human_pause": false, "agent": false },
+            }),
+        ),
+    ]);
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "non-chal-403",
+        &settings,
+        |_| {},
+    );
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "non-chal-403" }))).page_id;
+    let denied_url = format!("http://127.0.0.1:{port}/denied");
+    let reply = engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page, "url": denied_url }),
+    );
+    assert_ne!(
+        reply["error"]["data"]["code"],
+        json!("challenge_unsolved"),
+        "non-challenge 403 JS redirect must not raise challenge_unsolved: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("logged_out"),
+        "expected replacement /login document to trip Page check with logged_out: {reply}"
+    );
+    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "non-chal-403" }));
+    let _ = engine.finish();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let trace = ladder_trace_entries(&env, "non-chal-403");
+    assert!(
+        trace.is_empty(),
+        "non-challenge 403 redirect must not enter the Challenge ladder: {trace:?}"
+    );
+}
+
+/// A renderer crash while the Challenge ladder is running records
+/// `"reason": "page_crashed"` in Provenance rather than falling through to
+/// `CancelTrace::drop`'s `"call_cancelled"`.
+///
+/// Covers: story:8-95
+#[cfg(unix)]
+#[test]
+fn renderer_crash_during_timed_wait_records_page_crashed_reason_not_call_cancelled() {
+    use std::process::Command;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let settings = Map::from_iter([
+        ("egress".to_owned(), json!({ "offline": true })),
+        (
+            "timeout".to_owned(),
+            json!({ "challenge_wait": 15_000, "challenge": 60_000 }),
+        ),
+        (
+            "session".to_owned(),
+            json!({ "recovery": { "human_pause": false } }),
+        ),
+    ]);
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "crash-chal",
+        &settings,
+        |_| {},
+    );
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "crash-chal" }))).page_id;
+    let url = proving_ground.url("5.access.test", "/corpus/interstitial");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "page.goto",
+        "params": { "page_id": page, "url": url },
+    }));
+    assert!(
+        engine.is_quiet_for(Duration::from_millis(600)),
+        "ladder should be waiting quietly on the challenge page"
+    );
+
+    // Kill the test's browser process so the page ends with `page_crashed`.
+    let marker = env.home().to_string_lossy().into_owned();
+    let listed = Command::new("ps")
+        .args(["-axww", "-o", "pid=,args="])
+        .output()
+        .expect("ps runs");
+    let pids: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| line.contains(&marker) && line.contains("--user-data-dir="))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect();
+    assert!(!pids.is_empty(), "expected browser pid matching {marker}");
+    for pid in &pids {
+        let _ = Command::new("kill").args(["-KILL", pid]).status();
+    }
+
+    let reply = loop {
+        let msg = engine.next().expect("engine replies after browser crash");
+        if msg["id"] == json!(3) {
+            break msg;
+        }
+    };
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("page_crashed"),
+        "expected page_crashed error from goto after browser kill: {reply}"
+    );
+    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "crash-chal" }));
+    let _ = engine.finish();
+
+    let trace = ladder_trace_entries(&env, "crash-chal");
+    assert!(
+        trace.iter().any(|entry| {
+            entry["state"] == json!("cancelled")
+                && entry["outcome"] == json!("cancelled")
+                && entry["reason"] == json!("page_crashed")
+        }),
+        "expected cancelled entry with reason=page_crashed (not call_cancelled): {trace:?}"
+    );
 }

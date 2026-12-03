@@ -50,6 +50,8 @@ pub(crate) mod lifecycle;
 mod memory;
 mod robots_txt;
 mod session_pages;
+#[cfg(test)]
+pub(crate) use session_pages::is_visible_headful;
 mod spare;
 mod spare_store;
 #[cfg(test)]
@@ -468,6 +470,10 @@ struct Session {
     /// if outside the saving Run's `consent.domains` without touching login
     /// cookies or other session state.
     accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// The browser window mode resolved when the Session opened (ADRs 0048,
+    /// 0129), reused by Human pause channel detection so policy lives in one
+    /// place (`placement`).
+    window: Window,
     /// Re-importable source metadata (`state_file`, `cookie_header`,
     /// `saved_identity`, or `installed_browser`) kept for lost-login recovery
     /// Step 2 (ADR 0006; ticket #747).
@@ -714,6 +720,21 @@ impl std::ops::Deref for OpenPage {
 }
 
 /// The state of an [`OpenPage`].
+/// Whether a page's browser window is directly visible to a person (#1067).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageVisibility {
+    /// Headful window or Borrowed browser where a person can see and act on the page.
+    Visible,
+    /// Headless browser (including headless Linux Xvfb).
+    Headless,
+}
+
+impl PageVisibility {
+    pub(crate) const fn is_visible(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct OpenPageInner {
     pub(crate) run: Arc<BrowserRun>,
@@ -763,7 +784,7 @@ pub(crate) struct OpenPageInner {
     pub(crate) always_logged_in: bool,
     /// Whether the Session runs a headful browser window (or a Borrowed
     /// browser) where a person can see and act on the page directly (#1067).
-    pub(crate) headful: bool,
+    pub(crate) visibility: PageVisibility,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
     admission: Arc<Permit>,
@@ -1567,11 +1588,13 @@ impl Sessions {
                 None => None,
             };
             let runs = reached(&mut state, &run.identity)?;
+            let (browser_placement, window) =
+                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
             let seat = open_seat(
                 &runs.pool,
                 borrowed,
                 carried,
-                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile()),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -1638,6 +1661,7 @@ impl Sessions {
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
+                window,
                 reimport_source: resolved_source.reimport_source.clone(),
                 saved_state,
             });
@@ -1963,13 +1987,15 @@ impl Sessions {
         } else {
             None
         };
+        let (browser_placement, window) =
+            placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let seat = match (borrowed, local_cdp) {
             (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
             _ => open_seat(
                 &pool,
                 borrowed,
                 carried,
-                placement(run, own, fingerprint.as_ref(), gpc, source.profile()),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -2082,6 +2108,7 @@ impl Sessions {
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
+                window,
                 reimport_source: resolved.reimport_source.clone(),
                 saved_state,
             });
@@ -2371,6 +2398,7 @@ impl Sessions {
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
+                window: Window::Headful,
                 reimport_source: None,
                 saved_state: Arc::default(),
             });
@@ -4696,6 +4724,7 @@ async fn reopened_session(
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     ));
+    let (browser_placement, window) = placement(run, &settings, fingerprint.as_ref(), gpc, None);
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -4718,7 +4747,7 @@ async fn reopened_session(
         None => (
             Seat::with_carried(
                 pool,
-                placement(run, &settings, fingerprint.as_ref(), gpc, None),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
                 carried,
@@ -4780,6 +4809,7 @@ async fn reopened_session(
         accepted_consent: Arc::new(Mutex::new(
             crate::consent_walls::ConsentAcceptedState::default(),
         )),
+        window,
         reimport_source,
         saved_state,
     })

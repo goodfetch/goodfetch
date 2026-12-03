@@ -186,7 +186,12 @@ struct PauseSlot {
 
 impl Drop for PauseSlot {
     fn drop(&mut self) {
-        let removed = self.pauses.lock().pending.remove(&self.page_id).is_some();
+        let removed = self
+            .pauses
+            .0
+            .state
+            .lock_on_drop()
+            .is_some_and(|mut state| state.pending.remove(&self.page_id).is_some());
         if removed {
             self.pauses.notify_changed();
         }
@@ -1186,4 +1191,29 @@ async fn record_audit(page: &OpenPage, page_id: &PageId, actor: Actor, details: 
 
 fn millis(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_slot_drop_does_not_abort_when_unwinding_with_poisoned_state_mutex() {
+        let pauses = ActivePauses::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = pauses.0.state.lock();
+            panic!("poison ActivePausesShared::state");
+        }));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = PauseSlot {
+                pauses: pauses.clone(),
+                page_id: PageId("page-1".to_owned()),
+            };
+            panic!("unwind while dropping PauseSlot");
+        }));
+        assert!(
+            unwound.is_err(),
+            "outer panic should unwind cleanly without aborting"
+        );
+    }
 }

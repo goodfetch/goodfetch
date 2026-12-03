@@ -2208,7 +2208,7 @@ impl Pages {
         // check (ADRs 0006 and 0092).
         let page_events = self.events(page_id)?;
         page_events.judged(&response.request_id);
-        let received = page_events
+        let mut received = page_events
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
@@ -2225,56 +2225,26 @@ impl Pages {
                 read_encoding,
             )
             .await?;
-        // A fast invisible JS challenge (such as an inline clearance script
-        // calling `window.location.reload()` on a 403/429/503 interstitial)
-        // can commit its replacement document before `detect_navigation` reads
-        // the initial DOM. When that happens, route into the Challenge ladder
-        // so step 2 awaits and judges the replacement document instead of
-        // returning the stale challenge response.
-        if block.is_none()
-            && crate::blocks::enabled(&page.run.identity)
-            && matches!(response.status, 403 | 429 | 503)
-            && !self.blocks.markers(response.status).is_empty()
-            && page_events
-                .document()
-                .is_some_and(|(doc_loader, _, _)| {
-                    doc_loader != PageEvents::loader_of(&response.request_id)
-                })
-        {
-            block = Some(Block {
-                cause: goodfetch_protocol::block::BlockCause::Challenge,
-                rule: "interstitial_challenge",
-            });
+        if block.is_none() {
+            block = self
+                .reclassify_replaced_document(
+                    page,
+                    &page_events,
+                    &mut response,
+                    &mut received,
+                    read.markers(),
+                )
+                .await;
         }
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         let navigated = if let Some(block) = block {
-            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-            if !block.checks_the_browser() {
-                page.owner.interception().discard_cached_navigation();
-                return Err(blocked::blocked(block, &response, received));
-            }
-            let initial = challenge_ladder::ChallengeInitial {
-                response,
-                block,
-                touched,
-            };
-            let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
+            self.finish_blocked_navigation(
                 page_id,
                 page,
-                destination,
-                wait_until,
-                initial,
-                Some(events),
-                context.form(),
-            ))
-            .await?;
-            self.complete_settled_navigation(
-                page_id,
-                page,
-                navigated,
-                consent_observed,
+                (destination, wait_until),
+                (response, block, touched, received),
                 (blocked_before, applied_scriptlets),
-                context,
+                (events, context),
             )
             .await?
         } else {
@@ -2309,6 +2279,103 @@ impl Pages {
             .await?;
         }
         Ok(navigated)
+    }
+
+    async fn finish_blocked_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until): (Destination<'_>, WaitUntil),
+        (response, block, touched, received): (PageResponse, Block, bool, std::time::SystemTime),
+        provenance: (u64, Option<crate::interception::AppliedScriptlets>),
+        (events, context): (&goodfetch_engine::events::Events, &CallContext),
+    ) -> Result<Navigated, CallError> {
+        stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
+        if !block.checks_the_browser() {
+            page.owner.interception().discard_cached_navigation();
+            return Err(blocked::blocked(block, &response, received));
+        }
+        let initial = challenge_ladder::ChallengeInitial {
+            response,
+            block,
+            touched,
+        };
+        let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
+            page_id,
+            page,
+            destination,
+            wait_until,
+            initial,
+            Some(events),
+            context.form(),
+        ))
+        .await?;
+        self.complete_settled_navigation(
+            page_id,
+            page,
+            navigated,
+            consent_observed,
+            provenance,
+            context,
+        )
+        .await
+    }
+
+    /// When a fast inline JS redirect or challenge clearance script commits a
+    /// replacement document before `detect_navigation` reads the initial DOM,
+    /// fetches the initial response body via CDP and classifies it through the
+    /// `BlockClassifier` seam instead of hardcoding rules in `goodfetch-page`.
+    /// If the initial document was not a block, advances `response`/`received`
+    /// to the replacement document and classifies it instead.
+    async fn reclassify_replaced_document(
+        &self,
+        page: &OpenPage,
+        page_events: &PageEvents,
+        response: &mut PageResponse,
+        received: &mut std::time::SystemTime,
+        markers: &[String],
+    ) -> Option<Block> {
+        if !crate::blocks::enabled(&page.run.identity)
+            || self.blocks.markers(response.status).is_empty()
+        {
+            return None;
+        }
+        let (current_loader, current_response, current_received) = page_events.document()?;
+        if current_loader == PageEvents::loader_of(&response.request_id) {
+            return None;
+        }
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        if !block_plan.markers.is_empty() {
+            if let Some(body) = page_events.response_body_text(&response.request_id).await {
+                if let Some(found) = blocked::classify_document(
+                    &page.run,
+                    self.blocks.as_ref(),
+                    response,
+                    block_plan.party,
+                    &body,
+                ) {
+                    return Some(found);
+                }
+            } else if current_response.url == response.url
+                && current_response.status < 400
+                && let Some(found) = self
+                    .blocks
+                    .classify_self_reloaded(response, block_plan.party)
+            {
+                return Some(found);
+            }
+        }
+        page_events.judged(&current_response.request_id);
+        *response = current_response;
+        *received = current_received;
+        let current_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            response,
+            current_plan.party,
+            markers,
+        )
     }
 
     /// Runs the shared post-settlement checks (consent verdict, wall ask

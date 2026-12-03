@@ -90,6 +90,7 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
             frames: Vec::new(),
         }),
         suppress_favicon: false,
+        closed: tokio_util::sync::CancellationToken::new(),
     }
 }
 

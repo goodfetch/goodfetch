@@ -936,6 +936,7 @@ pub(crate) fn interception_run(run: &BrowserRun) -> RunPowers {
         run.governor.clone(),
     )
     .with_charging(run.charging.clone())
+    .with_blocking_off(run.engine.blocking_off().clone())
 }
 
 /// The identity and the powers of `run` a Session's egress relay takes

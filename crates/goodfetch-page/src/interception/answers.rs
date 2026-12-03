@@ -10,7 +10,7 @@
     reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +22,11 @@ use goodfetch_protocol::page::route::{
     AbortReason, ROUTE_ALREADY_HANDLED, RouteAlreadyHandledDetails, RouteFetched, RouteId,
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+/// Maximum number of page-closed route IDs retained to distinguish page-close
+/// from `route_already_handled`.
+const MAX_CLOSED_ROUTES: usize = 4096;
 
 use super::lock;
 pub(crate) use super::steps::Overrides;
@@ -71,11 +76,20 @@ pub(super) struct Answers {
     waiting: Option<Arc<watch::Sender<usize>>>,
 }
 
+struct SlotEntry {
+    sender: mpsc::Sender<Delivered>,
+    closed: CancellationToken,
+    run_cancelled: CancellationToken,
+}
+
 #[derive(Default)]
 struct Shared {
     /// The last number given.
     given: AtomicU64,
-    slots: Mutex<BTreeMap<u64, mpsc::Sender<Delivered>>>,
+    slots: Mutex<BTreeMap<u64, SlotEntry>>,
+    /// Route numbers whose slot closed because its page or Run closed rather
+    /// than because the route was answered or its handler returned.
+    closed_by_page: Mutex<BTreeSet<u64>>,
 }
 
 /// One request's slot, which the pipeline reads its answers from; dropped,
@@ -85,6 +99,8 @@ pub(super) struct Slot {
     answers: mpsc::Receiver<Delivered>,
     shared: Arc<Shared>,
     waiting: Option<Arc<watch::Sender<usize>>>,
+    closed: CancellationToken,
+    run_cancelled: CancellationToken,
 }
 
 impl Answers {
@@ -98,10 +114,21 @@ impl Answers {
     }
 
     /// Opens the slot of a new request, and names it.
-    pub(super) fn open(&self) -> (RouteId, Slot) {
+    pub(super) fn open(
+        &self,
+        closed: CancellationToken,
+        run_cancelled: CancellationToken,
+    ) -> (RouteId, Slot) {
         let number = self.shared.given.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, answers) = mpsc::channel(1);
-        lock(&self.shared.slots).insert(number, sender);
+        lock(&self.shared.slots).insert(
+            number,
+            SlotEntry {
+                sender,
+                closed: closed.clone(),
+                run_cancelled: run_cancelled.clone(),
+            },
+        );
         if let Some(waiting) = &self.waiting {
             waiting.send_modify(|waiting| *waiting += 1);
         }
@@ -112,6 +139,8 @@ impl Answers {
                 answers,
                 shared: Arc::clone(&self.shared),
                 waiting: self.waiting.clone(),
+                closed,
+                run_cancelled,
             },
         )
     }
@@ -138,18 +167,39 @@ impl Answers {
                 )
             })?;
         let (reply, replied) = oneshot::channel();
-        let delivered = lock(&self.shared.slots)
-            .get(&number)
-            .is_some_and(|slot| slot.try_send((answer, reply)).is_ok());
-        if !delivered {
-            return Err(already_handled(route_id));
+        let delivered = {
+            let slots = lock(&self.shared.slots);
+            match slots.get(&number) {
+                Some(entry) => match entry.sender.try_send((answer, reply)) {
+                    Ok(()) => Ok((entry.closed.clone(), entry.run_cancelled.clone())),
+                    Err(_) => {
+                        Err(entry.closed.is_cancelled() || entry.run_cancelled.is_cancelled())
+                    }
+                },
+                None => Err(false),
+            }
+        };
+        match delivered {
+            Ok((closed, run_cancelled)) => {
+                let route_id = route_id.clone();
+                Ok(async move {
+                    replied.await.unwrap_or_else(|_| {
+                        if closed.is_cancelled() || run_cancelled.is_cancelled() {
+                            Err(route_closed(&route_id))
+                        } else {
+                            Err(already_handled(&route_id))
+                        }
+                    })
+                })
+            }
+            Err(was_closed) => {
+                if was_closed || lock(&self.shared.closed_by_page).contains(&number) {
+                    Err(route_closed(route_id))
+                } else {
+                    Err(already_handled(route_id))
+                }
+            }
         }
-        let route_id = route_id.clone();
-        Ok(async move {
-            replied
-                .await
-                .unwrap_or_else(|_| Err(already_handled(&route_id)))
-        })
     }
 }
 
@@ -170,10 +220,32 @@ impl Drop for Slot {
         if let Some(mut slots) = self.shared.slots.lock_on_drop() {
             slots.remove(&self.number);
         }
+        if (self.closed.is_cancelled() || self.run_cancelled.is_cancelled())
+            && let Some(mut closed) = self.shared.closed_by_page.lock_on_drop()
+        {
+            if closed.len() >= MAX_CLOSED_ROUTES {
+                closed.pop_first();
+            }
+            closed.insert(self.number);
+        }
         if let Some(waiting) = &self.waiting {
             waiting.send_modify(|waiting| *waiting = waiting.saturating_sub(1));
         }
     }
+}
+
+/// `closed` for a route request whose page or Run closed while waiting.
+fn route_closed(route_id: &RouteId) -> CallError {
+    CallError::new(
+        &CLOSED,
+        format!(
+            "the route's request `{}` ended because its page or Run closed first",
+            route_id.0
+        ),
+        &RouteAlreadyHandledDetails {
+            route_id: route_id.clone(),
+        },
+    )
 }
 
 /// `route_already_handled` for `route_id`.

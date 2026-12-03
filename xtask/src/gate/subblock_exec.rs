@@ -580,7 +580,7 @@ impl SubblockSession {
         let mut recorded = 0_usize;
         for krate in chunk_crates {
             let xml = if let Some(xml) = combined_by_crate.get(krate) {
-                let cases = junit::test_cases("nextest", xml)?;
+                let cases = junit::test_case_outcomes("nextest", xml)?;
                 if cases.iter().any(|c| c.ending == Ending::Failed) {
                     continue;
                 }
@@ -773,7 +773,7 @@ impl SubblockSession {
         let mut recorded = 0_usize;
         for pkg_opt in target_pkgs {
             let xml = split.get(&pkg_opt).cloned().unwrap_or_else(empty_junit_xml);
-            let cases = junit::test_cases(runner_name, &xml)?;
+            let cases = junit::test_case_outcomes(runner_name, &xml)?;
             if cases.iter().any(|c| c.ending == Ending::Failed) {
                 continue;
             }
@@ -835,7 +835,7 @@ impl SubblockSession {
             let xml_path = ev_dir.join(&runner_ev.junit_paths[0]);
             let xml_text = std::fs::read_to_string(&xml_path)
                 .with_context(|| format!("reading {}", xml_path.display()))?;
-            let cases = junit::test_cases(runner.name(), &xml_text)?;
+            let cases = junit::test_case_outcomes(runner.name(), &xml_text)?;
             if cases.iter().any(|c| c.ending == Ending::Failed) {
                 continue;
             }
@@ -896,7 +896,7 @@ impl SubblockSession {
                 let Ok(text) = std::fs::read_to_string(path) else {
                     continue;
                 };
-                let Ok(cases) = junit::test_cases(runner_name, &text) else {
+                let Ok(cases) = junit::test_case_outcomes(runner_name, &text) else {
                     continue;
                 };
                 for case in cases {
@@ -1240,7 +1240,7 @@ impl SubblockSession {
             let Some(crate_xml) = split.get(krate) else {
                 continue;
             };
-            let Ok(cases) = junit::test_cases("nextest", crate_xml) else {
+            let Ok(cases) = junit::test_case_outcomes("nextest", crate_xml) else {
                 continue;
             };
             if cases.is_empty() {
@@ -1388,7 +1388,7 @@ impl SubblockSession {
             return Ok(0);
         }
         if let Some([single]) = packages {
-            if junit::test_cases(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
+            if junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
                 let pkg_opt =
                     (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
                 self.record_one_non_rust_package_journal(
@@ -1413,7 +1413,7 @@ impl SubblockSession {
         };
         let mut recorded = 0_usize;
         for (pkg_opt, pkg_xml) in split {
-            let Ok(cases) = junit::test_cases(runner.name(), &pkg_xml) else {
+            let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 continue;
             };
             if cases.is_empty() {
@@ -1715,7 +1715,7 @@ impl SubblockSession {
 
         for krate in chunk_crates {
             let crate_xml = split.get(krate).cloned().unwrap_or_else(empty_junit_xml);
-            let Ok(cases) = junit::test_cases("nextest", &crate_xml) else {
+            let Ok(cases) = junit::test_case_outcomes("nextest", &crate_xml) else {
                 return Ok(None);
             };
             let mut failed = Vec::new();
@@ -1831,7 +1831,7 @@ impl SubblockSession {
         let mut siblings = Vec::new();
 
         for (pkg_opt, pkg_xml) in split {
-            let Ok(cases) = junit::test_cases(runner.name(), &pkg_xml) else {
+            let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 return Ok(None);
             };
             let mut failed = Vec::new();
@@ -2365,7 +2365,7 @@ pub(super) fn split_non_rust_junit_by_package(
     xml_text: &str,
     workspace: &WorkspaceMembers,
 ) -> Result<BTreeMap<Option<String>, String>> {
-    let input_cases = junit::test_cases(runner.name(), xml_text)?;
+    let input_cases = junit::test_case_outcomes(runner.name(), xml_text)?;
     let mut by_pkg: BTreeMap<Option<String>, NonRustSplitAcc> = BTreeMap::new();
     let mut reader = Reader::from_str(xml_text);
     let mut active_suite: Option<(Option<String>, usize)> = None;
@@ -2444,7 +2444,7 @@ pub(super) fn split_non_rust_junit_by_package(
     let mut split_total = 0_usize;
     for (pkg, acc) in by_pkg {
         let xml = wrap_testsuites_xml(acc.tests, acc.failures, acc.errors, &acc.suites_xml)?;
-        let cases = junit::test_cases(runner.name(), &xml)?;
+        let cases = junit::test_case_outcomes(runner.name(), &xml)?;
         split_total += cases.len();
         out.insert(pkg, xml);
     }

@@ -53,6 +53,17 @@ pub(crate) struct TestCase {
     pub(crate) stdout: String,
 }
 
+/// Lightweight outcome-only record of a JUnit `<testcase>` parsed without
+/// allocating `<system-out>`, `<system-err>`, `<failure>`, or `<error>` body
+/// strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TestCaseOutcome {
+    pub(crate) test: String,
+    /// Enclosing `<testsuite name="...">` attribute (stress suffix stripped for nextest).
+    pub(crate) suite: String,
+    pub(crate) ending: Ending,
+}
+
 /// A `<failure>` or an `<error>` element.
 pub(crate) struct Failure {
     /// Its `message` attribute, which runners fill with the failure's first
@@ -213,6 +224,68 @@ pub(crate) fn test_cases(runner: &str, text: &str) -> Result<Vec<TestCase>> {
     Ok(cases)
 }
 
+/// Lightweight outcome-only parse of `text` in document order.
+///
+/// Extracts `(test, suite, ending)` per `<testcase>` while skipping all
+/// `<system-out>`, `<system-err>`, `<failure>`, and `<error>` body text so
+/// pass/fail callers and round-trip verifiers avoid megabyte string
+/// allocations.
+pub(crate) fn test_case_outcomes(runner: &str, text: &str) -> Result<Vec<TestCaseOutcome>> {
+    let mut reader = Reader::from_str(text);
+    let mut suite = String::new();
+    let mut has_suite = false;
+    let mut cases = Vec::new();
+    let mut open: Option<TestCaseOutcome> = None;
+    let mut depth = 0_usize;
+    loop {
+        let event = reader.read_event().context("parsing the JUnit XML")?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
+            Event::Start(element) | Event::Empty(element)
+                if matches!(element.local_name().as_ref(), b"testsuite" | b"testsuites") =>
+            {
+                has_suite = true;
+                if element.local_name().as_ref() == b"testsuite" {
+                    suite = attribute(&element, "name")?.unwrap_or_default();
+                }
+            }
+            Event::Start(element) if element.local_name().as_ref() == b"testcase" => {
+                open = Some(test_case_outcome(runner, &suite, &element)?);
+            }
+            Event::Empty(element) if element.local_name().as_ref() == b"testcase" => {
+                cases.push(test_case_outcome(runner, &suite, &element)?);
+            }
+            Event::Start(element) | Event::Empty(element) => {
+                if let Some(case) = open.as_mut() {
+                    match element.local_name().as_ref() {
+                        b"failure" | b"error" => case.ending = Ending::Failed,
+                        b"skipped" if case.ending == Ending::Passed => {
+                            case.ending = Ending::Skipped;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(element) if element.local_name().as_ref() == b"testcase" => {
+                cases.extend(open.take());
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        bail!("the file ends inside an element");
+    }
+    if !has_suite {
+        bail!("the file holds no <testsuites> or <testsuite> element");
+    }
+    Ok(cases)
+}
+
 /// How many test cases the file's `<testsuites>` element declares, its
 /// `tests` attribute; none when it has no such element or attribute.
 pub(crate) fn declared_tests(text: &str) -> Result<Option<usize>> {
@@ -308,7 +381,11 @@ pub(crate) fn strip_nextest_stress_suffix(suite: &str) -> &str {
     }
 }
 
-fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<TestCase> {
+fn test_case_identity(
+    runner: &str,
+    suite: &str,
+    element: &BytesStart<'_>,
+) -> Result<(String, String, String)> {
     let suite = if runner == "nextest" {
         strip_nextest_stress_suffix(suite)
     } else {
@@ -324,6 +401,24 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
         _ if class.is_empty() => name,
         _ => format!("{class} {name}"),
     };
+    Ok((test, suite.to_owned(), class))
+}
+
+fn test_case_outcome(
+    runner: &str,
+    suite: &str,
+    element: &BytesStart<'_>,
+) -> Result<TestCaseOutcome> {
+    let (test, suite, _class) = test_case_identity(runner, suite, element)?;
+    Ok(TestCaseOutcome {
+        test,
+        suite,
+        ending: Ending::Passed,
+    })
+}
+
+fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<TestCase> {
+    let (test, suite, class) = test_case_identity(runner, suite, element)?;
     let duration_seconds = match attribute(element, "time")? {
         Some(time) => time
             .parse()
@@ -332,7 +427,7 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     };
     Ok(TestCase {
         test,
-        suite: suite.to_owned(),
+        suite,
         classname: class,
         ending: Ending::Passed,
         failures: 0,
@@ -396,41 +491,47 @@ pub(crate) fn nextest_crate_of_suite(suite: &str) -> Result<&str> {
 
 #[derive(Default)]
 struct CrateSplitAcc {
-    suites_xml: Vec<u8>,
+    /// Raw byte ranges `[start..end]` in the input XML for each `<testsuite>`
+    /// element belonging to this crate.
+    suite_ranges: Vec<(usize, usize)>,
     tests: usize,
     failures: usize,
     errors: usize,
     time_seconds: f64,
 }
 
+struct ActiveSuite {
+    krate: String,
+    start_depth: usize,
+    start_byte: usize,
+}
+
 #[derive(Default)]
 struct SplitState {
     by_crate: BTreeMap<String, CrateSplitAcc>,
     depth: usize,
-    active: Option<(String, usize)>,
+    active: Option<ActiveSuite>,
     active_case_depth: Option<usize>,
     case_failed: bool,
     case_errored: bool,
 }
 
 impl SplitState {
-    fn handle_start(&mut self, element: &BytesStart<'_>) -> Result<()> {
+    fn handle_start(&mut self, element: &BytesStart<'_>, before: usize) -> Result<()> {
         if self.active.is_none() && element.local_name().as_ref() == b"testsuite" {
             let suite_name = attribute(element, "name")?
                 .context("nextest <testsuite> is missing a `name` attribute")?;
             let krate = nextest_crate_of_suite(&suite_name)?.to_owned();
-            let acc = self.by_crate.entry(krate.clone()).or_default();
-            if !acc.suites_xml.is_empty() {
-                acc.suites_xml.push(b'\n');
-            }
-            Writer::new(&mut acc.suites_xml)
-                .write_event(Event::Start(element.to_owned()))
-                .context("writing split <testsuite> start")?;
-            self.active = Some((krate, self.depth));
-        } else if let Some((ref krate, _)) = self.active {
+            self.by_crate.entry(krate.clone()).or_default();
+            self.active = Some(ActiveSuite {
+                krate,
+                start_depth: self.depth,
+                start_byte: before,
+            });
+        } else if let Some(ref active) = self.active {
             let acc = self
                 .by_crate
-                .get_mut(krate)
+                .get_mut(&active.krate)
                 .expect("invariant: active crate exists in accumulator");
             if element.local_name().as_ref() == b"testcase" {
                 acc.tests += 1;
@@ -450,30 +551,30 @@ impl SplitState {
                     element.local_name().as_ref(),
                 );
             }
-            Writer::new(&mut acc.suites_xml)
-                .write_event(Event::Start(element.to_owned()))
-                .context("writing split JUnit start element")?;
         }
         self.depth += 1;
         Ok(())
     }
 
-    fn handle_empty(&mut self, element: &BytesStart<'_>) -> Result<()> {
+    fn handle_empty(
+        &mut self,
+        element: &BytesStart<'_>,
+        before: usize,
+        after: usize,
+    ) -> Result<()> {
         if self.active.is_none() && element.local_name().as_ref() == b"testsuite" {
             let suite_name = attribute(element, "name")?
                 .context("nextest <testsuite> is missing a `name` attribute")?;
             let krate = nextest_crate_of_suite(&suite_name)?.to_owned();
-            let acc = self.by_crate.entry(krate).or_default();
-            if !acc.suites_xml.is_empty() {
-                acc.suites_xml.push(b'\n');
-            }
-            Writer::new(&mut acc.suites_xml)
-                .write_event(Event::Empty(element.to_owned()))
-                .context("writing split empty <testsuite>")?;
-        } else if let Some((ref krate, _)) = self.active {
+            self.by_crate
+                .entry(krate)
+                .or_default()
+                .suite_ranges
+                .push((before, after));
+        } else if let Some(ref active) = self.active {
             let acc = self
                 .by_crate
-                .get_mut(krate)
+                .get_mut(&active.krate)
                 .expect("invariant: active crate exists in accumulator");
             if element.local_name().as_ref() == b"testcase" {
                 acc.tests += 1;
@@ -490,33 +591,27 @@ impl SplitState {
                     element.local_name().as_ref(),
                 );
             }
-            Writer::new(&mut acc.suites_xml)
-                .write_event(Event::Empty(element.to_owned()))
-                .context("writing split JUnit empty element")?;
         }
         Ok(())
     }
 
-    fn handle_end(&mut self, element: &BytesEnd<'_>) -> Result<()> {
+    fn handle_end(&mut self, element: &BytesEnd<'_>, after: usize) {
         self.depth = self.depth.saturating_sub(1);
-        if let Some((ref krate, start_depth)) = self.active {
+        if self.active_case_depth == Some(self.depth) {
+            self.active_case_depth = None;
+            self.case_failed = false;
+            self.case_errored = false;
+        }
+        let closing_suite = self.active.as_ref().is_some_and(|active| {
+            self.depth == active.start_depth && element.local_name().as_ref() == b"testsuite"
+        });
+        if closing_suite && let Some(active) = self.active.take() {
             let acc = self
                 .by_crate
-                .get_mut(krate)
+                .get_mut(&active.krate)
                 .expect("invariant: active crate exists in accumulator");
-            Writer::new(&mut acc.suites_xml)
-                .write_event(Event::End(element.to_owned()))
-                .context("writing split JUnit end element")?;
-            if self.active_case_depth == Some(self.depth) {
-                self.active_case_depth = None;
-                self.case_failed = false;
-                self.case_errored = false;
-            }
-            if self.depth == start_depth && element.local_name().as_ref() == b"testsuite" {
-                self.active = None;
-            }
+            acc.suite_ranges.push((active.start_byte, after));
         }
-        Ok(())
     }
 }
 
@@ -540,50 +635,87 @@ fn record_case_outcome(
 }
 
 /// Splits a batched nextest JUnit XML document into one well-formed JUnit XML
-/// document per Cargo crate (`<testsuite name="<crate>::...">`), recomputing
-/// each crate's `<testsuites tests=... failures=... errors=... time=...>`
-/// summary attributes and verifying strict round-trip [`test_cases`] parity
+/// document per Cargo crate (`<testsuite name="<crate>::...">`), slicing raw
+/// `<testsuite>...</testsuite>` byte ranges directly from `text` without
+/// re-serializing XML events, recomputing each crate's `<testsuites>` summary
+/// attributes, and verifying strict round-trip [`test_case_outcomes`] parity
 /// (count and `(test_id, ending)` multiset) before returning (`#4373`).
 pub(crate) fn split_nextest_by_crate(text: &str) -> Result<BTreeMap<String, String>> {
-    let input_cases = test_cases("nextest", text)?;
+    let input_cases = test_case_outcomes("nextest", text)?;
     let mut state = SplitState::default();
     let mut reader = Reader::from_str(text);
 
     loop {
+        let before = usize::try_from(reader.buffer_position())
+            .expect("invariant: XML buffer offset fits in usize");
         let event = reader.read_event().context("parsing the JUnit XML")?;
+        let after = usize::try_from(reader.buffer_position())
+            .expect("invariant: XML buffer offset fits in usize");
         match &event {
             Event::Eof => break,
-            Event::Start(element) => state.handle_start(element)?,
-            Event::Empty(element) => state.handle_empty(element)?,
-            Event::End(element) => state.handle_end(element)?,
-            other => {
-                if let Some((ref krate, _)) = state.active {
-                    let acc = state
-                        .by_crate
-                        .get_mut(krate)
-                        .expect("invariant: active crate exists in accumulator");
-                    Writer::new(&mut acc.suites_xml)
-                        .write_event(other.borrow())
-                        .context("writing split JUnit content event")?;
-                }
-            }
+            Event::Start(element) => state.handle_start(element, before)?,
+            Event::Empty(element) => state.handle_empty(element, before, after)?,
+            Event::End(element) => state.handle_end(element, after),
+            _ => {}
         }
     }
 
+    let input_bytes = text.as_bytes();
     let mut result = BTreeMap::new();
     for (krate, acc) in state.by_crate {
-        let xml = wrap_testsuites(
-            acc.tests,
-            acc.failures,
-            acc.errors,
-            acc.time_seconds,
-            &acc.suites_xml,
-        )?;
+        let xml = wrap_testsuites_ranges(input_bytes, &acc)?;
         result.insert(krate, xml);
     }
 
     verify_split_round_trip(&input_cases, &result)?;
     Ok(result)
+}
+
+fn wrap_testsuites_ranges(input_bytes: &[u8], acc: &CrateSplitAcc) -> Result<String> {
+    let body_len: usize = acc
+        .suite_ranges
+        .iter()
+        .map(|(start, end)| end.saturating_sub(*start) + 1)
+        .sum();
+    let mut out = Vec::with_capacity(body_len + 160);
+    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    write_testsuites_open(
+        &mut out,
+        acc.tests,
+        acc.failures,
+        acc.errors,
+        acc.time_seconds,
+    )?;
+    if !acc.suite_ranges.is_empty() {
+        for &(start, end) in &acc.suite_ranges {
+            out.push(b'\n');
+            out.extend_from_slice(&input_bytes[start..end]);
+        }
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"</testsuites>\n");
+    String::from_utf8(out).context("encoding split JUnit XML as UTF-8")
+}
+
+fn write_testsuites_open(
+    out: &mut Vec<u8>,
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    time_seconds: f64,
+) -> Result<()> {
+    let mut root = BytesStart::new("testsuites");
+    let tests_s = tests.to_string();
+    let failures_s = failures.to_string();
+    let errors_s = errors.to_string();
+    let time_s = format!("{time_seconds:.3}");
+    root.push_attribute(("tests", tests_s.as_str()));
+    root.push_attribute(("failures", failures_s.as_str()));
+    root.push_attribute(("errors", errors_s.as_str()));
+    root.push_attribute(("time", time_s.as_str()));
+    Writer::new(out)
+        .write_event(Event::Start(root))
+        .context("writing <testsuites> start")
 }
 
 fn wrap_testsuites(
@@ -595,38 +727,18 @@ fn wrap_testsuites(
 ) -> Result<String> {
     let mut out = Vec::with_capacity(inner_suites.len() + 160);
     out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let mut root = BytesStart::new("testsuites");
-    let tests_s = tests.to_string();
-    let failures_s = failures.to_string();
-    let errors_s = errors.to_string();
-    let time_s = format!("{time_seconds:.3}");
-    root.push_attribute(("tests", tests_s.as_str()));
-    root.push_attribute(("failures", failures_s.as_str()));
-    root.push_attribute(("errors", errors_s.as_str()));
-    root.push_attribute(("time", time_s.as_str()));
-    {
-        let mut writer = Writer::new(&mut out);
-        writer
-            .write_event(Event::Start(root))
-            .context("writing <testsuites> start")?;
-    }
+    write_testsuites_open(&mut out, tests, failures, errors, time_seconds)?;
     if !inner_suites.is_empty() {
         out.push(b'\n');
         out.extend_from_slice(inner_suites);
         out.push(b'\n');
     }
-    {
-        let mut writer = Writer::new(&mut out);
-        writer
-            .write_event(Event::End(BytesEnd::new("testsuites")))
-            .context("writing <testsuites> end")?;
-    }
-    out.push(b'\n');
+    out.extend_from_slice(b"</testsuites>\n");
     String::from_utf8(out).context("encoding split JUnit XML as UTF-8")
 }
 
 fn verify_split_round_trip(
-    input_cases: &[TestCase],
+    input_cases: &[TestCaseOutcome],
     split: &BTreeMap<String, String>,
 ) -> Result<()> {
     let mut expected: BTreeMap<(&str, Ending), usize> = BTreeMap::new();
@@ -639,7 +751,7 @@ fn verify_split_round_trip(
     let mut actual_owned: BTreeMap<(String, Ending), usize> = BTreeMap::new();
     let mut total_split = 0_usize;
     for (krate, xml) in split {
-        let cases = test_cases("nextest", xml)
+        let cases = test_case_outcomes("nextest", xml)
             .with_context(|| format!("round-trip parsing split JUnit XML for crate `{krate}`"))?;
         let declared = declared_tests(xml)
             .with_context(|| format!("reading split <testsuites tests=...> for `{krate}`"))?;
@@ -1063,7 +1175,8 @@ fn verify_merge_round_trip(
     expected_total: usize,
     expected_multiset: &BTreeMap<(String, Ending), usize>,
 ) -> Result<()> {
-    let parsed = test_cases(runner, merged_xml).context("round-trip parsing merged JUnit XML")?;
+    let parsed =
+        test_case_outcomes(runner, merged_xml).context("round-trip parsing merged JUnit XML")?;
     let declared = declared_tests(merged_xml).context("reading merged <testsuites tests=...>")?;
     ensure!(
         declared == Some(parsed.len()),
@@ -1108,7 +1221,8 @@ mod tests {
 
     use super::{
         AttemptJunit, Ending, MergedFailToPass, declared_tests, file_runtime, merge_attempt_junits,
-        pytest_node_id, split_nextest_by_crate, strip_nextest_stress_suffix, test_cases,
+        pytest_node_id, split_nextest_by_crate, strip_nextest_stress_suffix, test_case_outcomes,
+        test_cases,
     };
 
     #[rstest]
@@ -1268,6 +1382,53 @@ mod tests {
 
         let empty = r#"<testsuites tests="0"/>"#;
         assert!(split_nextest_by_crate(empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn split_nextest_by_crate_slices_self_closing_adjacent_and_utf8_suites_verbatim() {
+        let suite_a = r#"<testsuite name="crate-a" tests="0" failures="0" time="0.0"/>"#;
+        let suite_b = concat!(
+            r#"<testsuite name="crate-b::it" tests="2" failures="1" errors="1" time="0.5">"#,
+            "<!-- keep comment -->",
+            r#"<testcase classname="crate-b::it" name="utf8::ok" time="0.2">"#,
+            "<system-out><![CDATA[héllo › & <raw>]]></system-out>",
+            "</testcase>",
+            r#"<testcase classname="crate-b::it" name="utf8::err" time="0.3">"#,
+            r#"<failure message="m &lt; 1">a &amp; b</failure>"#,
+            r#"<error message="boom"/>"#,
+            "</testcase>",
+            "</testsuite>",
+        );
+        let suite_a2 = r#"<testsuite name="crate-a::it" tests="1" failures="0" time="0.1"><testcase classname="crate-a::it" name="only" time="0.1"/></testsuite>"#;
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"3\" failures=\"1\" errors=\"1\" time=\"0.6\">{suite_a}{suite_b}{suite_a2}</testsuites>"
+        );
+
+        let split = split_nextest_by_crate(&xml).unwrap();
+        assert_eq!(
+            split.keys().cloned().collect::<Vec<_>>(),
+            vec!["crate-a", "crate-b"]
+        );
+        assert!(split["crate-a"].contains(suite_a), "{}", split["crate-a"]);
+        assert!(split["crate-a"].contains(suite_a2), "{}", split["crate-a"]);
+        assert!(split["crate-b"].contains(suite_b), "{}", split["crate-b"]);
+        assert_eq!(declared_tests(&split["crate-a"]).unwrap(), Some(1));
+        assert_eq!(declared_tests(&split["crate-b"]).unwrap(), Some(2));
+        assert!(
+            split["crate-b"].contains(r#"failures="1" errors="1""#),
+            "{}",
+            split["crate-b"]
+        );
+
+        // Verify test_case_outcomes matches test_cases identically.
+        let full = test_cases("nextest", &xml).unwrap();
+        let outcomes = test_case_outcomes("nextest", &xml).unwrap();
+        assert_eq!(outcomes.len(), full.len());
+        for (o, f) in outcomes.iter().zip(full.iter()) {
+            assert_eq!(o.test, f.test);
+            assert_eq!(o.suite, f.suite);
+            assert_eq!(o.ending, f.ending);
+        }
     }
 
     #[test]

@@ -1271,7 +1271,7 @@ fn record_one_crate_nextest(
     now: u64,
     junit_dir: Option<&Path>,
 ) -> Result<(usize, usize, usize)> {
-    let cases = junit::test_cases("nextest", crate_xml)?;
+    let cases = junit::test_case_outcomes("nextest", crate_xml)?;
     let crate_failed = cases.iter().any(|c| c.ending == Ending::Failed);
     let crate_exit = if crate_failed {
         100
@@ -1601,7 +1601,7 @@ fn record_non_crate_package_spec(
     let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
     if let Some(docs) = pkg_xmls {
         let combined_xml = combine_junit_docs(runner.as_str(), docs)?;
-        let cases = junit::test_cases(runner.as_str(), &combined_xml)?;
+        let cases = junit::test_case_outcomes(runner.as_str(), &combined_xml)?;
         let pkg_failed = cases.iter().any(|c| c.ending == Ending::Failed);
         let pkg_exit = if pkg_failed {
             1

@@ -882,7 +882,7 @@ fn parse_junit_outcomes(
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("reading JUnit XML {}", file.display()))?;
         let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
-        for case in junit::test_cases(runner, &text)
+        for case in junit::test_case_outcomes(runner, &text)
             .with_context(|| format!("parsing JUnit XML {}", file.display()))?
         {
             match case.ending {

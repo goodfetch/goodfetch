@@ -14,11 +14,12 @@ use std::time::Duration;
 use futures_util::stream::SplitSink;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use goodfetch_protocol::audit::RefusalReason;
+use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::live_view::LiveViewScreen;
 use goodfetch_protocol::live_view::{
-    LIVE_VIEW_VIEWER_LIMIT, LiveViewEnd, LiveViewEngineMessage, LiveViewTier,
-    LiveViewViewerLimitDetails, LiveViewViewerMessage, MAX_VIEWERS, TIER,
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_VIEWER_LIMIT,
+    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTier, LiveViewViewerLimitDetails,
+    LiveViewViewerMessage, MAX_VIEWERS, TIER,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
@@ -27,7 +28,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use super::{Frame, LiveView, NotWatched, Tiers, VideoOutput, Viewing, WatchFailure, Watching};
+use super::{
+    ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
+    WatchFailure, Watching,
+};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::endpoint::same_token;
@@ -50,6 +54,9 @@ pub(crate) struct Admission {
     pub(super) limit: SettingLimit,
     /// `live_view.tier`.
     pub(super) tiers: Tiers,
+    /// `live_view.control.*` timings resolved from machine settings (fallback
+    /// when a Session provides no run/session-scoped timings).
+    pub(super) control_timings: ControlTimings,
 }
 
 impl Admission {
@@ -63,6 +70,11 @@ impl Admission {
                 (effective.layer, effective.origin)
             });
         let tier: &str = get_or_default(resolved, &TIER);
+        let control_timings = ControlTimings {
+            idle_warning: get_or_default(resolved, &CONTROL_IDLE_WARNING),
+            idle_release: get_or_default(resolved, &CONTROL_IDLE_RELEASE),
+            request_timeout: get_or_default(resolved, &CONTROL_REQUEST_TIMEOUT),
+        };
         Self {
             max_viewers,
             limit: SettingLimit {
@@ -75,6 +87,7 @@ impl Admission {
                 "screencast" => Tiers::Only(LiveViewTier::Screencast),
                 _ => Tiers::Any,
             },
+            control_timings,
         }
     }
 }
@@ -85,6 +98,10 @@ pub(crate) struct Channel {
     pub(crate) live_view: LiveView,
     /// The Daemon's token, which `open` carries.
     pub(crate) token: std::sync::Arc<str>,
+    /// The person acting on this channel (the OS user on a single-user Daemon).
+    pub(crate) person: std::sync::Arc<str>,
+    /// The control role of this viewer (`Operator`, `Member`, or `Viewer`).
+    pub(crate) role: ViewerRole,
     /// The live Runs' masks.
     pub(crate) masks: Masks,
     /// The Daemon's clock.
@@ -176,6 +193,8 @@ where
         screen,
         admission.max_viewers.get(),
         admission.tiers,
+        channel.person.to_string(),
+        admission.control_timings,
     );
     let mut viewing = match watched {
         Ok(viewing) => viewing,
@@ -201,7 +220,15 @@ where
         tier: viewing.tier(),
     };
     let ending = {
-        let watching = watch(&mut viewing, &mut sink, &mut stream, &channel.masks, opened);
+        let watching = watch(
+            &mut viewing,
+            &mut sink,
+            &mut stream,
+            &channel.masks,
+            &channel.person,
+            channel.role,
+            opened,
+        );
         tokio::select! {
             biased;
             () = closing => Ending::Told(LiveViewEngineMessage::Ended {
@@ -324,6 +351,8 @@ async fn watch<S>(
     sink: &mut SplitSink<S, Message>,
     stream: &mut futures_util::stream::SplitStream<S>,
     masks: &Masks,
+    person: &str,
+    role: ViewerRole,
     opened: LiveViewEngineMessage,
 ) -> Ending
 where
@@ -344,12 +373,12 @@ where
         if viewing.send_due(&mut Output(sink)).await.is_err() {
             return Ending::Gone;
         }
-        let answer = tokio::select! {
+        let incoming = tokio::select! {
             biased;
             () = viewing.changed() => None,
             message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => received(viewing, text.as_bytes()),
-                Some(Ok(Message::Binary(bytes))) => received(viewing, &bytes),
+                Some(Ok(Message::Text(text))) => Some(text.as_bytes().to_vec()),
+                Some(Ok(Message::Binary(bytes))) => Some(bytes.to_vec()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => None,
                 Some(Err(Error::Capacity(_))) => {
                     return Ending::Told(error_message(&CallError::protocol(
@@ -360,7 +389,8 @@ where
                 Some(Ok(Message::Close(_)) | Err(_)) | None => return Ending::Gone,
             },
         };
-        if let Some(answer) = answer
+        if let Some(bytes) = incoming
+            && let Some(answer) = received(viewing, &bytes, person, role).await
             && send(sink, masks, &error_message(&answer)).await.is_err()
         {
             return Ending::Gone;
@@ -370,7 +400,12 @@ where
 
 /// Takes the viewer's message `bytes`: the error it is answered with, if
 /// any.
-fn received(viewing: &mut Viewing, bytes: &[u8]) -> Option<CallError> {
+async fn received(
+    viewing: &mut Viewing,
+    bytes: &[u8],
+    person: &str,
+    role: ViewerRole,
+) -> Option<CallError> {
     match read(bytes) {
         Ok(LiveViewViewerMessage::Screen { screen }) => {
             viewing.set_screen(screen);
@@ -379,6 +414,14 @@ fn received(viewing: &mut Viewing, bytes: &[u8]) -> Option<CallError> {
         Ok(LiveViewViewerMessage::Acknowledge { frame }) => {
             viewing.acknowledge(frame);
             None
+        }
+        Ok(LiveViewViewerMessage::Control { act }) => viewing.control(act, role).await,
+        Ok(LiveViewViewerMessage::Input { input }) => {
+            viewing.input(input, role).await;
+            None
+        }
+        Ok(LiveViewViewerMessage::Pause { answer }) => {
+            viewing.answer_pause(answer, person.to_owned()).await.err()
         }
         Ok(LiveViewViewerMessage::Open { .. }) => Some(CallError::protocol(
             ProtocolFailure::InvalidRequest,
@@ -521,16 +564,33 @@ async fn serve_remote_group_session<S>(
             Ok(LiveViewRoute::Relay {
                 owner,
                 peer_address,
-            }) => {
-                if let Ok(relay) = router
-                    .open_live_view_relay(owner, peer_address, session.clone(), screen)
-                    .await
-                {
+            }) => match router
+                .open_live_view_relay(owner, peer_address, session.clone(), screen)
+                .await
+            {
+                Ok(relay) => {
                     relay_websocket(relay, sink, stream, &channel.masks, closing).await;
                     return;
                 }
-            }
+                Err(error) if error.code() == RUN_MOVED.name => {
+                    let last = error_message(&error);
+                    end(sink, stream, channel.clock, Some((last, &channel.masks))).await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session = %session.0,
+                        %error,
+                        "failed to open remote Live view relay"
+                    );
+                }
+            },
             Ok(LiveViewRoute::Local) => {}
+            Err(error) if error.code() == RUN_MOVED.name => {
+                let last = error_message(&error);
+                end(sink, stream, channel.clock, Some((last, &channel.masks))).await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(
                     session = %session.0,
@@ -596,24 +656,42 @@ async fn relay_websocket<S>(
     }
 }
 
+/// Inputs for serving one relayed Live view channel on the owning Group member.
+pub(crate) struct RelayedChannel {
+    pub(crate) live_view: LiveView,
+    pub(crate) session: SessionId,
+    pub(crate) screen: LiveViewScreen,
+    pub(crate) admission: Admission,
+    pub(crate) masks: Masks,
+    pub(crate) person: Arc<str>,
+    pub(crate) role: ViewerRole,
+}
+
 /// Serves one Live view channel on the owning Group member for a peer-link
 /// relay (`group.live_view.relay`, ADR 0055): sends `LiveViewEngineMessage`
 /// JSON strings to `to_peer` and reads `LiveViewViewerMessage` JSON strings
 /// from `from_peer`.
 pub(crate) async fn serve_relayed(
-    live_view: LiveView,
-    session: SessionId,
-    screen: LiveViewScreen,
-    admission: Admission,
-    masks: Masks,
+    channel: RelayedChannel,
     to_peer: mpsc::Sender<String>,
     mut from_peer: mpsc::Receiver<String>,
 ) {
+    let RelayedChannel {
+        live_view,
+        session,
+        screen,
+        admission,
+        masks,
+        person,
+        role,
+    } = channel;
     let mut viewing = match live_view.watch(
         &session,
         screen,
         admission.max_viewers.get(),
         admission.tiers,
+        person.to_string(),
+        admission.control_timings,
     ) {
         Ok(viewing) => viewing,
         Err(not_watched) => {
@@ -643,15 +721,16 @@ pub(crate) async fn serve_relayed(
         if viewing.send_due(&mut output).await.is_err() {
             return;
         }
-        let answer = tokio::select! {
+        let incoming = tokio::select! {
             biased;
             () = viewing.changed() => None,
             message = from_peer.recv() => match message {
-                Some(text) => received(&mut viewing, text.as_bytes()),
+                Some(text) => Some(text),
                 None => return,
             }
         };
-        if let Some(answer) = answer
+        if let Some(text) = incoming
+            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person, role).await
             && send_relayed(&to_peer, &masks, &error_message(&answer))
                 .await
                 .is_err()

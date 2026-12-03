@@ -52,12 +52,13 @@ use crate::engine_context::{
 use crate::forward::answered_failure;
 use crate::framing::{Frame, Incoming, decode};
 use crate::group::errors::{internal, store_failed};
+use crate::group::identity::KeptIdentity;
 use crate::group::placement::{
     MemberRecord, eligible_members, headroom_changed_noticeably, headroom_from_system_info,
     machine_bound_source_key, select_member,
 };
 use crate::group::{failure_line, result_line, store};
-use crate::live_view::{Admission, LiveView, serve_relayed};
+use crate::live_view::{Admission, LiveView, RelayedChannel, serve_relayed};
 use crate::mask::Masks;
 use crate::runs::Runs;
 use crate::settings::get_or_default;
@@ -138,6 +139,17 @@ impl MemberDirectory {
     pub(super) fn session_owner(&self, session: &SessionId) -> Option<String> {
         self.sessions.lock().get(session).cloned()
     }
+
+    pub(super) fn remove_session(&self, session: &SessionId) {
+        self.sessions.lock().remove(session);
+    }
+}
+
+/// Extracts the owning [`RunId`] prefix from a Session ID formatted as
+/// `<run_id>.session-<n>`.
+fn session_run_id(session: &SessionId) -> Option<RunId> {
+    let (run, _) = session.0.rsplit_once(".session-")?;
+    RunId::parse(run).ok()
 }
 
 /// In-memory single-use Live view redirect tokens minted by the owning Group
@@ -447,9 +459,12 @@ impl Peering {
             if let Some((kept, _)) = kept
                 && !kept.is_lead()
             {
-                let route = if self
-                    .current_live_view()
-                    .is_some_and(|lv| lv.has_session(session_id))
+                let moved = session_run_id(session_id)
+                    .is_some_and(|run_id| self.moved_runs.get(&run_id).is_some());
+                let route = if !moved
+                    && self
+                        .current_live_view()
+                        .is_some_and(|lv| lv.has_session(session_id))
                 {
                     Some(MemberRoute {
                         member: self.name.clone(),
@@ -509,19 +524,24 @@ impl Peering {
         }
     }
 
-    /// Looks up `session_id` on the Lead Daemon: first in the session directory,
-    /// then locally on the Lead Daemon's `LiveView`, then probing active Group
-    /// members over mTLS and caching the discovered owner.
+    /// Looks up `session_id` on the Lead Daemon: first in the authoritative
+    /// group Run index (when `session_id` carries a Run prefix), then locally
+    /// on the Lead Daemon's `LiveView`, then probing active Group members over
+    /// mTLS (checking any previously cached owner first and evicting it if the
+    /// session moved).
     async fn lead_lookup_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<MemberRoute>, CallError> {
-        if let Some(owner) = self.directory.session_owner(session_id)
-            && let Some(route) = self.member_route_on_lead(&owner).await?
+        if let Some(run_id) = session_run_id(session_id)
+            && let Some(route) = self.lead_lookup_run(&run_id).await?
         {
             return Ok(Some(route));
         }
-        if let Some(lv) = self.current_live_view()
+        let moved_locally =
+            session_run_id(session_id).is_some_and(|run_id| self.moved_runs.get(&run_id).is_some());
+        if !moved_locally
+            && let Some(lv) = self.current_live_view()
             && lv.has_session(session_id)
         {
             return self.member_route_on_lead(&self.name).await;
@@ -532,9 +552,16 @@ impl Peering {
         else {
             return Ok(None);
         };
-        let members = store::members(&self.store)
+        let mut members = store::members(&self.store)
             .await
             .map_err(|error| store_failed(&error))?;
+        let cached_owner = self.directory.session_owner(session_id);
+        if let Some(ref owner) = cached_owner
+            && let Some(pos) = members.iter().position(|m| m.name == *owner)
+        {
+            let first = members.remove(pos);
+            members.insert(0, first);
+        }
         for member in members {
             if member.name == self.name {
                 continue;
@@ -558,6 +585,9 @@ impl Peering {
             )
             .await
             else {
+                if cached_owner.as_deref() == Some(member.name.as_str()) {
+                    self.directory.remove_session(session_id);
+                }
                 continue;
             };
             if answered.lead_epoch > lead_epoch {
@@ -574,6 +604,9 @@ impl Peering {
                 }
                 found.peer_address = member.peer_address;
                 return Ok(Some(found));
+            }
+            if cached_owner.as_deref() == Some(member.name.as_str()) {
+                self.directory.remove_session(session_id);
             }
         }
         Ok(None)
@@ -1509,26 +1542,49 @@ impl Peering {
         }
     }
 
+    async fn validate_local_live_view_session(
+        &self,
+        presented: &CertificateDer<'_>,
+        requested_epoch: goodfetch_protocol::group::LeadEpoch,
+        member: &str,
+        session: &SessionId,
+    ) -> Result<(goodfetch_protocol::group::LeadEpoch, LiveView), CallError> {
+        let lead_epoch = self.admit_epoch(requested_epoch).await?;
+        let _ = presented_name(presented, member)?;
+        if let Some(run_id) = session_run_id(session)
+            && let Some(MovedTarget(owner)) = self.moved_runs.get(&run_id)
+        {
+            return Err(run_moved_error(run_id, owner));
+        }
+        let Some(live_view) = self.current_live_view() else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("no open Session of this Daemon is `{}`", session.0),
+            ));
+        };
+        if !live_view.has_session(session) {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("no open Session of this Daemon is `{}`", session.0),
+            ));
+        }
+        Ok((lead_epoch, live_view))
+    }
+
     async fn handle_live_view_mint(
         &self,
         presented: &CertificateDer<'_>,
         settled: ProtocolVersion,
         params: PeerLiveViewMintParams,
     ) -> Result<PeerLiveViewMintResult, CallError> {
-        let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = presented_name(presented, &params.member)?;
-        let Some(live_view) = self.current_live_view() else {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("no open Session of this Daemon is `{}`", params.session.0),
-            ));
-        };
-        if !live_view.has_session(&params.session) {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("no open Session of this Daemon is `{}`", params.session.0),
-            ));
-        }
+        let (lead_epoch, _) = self
+            .validate_local_live_view_session(
+                presented,
+                params.lead_epoch,
+                &params.member,
+                &params.session,
+            )
+            .await?;
         let token = self
             .live_view_tokens
             .mint(params.session, self.clock.wall())?;
@@ -1541,23 +1597,24 @@ impl Peering {
         })
     }
 
-    /// Resolves how a Live view channel for `session` should be served when
-    /// `session` is not open locally: redirects with a single-use channel token
-    /// when the owning Group member has `daemon.advertise_url`, or relays over
-    /// the peer link otherwise (ADRs 0055 and 0149).
-    pub(super) async fn route_live_view_for(
+    async fn lookup_session_owner(
         &self,
         session: &SessionId,
-    ) -> Result<LiveViewRoute, CallError> {
+        force_refresh: bool,
+    ) -> Result<Option<MemberRoute>, CallError> {
+        if !force_refresh && let Some(cached) = self.route_cache.get_session(session) {
+            return Ok(Some(cached));
+        }
+        if force_refresh {
+            self.route_cache.invalidate_session(session);
+        }
         let Some((kept, lead_epoch)) = store::identity(&self.store)
             .await
             .map_err(|error| store_failed(&error))?
         else {
-            return Ok(LiveViewRoute::Local);
+            return Ok(None);
         };
-        let route = if let Some(cached) = self.route_cache.get_session(session) {
-            Some(cached)
-        } else if kept.is_lead() {
+        let route = if kept.is_lead() {
             self.lead_lookup_session(session).await?
         } else {
             let params = PeerRunIndexLookupParams {
@@ -1581,11 +1638,21 @@ impl Peering {
             }
             answered.route
         };
-        let Some(route) = route else {
-            return Ok(LiveViewRoute::Local);
-        };
-        self.route_cache
-            .insert_session(session.clone(), route.clone());
+        if let Some(route) = &route {
+            self.route_cache
+                .insert_session(session.clone(), route.clone());
+        } else {
+            self.route_cache.invalidate_session(session);
+        }
+        Ok(route)
+    }
+
+    async fn resolve_live_view_route(
+        &self,
+        kept: &KeptIdentity,
+        session: &SessionId,
+        route: MemberRoute,
+    ) -> Result<LiveViewRoute, CallError> {
         if route.member == self.name {
             return Ok(LiveViewRoute::Local);
         }
@@ -1599,7 +1666,7 @@ impl Peering {
                 session: session.clone(),
             };
             match ask_peer::<PeerLiveViewMintResult>(
-                &kept,
+                kept,
                 &route.member,
                 &route.peer_address,
                 self.clock,
@@ -1629,13 +1696,77 @@ impl Peering {
         }
     }
 
+    /// Resolves how a Live view channel for `session` should be served when
+    /// `session` is not open locally: redirects with a single-use channel token
+    /// when the owning Group member has `daemon.advertise_url`, or relays over
+    /// the peer link otherwise, refreshing and retrying once on `run_moved`
+    /// (ADRs 0055 and 0149).
+    pub(super) async fn route_live_view_for(
+        &self,
+        session: &SessionId,
+    ) -> Result<LiveViewRoute, CallError> {
+        let Some((kept, _)) = store::identity(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+        else {
+            return Ok(LiveViewRoute::Local);
+        };
+        let Some(route) = self.lookup_session_owner(session, false).await? else {
+            return Ok(LiveViewRoute::Local);
+        };
+        match self.resolve_live_view_route(&kept, session, route).await {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.code() == RUN_MOVED.name => {
+                // Refresh from the Lead Daemon and retry ONCE (ADR 0055).
+                let Some(refreshed) = self.lookup_session_owner(session, true).await? else {
+                    return Err(error);
+                };
+                self.resolve_live_view_route(&kept, session, refreshed)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Opens a relayed Live view channel over the peer link to `owner` when it
-    /// has no `daemon.advertise_url` (ADR 0055).
+    /// has no `daemon.advertise_url`, refreshing and retrying once on
+    /// `run_moved` (ADR 0055).
     pub(super) async fn open_live_view_relay_stream(
         &self,
         peer_name: String,
         peer_address: String,
         session: SessionId,
+        screen: LiveViewScreen,
+    ) -> Result<LiveViewRelay, CallError> {
+        match self
+            .open_live_view_relay_once(&peer_name, &peer_address, &session, screen)
+            .await
+        {
+            Ok(relay) => Ok(relay),
+            Err(error) if error.code() == RUN_MOVED.name => {
+                let Some(refreshed) = self.lookup_session_owner(&session, true).await? else {
+                    return Err(error);
+                };
+                if refreshed.member == self.name {
+                    return Err(error);
+                }
+                self.open_live_view_relay_once(
+                    &refreshed.member,
+                    &refreshed.peer_address,
+                    &session,
+                    screen,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn open_live_view_relay_once(
+        &self,
+        peer_name: &str,
+        peer_address: &str,
+        session: &SessionId,
         screen: LiveViewScreen,
     ) -> Result<LiveViewRelay, CallError> {
         let Some((kept, lead_epoch)) = store::identity(&self.store)
@@ -1644,14 +1775,14 @@ impl Peering {
         else {
             return Err(internal(&"this Daemon is not in a group"));
         };
-        let mut stream = connect_peer_tls(&kept, &peer_name, &peer_address, self.clock).await?;
+        let mut stream = connect_peer_tls(&kept, peer_name, peer_address, self.clock).await?;
         let wire_params = PeerLiveViewRelayParams {
             protocol_version: PEER_PROTOCOL_VERSION,
             product: self.identity.product,
             product_version: self.identity.product_version.clone(),
             lead_epoch,
             member: kept.name.clone(),
-            session,
+            session: session.clone(),
             screen,
         };
         let req_line = request_line(&RequestId::Number(1), GROUP_LIVE_VIEW_RELAY, &wire_params)
@@ -1730,27 +1861,20 @@ impl Peering {
         lines: &mut Lines,
     ) {
         let params = request.params;
-        if let Err(error) = self.admit_epoch(params.lead_epoch).await {
-            let _ = write(stream, &failure_line(Some(request.id), &error)).await;
-            return;
-        }
-        if let Err(error) = presented_name(presented, &params.member) {
-            let _ = write(stream, &failure_line(Some(request.id), &error)).await;
-            return;
-        }
-        let Some(live_view) = self.current_live_view() else {
-            let _ = write(
-                stream,
-                &failure_line(
-                    Some(request.id),
-                    &CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("no open Session of this Daemon is `{}`", params.session.0),
-                    ),
-                ),
+        let (_, live_view) = match self
+            .validate_local_live_view_session(
+                presented,
+                params.lead_epoch,
+                &params.member,
+                &params.session,
             )
-            .await;
-            return;
+            .await
+        {
+            Ok(valid) => valid,
+            Err(error) => {
+                let _ = write(stream, &failure_line(Some(request.id), &error)).await;
+                return;
+            }
         };
         let admission = if let Some(settings) = &self.services.settings {
             let machine = settings.snapshot().await;
@@ -1766,11 +1890,15 @@ impl Peering {
             return;
         }
         let relay_fut = serve_relayed(
-            live_view,
-            params.session,
-            params.screen,
-            admission,
-            masks,
+            RelayedChannel {
+                live_view,
+                session: params.session,
+                screen: params.screen,
+                admission,
+                masks,
+                person: Arc::from("group-peer"),
+                role: crate::live_view::ViewerRole::Operator,
+            },
             to_peer,
             from_peer,
         );

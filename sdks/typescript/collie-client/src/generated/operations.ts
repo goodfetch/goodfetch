@@ -2,7 +2,7 @@
 
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionControlled, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -139,6 +139,7 @@ export interface CollieOperationTypes {
   "session.add_cookies": { params: AddCookiesParams; result: SessionCookiesChanged };
   "session.clear_cookies": { params: ClearCookiesParams; result: SessionCookiesChanged };
   "session.close": { params: SessionParams; result: SessionClosed };
+  "session.control": { params: SessionParams; result: SessionControlled };
   "session.cookies": { params: SessionCookiesParams; result: SessionCookiesResult };
   "session.new_page": { params: NewSessionPageParams; result: PageOpened };
   "session.on": { params: SessionOnParams; result: SessionOnEnded };
@@ -286,6 +287,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "session.add_cookies": { experimental: true, deprecated: undefined },
   "session.clear_cookies": { experimental: true, deprecated: undefined },
   "session.close": { experimental: true, deprecated: undefined },
+  "session.control": { experimental: true, deprecated: undefined },
   "session.cookies": { experimental: true, deprecated: undefined },
   "session.new_page": { experimental: true, deprecated: undefined },
   "session.on": { experimental: true, deprecated: undefined },
@@ -433,6 +435,7 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "session.add_cookies": "session.addCookies",
   "session.clear_cookies": "session.clearCookies",
   "session.close": "session.close",
+  "session.control": "session.control",
   "session.cookies": "session.cookies",
   "session.new_page": "session.newPage",
   "session.on": "session.on",
@@ -580,6 +583,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "session.add_cookies": "effect",
   "session.clear_cookies": "idempotent_write",
   "session.close": "idempotent_write",
+  "session.control": "effect",
   "session.cookies": "read",
   "session.new_page": "effect",
   "session.on": "read",
@@ -1876,6 +1880,16 @@ export class CollieOperations {
   sessionClose(params: SessionParams): Promise<SessionClosed> {
     warnExperimental("session.close");
     return this.#caller.call("session.close", params, {});
+  }
+
+  /**
+   * Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+   *
+   * @experimental
+   */
+  sessionControl(params: SessionParams): Promise<SessionControlled> {
+    warnExperimental("session.control");
+    return this.#caller.call("session.control", params, {});
   }
 
   /**

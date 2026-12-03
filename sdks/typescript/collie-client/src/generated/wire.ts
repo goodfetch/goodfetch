@@ -103,6 +103,7 @@ export type CollieWireType =
   | "HelloResult"
   | "HookFailedDetails"
   | "HumanPause"
+  | "HumanPauseAnswered"
   | "HumanPauseResult"
   | "IdentityExportParams"
   | "IdentityExported"
@@ -301,6 +302,7 @@ export type CollieWireType =
   | "SecretsResolveParams"
   | "Seed"
   | "SeedBatch"
+  | "SessionControlled"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionLoginHandleParams"
@@ -450,6 +452,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "HelloResult": { fields: { "engine_instance": "engineInstance", "max_calls_in_flight": "maxCallsInFlight", "private_endpoint": ["privateEndpoint", { type: "PrivateEndpoint" }], "product_version": "productVersion", "protocol_version": "protocolVersion" } },
     "HookFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType", "wrapped_code": "wrappedCode" } },
     "HumanPause": { fields: { "deadline": ["deadline", "time"], "raised_by": "raisedBy", "since": ["since", "time"] } },
+    "HumanPauseAnswered": { fields: { "persisted_domain": "persistedDomain" } },
     "HumanPauseResult": { fields: { "resolved_by": "resolvedBy" } },
     "IdentityExportParams": { fields: { "public_key": "publicKey" } },
     "IdentityExported": { fields: { "cookie_count": "cookieCount", "origin_count": "originCount" } },
@@ -648,6 +651,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SecretsResolveParams": { fields: { "run_id": "runId" } },
     "Seed": { type: "RequestSeed" },
     "SeedBatch": { fields: { "seeds": ["seeds", { items: { type: "Seed" } }] } },
+    "SessionControlled": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
     "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
@@ -803,6 +807,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.add_cookies": { type: "AddCookiesParams" },
     "session.clear_cookies": { type: "ClearCookiesParams" },
     "session.close": { type: "SessionParams" },
+    "session.control": { type: "SessionParams" },
     "session.cookies": { type: "SessionCookiesParams" },
     "session.new_page": { type: "NewSessionPageParams" },
     "session.on": { type: "SessionOnParams" },
@@ -883,6 +888,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.info": { type: "ScheduleInfo" },
     "schedule.list": { type: "ScheduleList" },
     "schedule.preview": { type: "SchedulePreview" },
+    "session.control": { type: "SessionControlled" },
     "session.cookies": { type: "SessionCookiesResult" },
     "session.new_page": { type: "PageOpened" },
     "signing_key.create": { type: "SigningKeyCreated" },

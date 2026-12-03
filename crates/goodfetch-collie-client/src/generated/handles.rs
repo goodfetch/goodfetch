@@ -443,6 +443,28 @@ impl Session {
         )
     }
 
+    /// Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn control(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::live_view::SessionControlled>,
+        ::goodfetch_protocol::page::session::SessionParams,
+    > {
+        crate::markers::warn("session.control", true, None);
+        self.host.call(
+            "session.control",
+            ::goodfetch_protocol::page::session::SessionParams {
+                session_id: self.host.id().clone(),
+            },
+        )
+    }
+
     /// Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).

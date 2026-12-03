@@ -79,9 +79,10 @@ pub const KEPT_OFF_OPERATIONS: &[&str] = &[
     "token.rotate",
     "step_up.start",
     "step_up.verify",
-    // Live view grants (#1014)
+    // Live view grants (#1014) and headful desktop window focus (#974)
     "live_view.grant",
     "live_view.revoke",
+    "session.control",
     // Config & policy writes, certs, consent/wall/pay widening, prices
     "config.user_write",
     "config.policy_write",

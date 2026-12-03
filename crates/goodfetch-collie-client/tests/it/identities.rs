@@ -40,7 +40,8 @@ struct Outcomes {
 
 fn export_source() -> SessionSource {
     SessionSource::StateFile {
-        path: "/tmp/portal.age".to_owned(),
+        path: Some("/tmp/portal.age".to_owned()),
+        upload: None,
         format: Some(StateFileFormat::SessionExport),
         key: Some(EXPORT_PASSPHRASE_REF.to_owned()),
         domains: None,

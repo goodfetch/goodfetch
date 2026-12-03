@@ -2314,6 +2314,84 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class HumanPauseAnswerChoice(StrEnum):
+    """
+    A person's answer to a waiting Human pause through `human_pause.answer`
+    (ADRs 0048, 0056 and 0092).
+    """
+
+    done = "done"
+    """
+    The person finished the step: accepted only while `until` holds (or
+    at once when the pause has no `until`), else `human_pause_condition_unmet`.
+    """
+    decline = "decline"
+    """
+    The person declined the step: ends a program's pause with
+    `human_pause_declined` carrying their note, or returns the decline to
+    an Agent's model.
+    """
+    this_run = "this_run"
+    """
+    Accepts a consent-wall Human pause for this Run only, writing no user
+    configuration (ADR 0048).
+    """
+    always = "always"
+    """
+    Accepts a consent-wall Human pause and adds its domain to
+    `consent.domains` in user configuration (ADR 0048).
+    """
+    approve = "approve"
+    """
+    Approves a pending login import, borrow, save, delete, or export
+    approval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).
+    """
+    add_domain = "add_domain"
+    """
+    Approves adding an unlisted domain to a bound Session source's
+    `domains`, widening it for the Session (ADRs 0056, 0092).
+    """
+    approve_reimport = "approve_reimport"
+    """
+    Approves re-importing fresh cookies and storage from a Session's source
+    during login recovery (ADRs 0006, 0056).
+    """
+
+
+class HumanPauseAnswerParams(BaseModel):
+    """
+    What `human_pause.answer` takes: the waiting pause's ID, the person's
+    answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    answer: HumanPauseAnswerChoice
+    """The person's answer."""
+    note: str | None = None
+    """Optional note carried by `human_pause_declined` when declining."""
+    pause: str
+    """The waiting Human pause's ID from `needs_you.list`."""
+
+
+class HumanPauseAnswered(BaseModel):
+    """What `human_pause.answer` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the waiting pause accepted the answer."""
+    pause: str
+    """The pause ID that was answered."""
+    persisted_domain: str | None = None
+    """
+    When `always` persisted a consent domain to user configuration, that
+    domain.
+    """
+
+
 class HumanPauseDeclinedDetails(BaseModel):
     """What `human_pause_declined` details."""
 
@@ -2819,6 +2897,15 @@ class ListenerEventsLostDetails(BaseModel):
     """The event, such as `session.page`."""
     lost: Annotated[int, Field(ge=0)]
     """How many of its events the listener lost."""
+
+
+class LiveViewTier(StrEnum):
+    """A tier a Session is captured by."""
+
+    window = "window"
+    """The real desktop browser window brought to the front (`session control`)."""
+    screencast = "screencast"
+    """The browser's own screencast of the shown page."""
 
 
 class LiveViewViewerLimitDetails(BaseModel):
@@ -4170,8 +4257,17 @@ class PauseOrigin2(BaseModel):
     """The step."""
 
 
-class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2]):
-    root: PauseOrigin1 | PauseOrigin2
+class PauseOrigin3(BaseModel):
+    """An Agent's model, with `agent.human_pause` (ADR 0100)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    by: Literal["agent"]
+
+
+class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2 | PauseOrigin3]):
+    root: PauseOrigin1 | PauseOrigin2 | PauseOrigin3
     """Who raised a Human pause."""
 
 
@@ -4373,6 +4469,22 @@ class Permission(
     """
     One permission a Plugin's manifest asks for, which the Operator policy
     approves on its own.
+    """
+
+
+class PermissionDeniedDetails(BaseModel):
+    """
+    What `permission_denied` details: the role, scope, or holder requirement
+    that the caller did not meet (ADRs 0031, 0079 and 0149).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    required: str
+    """
+    The role, Named token scope, or control-holder requirement that the
+    call needs.
     """
 
 
@@ -12571,6 +12683,23 @@ class SeedBatch(BaseModel):
     """The seeds, in order."""
 
 
+class SessionControlled(BaseModel):
+    """
+    What `session.control` answers once the headful browser window is brought
+    to the front (ADR 0031, `window` tier).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    page_id: PageId
+    """The tab brought to the front."""
+    session_id: SessionId
+    """The Session whose window was brought to the front."""
+    tier: LiveViewTier
+    """The Live view tier used (`window`)."""
+
+
 class SessionCookiesParams(BaseModel):
     """
     What `session.cookies` takes: the Session and an optional list of URLs to
@@ -12620,8 +12749,8 @@ class SessionRouteParams(BaseModel):
 
 class SessionSource2(BaseModel):
     """
-    A file of cookies and storage, read on the program's machine and
-    sent over the connection.
+    A file of cookies and storage, read on the program's machine or
+    uploaded over the connection.
     """
 
     model_config = ConfigDict(
@@ -12637,8 +12766,16 @@ class SessionSource2(BaseModel):
     age identity or its passphrase, never the value itself.
     """
     kind: Literal["state_file"]
-    path: str
-    """The file."""
+    path: str | None = None
+    """
+    The file's path on a single-user engine's machine. Mutually
+    exclusive with `upload`; refused on a Daemon with accounts.
+    """
+    upload: str | None = None
+    """
+    The state file's uploaded contents, required on a Daemon with
+    accounts instead of `path`. Mutually exclusive with `path`.
+    """
 
 
 class SessionSource(

@@ -163,6 +163,8 @@ pub enum PauseOrigin {
         #[schemars(extend("arrived_in" = "0.1"))]
         step: EngineStep,
     },
+    /// An Agent's model, with `agent.human_pause` (ADR 0100).
+    Agent,
 }
 
 /// The engine's step that raised a Human pause.

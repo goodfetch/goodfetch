@@ -225,6 +225,14 @@ class AsyncSession(AsyncHandle):
         warn_experimental("session.close")
         await self._host.close("session.close", models.SessionParams(session_id=self._host.id))
 
+    async def control(self) -> models.SessionControlled:
+        """Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.control")
+        return result_of(models.SessionControlled, await self._host.call("session.control", models.SessionParams(session_id=self._host.id)))
+
     async def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
         """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
 
@@ -1200,6 +1208,14 @@ class Session(Handle):
         """
         warn_experimental("session.close")
         self._host.close("session.close", models.SessionParams(session_id=self._host.id))
+
+    def control(self) -> models.SessionControlled:
+        """Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.control")
+        return result_of(models.SessionControlled, self._host.call("session.control", models.SessionParams(session_id=self._host.id)))
 
     def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
         """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).

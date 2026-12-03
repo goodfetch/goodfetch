@@ -127,6 +127,7 @@ details! {
         crate::foxhound::block::BlockedDetails,
         crate::plugin::kinds::PluginHandlerFailedDetails,
     ];
+    crate::accounts::PermissionDeniedDetails => ErrorCode::PERMISSION_DENIED,
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
     crate::browser_cache::ArtifactUnavailableOfflineDetails => ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
     crate::browser_cache::BrowserNotInstalledDetails => ErrorCode::BROWSER_NOT_INSTALLED,

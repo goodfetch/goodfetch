@@ -65,6 +65,7 @@ mod run;
 mod run_files;
 mod run_key;
 mod run_limits;
+mod session_source_rules;
 mod settings;
 mod settings_edits;
 mod setup;

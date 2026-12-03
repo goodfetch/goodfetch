@@ -2409,6 +2409,154 @@ fn a_state_file_key_given_as_a_secret_reference_is_taken() {
     assert_eq!(read.get("session.source"), Some(&source));
 }
 
+/// Browser and Profile directory sources require a non-empty `domains` list,
+/// `*` is accepted only when written explicitly, and partial wildcards such
+/// as `*.example.com` are refused (ADR 0056).
+/// Covers: story:12-91, setting:session.source, error:setting_invalid
+#[rstest]
+#[case::profile_directory_empty_domains(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": [] }))]
+#[case::installed_browser_empty_domains(json!({ "kind": "installed_browser", "browser": "chrome", "domains": [] }))]
+#[case::running_browser_empty_domains(json!({ "kind": "running_browser", "browser": "chrome", "domains": [] }))]
+#[case::cdp_url_empty_domains(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a", "domains": [] }))]
+#[case::partial_wildcard(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["*.example.com"] }))]
+#[case::blank_domain(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["  "] }))]
+#[case::state_file_neither_path_nor_upload(json!({ "kind": "state_file" }))]
+#[case::state_file_both_path_and_upload(json!({ "kind": "state_file", "path": "a.json", "upload": "{}" }))]
+fn session_source_structural_and_domain_refusals(#[case] source: Value) {
+    let refused = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ "session": { "source": source } })),
+        Product::Collie,
+    )
+    .unwrap_err();
+
+    assert_eq!(refused.code(), "setting_invalid", "{refused}");
+}
+
+/// `*` is accepted when written explicitly in `session.source.domains`, and
+/// `state_file` accepts an uploaded body in `upload` (ADR 0056).
+/// Covers: story:12-91, setting:session.source
+#[rstest]
+#[case::explicit_star_running_browser(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["*"] }))]
+#[case::explicit_star_profile_directory(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": ["*"] }))]
+#[case::explicit_star_installed_browser(json!({ "kind": "installed_browser", "browser": "chrome", "domains": ["*"] }))]
+#[case::state_file_upload(json!({ "kind": "state_file", "upload": "{\"cookies\":[],\"origins\":[]}" }))]
+fn session_source_explicit_star_and_upload_accepted(#[case] source: Value) {
+    let read = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ "session": { "source": source } })),
+        Product::Collie,
+    )
+    .unwrap();
+
+    assert_eq!(read.get("session.source"), Some(&source));
+}
+
+/// Full matrix of ADR 0056's `session.source` rules per source kind and Daemon
+/// mode (single-user, Daemon with accounts, Browser host, and Operator policy
+/// `session.allowed_sources`), checking every refusal names its fix.
+/// Covers: story:12-91, setting:session.source, setting:session.allowed_sources, error:setting_locked, error:setting_not_applicable, error:setting_invalid
+#[rstest]
+// Single-user Daemon / Attached engine (no accounts, no policy restriction): all valid kinds accepted.
+#[case::single_user_saved_identity(json!({ "kind": "saved_identity", "name": "work" }), false, None, false, false, false, None)]
+#[case::single_user_state_file_path(json!({ "kind": "state_file", "path": "state.json" }), false, None, false, false, false, None)]
+#[case::single_user_state_file_upload(json!({ "kind": "state_file", "upload": "{}" }), false, None, false, false, false, None)]
+#[case::single_user_cookie_header(json!({ "kind": "cookie_header", "header": "a=1", "domain": "example.com" }), false, None, false, false, false, None)]
+#[case::single_user_profile_directory(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": ["example.com"] }), false, None, false, false, false, None)]
+#[case::single_user_installed_browser(json!({ "kind": "installed_browser", "browser": "chrome", "domains": ["example.com"] }), false, None, false, false, false, None)]
+#[case::single_user_running_browser(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["example.com"] }), false, None, false, false, false, None)]
+#[case::single_user_cdp_url(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), false, None, false, false, false, None)]
+// Daemon with accounts (default, no Operator policy override, no Browser host):
+#[case::accounts_saved_identity(json!({ "kind": "saved_identity", "name": "work" }), true, None, false, false, false, None)]
+#[case::accounts_cookie_header(json!({ "kind": "cookie_header", "header": "a=1", "domain": "example.com" }), true, None, false, false, false, None)]
+#[case::accounts_state_file_upload(json!({ "kind": "state_file", "upload": "{}" }), true, None, false, false, false, None)]
+#[case::accounts_state_file_path_refused(json!({ "kind": "state_file", "path": "state.json" }), true, None, false, false, false, Some(("setting_not_applicable", "upload")))]
+#[case::accounts_profile_directory_refused(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": ["example.com"] }), true, None, false, false, false, Some(("setting_locked", "browser.host")))]
+#[case::accounts_installed_browser_refused(json!({ "kind": "installed_browser", "browser": "chrome", "domains": ["example.com"] }), true, None, false, false, false, Some(("setting_locked", "browser.host")))]
+#[case::accounts_running_browser_refused(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["example.com"] }), true, None, false, false, false, Some(("setting_locked", "browser.host")))]
+#[case::accounts_cdp_url_refused(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), true, None, false, false, false, Some(("setting_locked", "browser.host")))]
+// Daemon with accounts + Browser host serves the machine-bound kinds, while state_file path stays refused:
+#[case::accounts_browser_host_profile_directory(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": ["example.com"] }), true, None, true, false, false, None)]
+#[case::accounts_browser_host_installed_browser(json!({ "kind": "installed_browser", "browser": "chrome", "domains": ["example.com"] }), true, None, true, false, false, None)]
+#[case::accounts_browser_host_running_browser(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["example.com"] }), true, None, true, false, false, None)]
+#[case::accounts_browser_host_cdp_url(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), true, None, true, false, false, None)]
+#[case::accounts_browser_host_state_file_path_still_refused(json!({ "kind": "state_file", "path": "state.json" }), true, None, true, false, false, Some(("setting_not_applicable", "upload")))]
+// Daemon with accounts + Operator policy session.allowed_sources explicitly allows a machine kind:
+#[case::accounts_policy_allows_profile_directory(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": ["example.com"] }), true, Some(&["profile_directory"][..]), false, false, false, None)]
+#[case::accounts_policy_allows_cdp_url(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), true, Some(&["cdp_url"][..]), false, false, false, None)]
+// Any engine + Operator policy session.allowed_sources excludes a kind:
+#[case::single_user_policy_excludes_cookie_header(json!({ "kind": "cookie_header", "header": "a=1", "domain": "example.com" }), false, Some(&["saved_identity"][..]), false, false, false, Some(("setting_locked", "session.allowed_sources")))]
+#[case::accounts_policy_excludes_saved_identity(json!({ "kind": "saved_identity", "name": "work" }), true, Some(&["state_file"][..]), false, false, false, Some(("setting_locked", "session.allowed_sources")))]
+// cdp_url requires domains for a model/Recipe run or import:
+#[case::cdp_url_model_requires_domains(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), false, None, false, true, false, Some(("setting_invalid", "domains")))]
+#[case::cdp_url_import_requires_domains(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a" }), false, None, false, false, true, Some(("setting_invalid", "domains")))]
+#[case::cdp_url_model_with_star_accepted(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a", "domains": ["*"] }), false, None, false, true, false, None)]
+fn session_source_policy_matrix_per_kind_and_daemon(
+    #[case] raw_source: Value,
+    #[case] daemon_with_accounts: bool,
+    #[case] allowed_sources: Option<&[&str]>,
+    #[case] browser_host_served: bool,
+    #[case] acting_for_model_or_recipe: bool,
+    #[case] for_import: bool,
+    #[case] expected_refusal: Option<(&str, &str)>,
+) {
+    let source: goodfetch_protocol::settings::session_source::SessionSource =
+        serde_json::from_value(raw_source).expect("valid SessionSource JSON");
+    let policy = super::SessionSourcePolicy {
+        daemon_with_accounts,
+        allowed_sources: allowed_sources
+            .map(|list| list.iter().map(|entry| (*entry).to_owned()).collect()),
+        browser_host_served,
+        require_cdp_url_domains: acting_for_model_or_recipe || for_import,
+    };
+
+    let outcome = super::check_session_source_policy(&source, SettingsLayer::Run, &policy);
+    match expected_refusal {
+        None => assert_eq!(outcome, Ok(()), "expected acceptance for {source:?}"),
+        Some((expected_code, expected_fix_fragment)) => {
+            let err = outcome.expect_err("expected refusal");
+            assert_eq!(err.code(), expected_code, "{err}");
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains(expected_fix_fragment),
+                "refusal message must name its fix `{expected_fix_fragment}`: {rendered}"
+            );
+        }
+    }
+}
+
+/// `widened_source_domains` detects adding a new domain or `*` and ignores
+/// unchanged or narrowed lists (ADR 0056).
+/// Covers: story:12-92, setting:session.source
+#[test]
+fn widened_source_domains_detects_widening_and_ignores_narrowing() {
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let one = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["example.com".to_owned()],
+        path: None,
+    };
+    let two = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["example.com".to_owned(), "other.test".to_owned()],
+        path: None,
+    };
+    let star = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["*".to_owned()],
+        path: None,
+    };
+
+    let widened = super::widened_source_domains(Some(&one), Some(&two)).expect("widened");
+    assert_eq!(widened.added, vec!["other.test".to_owned()]);
+    assert_eq!(super::widened_source_domains(Some(&two), Some(&one)), None);
+    assert_eq!(super::widened_source_domains(Some(&one), Some(&one)), None);
+    let to_star = super::widened_source_domains(Some(&two), Some(&star)).expect("widened to *");
+    assert_eq!(to_star.added, vec!["*".to_owned()]);
+    assert_eq!(super::widened_source_domains(Some(&star), Some(&two)), None);
+}
+
 /// What `key` resolves to when user configuration sets it to `configured`
 /// and `layer` gives `value`, from a Client acting for a model where
 /// `for_model`: the value taken, or the refusal's code and key.

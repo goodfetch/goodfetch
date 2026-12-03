@@ -70,7 +70,7 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::settings_error;
+use goodfetch_engine::run::{session_source_policy, settings_error};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
@@ -78,7 +78,8 @@ use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
-    RunSettings, SettingsError, Values, check_session_source, setting, value_as,
+    RunSettings, SessionSourcePolicy, SettingsError, Values, check_session_source_policy, setting,
+    value_as,
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CALLER, CallContext, CallError, RunIndex, RunOfCall};
@@ -90,6 +91,7 @@ use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::live_view::{LIVE_VIEW_CONTROL_TAKEN, LiveViewTier, SessionControlled};
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{NewSessionParams, SessionOpened};
@@ -125,7 +127,8 @@ use crate::access_mode::{
 };
 use crate::approvals::{
     ApprovalAction, ApprovalWait, Approvals, SourceDomains, approval_action_for_source,
-    caller_actor_label, record_login_audit, source_requires_approval,
+    caller_actor_label, record_login_audit, record_saved_identity_domains_widened,
+    source_requires_approval, widened_identity_domains,
 };
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
@@ -2237,7 +2240,7 @@ impl Sessions {
         session_id: &SessionId,
         name: &str,
         context: &CallContext,
-    ) -> Result<(), CallError> {
+    ) -> Result<Option<(String, Vec<String>)>, CallError> {
         if open.is_profile_directory {
             return Err(CallError::new(
                 &goodfetch_protocol::page::session::SESSION_NOT_SAVABLE,
@@ -2267,20 +2270,20 @@ impl Sessions {
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.surface().acts_for_model() || is_recipe_run {
-            let domains: Vec<String> = open
-                .saved_state
-                .lock()
-                .await
-                .last
-                .domains()
-                .into_iter()
-                .collect();
-            self.approvals
+            let mut carried_preview = capture_session_carried(open).await;
+            drop_unapproved_consent_domains(open, &mut carried_preview).await;
+            let domains: Vec<String> = carried_preview.domains().into_iter().collect();
+            let existing_domains =
+                crate::saved_identity::existing_identity_domains(name, context).await;
+            let added_domains = widened_identity_domains(&existing_domains, &domains);
+            let person = self
+                .approvals
                 .wait_for_approval(ApprovalWait {
                     action: ApprovalAction::SaveIdentity {
                         session_id: session_id.clone(),
                         name: name.to_owned(),
                         domains,
+                        added_domains,
                     },
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
@@ -2288,8 +2291,9 @@ impl Sessions {
                     cancellation: context.cancellation().clone(),
                 })
                 .await?;
+            return Ok(Some((person, existing_domains)));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Saves a Session's login as a named Saved identity (`session.save_identity`,
@@ -2307,7 +2311,8 @@ impl Sessions {
         let name = crate::saved_identity::validate_name(name)?;
         let open = self.session(session_id, context).await?;
         open.life.call().await?;
-        self.check_savable_and_approve(&open, session_id, &name, context)
+        let approved_by = self
+            .check_savable_and_approve(&open, session_id, &name, context)
             .await?;
         let mut carried = capture_session_carried(&open).await;
         drop_unapproved_consent_domains(&open, &mut carried).await;
@@ -2387,6 +2392,21 @@ impl Sessions {
             }),
         )
         .await?;
+        if let Some((person, existing_domains)) = approved_by {
+            let widened = widened_identity_domains(&existing_domains, &info.domains);
+            if !widened.is_empty() {
+                record_saved_identity_domains_widened(
+                    context.engine(),
+                    Some(open.run.identity.id().clone()),
+                    &person,
+                    &name,
+                    &existing_domains,
+                    &info.domains,
+                    &widened,
+                )
+                .await;
+            }
+        }
 
         Ok(goodfetch_protocol::page::session::IdentitySaved { name })
     }
@@ -2459,11 +2479,14 @@ impl Sessions {
 
     /// Re-imports fresh cookies and storage from the Session's source and
     /// applies them into the live browser context (Recovery ladder Step 2;
-    /// ADR 0006, ticket #747). Returns `Ok(false)` when the Session has no
-    /// re-importable source.
+    /// ADR 0006, 0056, tickets #747 and #1079). Returns `Ok(false)` when the
+    /// Session has no re-importable source. For a Client acting for a model,
+    /// an Integration, or a Recipe run, waits in a `human_pause` for a
+    /// person's `approve_reimport` before re-importing.
     pub(crate) async fn reimport_source(
         &self,
         session_id: &SessionId,
+        page_id: Option<&PageId>,
         context: &CallContext,
     ) -> Result<bool, CallError> {
         let open = self.session(session_id, context).await?;
@@ -2471,11 +2494,37 @@ impl Sessions {
         let Some((source, layer)) = open.reimport_source.clone() else {
             return Ok(false);
         };
+        let acting_for_model = context.surface().acts_for_model();
+        let is_recipe_run = open.run.identity.is_recipe_run();
+        if acting_for_model || is_recipe_run {
+            let domains = match &source {
+                SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
+                SessionSource::SavedIdentity { name } => {
+                    crate::saved_identity::existing_identity_domains(name, context).await
+                }
+                other => other.domains().to_vec(),
+            };
+            self.approvals
+                .wait_for_approval(ApprovalWait {
+                    action: ApprovalAction::ReimportLogin {
+                        session_id: session_id.clone(),
+                        page_id: page_id.cloned(),
+                        source_kind: source.kind(),
+                        domains,
+                        target: format!("Session `{}`", session_id.0),
+                    },
+                    actor: caller_actor_label(context, is_recipe_run),
+                    run: Some(&open.run),
+                    engine: context.engine(),
+                    cancellation: context.cancellation().clone(),
+                })
+                .await?;
+        }
         let opened = open_validated_source(
             &open.run,
             source,
             layer,
-            context.surface().acts_for_model(),
+            acting_for_model,
             &self.launcher,
             &self.pins,
             context,
@@ -2616,6 +2665,71 @@ async fn capture_session_carried(open: &Session) -> Carried {
 }
 
 impl Sessions {
+    /// Brings a headful desktop browser Session's real window to the front
+    /// (the Live view `window` tier, ADR 0031) and records the takeover in
+    /// the Audit log.
+    pub(crate) async fn control(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<SessionControlled, CallError> {
+        let open = self.session(session_id, context).await?;
+        let settings = SessionSettings::new(
+            &open.settings,
+            open.run.identity.settings().map(RunSettings::resolved),
+        );
+        let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
+        if headless {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` runs in a headless browser; `session control` brings a headful desktop browser window to the front",
+                    session_id.0
+                ),
+            ));
+        }
+        let Some((page_id, page)) = open.pages.all().into_iter().last() else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` has no open page to bring to the front",
+                    session_id.0
+                ),
+            ));
+        };
+        page.driver.bring_to_front().await?;
+        let origin = goodfetch_engine::audit::Origin {
+            actor: goodfetch_protocol::audit::Actor::Person {
+                name: open.run.engine.person().to_owned(),
+            },
+            surface: Some(context.surface()),
+            layer: None,
+            run_id: Some(open.run.identity.id().clone()),
+        };
+        let now = jiff::Timestamp::try_from(open.run.identity.point_in_time())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        let details = json!({
+            "session_id": session_id.0,
+            "page_id": page_id.0,
+            "tier": "window",
+            "forced": false,
+        });
+        if let Err(error) = open
+            .run
+            .engine
+            .audit()
+            .record(&origin, &LIVE_VIEW_CONTROL_TAKEN, details, now)
+            .await
+        {
+            tracing::warn!(%error, session_id = %session_id.0, "could not record window control takeover in Audit log");
+        }
+        Ok(SessionControlled {
+            session_id: session_id.clone(),
+            page_id,
+            tier: LiveViewTier::Window,
+        })
+    }
+
     pub(crate) async fn close(
         &self,
         session: &SessionId,
@@ -4379,19 +4493,37 @@ async fn reopened_session(
     })
 }
 
-/// Checks a Session's own source against the `session.source` rules (ADR 0056)
-/// while passing the Run's already-checked source through unchanged.
+/// Checks a Session's own source against ADR 0056's `session.source` rules
+/// (including Daemon-with-accounts, Operator policy `session.allowed_sources`,
+/// and Browser host rules) while also rechecking any inherited Run source.
 fn checked_new_source(
     run: &Arc<BrowserRun>,
     params: &mut NewSessionParams,
     context: &CallContext,
 ) -> Result<Option<NamedSource>, CallError> {
     let own = params.source.take();
-    let own_source = own.is_some();
     let named = named_source(run, own, context);
-    if own_source && let Some(named) = &named {
-        check_session_source(&named.source, Some(named.layer))
-            .map_err(|error| settings_error(&error, context))?;
+    if let Some(named) = &named {
+        let acting_for_model_or_recipe = named.acting_for_model || run.identity.is_recipe_run();
+        if let Some(settings) = run.identity.settings() {
+            let policy = session_source_policy(
+                settings.resolved(),
+                context,
+                acting_for_model_or_recipe,
+                false,
+            );
+            check_session_source_policy(&named.source, named.layer, &policy)
+                .map_err(|error| settings_error(&error, context))?;
+        } else {
+            let policy = SessionSourcePolicy {
+                daemon_with_accounts: context.has_accounts(),
+                allowed_sources: None,
+                browser_host_served: false,
+                require_cdp_url_domains: acting_for_model_or_recipe,
+            };
+            check_session_source_policy(&named.source, named.layer, &policy)
+                .map_err(|error| settings_error(&error, context))?;
+        }
     }
     Ok(named)
 }
@@ -4902,16 +5034,9 @@ async fn open_validated_source(
         SessionSource::RunningBrowser { browser, path, .. } => {
             open_running_browser(run, browser, path, layer, acting_for_model).await
         }
-        SessionSource::StateFile {
-            path,
-            format,
-            key,
-            domains,
-        } => {
-            let carried =
-                import_state_file(run, (path, format, key, domains), layer, context).await?;
-            Ok(OpenedSource::Carried(carried))
-        }
+        source @ SessionSource::StateFile { .. } => Ok(OpenedSource::Carried(
+            import_state_file(run, source, layer, context).await?,
+        )),
         SessionSource::CookieHeader { header, domain } => {
             let imported =
                 crate::state_import::parse_cookie_header(&header, &domain).map_err(|error| {
@@ -5073,16 +5198,42 @@ fn read_state_file_blocking(path: &str) -> Result<Vec<u8>, String> {
     )
 }
 
+async fn load_state_file_bytes(
+    run: &Arc<BrowserRun>,
+    path: Option<String>,
+    upload: Option<String>,
+) -> Result<Vec<u8>, CallError> {
+    match (path, upload) {
+        (Some(path), None) => run
+            .identity
+            .owner()
+            .blocking(move || read_state_file_blocking(&path))
+            .await
+            .map_err(|message| CallError::protocol(ProtocolFailure::InvalidParams, message)),
+        (None, Some(body)) => {
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "uploaded `state_file` exceeds maximum size of {} bytes",
+                        crate::state_import::MAX_STATE_FILE_BYTES
+                    ),
+                ));
+            }
+            Ok(body.into_bytes())
+        }
+        _ => Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`state_file` requires either `path` or `upload`, not both",
+        )),
+    }
+}
+
 /// Reads and imports a `state_file` Session source into [`Carried`] without
 /// keeping any copy of the source file on disk (ADR 0056; ticket #735).
 async fn import_state_file(
     run: &Arc<BrowserRun>,
-    (path, format, key, domains): (
-        String,
-        Option<goodfetch_protocol::settings::session_source::StateFileFormat>,
-        Option<String>,
-        Option<Vec<String>>,
-    ),
+    source: SessionSource,
     layer: SettingsLayer,
     context: &CallContext,
 ) -> Result<Carried, CallError> {
@@ -5093,12 +5244,17 @@ async fn import_state_file(
     use goodfetch_protocol::secret_reference::SecretReference;
     use goodfetch_protocol::settings::session_source::StateFileFormat;
 
-    let bytes = run
-        .identity
-        .owner()
-        .blocking(move || read_state_file_blocking(&path))
-        .await
-        .map_err(|message| CallError::protocol(ProtocolFailure::InvalidParams, message))?;
+    let SessionSource::StateFile {
+        path,
+        upload,
+        format,
+        key,
+        domains,
+    } = source
+    else {
+        unreachable!("invariant: import_state_file called only on SessionSource::StateFile");
+    };
+    let bytes = load_state_file_bytes(run, path, upload).await?;
 
     let detected = format.unwrap_or_else(|| crate::state_import::detect_format(&bytes));
     let imported = match detected {

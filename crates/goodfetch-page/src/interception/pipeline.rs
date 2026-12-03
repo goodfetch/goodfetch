@@ -1401,7 +1401,8 @@ impl PageContext {
             Sender::Page(id) | Sender::Frame(id) => id.borrow().clone(),
             Sender::ServiceWorker { .. } | Sender::SharedWorker => PageId(String::new()),
         };
-        approvals
+        let before = bounds.allowed_list();
+        let person = approvals
             .wait_for_approval(ApprovalWait {
                 action: ApprovalAction::NavigateUnlistedDomain {
                     session_id: session_id.clone(),
@@ -1409,7 +1410,7 @@ impl PageContext {
                     source_kind: bounds.source_kind(),
                     domain: unlisted_domain.clone(),
                     url: held.url().to_owned(),
-                    allowed: bounds.allowed_list(),
+                    allowed: before.clone(),
                 },
                 actor: actor.clone(),
                 run: Some(browser_run),
@@ -1418,6 +1419,20 @@ impl PageContext {
             })
             .await?;
         bounds.allow_domain(&unlisted_domain);
+        let after = bounds.allowed_list();
+        crate::approvals::record_source_domains_widened(
+            &browser_run.engine,
+            crate::approvals::SourceDomainsWidenedAudit {
+                run_id: Some(browser_run.identity.id().clone()),
+                person: &person,
+                session_id,
+                source_kind: bounds.source_kind(),
+                before: &before,
+                after: &after,
+                added: &[unlisted_domain],
+            },
+        )
+        .await;
         Ok(())
     }
 

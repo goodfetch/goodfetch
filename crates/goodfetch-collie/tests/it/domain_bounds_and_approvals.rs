@@ -209,8 +209,8 @@ fn start_daemon<'a>(
     (stops, found.endpoint, found.token)
 }
 
-/// Polls `needs_you.list` on a person's `DaemonClient` until an
-/// `approval_requested` item matching `predicate` appears.
+/// Polls `needs_you.list` on a person's `DaemonClient` until a
+/// `human_pause` approval item matching `predicate` appears.
 fn wait_for_approval_item(
     person: &mut DaemonClient,
     next_id: &mut i64,
@@ -224,7 +224,7 @@ fn wait_for_approval_item(
         let listed = person.call(
             *next_id,
             "needs_you.list",
-            &json!({ "kinds": ["approval_requested"] }),
+            &json!({ "kinds": ["human_pause"] }),
         );
         last = listed.clone();
         if let Some(items) = listed["result"]["items"].as_array()
@@ -234,7 +234,7 @@ fn wait_for_approval_item(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("timed out waiting for approval_requested item ({label}); last list: {last}");
+    panic!("timed out waiting for human_pause approval item ({label}); last list: {last}");
 }
 
 /// For the person's own code:

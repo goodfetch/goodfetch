@@ -192,6 +192,11 @@ enabled = true
 tier = "auto"
 max_viewers = 4
 
+[settings.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
+
 [settings.content]
 extractor = "dom_smoothie"
 
@@ -365,6 +370,7 @@ follow_latest = true
 
 [settings.session]
 source = { kind = "saved_identity", name = "example" }
+allowed_sources = ["saved_identity"]
 page_check = { expected_page = { kind = "glob", pattern = "**/reports*" }, login_page = { kind = "css", selector = "form#login" } }
 http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD", username = "alice" }]
 
@@ -823,6 +829,11 @@ enabled = true
 tier = "auto"
 max_viewers = 4
 
+[lock.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
+
 [lock.content]
 extractor = "dom_smoothie"
 
@@ -996,6 +1007,7 @@ follow_latest = true
 
 [lock.session]
 source = { kind = "saved_identity", name = "example" }
+allowed_sources = ["saved_identity"]
 page_check = { expected_page = { kind = "glob", pattern = "**/reports*" }, login_page = { kind = "css", selector = "form#login" } }
 http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD", username = "alice" }]
 
@@ -1349,6 +1361,11 @@ sticky_lifetime = 30000
 [cap.saved_identity]
 max_unused_age = 30000
 cookie_expiry_window = 30000
+
+[cap.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
 
 [cap.run_state]
 commit_interval = 30000

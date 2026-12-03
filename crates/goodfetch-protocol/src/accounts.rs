@@ -12,7 +12,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind};
+use crate::catalog::{
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, ValueKind,
+};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -108,13 +110,34 @@ pub struct StoredNamedToken {
     pub created: String,
 }
 
+/// What `permission_denied` details: the role, scope, or holder requirement
+/// that the caller did not meet (ADRs 0031, 0079 and 0149).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PermissionDeniedDetails {
+    /// The role, Named token scope, or control-holder requirement that the
+    /// call needs.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub required: String,
+}
+
+/// Refusal when the caller's role, Named token scope, or control-lock status
+/// does not permit the action (ADRs 0031, 0079 and 0149).
+pub const PERMISSION_DENIED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "permission_denied",
+    description: "The caller's role, Named token scope, or Live view control-lock status does not allow the action. `required` names what is needed.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[PERMISSION_DENIED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[ACCOUNTS_ENABLED],

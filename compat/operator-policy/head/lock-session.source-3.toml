@@ -2,4 +2,4 @@ version = "0.1"
 lowest_minor = 0
 
 [lock.session]
-source = { domain = "example.com", header = "id=1", kind = "cookie_header" }
+source = { domains = ["example.com"], format = "storage_state", kind = "state_file", upload = '{"cookies":[],"origins":[]}' }

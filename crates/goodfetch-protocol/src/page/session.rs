@@ -411,3 +411,11 @@ pub const LOGIN_BORROWED: SharedTypeValue = SharedTypeValue {
     description: "A browser login was borrowed (`running_browser`, `cdp_url`, or `client_browser`) for a Session (ADR 0056).",
     arrived_in: ARRIVED_IN,
 };
+
+/// A person widened a Session source's allowed `domains` (ADRs 0056 and 0092).
+pub const SESSION_SOURCE_DOMAINS_WIDENED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "session_source_domains_widened",
+    description: "A person widened a Session source's allowed `domains` in configuration or on a live Session (ADRs 0056 and 0092).",
+    arrived_in: ARRIVED_IN,
+};

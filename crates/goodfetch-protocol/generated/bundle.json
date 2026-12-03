@@ -12494,6 +12494,107 @@
       ],
       "type": "object"
     },
+    "HumanPauseAnswerChoice": {
+      "description": "A person's answer to a waiting Human pause through `human_pause.answer`\n(ADRs 0048, 0056 and 0092).",
+      "oneOf": [
+        {
+          "const": "done",
+          "description": "The person finished the step: accepted only while `until` holds (or\nat once when the pause has no `until`), else `human_pause_condition_unmet`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "The person declined the step: ends a program's pause with\n`human_pause_declined` carrying their note, or returns the decline to\nan Agent's model.",
+          "type": "string"
+        },
+        {
+          "const": "this_run",
+          "description": "Accepts a consent-wall Human pause for this Run only, writing no user\nconfiguration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "approve",
+          "description": "Approves a pending login import, borrow, save, delete, or export\napproval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "add_domain",
+          "description": "Approves adding an unlisted domain to a bound Session source's\n`domains`, widening it for the Session (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "approve_reimport",
+          "description": "Approves re-importing fresh cookies and storage from a Session's source\nduring login recovery (ADRs 0006, 0056).",
+          "type": "string"
+        }
+      ]
+    },
+    "HumanPauseAnswerParams": {
+      "additionalProperties": false,
+      "description": "What `human_pause.answer` takes: the waiting pause's ID, the person's\nanswer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "answer": {
+          "$ref": "#/$defs/HumanPauseAnswerChoice",
+          "arrived_in": "0.1",
+          "description": "The person's answer."
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Optional note carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The waiting Human pause's ID from `needs_you.list`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pause",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "HumanPauseAnswered": {
+      "description": "What `human_pause.answer` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the waiting pause accepted the answer.",
+          "type": "boolean"
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The pause ID that was answered.",
+          "type": "string"
+        },
+        "persisted_domain": {
+          "arrived_in": "0.1",
+          "description": "When `always` persisted a consent domain to user configuration, that\ndomain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pause",
+        "accepted"
+      ],
+      "type": "object"
+    },
     "HumanPauseDeclinedDetails": {
       "description": "What `human_pause_declined` details.",
       "properties": {
@@ -15041,12 +15142,87 @@
       "oneOf": [
         {
           "const": "take",
-          "description": "Takes it, or asks its holder for it.",
+          "description": "Takes control, or queues a request when another viewer holds it.",
           "type": "string"
         },
         {
           "const": "hand_back",
-          "description": "Hands it back.",
+          "description": "Hands control back.",
+          "type": "string"
+        },
+        {
+          "const": "force",
+          "description": "Forces control as an operator, releasing any current holder and\ndropping any pending request.",
+          "type": "string"
+        },
+        {
+          "const": "grant",
+          "description": "Grants a pending control request (sent by the current holder).",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "Denies a pending control request (sent by the current holder).",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveViewControlOutcome": {
+      "description": "The value returned by a viewer's `take` control act (ADR 0079): taking\ncontrol returns a value, never an error, when another viewer holds it.",
+      "oneOf": [
+        {
+          "description": "Control is held by this viewer.",
+          "properties": {
+            "status": {
+              "const": "granted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another viewer holds control; this viewer's request is queued (or\nanother request is already pending).",
+          "properties": {
+            "holder": {
+              "arrived_in": "0.1",
+              "description": "The principal currently holding control.",
+              "type": "string"
+            },
+            "pending_requester": {
+              "arrived_in": "0.1",
+              "description": "The principal of an already-pending request, if another viewer\nrequested control before this one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "holder"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LiveViewControlRequestEnd": {
+      "description": "Why a requester's pending control request ended without granting control.",
+      "oneOf": [
+        {
+          "const": "denied",
+          "description": "The holder denied the request.",
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "The request was dropped (the holder handed back, an operator forced\ncontrol, or the pause resolved).",
           "type": "string"
         }
       ]
@@ -15320,6 +15496,14 @@
               "arrived_in": "0.1",
               "description": "The holder."
             },
+            "holder_name": {
+              "arrived_in": "0.1",
+              "description": "The holder's principal name when `holder` is `another` or `you`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "control",
               "type": "string"
@@ -15328,6 +15512,95 @@
           "required": [
             "kind",
             "holder"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The value returned for a viewer's `take` control act (`granted` or\n`queued`, never an error, ADR 0079).",
+          "properties": {
+            "kind": {
+              "const": "control_result",
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/LiveViewControlOutcome",
+              "arrived_in": "0.1",
+              "description": "Whether control was granted or queued."
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Shown to the current holder when another viewer requests control.",
+          "properties": {
+            "kind": {
+              "const": "control_request",
+              "type": "string"
+            },
+            "requester": {
+              "arrived_in": "0.1",
+              "description": "The principal requesting control.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "requester"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to a pending requester when their request was denied or dropped.",
+          "properties": {
+            "kind": {
+              "const": "control_request_ended",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/LiveViewControlRequestEnd",
+              "arrived_in": "0.1",
+              "description": "Why the request ended."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to the current holder after `live_view.control.idle_warning`\nwithout input.",
+          "properties": {
+            "kind": {
+              "const": "idle_warning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to the former holder when they lose control.",
+          "properties": {
+            "kind": {
+              "const": "released",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/LiveViewReleaseReason",
+              "arrived_in": "0.1",
+              "description": "Why control was released."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
           ],
           "type": "object"
         },
@@ -15432,15 +15705,79 @@
           "type": "object"
         },
         {
-          "description": "The Human pause the Session waits in; none once it ended.",
+          "description": "The Human pause the Session waits in; `pause` is absent once it ended.",
           "properties": {
+            "deadline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PointInTime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "When it ends unanswered, if bounded."
+            },
             "kind": {
               "const": "pause",
               "type": "string"
             },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PageId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "The paused page."
+            },
+            "pause": {
+              "arrived_in": "0.1",
+              "description": "The waiting pause's ID from `needs_you.list`; absent once no pause\nwaits on the Session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raised_by": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PauseOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Who raised the pause."
+            },
             "reason": {
               "arrived_in": "0.1",
               "description": "Why it waits.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PointInTime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Since when it waits."
+            },
+            "until": {
+              "arrived_in": "0.1",
+              "description": "Its `until` condition, as text, when it has one.",
               "type": [
                 "string",
                 "null"
@@ -15855,6 +16192,31 @@
         }
       ]
     },
+    "LiveViewReleaseReason": {
+      "description": "Why a viewer lost control of a Session.",
+      "oneOf": [
+        {
+          "const": "idle",
+          "description": "No input arrived before `live_view.control.idle_release`.",
+          "type": "string"
+        },
+        {
+          "const": "forced",
+          "description": "An operator forced control.",
+          "type": "string"
+        },
+        {
+          "const": "granted",
+          "description": "Control passed to a requester (granted by holder or after\n`live_view.control.request_timeout`).",
+          "type": "string"
+        },
+        {
+          "const": "pause_resolved",
+          "description": "The Session's Human pause resolved.",
+          "type": "string"
+        }
+      ]
+    },
     "LiveViewScreen": {
       "description": "A viewer's screen: the area its Live view fills.",
       "properties": {
@@ -15955,6 +16317,11 @@
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "Its page."
+        },
+        "paused": {
+          "arrived_in": "0.1",
+          "description": "Whether a Human pause holds this page, so the Live view offers \"Done\"\nand \"Decline\" and never closes it (ADR 0113).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -15965,6 +16332,11 @@
     "LiveViewTier": {
       "description": "A tier a Session is captured by.",
       "oneOf": [
+        {
+          "const": "window",
+          "description": "The real desktop browser window brought to the front (`session control`).",
+          "type": "string"
+        },
         {
           "const": "screencast",
           "description": "The browser's own screencast of the shown page.",
@@ -22117,6 +22489,19 @@
             "step"
           ],
           "type": "object"
+        },
+        {
+          "description": "An Agent's model, with `agent.human_pause` (ADR 0100).",
+          "properties": {
+            "by": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -22563,6 +22948,20 @@
           "type": "object"
         }
       ]
+    },
+    "PermissionDeniedDetails": {
+      "description": "What `permission_denied` details: the role, scope, or holder requirement\nthat the caller did not meet (ADRs 0031, 0079 and 0149).",
+      "properties": {
+        "required": {
+          "arrived_in": "0.1",
+          "description": "The role, Named token scope, or control-holder requirement that the\ncall needs.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "required"
+      ],
+      "type": "object"
     },
     "PermissionDiff": {
       "description": "The diff of permissions between an installed Plugin manifest and a target\nrelease manifest (ADR 0033, issue 924).",
@@ -33452,6 +33851,32 @@
       "description": "What `session.close` answers once the Session is closed.",
       "type": "object"
     },
+    "SessionControlled": {
+      "description": "What `session.control` answers once the headful browser window is brought\nto the front (ADR 0031, `window` tier).",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The tab brought to the front."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose window was brought to the front."
+        },
+        "tier": {
+          "$ref": "#/$defs/LiveViewTier",
+          "arrived_in": "0.1",
+          "description": "The Live view tier used (`window`)."
+        }
+      },
+      "required": [
+        "session_id",
+        "page_id",
+        "tier"
+      ],
+      "type": "object"
+    },
     "SessionCookiesChanged": {
       "description": "What `session.add_cookies` and `session.clear_cookies` answer once applied.",
       "type": "object"
@@ -33853,7 +34278,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+          "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
           "properties": {
             "domains": {
               "arrived_in": "0.1",
@@ -33892,13 +34317,23 @@
             },
             "path": {
               "arrived_in": "0.1",
-              "description": "The file.",
-              "type": "string"
+              "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "upload": {
+              "arrived_in": "0.1",
+              "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "kind",
-            "path"
+            "kind"
           ],
           "type": "object"
         },
@@ -40320,6 +40755,33 @@
                 },
                 "type": "object"
               },
+              "live_view": {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "log": {
                 "additionalProperties": false,
                 "properties": {
@@ -41097,7 +41559,7 @@
                             },
                             {
                               "additionalProperties": false,
-                              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                               "properties": {
                                 "domains": {
                                   "arrived_in": "0.1",
@@ -41158,13 +41620,23 @@
                                 },
                                 "path": {
                                   "arrived_in": "0.1",
-                                  "description": "The file.",
-                                  "type": "string"
+                                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "upload": {
+                                  "arrived_in": "0.1",
+                                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
-                                "kind",
-                                "path"
+                                "kind"
                               ],
                               "type": "object"
                             },
@@ -44584,6 +45056,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
@@ -46800,6 +47293,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -47215,7 +47730,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -47276,13 +47791,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },
@@ -51917,6 +52442,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
@@ -54133,6 +54679,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -54548,7 +55116,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -54609,13 +55177,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },
@@ -56352,7 +56930,7 @@
                             },
                             {
                               "additionalProperties": false,
-                              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                               "properties": {
                                 "domains": {
                                   "arrived_in": "0.1",
@@ -56413,13 +56991,23 @@
                                 },
                                 "path": {
                                   "arrived_in": "0.1",
-                                  "description": "The file.",
-                                  "type": "string"
+                                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "upload": {
+                                  "arrived_in": "0.1",
+                                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
-                                "kind",
-                                "path"
+                                "kind"
                               ],
                               "type": "object"
                             },
@@ -59846,6 +60434,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
@@ -62062,6 +62671,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -62477,7 +63108,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -62538,13 +63169,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },

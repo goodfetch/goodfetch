@@ -1340,6 +1340,49 @@ pub mod live_view {
             }
         }
     }
+
+    /// The `live_view.control.*` settings.
+    pub mod control {
+
+        /// How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+        ///
+        /// `live_view.control.idle_release`.
+        pub const IDLE_RELEASE: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "live_view.control.idle_release",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ::goodfetch_protocol::catalog::SettingScope::Session,
+                ],
+            );
+
+        /// How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+        ///
+        /// `live_view.control.idle_warning`.
+        pub const IDLE_WARNING: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "live_view.control.idle_warning",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ::goodfetch_protocol::catalog::SettingScope::Session,
+                ],
+            );
+
+        /// How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+        ///
+        /// `live_view.control.request_timeout`.
+        pub const REQUEST_TIMEOUT: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "live_view.control.request_timeout",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ::goodfetch_protocol::catalog::SettingScope::Session,
+                ],
+            );
+    }
 }
 
 /// The `network.*` settings.

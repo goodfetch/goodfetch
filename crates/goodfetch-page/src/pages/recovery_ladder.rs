@@ -583,10 +583,10 @@ impl Pages {
     ) -> Result<Navigated, RejudgeError> {
         let reimported = self
             .sessions
-            .reimport_source(&page.session, context)
+            .reimport_source(&page.session, Some(page_id), context)
             .await
             .map_err(|error| {
-                if is_fatal_lifecycle_error(&error) {
+                if is_fatal_lifecycle_error(&error) || error.code() == HUMAN_PAUSE_DECLINED.name {
                     RejudgeError::Fatal(error)
                 } else {
                     RejudgeError::StepFailed(format!("re-import failed: {error}"))

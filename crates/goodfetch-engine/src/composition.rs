@@ -223,6 +223,8 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn stop(&self, closing: CallError) -> Answering<'_, DaemonStopping>;
     /// The Daemon's Live view, which its Live view channels watch through.
     fn live_view(&self) -> LiveView;
+    /// Whether this Daemon runs with accounts enabled (`accounts.enabled`, ADR 0149).
+    fn has_accounts(&self) -> bool;
 }
 
 impl CallContext {
@@ -418,6 +420,19 @@ impl CallContext {
     /// Whether this call is served by a Daemon rather than an Attached engine.
     pub fn is_daemon(&self) -> bool {
         self.connection.daemon.is_some()
+    }
+
+    /// Whether this engine runs as a Daemon with accounts (ADR 0056 and ADR
+    /// 0149): `accounts.enabled` on a Daemon, an Exposed Daemon with accounts,
+    /// or any member of a Daemon group (which always has accounts).
+    pub fn has_accounts(&self) -> bool {
+        if self.connection.engine.group_peer().is_some() {
+            return true;
+        }
+        match &self.connection.daemon {
+            Some(daemon) => daemon.has_accounts(),
+            None => self.connection.exposed,
+        }
     }
 
     /// The person the call acts for, as the Audit log names them: the OS

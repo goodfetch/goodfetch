@@ -18,7 +18,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::session::SESSION_SOURCE_DOMAINS_WIDENED;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
     CONFIG_POLICY_READ, CONFIG_POLICY_WRITE, CONFIG_USER_WRITE, OPERATOR_POLICY_WRITTEN,
@@ -26,19 +28,22 @@ use goodfetch_protocol::settings::edit::{
     PolicyTable, PolicyWriteParams, PolicyWritten, SettingDiff, USER_CONFIGURATION_WRITTEN,
     UserConfigurationWritten, UserWriteParams,
 };
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SettingsExplanation, SettingsLayer,
+    CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SESSION_SOURCE, SettingsExplanation,
+    SettingsLayer,
 };
 use serde_json::{Value, json};
 
-use crate::audit::AuditError;
+use crate::audit::{AuditError, Origin};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::plugin_host::settings::{InvalidSettings, PluginSettings};
 use crate::plugin_store::PluginStore;
 use crate::run::{run_error, run_id, settings_error};
 use crate::settings::{
-    Opening, Policy, SettingsError, Values, beneath_connection, operator_policy, policy_version,
+    Opening, Policy, SettingsError, Values, WidenedSourceDomains, beneath_connection,
+    operator_policy, policy_version, widened_source_domains,
 };
 use crate::settings_editor::{self, Change, SettingsEditor};
 
@@ -274,7 +279,7 @@ async fn policy_write(
 ) -> Result<PolicyWritten, CallError> {
     let editor = SettingsEditor::of(&context);
     let plugins_folder = context.engine().home().plugins();
-    editor
+    let (written, widened) = editor
         .edit(move |draft| {
             let layer = SettingsLayer::OperatorPolicy;
             let current = policy_version(draft.found(layer)?.unwrap_or_default());
@@ -318,26 +323,34 @@ async fn policy_write(
                 // after its Connection dropped before the reply, was made:
                 // answered as written, the file left as it is (#874).
                 if entries(&after) == entries(&before) {
-                    return Ok(Change::Kept(PolicyWritten {
-                        digest: current,
-                        diff,
-                    }));
+                    return Ok(Change::Kept((
+                        PolicyWritten {
+                            digest: current,
+                            diff,
+                        },
+                        None,
+                    )));
                 }
                 return Err(Refused::Conflict {
                     read: params.digest,
                     current,
                 });
             }
+            let widened = detect_policy_source_widening(&before, &after);
             let digest = policy_version(draft.text(layer)?);
             Ok(Change::Made {
                 details: json!({ "digest_before": current, "digest_after": digest, "diff": diff }),
-                answer: PolicyWritten { digest, diff },
+                answer: (PolicyWritten { digest, diff }, widened),
                 layer,
                 kind: &OPERATOR_POLICY_WRITTEN,
             })
         })
         .await
-        .map_err(|refused| call_error(refused, &context))
+        .map_err(|refused| call_error(refused, &context))?;
+    if let Some(widened) = widened {
+        record_config_domains_widened(&context, SettingsLayer::OperatorPolicy, &widened).await?;
+    }
+    Ok(written)
 }
 
 async fn user_write(
@@ -346,7 +359,7 @@ async fn user_write(
 ) -> Result<UserConfigurationWritten, CallError> {
     let editor = SettingsEditor::resolving(&context).await;
     let plugins_folder = context.engine().home().plugins();
-    editor
+    let (written, widened) = editor
         .edit(move |draft| {
             let layer = SettingsLayer::UserConfiguration;
             draft.machine()?;
@@ -358,6 +371,7 @@ async fn user_write(
             let touched_keys = params.changes.iter().map(|change| change.key.as_str());
             validate_plugin_settings(&plugins_folder, &after, layer, touched_keys)
                 .map_err(Refused::InvalidPluginSettings)?;
+            let widened = detect_values_source_widening(&before, &after);
             let diff = diff(
                 params.changes.iter().map(|change| (None, &change.key)),
                 |_, key| value_of(&before, key),
@@ -365,13 +379,74 @@ async fn user_write(
             );
             Ok::<_, Refused>(Change::Made {
                 details: json!({ "diff": diff }),
-                answer: UserConfigurationWritten { diff },
+                answer: (UserConfigurationWritten { diff }, widened),
                 layer,
                 kind: &USER_CONFIGURATION_WRITTEN,
             })
         })
         .await
-        .map_err(|refused| call_error(refused, &context))
+        .map_err(|refused| call_error(refused, &context))?;
+    if let Some(widened) = widened {
+        record_config_domains_widened(&context, SettingsLayer::UserConfiguration, &widened).await?;
+    }
+    Ok(written)
+}
+
+fn parse_session_source(values: &Values) -> Option<SessionSource> {
+    values
+        .value(SESSION_SOURCE.name)
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::from_value::<SessionSource>(value.clone()).ok())
+}
+
+fn detect_values_source_widening(before: &Values, after: &Values) -> Option<WidenedSourceDomains> {
+    widened_source_domains(
+        parse_session_source(before).as_ref(),
+        parse_session_source(after).as_ref(),
+    )
+}
+
+fn detect_policy_source_widening(before: &Policy, after: &Policy) -> Option<WidenedSourceDomains> {
+    let before_source =
+        parse_session_source(&before.lock).or_else(|| parse_session_source(&before.settings));
+    let after_source =
+        parse_session_source(&after.lock).or_else(|| parse_session_source(&after.settings));
+    widened_source_domains(before_source.as_ref(), after_source.as_ref())
+}
+
+async fn record_config_domains_widened(
+    context: &CallContext,
+    layer: SettingsLayer,
+    widened: &WidenedSourceDomains,
+) -> Result<(), CallError> {
+    let origin = Origin {
+        actor: Actor::Person {
+            name: context.person(),
+        },
+        surface: Some(context.surface()),
+        layer: Some(layer),
+        run_id: None,
+    };
+    let now = context.engine().now();
+    context
+        .engine()
+        .audit()
+        .record(
+            &origin,
+            &SESSION_SOURCE_DOMAINS_WIDENED,
+            json!({
+                "scope": "configuration",
+                "layer": layer.as_str(),
+                "source": widened.source_kind,
+                "before": widened.before,
+                "after": widened.after,
+                "added": widened.added,
+            }),
+            now,
+        )
+        .await
+        .map(drop)
+        .map_err(|error| call_error(Refused::Unrecorded(error), context))
 }
 
 /// Validates any changed `plugins.<name>.settings` values against the

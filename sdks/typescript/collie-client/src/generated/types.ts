@@ -1301,7 +1301,19 @@ export type PauseOrigin =
        * The step.
        */
       step: EngineStep;
+    }
+  | {
+      by: "agent";
     };
+/**
+ * A person's answer to a waiting Human pause through `human_pause.answer`
+ * (ADRs 0048, 0056 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerChoice".
+ */
+export type HumanPauseAnswerChoice =
+  "done" | "decline" | "this_run" | "always" | "approve" | "add_domain" | "approve_reimport";
 /**
  * What ended a Human pause that succeeded (ADR 0092).
  *
@@ -1347,9 +1359,15 @@ export type SessionSource =
       key?: string | null;
       kind: "state_file";
       /**
-       * The file.
+       * The file's path on a single-user engine's machine. Mutually
+       * exclusive with `upload`; refused on a Daemon with accounts.
        */
-      path: string;
+      path?: string | null;
+      /**
+       * The state file's uploaded contents, required on a Daemon with
+       * accounts instead of `path`. Mutually exclusive with `path`.
+       */
+      upload?: string | null;
     }
   | {
       /**
@@ -1554,6 +1572,13 @@ export type LimitStanding = "held" | "foxhound" | "not_understood";
  * via the `definition` "ListEnded".
  */
 export type ListEnded = "end_of_list" | "max_rows" | (string & {});
+/**
+ * A tier a Session is captured by.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewTier".
+ */
+export type LiveViewTier = "window" | "screencast";
 /**
  * A state the page's document reaches (Playwright's `LoadState`).
  *
@@ -7030,6 +7055,48 @@ export interface HumanPause {
   until?: string | null;
 }
 /**
+ * What `human_pause.answer` takes: the waiting pause's ID, the person's
+ * answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerParams".
+ */
+export interface HumanPauseAnswerParams {
+  /**
+   * The person's answer.
+   */
+  answer: HumanPauseAnswerChoice;
+  /**
+   * Optional note carried by `human_pause_declined` when declining.
+   */
+  note?: string | null;
+  /**
+   * The waiting Human pause's ID from `needs_you.list`.
+   */
+  pause: string;
+}
+/**
+ * What `human_pause.answer` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswered".
+ */
+export interface HumanPauseAnswered {
+  /**
+   * Whether the waiting pause accepted the answer.
+   */
+  accepted: boolean;
+  /**
+   * The pause ID that was answered.
+   */
+  pause: string;
+  /**
+   * When `always` persisted a consent domain to user configuration, that
+   * domain.
+   */
+  persistedDomain?: string | null;
+}
+/**
  * What `human_pause_declined` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -10489,6 +10556,20 @@ export interface PatternUnsupportedDetails {
    * The pattern as the call passed it.
    */
   pattern: string;
+}
+/**
+ * What `permission_denied` details: the role, scope, or holder requirement
+ * that the caller did not meet (ADRs 0031, 0079 and 0149).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PermissionDeniedDetails".
+ */
+export interface PermissionDeniedDetails {
+  /**
+   * The role, Named token scope, or control-holder requirement that the
+   * call needs.
+   */
+  required: string;
 }
 /**
  * The diff of permissions between an installed Plugin manifest and a target
@@ -14606,6 +14687,27 @@ export interface SessionBoundToMachineDetails {}
  * via the `definition` "SessionClosed".
  */
 export interface SessionClosed {}
+/**
+ * What `session.control` answers once the headful browser window is brought
+ * to the front (ADR 0031, `window` tier).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionControlled".
+ */
+export interface SessionControlled {
+  /**
+   * The tab brought to the front.
+   */
+  pageId: PageId;
+  /**
+   * The Session whose window was brought to the front.
+   */
+  sessionId: SessionId;
+  /**
+   * The Live view tier used (`window`).
+   */
+  tier: LiveViewTier;
+}
 /**
  * What `session.add_cookies` and `session.clear_cookies` answer once applied.
  *

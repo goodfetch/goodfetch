@@ -16,23 +16,70 @@
 //! transport becomes one [`WatchFailure`] where it enters.
 
 mod channel;
+mod control_lock;
 mod driver;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use goodfetch_protocol::live_view::{ENABLED, LiveViewScreen, LiveViewTier};
+use goodfetch_protocol::live_view::{
+    ENABLED, LiveViewInput, LiveViewPauseAnswer, LiveViewScreen, LiveViewTier,
+};
 use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::run::{PauseOrigin, RunId};
 use tokio::sync::watch;
 
+use crate::call_error::CallError;
 use crate::settings::{Settings, get_or_default};
 
 pub use channel::fuzz_viewer_message;
-pub(crate) use channel::{Admission, Channel, serve, serve_relayed};
+pub(crate) use channel::{Admission, Channel, RelayedChannel, serve, serve_relayed};
 pub(crate) use driver::LiveView;
 use driver::{Frame, NotWatched, Tiers, Viewing};
+
+/// Timings of a Session's Live view control lock (ADR 0031): idle warning,
+/// idle release, and request timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlTimings {
+    /// `live_view.control.idle_warning` (default 2 minutes).
+    pub idle_warning: Duration,
+    /// `live_view.control.idle_release` (default 3 minutes).
+    pub idle_release: Duration,
+    /// `live_view.control.request_timeout` (default 30 seconds).
+    pub request_timeout: Duration,
+}
+
+impl Default for ControlTimings {
+    fn default() -> Self {
+        Self {
+            idle_warning: Duration::from_secs(120),
+            idle_release: Duration::from_secs(180),
+            request_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What a Live view channel's viewer is permitted to do with Session control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewerRole {
+    /// May watch, take/hand back control, send input, and force control.
+    Operator,
+    /// May watch, take/hand back control, and send input (cannot force).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "assigned to non-operator accounts and control grants in #1014/#1096"
+        )
+    )]
+    Member,
+    /// View-only: cannot take control, force, or send input.
+    Viewer,
+}
 
 /// A boxed future of a frame source's or a video output's answer.
 pub type Watching<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -55,6 +102,57 @@ pub trait WatchedSessions: Send + Sync {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession>;
 }
 
+/// One waiting Human pause on a watched Session, published to Live view
+/// viewers as `LiveViewEngineMessage::Pause` (ADRs 0031, 0092 and 0113).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedPause {
+    /// The waiting pause's ID from `needs_you.list`.
+    pub id: String,
+    /// The paused page.
+    pub page: PageId,
+    /// Why the pause waits.
+    pub reason: Option<String>,
+    /// Its `until` condition, as text.
+    pub until: Option<String>,
+    /// Who raised it.
+    pub raised_by: PauseOrigin,
+    /// Since when it waits.
+    pub since: SystemTime,
+    /// When it ends unanswered, if bounded.
+    pub deadline: Option<SystemTime>,
+}
+
+/// Delivers a Live view viewer's pause answer (`done` or `decline`) to the
+/// Human pause waiting on a Session (ADRs 0092 and 0113).
+pub trait LiveViewPauseResponder: Send + Sync {
+    /// Delivers `answer` from `person` to the Session's waiting Human pause.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CallError`] when `done` is sent while `until` does not hold
+    /// (`human_pause_condition_unmet`) or when no pause waits on the Session.
+    fn answer(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'_, Result<(), CallError>>;
+}
+
+/// Dispatches a holder's Live view input event (`Pointer`, `Wheel`, `Key`,
+/// `Composition`, `Touch`) to a page of a watched Session (ADR 0031, C1).
+pub trait LiveViewInputDispatcher: Send + Sync {
+    /// Dispatches `input` to `page`.
+    ///
+    /// # Errors
+    ///
+    /// Why the browser could not accept the input.
+    fn dispatch<'a>(
+        &'a self,
+        page: &'a PageId,
+        input: LiveViewInput,
+    ) -> Watching<'a, Result<(), CallError>>;
+}
+
 /// One open Session, as a Live view watches it.
 pub struct WatchedSession {
     /// Its tabs, oldest first, as they are now; its sender dropped once the
@@ -63,6 +161,18 @@ pub struct WatchedSession {
     /// What captures it, the best tier first: none started, each used once
     /// those before it failed.
     pub sources: Vec<Box<dyn FrameSource>>,
+    /// The Human pause currently waiting on this Session, if any.
+    pub pause: watch::Receiver<Option<WatchedPause>>,
+    /// Delivers a viewer's `LiveViewViewerMessage::Pause` answer to this
+    /// Session's waiting Human pause, when supported.
+    pub pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
+    /// Dispatches a control holder's input events to the shown page.
+    pub input_dispatcher: Option<Arc<dyn LiveViewInputDispatcher>>,
+    /// Session/Run-scoped control lock timings, overriding machine defaults
+    /// when set at the Connection, Run, or Session layer.
+    pub control_timings: Option<ControlTimings>,
+    /// The Run owning this Session, attached to control-lock Audit entries.
+    pub run_id: Option<RunId>,
 }
 
 /// One tier's capture of one Session.

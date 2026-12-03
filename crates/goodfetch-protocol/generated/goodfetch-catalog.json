@@ -10853,6 +10853,107 @@
       ],
       "type": "object"
     },
+    "HumanPauseAnswerChoice": {
+      "description": "A person's answer to a waiting Human pause through `human_pause.answer`\n(ADRs 0048, 0056 and 0092).",
+      "oneOf": [
+        {
+          "const": "done",
+          "description": "The person finished the step: accepted only while `until` holds (or\nat once when the pause has no `until`), else `human_pause_condition_unmet`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "The person declined the step: ends a program's pause with\n`human_pause_declined` carrying their note, or returns the decline to\nan Agent's model.",
+          "type": "string"
+        },
+        {
+          "const": "this_run",
+          "description": "Accepts a consent-wall Human pause for this Run only, writing no user\nconfiguration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "approve",
+          "description": "Approves a pending login import, borrow, save, delete, or export\napproval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "add_domain",
+          "description": "Approves adding an unlisted domain to a bound Session source's\n`domains`, widening it for the Session (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "approve_reimport",
+          "description": "Approves re-importing fresh cookies and storage from a Session's source\nduring login recovery (ADRs 0006, 0056).",
+          "type": "string"
+        }
+      ]
+    },
+    "HumanPauseAnswerParams": {
+      "additionalProperties": false,
+      "description": "What `human_pause.answer` takes: the waiting pause's ID, the person's\nanswer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "answer": {
+          "$ref": "#/$defs/HumanPauseAnswerChoice",
+          "arrived_in": "0.1",
+          "description": "The person's answer."
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Optional note carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The waiting Human pause's ID from `needs_you.list`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pause",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "HumanPauseAnswered": {
+      "description": "What `human_pause.answer` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the waiting pause accepted the answer.",
+          "type": "boolean"
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The pause ID that was answered.",
+          "type": "string"
+        },
+        "persisted_domain": {
+          "arrived_in": "0.1",
+          "description": "When `always` persisted a consent domain to user configuration, that\ndomain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pause",
+        "accepted"
+      ],
+      "type": "object"
+    },
     "HumanPauseDeclinedDetails": {
       "description": "What `human_pause_declined` details.",
       "properties": {
@@ -12773,6 +12874,21 @@
         "lost"
       ],
       "type": "object"
+    },
+    "LiveViewTier": {
+      "description": "A tier a Session is captured by.",
+      "oneOf": [
+        {
+          "const": "window",
+          "description": "The real desktop browser window brought to the front (`session control`).",
+          "type": "string"
+        },
+        {
+          "const": "screencast",
+          "description": "The browser's own screencast of the shown page.",
+          "type": "string"
+        }
+      ]
     },
     "LiveViewViewerLimitDetails": {
       "description": "What `live_view_viewer_limit` details.",
@@ -17765,6 +17881,19 @@
             "step"
           ],
           "type": "object"
+        },
+        {
+          "description": "An Agent's model, with `agent.human_pause` (ADR 0100).",
+          "properties": {
+            "by": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -18211,6 +18340,20 @@
           "type": "object"
         }
       ]
+    },
+    "PermissionDeniedDetails": {
+      "description": "What `permission_denied` details: the role, scope, or holder requirement\nthat the caller did not meet (ADRs 0031, 0079 and 0149).",
+      "properties": {
+        "required": {
+          "arrived_in": "0.1",
+          "description": "The role, Named token scope, or control-holder requirement that the\ncall needs.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "required"
+      ],
+      "type": "object"
     },
     "PermissionDiff": {
       "description": "The diff of permissions between an installed Plugin manifest and a target\nrelease manifest (ADR 0033, issue 924).",
@@ -27536,6 +27679,32 @@
       "description": "What `session.close` answers once the Session is closed.",
       "type": "object"
     },
+    "SessionControlled": {
+      "description": "What `session.control` answers once the headful browser window is brought\nto the front (ADR 0031, `window` tier).",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The tab brought to the front."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose window was brought to the front."
+        },
+        "tier": {
+          "$ref": "#/$defs/LiveViewTier",
+          "arrived_in": "0.1",
+          "description": "The Live view tier used (`window`)."
+        }
+      },
+      "required": [
+        "session_id",
+        "page_id",
+        "tier"
+      ],
+      "type": "object"
+    },
     "SessionCookiesChanged": {
       "description": "What `session.add_cookies` and `session.clear_cookies` answer once applied.",
       "type": "object"
@@ -27892,7 +28061,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+          "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
           "properties": {
             "domains": {
               "arrived_in": "0.1",
@@ -27931,13 +28100,23 @@
             },
             "path": {
               "arrived_in": "0.1",
-              "description": "The file.",
-              "type": "string"
+              "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "upload": {
+              "arrived_in": "0.1",
+              "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "kind",
-            "path"
+            "kind"
           ],
           "type": "object"
         },
@@ -33866,6 +34045,16 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.",
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "human_pause_condition_unmet",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
         "details": {
           "$ref": "#/$defs/HumanPauseDeclinedDetails"
@@ -34434,6 +34623,19 @@
         "json_rpc_class": -32001,
         "name": "payload_schema_changed",
         "product": "foxhound",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The caller's role, Named token scope, or Live view control-lock status does not allow the action. `required` names what is needed.",
+        "details": {
+          "$ref": "#/$defs/PermissionDeniedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "permission_denied",
+        "product": "collie",
         "retryable": false
       },
       {
@@ -38088,6 +38290,27 @@
         "cancellable": false,
         "class": "effect",
         "deprecated": null,
+        "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), `this_run` or `always` for a consent-wall pause, `approve` for a login import, borrow, save, delete or export approval pause, `add_domain` to widen a bound Session source's `domains`, or `approve_reimport` to approve a login re-import. Offered only on a person's Client.",
+        "events": [
+          "needs_you.changed"
+        ],
+        "kind": "round_trip",
+        "name": "human_pause.answer",
+        "params": {
+          "$ref": "#/$defs/HumanPauseAnswerParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/HumanPauseAnswered"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "effect",
+        "deprecated": null,
         "description": "Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).",
         "events": [],
         "kind": "round_trip",
@@ -40447,6 +40670,25 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/SessionClosed"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "session.control",
+        "params": {
+          "$ref": "#/$defs/SessionParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/SessionControlled"
         },
         "stability": "experimental"
       },
@@ -47498,6 +47740,87 @@
       },
       {
         "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": 180000,
+        "deprecated": null,
+        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+        "fixed_for_run": false,
+        "name": "live_view.control.idle_release",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "session"
+        ],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": 120000,
+        "deprecated": null,
+        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+        "fixed_for_run": false,
+        "name": "live_view.control.idle_warning",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "session"
+        ],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": 30000,
+        "deprecated": null,
+        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+        "fixed_for_run": false,
+        "name": "live_view.control.request_timeout",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "session"
+        ],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
         "authority": "machine",
         "clearable": false,
         "default": true,
@@ -51499,6 +51822,38 @@
       },
       {
         "arrived_in": "0.1",
+        "authority": "operator_policy_alone",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`.",
+        "fixed_for_run": false,
+        "name": "session.allowed_sources",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "items": {
+            "enum": [
+              "saved_identity",
+              "state_file",
+              "cookie_header",
+              "profile_directory",
+              "installed_browser",
+              "running_browser",
+              "cdp_url"
+            ]
+          },
+          "type": "array"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
         "authority": "not_by_recipe_or_model",
         "clearable": false,
         "default": [],
@@ -52136,7 +52491,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
               "properties": {
                 "domains": {
                   "arrived_in": "0.1",
@@ -52197,13 +52552,23 @@
                 },
                 "path": {
                   "arrived_in": "0.1",
-                  "description": "The file.",
-                  "type": "string"
+                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "upload": {
+                  "arrived_in": "0.1",
+                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
-                "kind",
-                "path"
+                "kind"
               ],
               "type": "object"
             },
@@ -55281,6 +55646,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A Session or Client waits in a Human pause for a person to finish a step, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline; details carry `raised_by`, `since`, optional `session`, `page`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0031, 0048, 0056, 0092 and 0113).",
+        "name": "human_pause",
+        "product": "collie",
+        "type": "needs_you_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).",
         "name": "human_pause_ended",
         "product": "collie",
@@ -55376,6 +55748,34 @@
         "name": "limit_threshold",
         "product": "collie",
         "type": "notification_event"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person handed back or lost control of a Session in the Live view (ADR 0031).",
+        "name": "live_view_control_handed_back",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person took or forced control of a Session through the Live view or `session control` (ADR 0031).",
+        "name": "live_view_control_taken",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person's input on a controlled Session ended when control was released or the Session ended; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+        "name": "live_view_input_ended",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person in control of a Session sent their first input event; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+        "name": "live_view_input_started",
+        "product": "collie",
+        "type": "audit_kind"
       },
       {
         "arrived_in": "0.1",
@@ -55927,6 +56327,13 @@
         "arrived_in": "0.1",
         "description": "A Session was imported from an encrypted bundle.",
         "name": "session_imported",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person widened a Session source's allowed `domains` in configuration or on a live Session (ADRs 0056 and 0092).",
+        "name": "session_source_domains_widened",
         "product": "collie",
         "type": "audit_kind"
       },

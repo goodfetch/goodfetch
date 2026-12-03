@@ -820,6 +820,10 @@ impl DaemonSide for ConnectionSide {
     fn live_view(&self) -> LiveView {
         self.live_view.clone()
     }
+
+    fn has_accounts(&self) -> bool {
+        self.shared.accounts.is_some()
+    }
 }
 
 fn count(live: usize) -> u32 {
@@ -1311,7 +1315,8 @@ fn live_view_of(
         Arc::clone(&serving.dispatch.watched_sessions),
         &owner.part("Live view"),
         clock,
-    );
+    )
+    .with_audit(serving.engine.audit().clone());
     serving
         .engine
         .set_live_view_handle(Some(Arc::new(live_view.clone())));

@@ -1077,6 +1077,21 @@ pub const SESSION_SOURCE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `session.allowed_sources` (ADR 0056).
+pub const SESSION_ALLOWED_SOURCES: Setting = Setting {
+    name: "session.allowed_sources",
+    description: "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`.",
+    kind: ValueKind::List(&ValueKind::Choice(session_source::SESSION_SOURCE_KINDS)),
+    default: null,
+    clearable: true,
+    authority: Authority::OperatorPolicyAlone,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `session.page_check` (ADRs 0006, 0023, 0029 and 0092).
 pub const SESSION_PAGE_CHECK: Setting = Setting {
     name: "session.page_check",
@@ -1470,6 +1485,7 @@ pub const ENTRIES: Entries = Entries {
         CLEAN_UP_FETCH_TIMEOUT,
         CLEAN_UP_FOLLOW_LATEST,
         SESSION_SOURCE,
+        SESSION_ALLOWED_SOURCES,
         SESSION_PAGE_CHECK,
         SESSION_HTTP_CREDENTIALS,
         SESSION_RECOVERY_HUMAN_PAUSE,

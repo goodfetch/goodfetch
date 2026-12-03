@@ -633,6 +633,14 @@ entry = "collie-client connection record"
 reason = "`FetchTier` in `TierProvenance.calls_sent_on` is now an open enumeration so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
 
 [[announced]]
+entry = "typescript @goodfetch/collie-client/generated PauseOrigin"
+reason = "`agent` joins the `PauseOrigin` union for Human pauses raised by an Agent (ADRs 0092 and 0100, issue 967): a switch over every pause origin gains that member."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types PauseOrigin"
+reason = "`agent` joins the `PauseOrigin` union for Human pauses raised by an Agent (ADRs 0092 and 0100, issue 967): a switch over every pause origin gains that member."
+
+[[announced]]
 entry = "collie settings governor.browser.recycle_pages"
 reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::CountFromOne`, ADR 0143, issue 3242): `0` retired fresh browsers before opening a page; unset (`null`) turns page-count recycling off."
 

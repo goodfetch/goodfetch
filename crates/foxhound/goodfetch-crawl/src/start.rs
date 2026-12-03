@@ -1589,6 +1589,7 @@ async fn opened_settings(
         })
         .await
         .map_err(|error| settings_error(&error, context))?;
+    goodfetch_engine::run::check_run_session_source(settings.resolved(), context, false)?;
     Ok(settings)
 }
 

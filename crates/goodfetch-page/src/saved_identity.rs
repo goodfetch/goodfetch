@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use data_encoding::HEXLOWER;
 use goodfetch_engine::audit::Origin;
-use goodfetch_engine::run::settings_error;
+use goodfetch_engine::run::{session_source_policy, settings_error};
 use goodfetch_engine::run_key::KeyError;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::saved_identities::{
@@ -21,7 +21,7 @@ use goodfetch_engine::saved_identities::{
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
 use goodfetch_engine::session_transfer::{Recipient, TransferError, export, import};
-use goodfetch_engine::settings::check_session_source;
+use goodfetch_engine::settings::{SessionSourcePolicy, check_session_source_policy};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::audit::Actor;
@@ -55,7 +55,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::access_mode::{AccessMode, BrowserFamily};
-use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, caller_actor_label};
+use crate::approvals::{
+    ApprovalAction, ApprovalWait, Approvals, caller_actor_label,
+    record_saved_identity_domains_widened, widened_identity_domains,
+};
 use crate::cdp::carried::Carried;
 
 /// Maximum length of a Saved identity name.
@@ -523,15 +526,36 @@ pub(crate) async fn list(context: &CallContext) -> Result<IdentityList, CallErro
     Ok(IdentityList { identities })
 }
 
+/// Reads the stored domains of an existing Saved identity without decrypting
+/// its payload, so approval prompts show the affected domains and detect
+/// domain widening (ADRs 0056 and 0092; #745/#1079).
+pub(crate) async fn existing_identity_domains(name: &str, context: &CallContext) -> Vec<String> {
+    let now = SystemTime::from(context.engine().clock().timestamp());
+    let max_unused_age = context.runs().saved_identity_max_unused_age().await;
+    let Ok((identities, _)) = context
+        .engine()
+        .saved_identities()
+        .list(now, max_unused_age)
+        .await
+    else {
+        return Vec::new();
+    };
+    identities
+        .into_iter()
+        .find(|info| info.name == name)
+        .map(|info| info.domains)
+        .unwrap_or_default()
+}
+
 async fn approve_model_action(
     approvals: &Approvals,
     context: &CallContext,
     action: ApprovalAction,
-) -> Result<(), CallError> {
+) -> Result<Option<String>, CallError> {
     if !context.surface().acts_for_model() {
-        return Ok(());
+        return Ok(None);
     }
-    approvals
+    let person = approvals
         .wait_for_approval(ApprovalWait {
             action,
             actor: caller_actor_label(context, false),
@@ -540,7 +564,7 @@ async fn approve_model_action(
             cancellation: context.cancellation().clone(),
         })
         .await?;
-    Ok(())
+    Ok(Some(person))
 }
 
 /// Handles `identity.delete`.
@@ -550,10 +574,14 @@ pub(crate) async fn delete(
     context: &CallContext,
 ) -> Result<IdentityDeleted, CallError> {
     let name = validate_name(&params.name)?;
+    let domains = existing_identity_domains(&name, context).await;
     approve_model_action(
         approvals,
         context,
-        ApprovalAction::DeleteIdentity { name: name.clone() },
+        ApprovalAction::DeleteIdentity {
+            name: name.clone(),
+            domains,
+        },
     )
     .await?;
     let deleted = context
@@ -574,6 +602,32 @@ pub(crate) async fn delete(
     Ok(IdentityDeleted { name, deleted })
 }
 
+async fn approve_import(
+    name: &str,
+    source: &SessionSource,
+    approvals: &Approvals,
+    context: &CallContext,
+) -> Result<(Option<String>, Vec<String>), CallError> {
+    let domains: Vec<String> = match source {
+        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
+        other => other.domains().to_vec(),
+    };
+    let existing_domains = existing_identity_domains(name, context).await;
+    let added_domains = widened_identity_domains(&existing_domains, &domains);
+    let approved_by = approve_model_action(
+        approvals,
+        context,
+        ApprovalAction::ImportLogin {
+            source_kind: source.kind(),
+            domains,
+            target: format!("Saved identity `{name}`"),
+            added_domains,
+        },
+    )
+    .await?;
+    Ok((approved_by, existing_domains))
+}
+
 /// Handles `identity.import` (`state_file`, `cookie_header`, `installed_browser`,
 /// and `profile_directory`, ADRs 0035, 0056).
 pub(crate) async fn import_identity(
@@ -585,23 +639,23 @@ pub(crate) async fn import_identity(
 ) -> Result<SavedIdentityInfo, CallError> {
     let name = validate_name(&params.name)?;
     let requested_mode = validate_import_mode(params.access_mode.as_deref())?;
-    check_session_source(&params.source, Some(SettingsLayer::Run))
+    let snapshot = context.engine().settings().snapshot().await;
+    let policy = match snapshot.resolved() {
+        Ok(resolved) => {
+            session_source_policy(resolved, context, context.surface().acts_for_model(), true)
+        }
+        Err(_) => SessionSourcePolicy {
+            daemon_with_accounts: context.has_accounts(),
+            allowed_sources: None,
+            browser_host_served: false,
+            require_cdp_url_domains: true,
+        },
+    };
+    check_session_source_policy(&params.source, SettingsLayer::Run, &policy)
         .map_err(|error| settings_error(&error, context))?;
     let source_kind = params.source.kind().to_owned();
-    let domains: Vec<String> = match &params.source {
-        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
-        other => other.domains().to_vec(),
-    };
-    approve_model_action(
-        approvals,
-        context,
-        ApprovalAction::ImportLogin {
-            source_kind: params.source.kind(),
-            domains,
-            target: format!("Saved identity `{name}`"),
-        },
-    )
-    .await?;
+    let (approved_by, existing_domains) =
+        approve_import(&name, &params.source, approvals, context).await?;
     let read = read_import_source(params.source, launcher, pins, context).await?;
 
     let carried = Carried::from_imported(read.state);
@@ -673,8 +727,33 @@ pub(crate) async fn import_identity(
     info.warnings = read.warnings;
 
     audit_saved_identity_import(context, &source_kind, &info).await?;
+    record_import_widening(approved_by.as_deref(), &existing_domains, &info, context).await;
 
     Ok(info)
+}
+
+async fn record_import_widening(
+    approved_by: Option<&str>,
+    existing_domains: &[String],
+    info: &SavedIdentityInfo,
+    context: &CallContext,
+) {
+    let Some(person) = approved_by else {
+        return;
+    };
+    let widened = widened_identity_domains(existing_domains, &info.domains);
+    if !widened.is_empty() {
+        record_saved_identity_domains_widened(
+            context.engine(),
+            None,
+            person,
+            &info.name,
+            existing_domains,
+            &info.domains,
+            &widened,
+        )
+        .await;
+    }
 }
 
 async fn audit_saved_identity_import(
@@ -797,11 +876,20 @@ async fn read_import_source(
     match source {
         SessionSource::StateFile {
             path,
+            upload,
             format,
             key,
             domains,
         } => {
-            read_state_file_source(&path, format, key.as_deref(), domains.as_deref(), context).await
+            read_state_file_source(
+                path.as_deref(),
+                upload.as_deref(),
+                format,
+                key.as_deref(),
+                domains.as_deref(),
+                context,
+            )
+            .await
         }
         SessionSource::CookieHeader { header, domain } => {
             let state = crate::state_import::parse_cookie_header(&header, &domain)
@@ -877,13 +965,34 @@ async fn read_import_source(
 }
 
 async fn read_state_file_source(
-    path: &str,
+    path: Option<&str>,
+    upload: Option<&str>,
     format: Option<StateFileFormat>,
     key: Option<&str>,
     domains: Option<&[String]>,
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
-    let bytes = read_file_capped(path, context).await?;
+    let bytes = match (path, upload) {
+        (Some(path), None) => read_file_capped(path, context).await?,
+        (None, Some(body)) => {
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "uploaded `state_file` exceeds maximum size of {} bytes",
+                        crate::state_import::MAX_STATE_FILE_BYTES
+                    ),
+                ));
+            }
+            body.as_bytes().to_vec()
+        }
+        _ => {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "`state_file` requires either `path` or `upload`, not both",
+            ));
+        }
+    };
     let detected = format.unwrap_or_else(|| crate::state_import::detect_format(&bytes));
     let mut bundle_identity = None;
     let state = match detected {
@@ -1028,10 +1137,14 @@ pub(crate) async fn export_bundle(
     let name = validate_name(&params.name)?;
     let recipient =
         parse_export_recipient(params.public_key.as_deref(), params.passphrase.as_deref())?;
+    let domains = existing_identity_domains(&name, context).await;
     approve_model_action(
         approvals,
         context,
-        ApprovalAction::ExportIdentity { name: name.clone() },
+        ApprovalAction::ExportIdentity {
+            name: name.clone(),
+            domains,
+        },
     )
     .await?;
 
@@ -1119,18 +1232,42 @@ pub(crate) async fn export_storage_state(
         )
     })?;
 
-    audit(
-        context,
-        None,
-        &SAVED_IDENTITY_EXPORTED,
-        json!({
-            "name": name,
-            "format": "storage_state",
-            "cookie_count": cookie_count,
-            "origin_count": origin_count,
-        }),
-    )
-    .await?;
+    let origin = Origin {
+        actor: Actor::Person {
+            name: context.person(),
+        },
+        surface: Some(context.surface()),
+        layer: None,
+        run_id: None,
+    };
+    let now = context.engine().clock().timestamp();
+    context
+        .engine()
+        .audit()
+        .record(
+            &origin,
+            &SAVED_IDENTITY_EXPORTED,
+            json!({
+                "name": name,
+                "format": "storage_state",
+                "clear_text": true,
+                "domains": loaded.info.domains,
+                "cookie_count": cookie_count,
+                "origin_count": origin_count,
+            }),
+            now,
+        )
+        .await
+        .map(drop)
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "could not record `{}` in the Audit log: {error}",
+                    SAVED_IDENTITY_EXPORTED.name
+                ),
+            )
+        })?;
 
     Ok(IdentityStorageStateExported {
         name,

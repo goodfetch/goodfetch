@@ -2093,6 +2093,7 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_WAIT_FOR_COUNT,
         pause::PAGE_PAUSE,
         pause::PAGE_PAUSE_ANSWER,
+        pause::HUMAN_PAUSE_ANSWER,
         pause::NEEDS_YOU_ANSWER_APPROVAL,
         session::SESSION_SAVE_IDENTITY,
         storage::SESSION_COOKIES,
@@ -2159,6 +2160,7 @@ pub const ENTRIES: Entries = Entries {
         NOT_VERIFIED,
         PAGE_NAVIGATED_DURING_CALL,
         pause::HUMAN_PAUSE_DECLINED,
+        pause::HUMAN_PAUSE_CONDITION_UNMET,
         session::PROFILE_DIRECTORY_IN_USE,
         session::PROFILE_DIRECTORY_BROWSER_MISMATCH,
         session::PROFILE_DIRECTORY_NEWER_THAN_BROWSER,
@@ -2191,7 +2193,9 @@ pub const ENTRIES: Entries = Entries {
         cdp_session::CDP_SESSION_ATTACHED,
         session::LOGIN_IMPORTED,
         session::LOGIN_BORROWED,
+        session::SESSION_SOURCE_DOMAINS_WIDENED,
         pause::APPROVAL_REQUESTED,
+        pause::HUMAN_PAUSE,
     ],
 };
 

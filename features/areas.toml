@@ -1134,6 +1134,12 @@ number = 5
 kind = "setting"
 prefix = "session.source"
 
+# Area 12's Session source rules (#1075, spec #1937, ADR 0056).
+[[area]]
+number = 12
+kind = "setting"
+prefix = "session.allowed_sources"
+
 # A crawl's Session pool (#920, ADR 0088): its keys are area 6's.
 [[area]]
 number = 6
@@ -2183,6 +2189,17 @@ number = 12
 kind = "command"
 prefix = "needs-you"
 
+# Area 12's Human pauses in "Needs you" and the Live view (#967, spec #1937).
+[[area]]
+number = 12
+kind = "operation"
+prefix = "human_pause.answer"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "human_pause_condition_unmet"
+
 # Area 12's Live view (ADR 0031, spec #1937): its settings and the Error
 # code of a full channel. Live hiding stays area 5's.
 [[area]]
@@ -2204,6 +2221,23 @@ prefix = "live_view.tier"
 number = 12
 kind = "error"
 prefix = "live_view_viewer_limit"
+
+# Area 12's Live view control lock (#974, spec #1937): timings, headful
+# desktop window focus, and permission refusals.
+[[area]]
+number = 12
+kind = "setting"
+prefix = "live_view.control."
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.control"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "permission_denied"
 
 # The Error code a Client raises when its Connection drops (#817).
 [[area]]

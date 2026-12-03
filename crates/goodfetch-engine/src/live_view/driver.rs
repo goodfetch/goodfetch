@@ -1,8 +1,13 @@
 //! The driver: one task, the feed, per Session somebody watches, which
-//! captures it by its best tier that works and publishes the newest frame;
-//! each viewer's [`Viewing`] takes that frame once it acknowledged the one
-//! before, so a slow viewer holds up neither the capture nor another
-//! viewer, and no frame waits behind another.
+//! captures it by its best tier that works, owns its control lock and idle /
+//! request timers, and publishes the newest frame; each viewer's [`Viewing`]
+//! takes that frame once it acknowledged the one before, so a slow viewer
+//! holds up neither the capture nor another viewer, and no frame waits behind
+//! another.
+//!
+//! Size: one concern, the single per-Session Live view actor (`Feed`) and its
+//! viewer handles (`Viewing`), which share the watch table, control-lock
+//! commands, mailboxes, and timers under one event loop.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -10,14 +15,33 @@ use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
+use goodfetch_protocol::accounts::{PERMISSION_DENIED, PermissionDeniedDetails};
+use goodfetch_protocol::audit::Actor;
+use goodfetch_protocol::catalog::SharedTypeValue;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
-    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTab, LiveViewTier,
+    LIVE_VIEW_CONTROL_HANDED_BACK, LIVE_VIEW_CONTROL_TAKEN, LIVE_VIEW_INPUT_ENDED,
+    LIVE_VIEW_INPUT_STARTED, LiveViewControl, LiveViewControlAct, LiveViewControlOutcome,
+    LiveViewControlRequestEnd, LiveViewEnd, LiveViewEngineMessage, LiveViewInput,
+    LiveViewPauseAnswer, LiveViewReleaseReason, LiveViewScreen, LiveViewTab, LiveViewTier,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
-use tokio::sync::watch;
+use goodfetch_protocol::run::RunId;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use super::{FrameSize, FrameSource, SourceFrame, VideoOutput, WatchFailure, WatchedSessions};
+use super::control_lock::{
+    self, ControlAudit, ControlDecision, ControlEffect, ControlLockEvent, ControlLockState,
+    ControlRefusal, Holder, TakeOutcome,
+};
+use super::{
+    ControlTimings, FrameSize, FrameSource, LiveViewInputDispatcher, LiveViewPauseResponder,
+    SourceFrame, VideoOutput, ViewerRole, WatchFailure, WatchedPause, WatchedSessions,
+};
+use crate::audit::{AuditLog, Origin};
+use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::tasks::{OwnerKind, TaskOwner};
 
@@ -39,6 +63,7 @@ struct Inner {
     sessions: Arc<[Arc<dyn WatchedSessions>]>,
     owner: TaskOwner,
     clock: Clock,
+    audit: OnceLock<AuditLog>,
     watches: Mutex<Watches>,
 }
 
@@ -56,11 +81,40 @@ impl Watches {
     }
 }
 
-/// A watched Session: its feed's number, its viewers and what it shows.
+/// Commands routed from viewer channels to the single per-Session [`Feed`]
+/// actor that owns the control lock (ADR 0128).
+enum FeedCommand {
+    /// A new viewer joined the Session.
+    ViewerJoined {
+        viewer: u64,
+        mailbox: mpsc::UnboundedSender<LiveViewEngineMessage>,
+    },
+    /// A viewer disconnected from the Session.
+    ViewerLeft { holder: Holder },
+    /// A viewer sent a control act (`take`, `hand_back`, `force`, `grant`, `deny`).
+    Control {
+        holder: Holder,
+        role: ViewerRole,
+        act: LiveViewControlAct,
+        reply: oneshot::Sender<Option<CallError>>,
+    },
+    /// A viewer sent an input event.
+    Input {
+        holder: Holder,
+        role: ViewerRole,
+        input: LiveViewInput,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A watched Session: its feed's number, its viewers, control commands, and
+/// what it shows.
 struct Watch {
     feed: u64,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
+    commands: mpsc::UnboundedSender<FeedCommand>,
 }
 
 /// Why a viewer was not admitted.
@@ -136,6 +190,7 @@ struct Showing {
     tier: LiveViewTier,
     tabs: Arc<[PageId]>,
     shown: Option<PageId>,
+    pause: Option<WatchedPause>,
     frame: Option<Arc<Frame>>,
     ended: Option<LiveViewEnd>,
 }
@@ -155,8 +210,17 @@ impl LiveView {
             sessions,
             owner: live_owner,
             clock,
+            audit: OnceLock::new(),
             watches,
         }))
+    }
+
+    /// Attaches the Daemon's Audit log so control-lock takeovers, hand-backs,
+    /// and input start/end are recorded through E2's single owner (ADRs 0031
+    /// and 0140).
+    pub(crate) fn with_audit(self, audit: AuditLog) -> Self {
+        let _ = self.0.audit.set(audit);
+        self
     }
 
     /// Whether this Live view currently knows an open Session with ID `session`
@@ -183,6 +247,8 @@ impl LiveView {
         screen: LiveViewScreen,
         limit: u64,
         tiers: Tiers,
+        person: String,
+        control_timings: ControlTimings,
     ) -> Result<Viewing, NotWatched> {
         let mut watches = self.0.watches();
         let viewer = watches.next_number();
@@ -196,7 +262,12 @@ impl LiveView {
                 admitted
             });
             return if admitted {
-                Ok(Viewing::new(viewer, watch))
+                let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
+                let _ = watch.commands.send(FeedCommand::ViewerJoined {
+                    viewer,
+                    mailbox: mailbox_tx,
+                });
+                Ok(Viewing::new(viewer, person, watch, mailbox_rx))
             } else {
                 Err(NotWatched::ViewerLimit)
             };
@@ -214,28 +285,39 @@ impl LiveView {
             .collect();
         let source = sources.pop_front().ok_or(NotWatched::NoTier)?;
         let mut tabs = found.tabs;
+        let mut pause = found.pause;
         let open: Arc<[PageId]> = tabs.borrow_and_update().as_slice().into();
+        let initial_pause = pause.borrow_and_update().clone();
         let (showing, shown) = watch::channel(Showing {
             tier: source.tier(),
             shown: open.last().cloned(),
             tabs: open,
+            pause: initial_pause,
             frame: None,
             ended: None,
         });
         let (viewers, watching) = watch::channel(Viewers::from([(viewer, screen)]));
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
         let watch = Watch {
             feed: watches.next_number(),
             viewers: Arc::new(viewers),
             showing: shown,
+            pause_responder: found.pause_responder,
+            commands: commands_tx,
         };
-        let viewing = Viewing::new(viewer, &watch);
+        let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
+        let mut mailboxes = BTreeMap::new();
+        mailboxes.insert(viewer, mailbox_tx);
         let feed = Feed {
             kept: Kept {
                 inner: Arc::clone(&self.0),
                 session: session.clone(),
                 feed: watch.feed,
             },
+            run_id: found.run_id,
             tabs,
+            pause: Some(pause),
             gone: BTreeSet::new(),
             source,
             sources,
@@ -244,6 +326,16 @@ impl LiveView {
             frames: 0,
             viewers: watching,
             showing,
+            input_dispatcher: found.input_dispatcher,
+            timings: found.control_timings.unwrap_or(control_timings),
+            control_lock: ControlLockState::Free,
+            waiting_after_release: false,
+            input_started: false,
+            idle_warning_at: None,
+            idle_release_at: None,
+            request_timeout_at: None,
+            commands: commands_rx,
+            mailboxes,
         };
         watches.open.insert(session.clone(), watch);
         drop(watches);
@@ -302,10 +394,13 @@ impl Drop for Kept {
     }
 }
 
-/// What feeds one watched Session.
+/// What feeds one watched Session, owning its capture loop and its control
+/// lock (ADR 0128).
 struct Feed {
     kept: Kept,
+    run_id: Option<RunId>,
     tabs: watch::Receiver<Vec<PageId>>,
+    pause: Option<watch::Receiver<Option<WatchedPause>>>,
     /// The tabs whose page its browser said is gone, until the Session
     /// drops them.
     gone: BTreeSet<PageId>,
@@ -321,11 +416,31 @@ struct Feed {
     frames: u64,
     viewers: watch::Receiver<Viewers>,
     showing: watch::Sender<Showing>,
+    input_dispatcher: Option<Arc<dyn LiveViewInputDispatcher>>,
+    timings: ControlTimings,
+    control_lock: ControlLockState,
+    /// `true` after an idle release or holder disconnect: control stays at
+    /// `Waiting`, never returning to `Automation`, until taken again or
+    /// handed back/resolved (ADR 0031, story:12-52).
+    waiting_after_release: bool,
+    /// `true` once the current holder sent at least one input event; reset
+    /// when input ends and `live_view_input_ended` is recorded.
+    input_started: bool,
+    idle_warning_at: Option<Instant>,
+    idle_release_at: Option<Instant>,
+    request_timeout_at: Option<Instant>,
+    commands: mpsc::UnboundedReceiver<FeedCommand>,
+    mailboxes: BTreeMap<u64, mpsc::UnboundedSender<LiveViewEngineMessage>>,
 }
 
 impl Feed {
     async fn run(mut self) {
         let ended = self.feed().await;
+        if matches!(ended, Some(LiveViewEnd::SessionClosed)) {
+            let _ = self
+                .apply_lock_event(ControlLockEvent::SessionEnded, None)
+                .await;
+        }
         self.stop_capture().await;
         let Self { kept, showing, .. } = self;
         // The entry goes first, so a viewer told of the end and back again
@@ -339,11 +454,18 @@ impl Feed {
     /// Feeds the viewers until the last left, or until the end it answers.
     async fn feed(&mut self) -> Option<LiveViewEnd> {
         let stopping = self.kept.inner.owner.token().clone();
+        let clock = self.kept.inner.clock;
         loop {
+            while let Ok(command) = self.commands.try_recv() {
+                self.handle_command(command).await;
+            }
             let size = FrameSize::filling(self.viewers.borrow_and_update().values());
             let Some(size) = size else {
                 self.stop_capture().await;
                 if self.kept.retire() {
+                    while let Ok(command) = self.commands.try_recv() {
+                        self.handle_command(command).await;
+                    }
                     return None;
                 }
                 continue;
@@ -367,13 +489,44 @@ impl Feed {
                     self.capturing = Some((page, size));
                 }
             }
+            let idle_warning_at = self.idle_warning_at;
+            let idle_release_at = self.idle_release_at;
+            let request_timeout_at = self.request_timeout_at;
             let next = tokio::select! {
                 biased;
                 () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
+                Some(command) = self.commands.recv() => {
+                    self.handle_command(command).await;
+                    continue;
+                }
+                () = sleep_until_opt(clock, idle_warning_at), if idle_warning_at.is_some() => {
+                    self.idle_warning_at = None;
+                    let _ = self.apply_lock_event(ControlLockEvent::IdleWarning, None).await;
+                    continue;
+                }
+                () = sleep_until_opt(clock, request_timeout_at), if request_timeout_at.is_some() => {
+                    self.request_timeout_at = None;
+                    let _ = self.apply_lock_event(ControlLockEvent::RequestTimeout, None).await;
+                    continue;
+                }
+                () = sleep_until_opt(clock, idle_release_at), if idle_release_at.is_some() => {
+                    self.idle_release_at = None;
+                    let _ = self.apply_lock_event(ControlLockEvent::IdleRelease, None).await;
+                    continue;
+                }
                 changed = self.tabs.changed() => match changed {
                     Ok(()) => continue,
                     Err(_) => return Some(LiveViewEnd::SessionClosed),
                 },
+                changed = async {
+                    match self.pause.as_mut() {
+                        Some(pause) => pause.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.handle_pause_change(changed.is_ok()).await;
+                    continue;
+                }
                 // Its sender is the entry's, which this feed removes.
                 _ = self.viewers.changed() => continue,
                 next = self.source.next(), if self.capturing.is_some() => next,
@@ -388,6 +541,376 @@ impl Feed {
                     }
                 }
             }
+        }
+    }
+
+    async fn handle_pause_change(&mut self, ok: bool) {
+        if !ok {
+            self.pause = None;
+            return;
+        }
+        let Some(pause) = self.pause.as_mut() else {
+            return;
+        };
+        let current = pause.borrow_and_update().clone();
+        let mut pause_resolved = false;
+        self.showing.send_if_modified(|showing| {
+            if showing.pause == current {
+                false
+            } else {
+                pause_resolved = showing.pause.is_some() && current.is_none();
+                showing.pause = current;
+                true
+            }
+        });
+        if pause_resolved {
+            let _ = self
+                .apply_lock_event(ControlLockEvent::PauseResolved, None)
+                .await;
+        }
+    }
+
+    async fn handle_command(&mut self, command: FeedCommand) {
+        match command {
+            FeedCommand::ViewerJoined { viewer, mailbox } => {
+                let current = self.control_message_for(viewer);
+                if self.control_lock.holder().is_some() || self.waiting_after_release {
+                    let _ = mailbox.send(current);
+                }
+                self.mailboxes.insert(viewer, mailbox);
+            }
+            FeedCommand::ViewerLeft { holder } => {
+                self.mailboxes.remove(&holder.connection);
+                let _ = self
+                    .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None)
+                    .await;
+            }
+            FeedCommand::Control {
+                holder,
+                role,
+                act,
+                reply,
+            } => {
+                let answer = match act {
+                    LiveViewControlAct::Take => {
+                        if role == ViewerRole::Viewer {
+                            Some(permission_denied("member or operator"))
+                        } else {
+                            self.apply_lock_event(ControlLockEvent::Take(holder), None)
+                                .await
+                        }
+                    }
+                    LiveViewControlAct::HandBack => {
+                        if role == ViewerRole::Viewer {
+                            Some(permission_denied("member or operator"))
+                        } else {
+                            self.apply_lock_event(ControlLockEvent::HandBack(holder), None)
+                                .await
+                        }
+                    }
+                    LiveViewControlAct::Force => {
+                        if role == ViewerRole::Operator {
+                            self.apply_lock_event(ControlLockEvent::Force(holder), None)
+                                .await
+                        } else {
+                            Some(permission_denied("operator"))
+                        }
+                    }
+                    LiveViewControlAct::Grant => {
+                        self.apply_lock_event(
+                            ControlLockEvent::Answer {
+                                by: holder,
+                                decision: ControlDecision::Grant,
+                            },
+                            None,
+                        )
+                        .await
+                    }
+                    LiveViewControlAct::Deny => {
+                        self.apply_lock_event(
+                            ControlLockEvent::Answer {
+                                by: holder,
+                                decision: ControlDecision::Deny,
+                            },
+                            None,
+                        )
+                        .await
+                    }
+                };
+                let _ = reply.send(answer);
+            }
+            FeedCommand::Input {
+                holder,
+                role,
+                input,
+                done,
+            } => {
+                if role != ViewerRole::Viewer {
+                    let _ = self
+                        .apply_lock_event(ControlLockEvent::Input(holder), Some(input))
+                        .await;
+                }
+                let _ = done.send(());
+            }
+        }
+    }
+
+    async fn apply_lock_event(
+        &mut self,
+        event: ControlLockEvent,
+        mut input: Option<LiveViewInput>,
+    ) -> Option<CallError> {
+        let prev_holder = self.control_lock.holder().cloned();
+        let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
+        let was_waiting = self.waiting_after_release;
+        let current = std::mem::replace(&mut self.control_lock, ControlLockState::Free);
+        let outcome = control_lock::transition(current, event);
+        self.control_lock = outcome.state;
+        if let Some(ControlRefusal::PermissionDenied) = outcome.refusal {
+            return Some(permission_denied("current control holder"));
+        }
+
+        let mut recorded_release_for_prev = false;
+        for effect in outcome.effects {
+            self.apply_effect(
+                effect,
+                prev_holder.as_ref(),
+                &mut input,
+                &mut recorded_release_for_prev,
+            )
+            .await;
+        }
+
+        if matches!(self.control_lock, ControlLockState::Ended)
+            && self.input_started
+            && let Some(prev) = &prev_holder
+        {
+            self.record_input_ended(&prev.principal, "session_ended")
+                .await;
+        }
+
+        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        self.update_lock_timers(holder_changed, was_contested);
+        if holder_changed || was_waiting != self.waiting_after_release {
+            self.broadcast_control();
+        }
+        None
+    }
+
+    async fn apply_effect(
+        &mut self,
+        effect: ControlEffect,
+        prev_holder: Option<&Holder>,
+        input: &mut Option<LiveViewInput>,
+        recorded_release_for_prev: &mut bool,
+    ) {
+        match effect {
+            ControlEffect::TakeReply { to, outcome } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlResult {
+                        outcome: protocol_take_outcome(outcome),
+                    },
+                );
+            }
+            ControlEffect::ShowRequest { to, requester } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequest {
+                        requester: requester.principal,
+                    },
+                );
+            }
+            ControlEffect::RequestDenied { to } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequestEnded {
+                        reason: LiveViewControlRequestEnd::Denied,
+                    },
+                );
+            }
+            ControlEffect::RequestDropped { to } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequestEnded {
+                        reason: LiveViewControlRequestEnd::Dropped,
+                    },
+                );
+            }
+            ControlEffect::Released { to, reason } => {
+                self.send_to(to.connection, LiveViewEngineMessage::Released { reason });
+                let reason_str = release_reason_name(reason);
+                self.record_release(&to.principal, reason_str, prev_holder == Some(&to))
+                    .await;
+                *recorded_release_for_prev = true;
+            }
+            ControlEffect::Granted { .. }
+            | ControlEffect::DropInput
+            | ControlEffect::StopConsentRunner => {}
+            ControlEffect::IdleWarning { to } => {
+                self.send_to(to.connection, LiveViewEngineMessage::IdleWarning);
+            }
+            ControlEffect::DispatchInput { by } => {
+                self.dispatch_holder_input(&by.principal, input.take())
+                    .await;
+            }
+            ControlEffect::RestartIdleTimers => {
+                let now = self.kept.inner.clock.now();
+                self.idle_warning_at = Some(now + self.timings.idle_warning);
+                self.idle_release_at = Some(now + self.timings.idle_release);
+            }
+            ControlEffect::RunPageCheckAndEndPause | ControlEffect::ResumeAutomation => {
+                self.waiting_after_release = false;
+            }
+            ControlEffect::ReturnToWaiting => {
+                self.waiting_after_release = true;
+                if !*recorded_release_for_prev && let Some(prev) = prev_holder {
+                    self.record_release(&prev.principal, "viewer_left", true)
+                        .await;
+                    *recorded_release_for_prev = true;
+                }
+            }
+            ControlEffect::Audit(ControlAudit::Taken { holder, forced }) => {
+                if !*recorded_release_for_prev
+                    && let Some(prev) = prev_holder
+                    && prev != &holder
+                {
+                    let reason = if forced { "forced" } else { "granted" };
+                    self.record_release(&prev.principal, reason, true).await;
+                }
+                self.waiting_after_release = false;
+                let session_id = self.kept.session.0.clone();
+                self.record_audit(
+                    &LIVE_VIEW_CONTROL_TAKEN,
+                    &holder.principal,
+                    json!({ "session_id": session_id, "forced": forced }),
+                )
+                .await;
+            }
+            ControlEffect::Audit(ControlAudit::HandedBack { holder }) => {
+                self.record_release(&holder.principal, "hand_back", true)
+                    .await;
+            }
+        }
+    }
+
+    async fn dispatch_holder_input(&mut self, person: &str, input: Option<LiveViewInput>) {
+        if !self.input_started {
+            self.input_started = true;
+            let session_id = self.kept.session.0.clone();
+            self.record_audit(
+                &LIVE_VIEW_INPUT_STARTED,
+                person,
+                json!({ "session_id": session_id }),
+            )
+            .await;
+        }
+        let shown_page = self.showing.borrow().shown.clone();
+        if let (Some(dispatcher), Some(payload), Some(page)) =
+            (&self.input_dispatcher, input, shown_page)
+            && let Err(error) = dispatcher.dispatch(&page, payload).await
+        {
+            tracing::debug!(%error, page_id = %page.0, "Live view input dispatch failed");
+        }
+    }
+
+    async fn record_input_ended(&mut self, person: &str, reason: &str) {
+        self.input_started = false;
+        let session_id = self.kept.session.0.clone();
+        self.record_audit(
+            &LIVE_VIEW_INPUT_ENDED,
+            person,
+            json!({ "session_id": session_id, "reason": reason }),
+        )
+        .await;
+    }
+
+    async fn record_release(&mut self, person: &str, reason: &str, close_input: bool) {
+        if close_input && self.input_started {
+            self.record_input_ended(person, reason).await;
+        }
+        let session_id = self.kept.session.0.clone();
+        self.record_audit(
+            &LIVE_VIEW_CONTROL_HANDED_BACK,
+            person,
+            json!({ "session_id": session_id, "reason": reason }),
+        )
+        .await;
+    }
+
+    fn update_lock_timers(&mut self, holder_changed: bool, was_contested: bool) {
+        if holder_changed {
+            match &self.control_lock {
+                ControlLockState::Held(_) | ControlLockState::Contested { .. } => {
+                    let now = self.kept.inner.clock.now();
+                    self.idle_warning_at = Some(now + self.timings.idle_warning);
+                    self.idle_release_at = Some(now + self.timings.idle_release);
+                }
+                ControlLockState::Free | ControlLockState::Ended => {
+                    self.idle_warning_at = None;
+                    self.idle_release_at = None;
+                }
+            }
+        }
+        let now_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
+        if !was_contested && now_contested {
+            self.request_timeout_at =
+                Some(self.kept.inner.clock.now() + self.timings.request_timeout);
+        } else if was_contested && !now_contested {
+            self.request_timeout_at = None;
+        }
+    }
+
+    fn send_to(&self, viewer: u64, message: LiveViewEngineMessage) {
+        if let Some(mailbox) = self.mailboxes.get(&viewer) {
+            let _ = mailbox.send(message);
+        }
+    }
+
+    fn control_message_for(&self, viewer: u64) -> LiveViewEngineMessage {
+        match self.control_lock.holder() {
+            Some(holder) if holder.connection == viewer => LiveViewEngineMessage::Control {
+                holder: LiveViewControl::You,
+                holder_name: Some(holder.principal.clone()),
+            },
+            Some(holder) => LiveViewEngineMessage::Control {
+                holder: LiveViewControl::Another,
+                holder_name: Some(holder.principal.clone()),
+            },
+            None if self.waiting_after_release || self.showing.borrow().pause.is_some() => {
+                LiveViewEngineMessage::Control {
+                    holder: LiveViewControl::Waiting,
+                    holder_name: None,
+                }
+            }
+            None => LiveViewEngineMessage::Control {
+                holder: LiveViewControl::Automation,
+                holder_name: None,
+            },
+        }
+    }
+
+    fn broadcast_control(&self) {
+        for (&viewer, mailbox) in &self.mailboxes {
+            let _ = mailbox.send(self.control_message_for(viewer));
+        }
+    }
+
+    async fn record_audit(&mut self, kind: &'static SharedTypeValue, person: &str, details: Value) {
+        let Some(audit) = self.kept.inner.audit.get() else {
+            return;
+        };
+        let origin = Origin {
+            actor: Actor::Person {
+                name: person.to_owned(),
+            },
+            surface: None,
+            layer: None,
+            run_id: self.run_id.clone(),
+        };
+        let now = self.kept.inner.clock.timestamp();
+        if let Err(error) = audit.record(&origin, kind, details, now).await {
+            tracing::warn!(%error, kind = kind.name, "could not record Live view control entry in Audit log");
         }
     }
 
@@ -509,15 +1032,36 @@ impl Feed {
     }
 }
 
+/// The tab list state last sent to a viewer.
+struct ToldTabs {
+    tabs: Arc<[PageId]>,
+    shown: Option<PageId>,
+    paused: Option<PageId>,
+}
+
+/// The Human pause state last sent to a viewer.
+enum ToldPause {
+    Unsent,
+    Sent(Option<WatchedPause>),
+}
+
 /// One viewer's side of a watched Session: what it was told and how far it
 /// acknowledged. Dropping it leaves.
 pub(super) struct Viewing {
     viewer: u64,
+    person: String,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
+    commands: mpsc::UnboundedSender<FeedCommand>,
+    mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+    buffered: VecDeque<LiveViewEngineMessage>,
     tier: LiveViewTier,
-    /// The tabs and the page shown it was told; none before the first.
-    tabs: Option<(Arc<[PageId]>, Option<PageId>)>,
+    /// The tabs, the page shown, and the paused page it was told; none before
+    /// the first.
+    tabs: Option<ToldTabs>,
+    /// The pause state last told to this viewer.
+    pause: ToldPause,
     /// The last frame sent to it, 0 before the first.
     sent: u64,
     /// Whether it has that frame to acknowledge still.
@@ -525,19 +1069,89 @@ pub(super) struct Viewing {
 }
 
 impl Viewing {
-    fn new(viewer: u64, watch: &Watch) -> Self {
+    fn new(
+        viewer: u64,
+        person: String,
+        watch: &Watch,
+        mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+    ) -> Self {
         let mut showing = watch.showing.clone();
         showing.mark_changed();
         let tier = showing.borrow().tier;
         Self {
             viewer,
+            person,
             viewers: Arc::clone(&watch.viewers),
             showing,
+            pause_responder: watch.pause_responder.clone(),
+            commands: watch.commands.clone(),
+            mailbox,
+            buffered: VecDeque::new(),
             tier,
             tabs: None,
+            pause: ToldPause::Unsent,
             sent: 0,
             unacknowledged: false,
         }
+    }
+
+    fn holder(&self) -> Holder {
+        Holder::new(self.viewer, self.person.clone())
+    }
+
+    /// Routes a viewer's control act through the Feed's control lock actor.
+    pub(super) async fn control(
+        &self,
+        act: LiveViewControlAct,
+        role: ViewerRole,
+    ) -> Option<CallError> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .commands
+            .send(FeedCommand::Control {
+                holder: self.holder(),
+                role,
+                act,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.await.unwrap_or(None)
+    }
+
+    /// Routes a viewer's input event through the Feed's control lock actor.
+    pub(super) async fn input(&self, input: LiveViewInput, role: ViewerRole) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .commands
+            .send(FeedCommand::Input {
+                holder: self.holder(),
+                role,
+                input,
+                done: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    /// Delivers a viewer's pause answer (`done` or `decline`) to the Session's
+    /// waiting Human pause.
+    pub(super) async fn answer_pause(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Result<(), CallError> {
+        let Some(responder) = &self.pause_responder else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "no Human pause is waiting on this Session",
+            ));
+        };
+        responder.answer(answer, person).await
     }
 
     /// The tier it was last told.
@@ -561,14 +1175,27 @@ impl Viewing {
         }
     }
 
-    /// Waits until the Session shows something it was not told.
+    /// Waits until the Session shows something it was not told, or a directed
+    /// control message arrives in this viewer's mailbox.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future loses no change.
+    /// Dropping the future loses no change or message.
     pub(super) async fn changed(&mut self) {
-        // With no feed left, what it ended with is what `news` tells next.
-        let _ = self.showing.changed().await;
+        if !self.buffered.is_empty() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            msg = self.mailbox.recv() => {
+                if let Some(msg) = msg {
+                    self.buffered.push_back(msg);
+                } else {
+                    let _ = self.showing.changed().await;
+                }
+            }
+            _ = self.showing.changed() => {}
+        }
     }
 
     /// What the viewer was not told yet but its frames, an `ended` last.
@@ -580,20 +1207,44 @@ impl Viewing {
             self.tier = showing.tier;
             news.push(LiveViewEngineMessage::Tier { tier: self.tier });
         }
-        let told = self
-            .tabs
-            .as_ref()
-            .is_some_and(|(tabs, shown)| *tabs == showing.tabs && *shown == showing.shown);
+        let paused_page = showing.pause.as_ref().map(|pause| pause.page.clone());
+        let told = self.tabs.as_ref().is_some_and(|told| {
+            told.tabs == showing.tabs && told.shown == showing.shown && told.paused == paused_page
+        });
         if !told {
             let (tabs, shown) = (Arc::clone(&showing.tabs), showing.shown.clone());
             news.push(LiveViewEngineMessage::Tabs {
                 tabs: tabs
                     .iter()
-                    .map(|page| LiveViewTab { page: page.clone() })
+                    .map(|page| LiveViewTab {
+                        page: page.clone(),
+                        paused: paused_page.as_ref() == Some(page),
+                    })
                     .collect(),
                 shown: shown.clone(),
             });
-            self.tabs = Some((tabs, shown));
+            self.tabs = Some(ToldTabs {
+                tabs,
+                shown,
+                paused: paused_page,
+            });
+        }
+        let pause_changed = match &self.pause {
+            ToldPause::Unsent => showing.pause.is_some(),
+            ToldPause::Sent(told_pause) => *told_pause != showing.pause,
+        };
+        if pause_changed {
+            let current = showing.pause.clone();
+            news.push(pause_message(current.as_ref()));
+            self.pause = ToldPause::Sent(current);
+        } else if matches!(self.pause, ToldPause::Unsent) {
+            self.pause = ToldPause::Sent(None);
+        }
+        while let Some(msg) = self.buffered.pop_front() {
+            news.push(msg);
+        }
+        while let Ok(msg) = self.mailbox.try_recv() {
+            news.push(msg);
         }
         // A feed gone without a word panicked.
         let ended = showing
@@ -635,10 +1286,76 @@ impl Viewing {
 
 impl Drop for Viewing {
     fn drop(&mut self) {
+        let _ = self.commands.send(FeedCommand::ViewerLeft {
+            holder: self.holder(),
+        });
         self.viewers.send_if_modified(|viewers| {
             viewers.remove(&self.viewer);
             true
         });
+    }
+}
+
+fn permission_denied(required: &str) -> CallError {
+    CallError::new(
+        &PERMISSION_DENIED,
+        format!("Live view control action requires `{required}`"),
+        &PermissionDeniedDetails {
+            required: required.to_owned(),
+        },
+    )
+}
+
+fn protocol_take_outcome(outcome: TakeOutcome) -> LiveViewControlOutcome {
+    match outcome {
+        TakeOutcome::Granted => LiveViewControlOutcome::Granted,
+        TakeOutcome::Queued {
+            holder,
+            pending_requester,
+        } => LiveViewControlOutcome::Queued {
+            holder: holder.principal,
+            pending_requester: pending_requester.map(|r| r.principal),
+        },
+    }
+}
+
+fn release_reason_name(reason: LiveViewReleaseReason) -> &'static str {
+    match reason {
+        LiveViewReleaseReason::Idle => "idle_release",
+        LiveViewReleaseReason::Forced => "forced",
+        LiveViewReleaseReason::Granted => "granted",
+        LiveViewReleaseReason::PauseResolved => "pause_resolved",
+    }
+}
+
+async fn sleep_until_opt(clock: Clock, deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => clock.sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Converts an optional [`WatchedPause`] to `LiveViewEngineMessage::Pause`.
+fn pause_message(pause: Option<&WatchedPause>) -> LiveViewEngineMessage {
+    match pause {
+        Some(pause) => LiveViewEngineMessage::Pause {
+            pause: Some(pause.id.clone()),
+            page: Some(pause.page.clone()),
+            reason: pause.reason.clone(),
+            until: pause.until.clone(),
+            raised_by: Some(pause.raised_by.clone()),
+            since: Some(pause.since),
+            deadline: pause.deadline,
+        },
+        None => LiveViewEngineMessage::Pause {
+            pause: None,
+            page: None,
+            reason: None,
+            until: None,
+            raised_by: None,
+            since: None,
+            deadline: None,
+        },
     }
 }
 
@@ -648,5 +1365,14 @@ pub(super) fn watched(
     tabs: watch::Receiver<Vec<PageId>>,
     sources: Vec<Box<dyn FrameSource>>,
 ) -> super::WatchedSession {
-    super::WatchedSession { tabs, sources }
+    let (_, pause) = watch::channel(None);
+    super::WatchedSession {
+        tabs,
+        sources,
+        pause,
+        pause_responder: None,
+        input_dispatcher: None,
+        control_timings: None,
+        run_id: None,
+    }
 }

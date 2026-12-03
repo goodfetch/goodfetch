@@ -58,15 +58,17 @@ use serde_json::{Map, Value};
 
 use goodfetch_protocol::connection::{NOT_IN_PRODUCT, PERSON_REQUIRED, PersonRequiredDetails};
 use goodfetch_protocol::daemon::{DAEMON_DRAINING, DaemonDrainingDetails};
+use goodfetch_protocol::page::browser_host::BROWSER_HOST;
 use goodfetch_protocol::plugin::{PLUGIN_CHANGED, PluginChangedDetails};
 use goodfetch_protocol::secrets::{
     RUN_KEY_MISMATCH, RUN_STATE_KEY_REFERENCE, RunKeyMismatchDetails,
 };
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SETTING_INVALID,
-    SETTING_LOCKED, SETTING_NOT_APPLICABLE, SETTING_UNKNOWN, SettingInvalidDetails,
-    SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsLayer,
-    TIMEOUT_CLOSE, TIMEOUT_RUN,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_ALLOWED_SOURCES,
+    SESSION_SOURCE, SETTING_INVALID, SETTING_LOCKED, SETTING_NOT_APPLICABLE, SETTING_UNKNOWN,
+    SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails,
+    SettingUnknownDetails, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_RUN,
 };
 
 use crate::call_error::{CallError, named};
@@ -82,8 +84,8 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection,
-    beneath_connection_for_run, check_scope,
+    self, Opening, Resolved, RunSettings, SessionSourcePolicy, SettingsError, beneath_connection,
+    beneath_connection_for_run, check_scope, check_session_source_policy,
 };
 
 pub mod accounts;
@@ -1261,6 +1263,62 @@ fn check_accept_plugin_change_surface(
     Ok(())
 }
 
+/// Builds ADR 0056's [`SessionSourcePolicy`] from `resolved` settings and
+/// the calling `context`.
+#[must_use]
+pub fn session_source_policy(
+    resolved: &Resolved,
+    context: &CallContext,
+    acting_for_model_or_recipe: bool,
+    for_import: bool,
+) -> SessionSourcePolicy {
+    let allowed_sources = resolved
+        .value(&SESSION_ALLOWED_SOURCES)
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect()
+        });
+    let browser_host_served = resolved
+        .effective(&BROWSER_HOST)
+        .is_some_and(|effective| !effective.value.is_null());
+    SessionSourcePolicy {
+        daemon_with_accounts: context.has_accounts(),
+        allowed_sources,
+        browser_host_served,
+        require_cdp_url_domains: acting_for_model_or_recipe || for_import,
+    }
+}
+
+/// Checks `resolved`'s effective `session.source`, when set, against ADR
+/// 0056's rules for `context` where a Run starts (whichever Client started it).
+///
+/// # Errors
+///
+/// `setting_invalid`, `setting_not_applicable`, or `setting_locked`, each
+/// naming its fix.
+pub fn check_run_session_source(
+    resolved: &Resolved,
+    context: &CallContext,
+    is_recipe_run: bool,
+) -> Result<(), CallError> {
+    let Some(effective) = resolved.effective(&SESSION_SOURCE) else {
+        return Ok(());
+    };
+    if effective.value.is_null() {
+        return Ok(());
+    }
+    let Ok(source) = serde_json::from_value::<SessionSource>(effective.value.clone()) else {
+        return Ok(());
+    };
+    let acting_for_model_or_recipe =
+        effective.for_model || context.surface().acts_for_model() || is_recipe_run;
+    let policy = session_source_policy(resolved, context, acting_for_model_or_recipe, false);
+    check_session_source_policy(&source, effective.layer, &policy)
+        .map_err(|error| settings_error(&error, context))
+}
+
 async fn open_collie_run_settings(
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
     raw_settings: &serde_json::Map<String, serde_json::Value>,
@@ -1292,6 +1350,7 @@ async fn open_collie_run_settings(
         .await
         .map_err(|error| settings_error(&error, context))?;
     let settings = settings.with_unapplied(inherited_unapplied);
+    check_run_session_source(settings.resolved(), context, false)?;
     check_run_plugins_in_product(raw_settings, context).await?;
     check_run_extractor_known(settings.resolved(), context).await?;
     Ok(settings)

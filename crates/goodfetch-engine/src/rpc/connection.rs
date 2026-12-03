@@ -569,6 +569,8 @@ async fn watch(
     let channel = live_view::Channel {
         live_view: daemon.live_view(),
         token: Arc::from(token),
+        person: Arc::from(engine.person()),
+        role: live_view::ViewerRole::Operator,
         masks,
         clock: engine.clock(),
         admission: live_view::Admission::of(machine.resolved().ok()),

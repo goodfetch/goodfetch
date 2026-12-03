@@ -1701,3 +1701,202 @@ fn model_client_observes_nothing_during_human_pause_while_program_reads_normally
         trace[0]
     );
 }
+
+/// A Human pause joins "Needs you" as `human_pause` with its Session, page,
+/// reason, `until`, `raised_by`, `since`, and `deadline`; `human_pause.answer`
+/// is refused on non-person surfaces with `person_required`, returns
+/// `human_pause_condition_unmet` for `done` while `until` does not hold,
+/// accepts `done` when there is no `until`, and ends with
+/// `human_pause_declined` carrying the note on `decline`, recording each in
+/// the Audit log and removing the item from "Needs you".
+///
+/// Covers: story:12-33, story:12-34, operation:human_pause.answer, error:human_pause_condition_unmet, error:human_pause_declined
+#[test]
+fn needs_you_lists_human_pause_and_human_pause_answer_checks_until_and_declines() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let engine1 = real_collie_engine(RecordingGate::new());
+
+    real_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+
+        let driver = async {
+            let mut client = RpcClient::connect(&dialer, "cli", Value::Null).await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .await;
+            let opened = client
+                .call("run.new_page", &json!({ "run_id": RUN }))
+                .await;
+            let session_id = opened["session_id"].as_str().unwrap().to_owned();
+            let page_id = opened["page_id"].as_str().unwrap().to_owned();
+
+            // 1. Pause with unmet `until`: listed in `needs_you.list`; `done`
+            //    answers `human_pause_condition_unmet`; `decline` with note ends it.
+            let before = client
+                .call("run.progress", &json!({ "run_id": RUN }))
+                .await;
+            let pause_req = client
+                .start(
+                    "page.pause",
+                    &json!({
+                        "page_id": page_id,
+                        "reason": "complete login",
+                        "until": { "kind": "url", "url": { "kind": "glob", "pattern": "**/account" } },
+                    }),
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.progress",
+                    &json!({ "run_id": RUN, "after": before["position"] }),
+                )
+                .await;
+
+            let listed = client
+                .call("needs_you.list", &json!({ "kinds": ["human_pause"] }))
+                .await;
+            let items = listed["items"].as_array().expect("items array");
+            assert_eq!(items.len(), 1, "expected 1 human_pause item: {listed}");
+            let item = &items[0];
+            let pause_id = item["id"].as_str().unwrap().to_owned();
+            assert_eq!(item["kind"], json!("human_pause"));
+            assert_eq!(item["run"], json!(RUN));
+            assert_eq!(item["actions"], json!(["human_pause.answer"]));
+            assert_eq!(item["details"]["session"], json!(session_id));
+            assert_eq!(item["details"]["page"], json!(page_id));
+            assert_eq!(item["details"]["reason"], json!("complete login"));
+            assert!(
+                item["details"]["until"]
+                    .as_str()
+                    .is_some_and(|u| u.contains("**/account")),
+                "expected until in details: {item}"
+            );
+            assert_eq!(item["details"]["raised_by"]["by"], json!("program"));
+            assert!(item["details"]["since"].is_string());
+            assert!(item["details"]["deadline"].is_string());
+
+            // Person calls `done` while `until` does not hold -> `human_pause_condition_unmet`.
+            let unmet_req = client
+                .start(
+                    "human_pause.answer",
+                    &json!({ "pause": pause_id, "answer": "done" }),
+                )
+                .await;
+            let unmet = client.answer(unmet_req).await;
+            assert_eq!(
+                unmet["error"]["data"]["code"],
+                json!("human_pause_condition_unmet"),
+                "{unmet}"
+            );
+            assert_eq!(unmet["error"]["data"]["pause"], json!(pause_id));
+
+            // Person declines with a note -> `page.pause` fails with `human_pause_declined`.
+            let declined_ack = client
+                .call(
+                    "human_pause.answer",
+                    &json!({
+                        "pause": pause_id,
+                        "answer": "decline",
+                        "note": "not my account",
+                    }),
+                )
+                .await;
+            assert_eq!(declined_ack["accepted"], json!(true));
+            let pause_reply = client.answer(pause_req).await;
+            assert_eq!(
+                pause_reply["error"]["data"]["code"],
+                json!("human_pause_declined"),
+                "{pause_reply}"
+            );
+            assert_eq!(
+                pause_reply["error"]["data"]["note"],
+                json!("not my account")
+            );
+
+            // Item leaves `needs_you.list`.
+            let after_decline = client
+                .call("needs_you.list", &json!({ "kinds": ["human_pause"] }))
+                .await;
+            assert_eq!(after_decline["items"], json!([]));
+
+            // 2. Pause with no `until`: `done` accepted immediately.
+            let before2 = client
+                .call("run.progress", &json!({ "run_id": RUN }))
+                .await;
+            let pause_req2 = client
+                .start(
+                    "page.pause",
+                    &json!({ "page_id": page_id, "reason": "check page" }),
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.progress",
+                    &json!({ "run_id": RUN, "after": before2["position"] }),
+                )
+                .await;
+            let listed2 = client
+                .call("needs_you.list", &json!({ "kinds": ["human_pause"] }))
+                .await;
+            let pause_id2 = listed2["items"][0]["id"].as_str().unwrap().to_owned();
+            assert_ne!(pause_id, pause_id2, "each pause occurrence has its own ID");
+            let done_ack = client
+                .call(
+                    "human_pause.answer",
+                    &json!({ "pause": pause_id2, "answer": "done" }),
+                )
+                .await;
+            assert_eq!(done_ack["accepted"], json!(true));
+            let done_reply = client.answer(pause_req2).await;
+            assert_eq!(done_reply["result"]["resolved_by"], json!("person"));
+            assert!(done_reply["result"]["person"].is_string());
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+
+        let deps1 = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine1.run_attached(Network::InMemory(network), deps1),
+            driver,
+        );
+        ended.expect("the engine got its Connection");
+
+        // 3. Non-person surface ("rust") cannot call `human_pause.answer`.
+        let engine2 = real_collie_engine(RecordingGate::new());
+        let (network2, dialer2) = transport::in_memory();
+        let driver2 = async {
+            let mut program = RpcClient::connect(&dialer2, "rust", Value::Null).await;
+            let req = program
+                .start(
+                    "human_pause.answer",
+                    &json!({ "pause": "human-pause:p1:1", "answer": "done" }),
+                )
+                .await;
+            let refused = program.answer(req).await;
+            assert_eq!(
+                refused["error"]["data"]["code"],
+                json!("person_required"),
+                "{refused}"
+            );
+            program.close().await;
+        };
+        let deps2 = dependencies(env.home(), &cache, Clock::system());
+        let (ended2, ()) = tokio::join!(
+            engine2.run_attached(Network::InMemory(network2), deps2),
+            driver2,
+        );
+        ended2.expect("second engine ended cleanly");
+    });
+
+    let audit = audit_pause_entries(env.home());
+    assert_eq!(
+        audit.len(),
+        2,
+        "expected decline + done audit entries: {audit:#?}"
+    );
+    assert_eq!(audit[0]["details"]["ended"], json!("declined"));
+    assert_eq!(audit[0]["details"]["note"], json!("not my account"));
+    assert_eq!(audit[1]["details"]["ended"], json!("done"));
+}

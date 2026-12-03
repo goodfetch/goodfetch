@@ -25,6 +25,7 @@ use crate::foxhound::fetch::{
     FETCH_TIER,
 };
 use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use crate::live_view::{CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT};
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
@@ -50,7 +51,7 @@ const PROXY_PREFIX: &str = "proxy.";
 /// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 15] = [
+const SESSION_SETTINGS: [&Setting; 18] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -59,6 +60,9 @@ const SESSION_SETTINGS: [&Setting; 15] = [
     &BROWSER_BLOCK_RESOURCES,
     &BROWSER_SERVICE_WORKERS,
     &LIVE_VIEW_HIDING,
+    &CONTROL_IDLE_WARNING,
+    &CONTROL_IDLE_RELEASE,
+    &CONTROL_REQUEST_TIMEOUT,
     &SESSION_PAGE_CHECK,
     &SESSION_HTTP_CREDENTIALS,
     &SESSION_RECOVERY_HUMAN_PAUSE,

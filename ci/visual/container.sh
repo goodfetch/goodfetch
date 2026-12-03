@@ -81,7 +81,11 @@ mkdir -p "$output/visual"
 # The image has no Rust, so the test quarantine list's exclusions are written
 # here, where ci/visual/run.sh test reads them (ADR 0064): each runner's
 # arguments in a file of its own, one a line.
-exclusions=$(cargo run --quiet --locked --bin xtask -- quarantine exclude)
+if [[ -n "${GOODFETCH_XTASK_BIN:-}" && -x "${GOODFETCH_XTASK_BIN:-}" ]]; then
+  exclusions=$("$GOODFETCH_XTASK_BIN" quarantine exclude)
+else
+  exclusions=$(cargo run --quiet --locked --bin xtask -- quarantine exclude)
+fi
 for runner in vitest playwright; do
   jq -r --arg runner "$runner" '.[$runner][]' <<<"$exclusions" >"$output/visual/quarantine-$runner.txt"
 done
@@ -98,7 +102,37 @@ elif [[ -n "${GOODFETCH_TEST_SUITE:-}" ]]; then
   environment+=(--env "GOODFETCH_TEST_SUITE=$GOODFETCH_TEST_SUITE")
 fi
 
-git ls-files -z --cached --others --exclude-standard |
+# Narrow the tar context to visual-required paths: root pnpm/TS/Vitest/Playwright
+# configs, patches, visual runner scripts, Journey/Feature/Client-case metadata
+# and protocol bundle schema read by `vitest.config.ts`/`playwright.config.ts`,
+# pnpm workspace packages, and any visual tests/reference screenshots.
+visual_paths=(
+  package.json
+  pnpm-lock.yaml
+  pnpm-workspace.yaml
+  tsconfig.json
+  tsconfig.base.json
+  vitest.config.ts
+  playwright.config.ts
+  patches
+  ci/visual
+  journeys
+  features
+  conformance/clients/cases.toml
+  conformance/mcp/package.json
+  crates/goodfetch-protocol/generated/bundle.json
+  test-support/typescript
+  website
+  sdks/typescript
+  adapters
+  integrations
+  evals
+  ':(glob)**/*.visual.*'
+  ':(glob)**/__screenshots__/**'
+  ':(glob)**/*-snapshots/**'
+)
+
+git ls-files -z --cached --others --exclude-standard -- "${visual_paths[@]}" |
   while IFS= read -r -d '' file; do
     if [[ -e "$file" || -L "$file" ]]; then printf '%s\0' "$file"; fi
   done |

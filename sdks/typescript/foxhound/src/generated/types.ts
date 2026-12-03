@@ -3327,6 +3327,12 @@ export interface CrawlStartParams {
    */
   recording?: Recording | null;
   /**
+   * The Response recording's bytes in Base64, when the SDK read the file on
+   * the program's machine for `mode: "replay"` (ADR 0105); empty string for
+   * a test engine's empty replay recording.
+   */
+  recordingBytes?: string | null;
+  /**
    * The Run's ID, as `run.start` takes it.
    */
   runId?: string | null;

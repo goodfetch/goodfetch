@@ -903,7 +903,13 @@ async fn start_with_options(
     let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let record_path = record_output_path(params.recording.as_ref());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
-    let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
+    let replayed = open_replay(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        settings.resolved(),
+        &context,
+    )
+    .await?;
     let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
     let hooks = params.hooks;
@@ -1062,6 +1068,7 @@ fn check_label_session_settings(
 
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
+    recording_bytes: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
 ) -> Result<Option<goodfetch_engine::response_recording::Replayed>, CallError> {
@@ -1070,6 +1077,21 @@ async fn open_replay(
     else {
         return Ok(None);
     };
+    if let Some(encoded) = recording_bytes {
+        let bytes = data_encoding::BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|error| {
+                goodfetch_engine::response_recording::recording_invalid_error(
+                    &recording.path,
+                    format!("invalid base64 recording bytes: {error}"),
+                )
+            })?;
+        return context
+            .engine()
+            .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
+            .await
+            .map(Some);
+    }
     context
         .engine()
         .open_replay(&recording.path, settings)

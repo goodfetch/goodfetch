@@ -687,6 +687,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
         project: None,
         limits: Vec::new(),
         recording: None,
+        recording_bytes: None,
         detached: false,
         group_member: None,
         partitions: None,

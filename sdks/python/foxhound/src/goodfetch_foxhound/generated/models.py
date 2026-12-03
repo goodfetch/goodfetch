@@ -4883,6 +4883,12 @@ class CrawlStartParams(BaseModel):
     """The project configuration the Client found, layer 3 (ADR 0083)."""
     recording: Recording | None = None
     """The Response recording the crawl replays or records (ADR 0105)."""
+    recording_bytes: str | None = None
+    """
+    The Response recording's bytes in Base64, when the SDK read the file on
+    the program's machine for `mode: "replay"` (ADR 0105); empty string for
+    a test engine's empty replay recording.
+    """
     run_id: Annotated[
         str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
     ] = None

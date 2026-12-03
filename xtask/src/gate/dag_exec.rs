@@ -428,14 +428,19 @@ impl ProcessStepExecutor {
                 args.push(ev_dir.clone());
             }
         }
-        let mut extra_env: Vec<(&str, String)> = Vec::new();
+        let mut extra_env: Vec<(String, String)> = Vec::new();
         if step_name == "t2-suite"
             && let Some(filter) = &self.vitest_t2_tags_filter
         {
-            extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
+            extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
         }
-        let extra_env_refs: Vec<(&str, &str)> =
-            extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if matches!(step_name, "t2-suite" | "pre-merge" | "smoke-journeys") {
+            append_prebuilt_nextest_env(&self.root.join("target/t2-metadata"), &mut extra_env);
+        }
+        let extra_env_refs: Vec<(&str, &str)> = extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let ok = self
             .build_just_command(&args, &extra_env_refs)
             .status()
@@ -2209,6 +2214,15 @@ fn append_prebuilt_nextest_env(metadata_dir: &Path, env_owned: &mut Vec<(String,
                 "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG".to_owned(),
                 lpt_cfg.display().to_string(),
             ));
+        }
+        if let Ok(profile) = std::fs::read_to_string(metadata_dir.join("profile.txt")) {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                env_owned.push((
+                    "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE".to_owned(),
+                    trimmed.to_owned(),
+                ));
+            }
         }
     }
 }

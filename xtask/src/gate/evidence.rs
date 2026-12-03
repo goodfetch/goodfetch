@@ -394,9 +394,34 @@ fn try_listed_since(
 ) -> Result<BTreeMap<String, String>> {
     let canonical =
         std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+    let cache = listing::probe_cache(&canonical);
+    let runners = [Runner::Vitest, Runner::Playwright];
+    let outputs: Vec<(Runner, Result<Vec<u8>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = runners
+            .into_iter()
+            .map(|runner| {
+                let canonical = &canonical;
+                let cache = cache.as_ref();
+                scope.spawn(move || {
+                    let options = listing::ListingOptions {
+                        changed_since: Some(origin),
+                        ..listing::ListingOptions::default()
+                    };
+                    (
+                        runner,
+                        listing::output_with_cache(cache, runner, canonical, cargo, &options),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: listing worker thread panicked"))
+            .collect()
+    });
     let mut reached = BTreeMap::new();
-    for runner in [Runner::Vitest, Runner::Playwright] {
-        let output = listing::output(runner, &canonical, cargo, None, None, Some(origin))?;
+    for (runner, result) in outputs {
+        let output = result?;
         for Listed { test, location, .. } in listing::parse(runner, &canonical, &output)? {
             let member = match &location {
                 Location::File(Some(file)) => {

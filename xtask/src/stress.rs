@@ -118,14 +118,23 @@ struct Runners<'a> {
 }
 
 impl Runners<'_> {
-    fn output(&self, runner: Runner, root: &Path, changed_since: Option<&str>) -> Result<Vec<u8>> {
-        listing::output(
+    fn output_with_cache(
+        &self,
+        cache: Option<&listing::ListingCache>,
+        runner: Runner,
+        root: &Path,
+        changed_since: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        listing::output_with_cache(
+            cache,
             runner,
             root,
             self.cargo,
-            self.cargo_profile,
-            None,
-            changed_since,
+            &listing::ListingOptions {
+                cargo_profile: self.cargo_profile,
+                changed_since,
+                ..listing::ListingOptions::default()
+            },
         )
     }
 
@@ -298,6 +307,62 @@ fn read_t2_known_failures(
 
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
+struct HeadListing {
+    runner: Runner,
+    full: Vec<u8>,
+    reached: Option<Vec<u8>>,
+}
+
+/// Collects HEAD full listings (plus `--changed`/`--only-changed` listings for
+/// Vitest and Playwright) in parallel across `active_runners`, sharing the
+/// per-`HEAD` cache when `root` is clean.
+fn collect_head_listings(
+    root: &Path,
+    runners: &Runners<'_>,
+    base: &str,
+    active_runners: &[Runner],
+) -> Result<Vec<HeadListing>> {
+    let cache = listing::probe_cache(root);
+    let results: Vec<Result<HeadListing>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = active_runners
+            .iter()
+            .copied()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                let full_handle =
+                    scope.spawn(move || runners.output_with_cache(cache, runner, root, None));
+                let reached_handle =
+                    matches!(runner, Runner::Vitest | Runner::Playwright).then(|| {
+                        scope.spawn(move || {
+                            runners.output_with_cache(cache, runner, root, Some(base))
+                        })
+                    });
+                (runner, full_handle, reached_handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(runner, full_h, reached_h)| {
+                let full = full_h
+                    .join()
+                    .expect("invariant: stress listing worker panicked")?;
+                let reached = reached_h
+                    .map(|h| {
+                        h.join()
+                            .expect("invariant: stress changed-listing worker panicked")
+                    })
+                    .transpose()?;
+                Ok(HeadListing {
+                    runner,
+                    full,
+                    reached,
+                })
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
 fn select(
     root: &Path,
     runners: &Runners<'_>,
@@ -330,25 +395,34 @@ fn select(
     let packages = metadata::packages(runners.cargo, root)?;
     let root = canonical(root)?;
 
+    let active_runners: Vec<Runner> = Runner::ALL
+        .into_iter()
+        .filter(|runner| lists(*runner))
+        .collect();
+    let collected = collect_head_listings(&root, runners, &base, &active_runners)?;
+
     let mut selection = Vec::new();
     let mut deferred_heavy = 0usize;
     let mut head_listings = BTreeMap::new();
-    for runner in Runner::ALL.into_iter().filter(|runner| lists(*runner)) {
-        let head = listing::parse(runner, &root, &runners.output(runner, &root, None)?)?;
+    for HeadListing {
+        runner,
+        full,
+        reached: reached_bytes,
+    } in collected
+    {
+        let head = listing::parse(runner, &root, &full)?;
         head_listings.insert(
             runner,
             head.iter()
                 .map(|listed| listed.test.clone())
                 .collect::<BTreeSet<TestId>>(),
         );
-        let reached: BTreeSet<TestId> = match runner {
-            Runner::Vitest | Runner::Playwright => {
-                listing::parse(runner, &root, &runners.output(runner, &root, Some(&base))?)?
-                    .into_iter()
-                    .map(|listed| listed.test)
-                    .collect()
-            }
-            Runner::Nextest | Runner::Pytest => BTreeSet::new(),
+        let reached: BTreeSet<TestId> = match reached_bytes {
+            Some(bytes) => listing::parse(runner, &root, &bytes)?
+                .into_iter()
+                .map(|listed| listed.test)
+                .collect(),
+            None => BTreeSet::new(),
         };
         let listed_at_base = &base_listings[&runner];
         for listed in head {
@@ -456,19 +530,38 @@ fn base_listings(
         let checkout = Checkout::new(root, base)?;
         let listed = checkout
             .build_console(runners.cargo, &target_directory)
+            .and_then(|()| extract_base_docs_samples_if_needed(root, checkout.path(), base))
             .and_then(|()| {
-                missing
-                    .iter()
-                    .map(|&runner| {
-                        output::error(&format!(
-                            "{}: no listing is saved for the base, so it is listed from a checkout of {base}",
-                            runner.name()
-                        ));
-                        let output =
-                            runners.checkout_output(runner, checkout.path(), &target_directory)?;
-                        Ok((runner, ids(runner, checkout.path(), &output)?))
-                    })
-                    .collect::<Result<Vec<_>>>()
+                for &runner in &missing {
+                    output::error(&format!(
+                        "{}: no listing is saved for the base, so it is listed from a checkout of {base}",
+                        runner.name()
+                    ));
+                }
+                let checkout_path = checkout.path();
+                let target_dir = target_directory.as_path();
+                let results: Vec<Result<(Runner, BTreeSet<TestId>)>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = missing
+                            .iter()
+                            .copied()
+                            .map(|runner| {
+                                scope.spawn(move || {
+                                    let output = runners
+                                        .checkout_output(runner, checkout_path, target_dir)?;
+                                    Ok((runner, ids(runner, checkout_path, &output)?))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .expect("invariant: base listing worker panicked")
+                            })
+                            .collect()
+                    });
+                results.into_iter().collect::<Result<Vec<_>>>()
             });
         checkout.remove()?;
         listings.extend(listed?);
@@ -653,16 +746,53 @@ impl<'a> Checkout<'a> {
     }
 }
 
+/// When HEAD has extracted `target/docs-samples/manifest.json` and the base
+/// checkout carries `docs/`, extracts docs samples into the base checkout so
+/// `pytest` and `vitest` collect the same sample tests rather than `[NOTSET]`
+/// placeholders that trigger false `error[deleted-test]` findings (`GE3`, #4381).
+fn extract_base_docs_samples_if_needed(
+    head_root: &Path,
+    base_checkout: &Path,
+    base: &str,
+) -> Result<()> {
+    if !head_root
+        .join("target/docs-samples/manifest.json")
+        .is_file()
+        || !base_checkout.join("docs").is_dir()
+    {
+        return Ok(());
+    }
+    let code = crate::docs_samples::extract_quiet(base_checkout)
+        .with_context(|| format!("extracting docs samples in base checkout {base}"))?;
+    if code != ExitCode::SUCCESS {
+        bail!("extracting docs samples in base checkout {base} failed");
+    }
+    Ok(())
+}
+
 /// Writes the four listings of the workspace at `root` into
 /// `<folder>/<HEAD's commit>/`, for later changes whose base it is.
 fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
     let commit = git::commit(root, "HEAD")?;
     let out = folder.join(&commit);
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
-    for runner in Runner::ALL {
-        let output = runners.output(runner, root, None)?;
+    let cache = listing::probe_cache(root);
+    let results: Vec<(Runner, Result<Vec<u8>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = Runner::ALL
+            .into_iter()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || (runner, runners.output_with_cache(cache, runner, root, None)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: save listing worker panicked"))
+            .collect()
+    });
+    for (runner, output) in results {
         let file = out.join(saved_file(runner));
-        std::fs::write(&file, output).with_context(|| format!("writing {}", file.display()))?;
+        std::fs::write(&file, output?).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(out)
 }
@@ -942,6 +1072,41 @@ reason = "Pre-existing baseline failure"
         assert_eq!(
             eval(&heavy, &quarantined, StressTier::T3, &mut deferred),
             Some(20)
+        );
+    }
+
+    #[test]
+    fn base_checkout_extracts_docs_samples_when_head_has_manifest() {
+        let head = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("docs")).unwrap();
+        std::fs::write(
+            base.path().join("docs/guide.md"),
+            "# Guide\n\n```python\nprint('ok')\n```\n",
+        )
+        .unwrap();
+
+        // Without HEAD manifest, base checkout stays untouched.
+        extract_base_docs_samples_if_needed(head.path(), base.path(), "deadbeef").unwrap();
+        assert!(
+            !base
+                .path()
+                .join("target/docs-samples/manifest.json")
+                .exists(),
+            "base checkout should not extract when HEAD has no docs-samples manifest"
+        );
+
+        // Once HEAD has target/docs-samples/manifest.json, base checkout extracts quietly.
+        let head_manifest = head.path().join("target/docs-samples/manifest.json");
+        std::fs::create_dir_all(head_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&head_manifest, "{}\n").unwrap();
+
+        extract_base_docs_samples_if_needed(head.path(), base.path(), "deadbeef").unwrap();
+        assert!(
+            base.path()
+                .join("target/docs-samples/manifest.json")
+                .is_file(),
+            "base checkout must extract target/docs-samples/manifest.json to prevent [NOTSET] false deleted-test errors"
         );
     }
 }

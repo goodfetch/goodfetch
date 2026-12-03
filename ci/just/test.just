@@ -217,6 +217,7 @@ journeys *arguments:
     # its own, so a `--tag` run lists none.
     listings=()
     if [[ -z "$tag" ]]; then
+      export GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-pre-merge}"
       {{ _xtask }} journeys listings --out "$scratch/listings" \
         --cargo-profile {{ test_profile }}
       listings=(--listings "$scratch/listings")
@@ -1554,6 +1555,7 @@ _test-nextest-prepare nextest_profile out_dir:
     cargo metadata --format-version 1 > "$out_dir/cargo-metadata.json"
     cargo nextest list --list-type binaries-only --message-format json --workspace \
       --profile "$nextest_profile" --cargo-profile {{ test_profile }} > "$out_dir/binaries-metadata.json"
+    printf '%s\n' "$nextest_profile" > "$out_dir/profile.txt"
     if ! {{ _xtask }} gate nextest-lpt \
       --binaries-metadata "$out_dir/binaries-metadata.json" \
       --out "$out_dir/lpt-priority.toml"; then

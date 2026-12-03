@@ -284,6 +284,17 @@ struct Extraction {
 }
 
 fn extract(root: &Path) -> Result<ExitCode> {
+    extract_inner(root, false)
+}
+
+/// Extracts docs samples into `<root>/target/docs-samples/` without printing
+/// progress to stdout, for callers whose stdout is machine-readable (such as
+/// `xtask stress select` preparing a base checkout; `GE3`, #4381).
+pub(crate) fn extract_quiet(root: &Path) -> Result<ExitCode> {
+    extract_inner(root, true)
+}
+
+fn extract_inner(root: &Path, quiet: bool) -> Result<ExitCode> {
     let output = root.join(OUTPUT);
     let mut extraction = Extraction::default();
     for source in sources(root)? {
@@ -363,10 +374,12 @@ fn extract(root: &Path) -> Result<ExitCode> {
         }
     }
     let pruned = prune_stale(&output, &output, &desired)?;
-    output::line(&format!(
-        "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
-        extraction.files.len()
-    ));
+    if !quiet {
+        output::line(&format!(
+            "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
+            extraction.files.len()
+        ));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

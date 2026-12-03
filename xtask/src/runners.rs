@@ -9,12 +9,27 @@
     reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
 )]
 
+mod cache;
 pub(crate) mod listing;
 
 use std::fmt;
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
+
+/// Options controlling how a runner lists workspace tests.
+#[derive(Default)]
+pub(crate) struct ListingOptions<'a> {
+    pub(crate) cargo_profile: Option<&'a str>,
+    pub(crate) nextest_profile: Option<&'a str>,
+    pub(crate) target_directory: Option<&'a Path>,
+    pub(crate) changed_since: Option<&'a str>,
+    pub(crate) test_suite: Option<&'a str>,
+    pub(crate) quick: bool,
+    pub(crate) extra_args: &'a [String],
+    pub(crate) extra_env: &'a [(&'a str, &'a str)],
+}
 
 /// A test runner: the quarantine list, the stress run and the gate name
 /// tests by it.

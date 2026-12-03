@@ -249,6 +249,7 @@ fn page_context_with_favicon(
             frames: Vec::new(),
         }),
         suppress_favicon,
+        closed: tokio_util::sync::CancellationToken::new(),
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -1274,6 +1275,7 @@ fn clean_non_fetch_state(
             frames: deferred_frames,
         }),
         suppress_favicon: false,
+        closed: tokio_util::sync::CancellationToken::new(),
     })
 }
 

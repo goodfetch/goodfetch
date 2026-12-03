@@ -936,6 +936,7 @@ pub(crate) fn interception_run(run: &BrowserRun) -> RunPowers {
         run.governor.clone(),
     )
     .with_charging(run.charging.clone())
+    .with_blocking_off(run.engine.blocking_off().clone())
 }
 
 /// The identity and the powers of `run` a Session's egress relay takes
@@ -3002,14 +3003,7 @@ impl Sessions {
         let position = open.position;
         open.run
             .state
-            .write(move |connection| {
-                connection
-                    .prepare_cached(
-                        "UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1",
-                    )?
-                    .execute([position])
-                    .map(drop)
-            })
+            .write(move |connection| mark_session_closed(connection, position))
             .await
     }
 
@@ -3777,6 +3771,41 @@ impl Sessions {
             .await
             .map_err(|error| unavailable(run, &error, context))
     }
+}
+
+/// Highest recorded `position` in `page_sessions`, or `0` when the table is
+/// empty (used to seed monotonic remote Session positions after `run.resume`).
+pub(crate) fn max_session_position(connection: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    connection
+        .prepare_cached("SELECT COALESCE(MAX(position), 0) FROM page_sessions")?
+        .query_row([], |row| row.get::<_, u32>(0))
+}
+
+/// Inserts a placeholder `page_sessions` row for a Browser-host remote Session.
+pub(crate) fn insert_remote_session(
+    connection: &rusqlite::Connection,
+    position: u32,
+    is_default: bool,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO page_sessions \
+             (position, is_default, closed, settings, identity_seed, source, state) \
+             VALUES (?1, ?2, 0, '{}', 0, NULL, NULL)",
+        )?
+        .execute(rusqlite::params![position, i64::from(is_default)])
+        .map(drop)
+}
+
+/// Marks `position` closed and clears its sealed `state` in `page_sessions`.
+pub(crate) fn mark_session_closed(
+    connection: &rusqlite::Connection,
+    position: u32,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1")?
+        .execute([position])
+        .map(drop)
 }
 
 /// Reads a Session's own `settings` (ADRs 0083 and 0092): the Clean-up

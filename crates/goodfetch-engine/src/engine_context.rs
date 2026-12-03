@@ -640,6 +640,7 @@ pub(crate) struct Stores {
     saved_identities: SavedIdentityStore,
     response_cache: ResponseCache,
     recordings: Recordings,
+    blocking_off: crate::blocking_off::BlockingOffSync,
     /// The contributions' own stores.
     contributed: Vec<UserStore>,
 }
@@ -691,6 +692,7 @@ impl Stores {
             .with_response_cache(response_cache.clone(), CALLER),
             response_cache,
             recordings: Recordings::owned(owner.state_owner()),
+            blocking_off: crate::blocking_off::BlockingOffSync::default(),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
@@ -990,6 +992,11 @@ impl EngineContext {
     /// discard and `run.erase` count, clear, purge and verify.
     pub fn response_cache(&self) -> &ResponseCache {
         &self.stores.response_cache
+    }
+
+    /// Cross-host learned blocking-off domain synchronization handle (ADR 0047).
+    pub fn blocking_off(&self) -> &crate::blocking_off::BlockingOffSync {
+        &self.stores.blocking_off
     }
 
     /// Where the responses of a Run whose settings are `settings` come

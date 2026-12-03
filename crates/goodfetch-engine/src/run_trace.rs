@@ -88,49 +88,82 @@ use tokio::sync::{OnceCell, mpsc, oneshot};
 use crate::durable;
 use crate::mask::{Mask, Scope};
 use crate::response_recording::SanitizedExchange;
-use crate::tasks::TaskOwner;
+use crate::tasks::{TaskOwner, TaskStarter};
 use crate::wire;
 
 /// JSON-RPC notification method carrying one Run trace line from a Browser
 /// host back to its engine's Run trace (ticket #753).
 pub const RUN_TRACE_NOTIFICATION: &str = "$/run_trace";
 
+type AttachedMirror = Option<(mpsc::Sender<wire::Line>, TaskStarter)>;
+
 /// Forwards a Browser host's Run trace lines over its active JSON-RPC
 /// connection so Provenance, request logs and CDP command logs land in the
 /// engine's Run trace in strict happens-before order before each RPC reply.
 #[derive(Clone, Default, Debug)]
-pub(crate) struct TraceMirror(Arc<crate::sync::Mutex<Option<mpsc::Sender<wire::Line>>>>);
+pub(crate) struct TraceMirror(Arc<crate::sync::Mutex<AttachedMirror>>);
 
 impl TraceMirror {
-    pub(crate) fn attach(&self, outgoing: mpsc::Sender<wire::Line>) {
-        *self.0.lock() = Some(outgoing);
+    pub(crate) fn attach(&self, outgoing: mpsc::Sender<wire::Line>, owner: TaskStarter) {
+        *self.0.lock() = Some((outgoing, owner));
     }
 
     pub(crate) fn detach(&self) {
         *self.0.lock() = None;
     }
 
-    async fn send(&self, file: &'static str, line: &[u8]) {
-        let sender = self.0.lock().clone();
+    pub(crate) async fn send_notification(&self, method: &'static str, payload: &impl Serialize) {
+        let sender = self.0.lock().as_ref().map(|(s, _)| s.clone());
         if let Some(sender) = sender {
-            let payload = serde_json::json!({
-                "file": file,
-                "line": String::from_utf8_lossy(line),
-            });
-            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+            let bytes = wire::notification_line(method, payload);
             let _ = sender.send(wire::Line::from(bytes)).await;
         }
     }
 
-    fn try_send(&self, file: &'static str, line: &[u8]) {
-        if let Some(sender) = self.0.lock().as_ref() {
-            let payload = serde_json::json!({
-                "file": file,
-                "line": String::from_utf8_lossy(line),
-            });
-            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+    pub(crate) fn try_send_notification(&self, method: &'static str, payload: &impl Serialize) {
+        if let Some((sender, _)) = self.0.lock().as_ref() {
+            let bytes = wire::notification_line(method, payload);
             let _ = sender.try_send(wire::Line::from(bytes));
         }
+    }
+
+    /// Sends a notification non-blockingly on the fast path, falling back to a
+    /// tracked async send when the bounded outgoing channel is full so critical
+    /// lifecycle notifications (such as `$/human_pause_ended`) are never lost.
+    pub(crate) fn send_notification_reliable(
+        &self,
+        method: &'static str,
+        payload: &impl Serialize,
+    ) {
+        let attached = self.0.lock().clone();
+        if let Some((sender, owner)) = attached {
+            let bytes = wire::notification_line(method, payload);
+            match sender.try_send(wire::Line::from(bytes)) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(line)) => {
+                    owner.spawn(async move {
+                        let _ = sender.send(line).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn send(&self, file: &'static str, line: &[u8]) {
+        let payload = serde_json::json!({
+            "file": file,
+            "line": String::from_utf8_lossy(line),
+        });
+        self.send_notification(RUN_TRACE_NOTIFICATION, &payload)
+            .await;
+    }
+
+    fn try_send(&self, file: &'static str, line: &[u8]) {
+        let payload = serde_json::json!({
+            "file": file,
+            "line": String::from_utf8_lossy(line),
+        });
+        self.try_send_notification(RUN_TRACE_NOTIFICATION, &payload);
     }
 }
 

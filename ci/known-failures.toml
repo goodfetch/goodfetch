@@ -34,13 +34,6 @@ recorded_at = "2026-11-30"
 reason = "Pre-existing unlisted J-115 variant exposed once docs-samples.test.ts Vitest listing was fixed in D9 diagnostic baseline."
 
 [[failure]]
-runner = "nextest"
-id = "goodfetch-conformance::it browser_host::a_session_driven_through_browser_host_passes_page_api_conformance_cases"
-issue = "#4257"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
 runner = "semver-checks"
 id = "rust goodfetch-collie constructible_struct_adds_field"
 issue = "#4261"

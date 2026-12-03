@@ -121,11 +121,12 @@ pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
 pub use self::progress::{
-    PartValue, PauseHeld, PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
+    HUMAN_PAUSE_ENDED_NOTIFICATION, HUMAN_PAUSE_STARTED_NOTIFICATION, PartValue, PauseHeld,
+    PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
 };
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
+pub use self::report::{ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
@@ -5486,6 +5487,7 @@ impl Registry {
             self.memory_stop = MemoryStop::After(latest + 1);
         }
         if let Some(live) = self.live.remove(&run_id) {
+            self.setup.engine.blocking_off().clear_run(&run_id);
             // The lock goes before the report, so whoever the report wakes
             // finds the Run's writer gone.
             let Live {
@@ -6100,7 +6102,7 @@ impl Registry {
             .upgrade()
             .expect("invariant: the registry runs while a handle sends to it");
         let (let_finish, finish) = watch::channel(false);
-        let warnings = ReportWarnings::new(state.clone(), keys.secrets.mask().clone());
+        let warnings = self.warnings(&state, keys.secrets.mask().clone());
         let keys = self.run_keys(keys, &identity, &state);
         let politeness = RunPoliteness::new(RunPolitenessParts {
             shared: Arc::clone(&self.politeness),
@@ -6302,10 +6304,14 @@ impl Registry {
         })
     }
 
+    fn warnings(&self, state: &RunState, mask: crate::mask::Mask) -> ReportWarnings {
+        ReportWarnings::new(state.clone(), mask, self.setup.trace_mirror.clone())
+    }
+
     /// The progress of the live Run `run_id`, as `start` is, whose every
     /// change goes out as `run.progress` (ADR 0102).
     fn progress(&self, run_id: &RunId, start: Progressing) -> Progress {
-        let progress = Progress::new(start);
+        let progress = Progress::new(start, self.setup.trace_mirror.clone());
         self.for_one_run.spawn(progress::publish(
             run_id.clone(),
             progress.subscribe(),

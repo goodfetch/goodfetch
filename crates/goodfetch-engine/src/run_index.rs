@@ -156,6 +156,10 @@ fn failed(path: &Path, error: &impl std::fmt::Display) -> RunStateError {
 /// (such as a Group member feeding the Lead Daemon's group Run index).
 const WRITE_FEED_CAPACITY: usize = 256;
 
+/// JSON-RPC notification method carrying a consent-wall domain from a Browser
+/// host back to its driving engine's Run index so "Needs you" lists it (ADR 0048).
+pub const CONSENT_WALL_NOTIFICATION: &str = "$/consent_wall";
+
 /// The Run index of one user and major, as one engine opens it: its writer
 /// and the connection its reads keep, which its clones share.
 #[derive(Clone, Debug)]
@@ -166,6 +170,8 @@ pub struct RunIndex {
     locked_out: Arc<watch::Sender<bool>>,
     /// Live stream of rows written to this index.
     written: broadcast::Sender<RunIndexRow>,
+    /// Optional Browser-host outgoing mirror for consent walls.
+    mirror: Arc<crate::sync::Mutex<Option<tokio::sync::mpsc::Sender<crate::wire::Line>>>>,
 }
 
 impl RunIndex {
@@ -186,7 +192,19 @@ impl RunIndex {
             store: Arc::new(KeptStore::of(file, "run-index-writer", owner)),
             locked_out,
             written,
+            mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
+    }
+
+    /// Attaches a Browser host outgoing connection so consent walls encountered
+    /// on the host are mirrored back to the driving engine's Run index.
+    pub(crate) fn attach_mirror(&self, outgoing: tokio::sync::mpsc::Sender<crate::wire::Line>) {
+        *self.mirror.lock() = Some(outgoing);
+    }
+
+    /// Detaches the Browser host outgoing mirror when its connection ends.
+    pub(crate) fn detach_mirror(&self) {
+        *self.mirror.lock() = None;
     }
 
     /// Subscribes to rows written to this Run index after the call.
@@ -376,6 +394,8 @@ impl RunIndex {
     ) -> Result<(), RunStateError> {
         let run_id = run.id().clone();
         let at = run.point_in_time();
+        let mirrored_domain = domain.clone();
+        let mirrored_run = run_id.clone();
         self.store
             .write(None, move |file, connection| {
                 file.in_transaction(connection, true, |connection| {
@@ -388,7 +408,17 @@ impl RunIndex {
                         .map(drop)
                 })
             })
-            .await
+            .await?;
+        let sender = self.mirror.lock().clone();
+        if let Some(sender) = sender {
+            let payload = serde_json::json!({
+                "run_id": mirrored_run.as_str(),
+                "domain": mirrored_domain,
+            });
+            let bytes = crate::wire::notification_line(CONSENT_WALL_NOTIFICATION, &payload);
+            let _ = sender.send(crate::wire::Line::from(bytes)).await;
+        }
+        Ok(())
     }
 
     /// Each domain whose consent wall a Run met, in domain order, with when

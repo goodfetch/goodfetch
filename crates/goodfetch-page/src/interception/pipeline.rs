@@ -887,7 +887,10 @@ impl PageContext {
         held: &mut Held,
         watchers: &mut Vec<(Arc<Route>, String, Sent<RouteHandled>)>,
     ) -> Routed {
-        let (route_id, mut slot) = self.answers.open();
+        let (route_id, mut slot) = self.answers.open(
+            self.state.closed.clone(),
+            self.run.identity().owner().child_token(),
+        );
         let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
         let request = held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref());
         let Ok(mut sent) = route
@@ -942,70 +945,7 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(overrides), Stage::Unanswered) => {
-                held.apply(overrides);
-                if self.replays_url(held.url()) {
-                    return self.fetch_from_recording(held, stage).await;
-                }
-                let (response, responded) = oneshot::channel();
-                let network_id = held.paused.network_id().cloned();
-                lock(&self.responses).insert(
-                    id.clone(),
-                    Fetching {
-                        network_id,
-                        response,
-                    },
-                );
-                if let Err(refused) = self.send_on(held, true).await {
-                    lock(&self.responses).remove(&id);
-                    return (Err(refused), Some(Routed::Ended));
-                }
-                // Its response pauses, or its waiter goes with the request
-                // or the target; the Run's end stops the wait too.
-                let paused = tokio::select! {
-                    paused = responded => paused.ok(),
-                    () = self.run.identity().owner().cancelled() => None,
-                };
-                lock(&self.responses).remove(&id);
-                if let Some(paused) = paused {
-                    let carried = lock(&self.carried)
-                        .remove(paused.id())
-                        .and_then(|page| page.upgrade());
-                    self.record_answered(&paused, held.navigation, carried.as_deref())
-                        .await;
-                    // The gate judges a main-frame document before the
-                    // route gets it.
-                    let status = paused.status();
-                    // A document the gate judges is read whole, as the
-                    // gate reads it, and goes on as it came; one whose
-                    // gate reads no body is read as the route reads it.
-                    let judged = held.navigation
-                        && self
-                            .driver
-                            .value()
-                            .gate()
-                            .is_some_and(|gate| gate.reads_document_body())
-                        && !cdp_response::redirects(status);
-                    let read = if judged {
-                        Some(self.read_paused_body(paused.id()).await)
-                    } else {
-                        None
-                    };
-                    let judged_slice = read.as_ref().map(ReadBody::as_slice);
-                    if held.navigation
-                        && let DocumentJudgment::Refused(refused) = self
-                            .refused_document(&paused, status, None, judged_slice)
-                            .await
-                    {
-                        return (Err(refused), Some(Routed::Ended));
-                    }
-                    let (reply, taken) = self.fetched(&paused, read).await;
-                    *stage = Stage::Fetched(taken);
-                    (reply, None)
-                } else {
-                    lock(&self.sent_at).remove(&id);
-                    lock(&self.carried).remove(&id);
-                    (Err(gone(held.url())), Some(Routed::Ended))
-                }
+                self.act_fetch(held, stage, overrides).await
             }
             (Answer::Fulfill(fulfillment), _) => {
                 if held.navigation {
@@ -1025,6 +965,96 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
+        }
+    }
+
+    async fn act_fetch(
+        &self,
+        held: &mut Held,
+        stage: &mut Stage,
+        overrides: Overrides,
+    ) -> (Result<Reply, CallError>, Option<Routed>) {
+        let id = held.paused.id().clone();
+        held.apply(overrides);
+        if self.state.closed.is_cancelled() {
+            return (Err(gone(held.url())), Some(Routed::Ended));
+        }
+        if self.replays_url(held.url()) {
+            return self.fetch_from_recording(held, stage).await;
+        }
+        let (response, responded) = oneshot::channel();
+        let network_id = held.paused.network_id().cloned();
+        lock(&self.responses).insert(
+            id.clone(),
+            Fetching {
+                network_id,
+                response,
+            },
+        );
+        if self.state.closed.is_cancelled() {
+            lock(&self.responses).remove(&id);
+            return (Err(gone(held.url())), Some(Routed::Ended));
+        }
+        if let Err(refused) = self.send_on(held, true).await {
+            lock(&self.responses).remove(&id);
+            return (Err(refused), Some(Routed::Ended));
+        }
+        // Its response pauses, or its waiter goes with the request,
+        // page close or the target; the Run's end stops the wait too.
+        let paused = tokio::select! {
+            biased;
+            () = self.state.closed.cancelled() => None,
+            () = self.run.identity().owner().cancelled() => None,
+            paused = responded => paused.ok(),
+        };
+        lock(&self.responses).remove(&id);
+        if let Some(paused) = paused {
+            if !paused.responded() {
+                // The browser aborted or failed the request before any
+                // HTTP response arrived (e.g. page closed mid-fetch).
+                self.continue_response(paused.id()).await;
+                lock(&self.sent_at).remove(&id);
+                lock(&self.carried).remove(&id);
+                return (Err(gone(held.url())), Some(Routed::Ended));
+            }
+            let carried = lock(&self.carried)
+                .remove(paused.id())
+                .and_then(|page| page.upgrade());
+            self.record_answered(&paused, held.navigation, carried.as_deref())
+                .await;
+            // The gate judges a main-frame document before the
+            // route gets it.
+            let status = paused.status();
+            // A document the gate judges is read whole, as the
+            // gate reads it, and goes on as it came; one whose
+            // gate reads no body is read as the route reads it.
+            let judged = held.navigation
+                && self
+                    .driver
+                    .value()
+                    .gate()
+                    .is_some_and(|gate| gate.reads_document_body())
+                && !cdp_response::redirects(status);
+            let read = if judged {
+                Some(self.read_paused_body(paused.id()).await)
+            } else {
+                None
+            };
+            let judged_slice = read.as_ref().map(ReadBody::as_slice);
+            if held.navigation
+                && let DocumentJudgment::Refused(refused) = self
+                    .refused_document(&paused, status, None, judged_slice)
+                    .await
+            {
+                return (Err(refused), Some(Routed::Ended));
+            }
+            let (reply, taken) = self.fetched(&paused, read).await;
+            *stage = Stage::Fetched(taken);
+            (reply, None)
+        } else {
+            lock(&self.sent_at).remove(&id);
+            lock(&self.carried).remove(&id);
+            (Err(gone(held.url())), Some(Routed::Ended))
         }
     }
 
@@ -1992,6 +2022,7 @@ impl PageContext {
     /// Clears pending response, timing, and in-flight tracking once the target
     /// has closed and no more interception events will arrive.
     fn clear_on_close(&self) {
+        self.state.closed.cancel();
         lock(&self.responses).clear();
         lock(&self.storing).clear();
         lock(&self.sent_at).clear();

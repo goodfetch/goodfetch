@@ -196,6 +196,15 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            if [ -r /proc/self/status ]; then grep '^SigIgn:' /proc/self/status >\"{signals}\"; fi\n\
            echo $$ >\"{reached}\"\n\
            while [ -f \"{hold}\" ]; do sleep 0.02; done\n\
+           if [ -f \"{orphan_fd8}\" ]; then\n\
+             if perl -e 'open(my $fh, \">>&=\", 8) or exit 1; exit 0' 2>/dev/null; then\n\
+               echo \"open\" >\"{fd8_state}\"\n\
+             else\n\
+               echo \"closed\" >\"{fd8_state}\"\n\
+             fi\n\
+             sleep 30 </dev/null >/dev/null 2>&1 &\n\
+             echo $! >\"{orphan_pid}\"\n\
+           fi\n\
            echo 'the steps ran'\n\
            if [ -f \"{lengthy}\" ]; then sleep 1; fi\n\
            if [ -f \"{timing_events}\" ] && [ -n \"${{GOODFETCH_GATE_TIMING_FILE:-}}\" ]; then\n\
@@ -240,6 +249,9 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         verdict_fails = folder.join("verdict-fails").display(),
         verdict_origins = folder.join("verdict-origins").display(),
         prefilter_fails = folder.join("prefilter-fails").display(),
+        orphan_fd8 = folder.join("orphan-fd8").display(),
+        orphan_pid = folder.join("orphan-pid").display(),
+        fd8_state = folder.join("fd8-state").display(),
     )
 }
 
@@ -3282,5 +3294,67 @@ fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
                 && c.contains("--allow-observe-t2-waived")),
         "--observe-t2 must pass --allow-observe-t2-waived explicitly to _gate-verify: {:?}",
         observed.calls
+    );
+}
+/// `#4370` (AS3): `ci/merge-pr.sh` closes FD 8 on its spawned gate subshell so
+/// a detached descendant that outlives the gate never holds the shared
+/// `quiet share` lock (`unknown holder` lockout).
+#[test]
+fn merge_pr_closes_quiet_share_lock_fd_8_for_spawned_children() {
+    struct KillPid(Option<String>);
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.as_deref() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+        }
+    }
+
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_arg = lock_path.display().to_string();
+    std::fs::write(stand_in.join("branch"), "change").unwrap();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+    std::fs::write(stand_in.join("orphan-fd8"), "1").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg),
+        ],
+    );
+    let orphan_pid: Option<String> = std::fs::read_to_string(stand_in.join("orphan-pid"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _cleanup = KillPid(orphan_pid.clone());
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        orphan_pid.is_some(),
+        "stand-in pre-merge must have spawned the detached sleeper"
+    );
+    let fd8_state = std::fs::read_to_string(stand_in.join("fd8-state"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        fd8_state, "closed",
+        "gate subshell child inherited FD 8 from ci/merge-pr.sh"
+    );
+    let probe = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "quiet-share lock remained held after ci/merge-pr.sh exited (orphaned child leaked FD 8)"
     );
 }

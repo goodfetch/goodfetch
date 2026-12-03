@@ -453,9 +453,9 @@ locked=""
 gate_xtask_bin=""
 run_gate_xtask() {
   if [[ -n $gate_xtask_bin ]]; then
-    (cd "$worktree" && "$gate_xtask_bin" "$@")
+    (cd "$worktree" && "$gate_xtask_bin" "$@") 8>&-
   else
-    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- "$@")
+    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- "$@") 8>&-
   fi
 }
 on_exit() {
@@ -607,14 +607,14 @@ JQ
 # current folder's xtask names them: codegen writes every file in them and
 # removes any other, so they hold its output alone.
 codegen_folders() {
-  cargo run --quiet --locked --bin xtask -- codegen --folders
+  cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
 }
 
 # Prints each repository-relative path on stdin that is an input of
 # `xtask codegen`, one a line, as the checkout in the current folder's xtask
 # names them (ADR 0135's note of 2026-11-29).
 codegen_matching_inputs() {
-  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs
+  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
 }
 
 # Prints each of the paths `$1` gives, one a line, that lies in none of the
@@ -744,7 +744,7 @@ pre_lock_filter() {
     if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
       continue
     fi
-    if ! just "$check" "origin/$base" "$head"; then
+    if ! just "$check" "origin/$base" "$head" 8>&-; then
       failed+=("$check")
     fi
   done
@@ -929,7 +929,7 @@ merge_the_bases_tip() {
     if [[ $codegen_reason == fallback ]]; then
       echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
     fi
-    if ! (cd "$worktree" && just codegen); then
+    if ! (cd "$worktree" && just codegen) 8>&-; then
       cg_rc=1
       cg_t1=$(date -u +%s)
       record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" "$cg_rc" "$cg_t0" "$cg_t1"
@@ -1002,7 +1002,7 @@ span_end 0
 # and pass its resolved path explicitly across all downstream gate commands so
 # a stale binary from an earlier commit can never run (Spec #4301 / #4311).
 build_gate_xtask() {
-  (cd "$worktree" && cargo build --quiet --locked --bin xtask)
+  (cd "$worktree" && cargo build --quiet --locked --bin xtask) 8>&-
   local target_dir="${CARGO_TARGET_DIR:-$worktree/target}"
   local candidate="$target_dir/debug/xtask"
   if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
@@ -1125,7 +1125,7 @@ set -m
     record_timing_event lead_in perf-pull-request "$((sub_now - sub_cursor))" "$perf_rc" "$sub_cursor" "$sub_now"
     just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge all
   fi
-) &
+) 8>&- &
 steps=$!
 set +m
 wait "$steps" || status=$?
@@ -1146,7 +1146,7 @@ verify_just_args=()
 [[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
 if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   span_begin tail verify
-  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; fi); then
+  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived 8>&-; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" 8>&-; fi); then
     span_end 1
     verdict_epoch=$phase_cursor
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
@@ -1174,7 +1174,7 @@ Signed-off-by: $(git config user.name) <$(git config user.email)>"
 echo "Merged #$number at $head"
 t3_debt_args=()
 [[ -z $gate_xtask_bin ]] || t3_debt_args+=(--xtask "$gate_xtask_bin")
-"$here/t3-debt.sh" record-merge ${t3_debt_args[@]+"${t3_debt_args[@]}"} || true
+"$here/t3-debt.sh" record-merge ${t3_debt_args[@]+"${t3_debt_args[@]}"} 8>&- || true
 span_end 0
 
 # The next gate's stress run reads its base's listings from here, the base

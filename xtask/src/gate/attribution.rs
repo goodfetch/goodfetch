@@ -398,7 +398,7 @@ fn tally(paths: &[PathBuf]) -> Result<BTreeMap<Test, Runs>, String> {
 /// its binary ID: `crate::it@stress-3 a::test` is `crate::it a::test`.
 fn without_iteration(test: &str) -> Test {
     let (binary, name) = test.split_once(' ').unwrap_or((test, ""));
-    let binary = binary.split_once('@').map_or(binary, |(binary, _)| binary);
+    let binary = crate::junit::strip_nextest_stress_suffix(binary);
     format!("{binary} {name}")
 }
 

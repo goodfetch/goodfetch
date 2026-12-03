@@ -1998,3 +1998,18 @@ fn xtask_tested_ci_scripts_select_full_while_dev_just_stays_quick() {
     let dev = select_paths(&["ci/just/dev.just"]);
     assert_eq!(value(&dev, "gate"), "quick", "{dev}");
 }
+
+/// `#4370`: editing `xtask/modules.toml` affects only `xtask` and must not
+/// select `docs`, `miri`, `loom`, `visual`, `perf`, `tlc`, or `kennel`.
+#[test]
+fn xtask_modules_toml_does_not_select_unrelated_jobs() {
+    let out = select_paths(&["xtask/modules.toml"]);
+    assert_eq!(value(&out, "crates"), "xtask", "{out}");
+    let jobs = value(&out, "jobs");
+    for excluded in ["docs", "miri", "loom", "visual", "perf", "tlc", "kennel"] {
+        assert!(
+            !jobs.contains(&format!("\"{excluded}\"")),
+            "xtask/modules.toml must not select {excluded}:\n{out}"
+        );
+    }
+}

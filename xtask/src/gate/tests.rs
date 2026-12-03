@@ -1701,6 +1701,109 @@ fn r6_egress_endpoints_narrows_to_lint_linux_and_xtask() {
     }
 }
 
+/// `#4370` (AS3): `xtask/modules.toml` narrows to `Lint` + `Linux` + `xtask`
+/// tests, reusing `docs`/`miri`/`loom`/`visual`/`perf`/`cross-compile` and
+/// unrelated crates in both `Form::All` and `Form::T2`.
+#[test]
+fn xtask_modules_toml_narrows_to_lint_linux_and_xtask() {
+    let record = full_green_run();
+    let all_members = members();
+    let shuffled: BTreeSet<String> = ["test-support/typescript", "sdks/python/collie-client"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let lint_holds = || Ok(());
+
+    let paths = [RepoPath::new("xtask/modules.toml")];
+    let entry = narrowed(&paths[0]).expect("xtask/modules.toml is narrowed");
+    assert_eq!(entry.steps, &[Step::Lint, Step::Linux]);
+    assert_eq!(gate_input(&paths), None);
+    let touched = Touched {
+        gate_input: None,
+        steps: entry.steps.iter().copied().collect(),
+        members: BTreeSet::from(["xtask".to_owned()]),
+        ..Touched::default()
+    };
+
+    let all_plan = planned(Some(&record), &touched_since_earlier(touched.clone()));
+    assert!(matches!(action(&all_plan, Step::Lint), Action::Run { .. }));
+    assert!(matches!(action(&all_plan, Step::Linux), Action::Run { .. }));
+    let Action::Part {
+        members: pre_merge_members,
+        ..
+    } = action(&all_plan, Step::PreMerge)
+    else {
+        panic!("expected PreMerge Part for xtask/modules.toml");
+    };
+    assert_eq!(pre_merge_members, &BTreeSet::from(["xtask".to_owned()]));
+    for reused in [
+        Step::DocsSiteBuild,
+        Step::DocsSiteLinks,
+        Step::Perf,
+        Step::Counts,
+        Step::Visual,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+        Step::CrossCompile,
+        Step::Msrv,
+        Step::Windows,
+        Step::Kennel,
+    ] {
+        assert!(
+            matches!(action(&all_plan, reused), Action::Reuse { .. }),
+            "expected {reused:?} reused for xtask/modules.toml, got {:?}",
+            action(&all_plan, reused)
+        );
+    }
+
+    let head_t2 = Head {
+        base: BASE,
+        members: &all_members,
+        shuffled: &shuffled,
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::T2,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
+    };
+    let prev = local_chain(Some(&record));
+    let t2_plan = plan(
+        &head_t2,
+        &earlier(&prev, &[]),
+        &touched_since_earlier(touched),
+    );
+    assert!(matches!(action(&t2_plan, Step::Lint), Action::Run { .. }));
+    let Action::Part {
+        members: t2_members,
+        ..
+    } = action(&t2_plan, Step::T2Suite)
+    else {
+        panic!("expected T2Suite Part for xtask/modules.toml");
+    };
+    assert_eq!(t2_members, &BTreeSet::from(["xtask".to_owned()]));
+    for reused in [
+        Step::CrossCompile,
+        Step::CountsFast,
+        Step::SmokeJourneys,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+    ] {
+        assert!(
+            matches!(action(&t2_plan, reused), Action::Reuse { .. }),
+            "expected {reused:?} reused in T2 for xtask/modules.toml, got {:?}",
+            action(&t2_plan, reused)
+        );
+    }
+}
+
 /// `R6` (#4348): `ci/deslop-please.allow` narrows to `DeslopPlease` (plus
 /// always-run commit/floor checks), reusing unrelated crates, non-Rust
 /// packages (in `T2`), formal checks, and performance steps.

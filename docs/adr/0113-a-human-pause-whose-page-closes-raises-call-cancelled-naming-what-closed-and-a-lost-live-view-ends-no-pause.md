@@ -15,6 +15,8 @@ ADR 0092 says how `page.pause()` ends: it returns when its condition holds or a 
   - `closed` says what was closed or stopped under the call: `page`, `session`, `browser`, `run` or `connection`.
   - `person` names whom the stopping Client acts for (ADR 0031), when known, and is otherwise null.
 
+  > Amended by [ADR 0151](0151-an-attended-session-lets-a-person-take-control-at-any-time-and-an-automation-call-runs-only-while-nobody-holds-it.md) (spec [#1957](https://github.com/goodfetch/goodfetch/issues/1957)): on an Attended Session, `call_cancelled`'s `by` gains `person` in the protocol enum for any Client taking control, with `closed` absent since nothing closed.
+
   Values a newer engine adds are kept as received (ADR 0079). Rust reads them through `Error::details::<CallCancelled>()` (ADR 0099). Golden scenario 04 can now branch on `closed === "page"` without reading text (G6).
 - **An Agent's task** whose page is closed in the browser returns `ended: stopped` with the reason `abort` and `by: "browser"`, as ADR 0100 has every task do that someone other than the caller stops.
 

@@ -78,6 +78,7 @@ Decided in [Third-party automation on Foxhound pages, and Collie inside other cr
   - Its per-language names are [Mapping the catalog to each language and surface](https://github.com/goodfetch/goodfetch/issues/471)'s (ADR 0099).
 - **Only the SDKs offer lending.** An endpoint is useful only to a library in the same program, and there the program's own code chooses the library, as running the code is the approval (ADR 0056). On an MCP profile, a Framework adapter, an Integration, a skill or in Code mode, a model would choose, and get a browser outside ADR 0014's enforcement; the CLI holds no page to lend.
 - **Lending belongs to the page,** so Collie carries it and Foxhound's handlers inherit it.
+  > Note ([ADR 0151](0151-an-attended-session-lets-a-person-take-control-at-any-time-and-an-automation-call-runs-only-while-nobody-holds-it.md), spec [#1957](https://github.com/goodfetch/goodfetch/issues/1957)): `page.lend()` on an Attended Session is refused with `setting_not_applicable` naming `session.attended`.
   - In a handler, the attach is bound to the work item's lease (ADR 0003).
   - In a Collie program, outside any work item, it lasts until it is closed, its page closes or its Run ends, under its token's lifetime (ADR 0017).
   - A hosted page lends through the Browser host's endpoint, with the same scoping, under ADR 0022's opt-in for a raw CDP endpoint on a hosted browser (ADR 0003). A page of a Borrowed browser lends under the same rules, and nothing closes a Borrowed browser (ADR 0056).

@@ -446,6 +446,10 @@ _Avoid_: success, done, finished (for coverage)
 A reusable browsing identity of a run: its cookies, login state, Access mode, Identity profile and proxy, shared across the pages fetched under it.
 _Avoid_: login, profile, context
 
+**Attended Session**:
+A Session opened with `session.attended` on, where a person may take control at any time and an Automation call runs only while nobody holds control (ADR 0151).
+_Avoid_: interactive session, co-browsing session
+
 **Page**:
 One browser tab of a Session, which a program, an Agent or a crawl handler drives: it navigates, is read and receives gestures, and belongs to its Session for its whole life.
 _Avoid_: tab, target (for a page)
@@ -575,7 +579,7 @@ The dated collection of Filter lists, the rules that recognise and answer Consen
 _Avoid_: rule set, list bundle
 
 **Live view**:
-A Session's browser shown to a person while it works, through a channel of the protocol that the published viewer component or another Client shows, or in the real window on the person's own desktop; that person can take control of it during a Human pause.
+A Session's browser shown to a person while it works, through a channel of the protocol that the published viewer component or another Client shows, or in the real window on the person's own desktop, which that person can take control of during a Human pause, or at any time in an Attended Session.
 _Avoid_: screencast, stream, remote desktop
 
 **Control lock**:
@@ -601,6 +605,10 @@ _Avoid_: error cluster, issue, bucket
 **Gesture**:
 A call that sends input to a page or navigates it, such as a click, a key press or a navigation; the engine runs one page's gestures one at a time.
 _Avoid_: interaction, command (for a gesture)
+
+**Automation call**:
+A Gesture, an AI verb or an Agent's task, from any Client or from the engine on a Client's behalf (ADR 0151).
+_Avoid_: agent call, bot action
 
 **Locator**:
 What a page action looks for on a page, such as a CSS selector, resolved again at each use and never bound to one element; an action needs it to match exactly one element. A program holds one through a Handle.

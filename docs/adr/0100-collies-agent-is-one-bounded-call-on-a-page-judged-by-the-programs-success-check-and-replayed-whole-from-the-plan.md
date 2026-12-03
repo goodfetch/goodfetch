@@ -232,6 +232,7 @@ Under ADR 0079's rule, the call raises when it cannot keep its promise, and AI w
   - `timeout.agent` is a phase, 10 minutes.
   - An Agent's task that reaches its own `timeout.agent` stops with `ended: stopped`, reason `timeout`, instead of raising `deadline_exceeded`.
   - An Agent's task stopped by someone other than the caller returns `stopped` with reason `abort` instead of raising `call_cancelled`.
+    > Amended by [ADR 0151](0151-an-attended-session-lets-a-person-take-control-at-any-time-and-an-automation-call-runs-only-while-nobody-holds-it.md) (spec [#1957](https://github.com/goodfetch/goodfetch/issues/1957)): on an Attended Session, a person taking control stops an Agent's task between steps, drops the model call in flight, and returns `ended: stopped` with reason `abort` and `by: "person"`, keeping its steps and partial answer without promoting a Plan.
   - The Agent's own step cap is `agent.max_steps`, which is not a Limit.
 - **Amends ADR 0083.** `timeout.agent` joins the timeout family. `agent.max_steps`, `agent.max_stalled_steps`, `agent.domains`, `agent.human_pause` and `session.recovery.agent` join the settings schema. The call's `maxSteps`, `domains`, `model` and `timeout` are those settings at the run layer.
 - **Amends ADR 0009.**

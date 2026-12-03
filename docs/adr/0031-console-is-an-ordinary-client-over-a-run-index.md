@@ -90,6 +90,7 @@ Evidence from the competitor survey made for that ticket:
 - **One holder at a time.**
   - **Watching and control.** Any number of people can watch. "Take control" locks the Session for one person, and automation, already waiting in its Human pause, resumes only after "Hand back" and a passing Page check, or when the pause is resolved.
     > Amended by [ADR 0092](0092-sessions-open-from-their-source-page-pause-waits-for-a-person-and-a-secret-is-a-placeholder-bound-to-domains.md): a pause a program raised with `page.pause()` ends on a person's "Hand back" as on "Done": when its `until` condition holds, or at once when it has none; otherwise control returns to *waiting*.
+    > Amended by [ADR 0151](0151-an-attended-session-lets-a-person-take-control-at-any-time-and-an-automation-call-runs-only-while-nobody-holds-it.md) (spec [#1957](https://github.com/goodfetch/goodfetch/issues/1957)): on an Attended Session, a person takes control at any time, not only during a Human pause, and Automation calls run only while nobody holds control; `pause_resolved` under a take made before the pause began ends the pause and keeps the lock, and the holder is a Connection together with its principal.
   - **Idle holder.** After 2 minutes without input the holder is warned. After 3, control returns to *waiting*, never to automation.
   - **Taking over.** Another person may ask for control, which is granted after 30 s without an answer. An operator can force it.
   - **Timings** are settings.

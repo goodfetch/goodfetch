@@ -6,6 +6,8 @@
 //! agent surface exposes the exact same tool names, descriptions, input
 //! schemas, operation classes, and profile membership.
 
+use std::collections::BTreeSet;
+
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -442,6 +444,8 @@ pub fn input_schema_for(operation: &Operation) -> Map<String, Value> {
         }
     }
 
+    break_ref_cycles(&mut object);
+
     if operation.deprecated.is_some() {
         object.insert("deprecated".to_owned(), Value::Bool(true));
     }
@@ -489,6 +493,108 @@ fn strip_property(schema: &mut Map<String, Value>, param: &str) {
             schema.remove("required");
         }
     }
+}
+
+/// Breaks any recursive `$ref` cycle inside an MCP tool's `inputSchema` so
+/// strict LLM tool-schema validators and adapters that eagerly inline `$defs`
+/// (such as `CrewAI`'s `mcpadapt`) never enter infinite recursion.
+///
+/// Uses a deterministic 3-color DFS (`active` / `visited`) starting from the
+/// root schema and then any remaining `$defs` entries. Each back-edge `$ref`
+/// is replaced in place with `"type": "object"` while preserving sibling
+/// keywords and leaving the full Rust protocol types intact.
+fn break_ref_cycles(schema: &mut Map<String, Value>) {
+    let mut defs = match schema.remove("$defs") {
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            schema.insert("$defs".to_owned(), other);
+            return;
+        }
+        None => {
+            let mut active = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            let mut empty = Map::new();
+            for value in schema.values_mut() {
+                break_cycles_in_value(value, &mut empty, &mut active, &mut visited);
+            }
+            return;
+        }
+    };
+
+    let mut active = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for value in schema.values_mut() {
+        break_cycles_in_value(value, &mut defs, &mut active, &mut visited);
+    }
+
+    let remaining: Vec<String> = defs.keys().cloned().collect();
+    for name in remaining {
+        visit_def(&name, &mut defs, &mut active, &mut visited);
+    }
+
+    if !defs.is_empty() {
+        schema.insert("$defs".to_owned(), Value::Object(defs));
+    }
+}
+
+fn visit_def(
+    name: &str,
+    defs: &mut Map<String, Value>,
+    active: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+) {
+    if visited.contains(name) || active.contains(name) {
+        return;
+    }
+    let Some(slot) = defs.get_mut(name) else {
+        return;
+    };
+    let mut def_value = std::mem::replace(slot, Value::Null);
+    active.insert(name.to_owned());
+    break_cycles_in_value(&mut def_value, defs, active, visited);
+    active.remove(name);
+    visited.insert(name.to_owned());
+    if let Some(slot) = defs.get_mut(name) {
+        *slot = def_value;
+    }
+}
+
+fn break_cycles_in_value(
+    node: &mut Value,
+    defs: &mut Map<String, Value>,
+    active: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(reference) = map.get("$ref").and_then(Value::as_str).map(str::to_owned) {
+                if reference == "#" {
+                    replace_back_edge(map);
+                } else if let Some(def_name) = reference.strip_prefix("#/$defs/") {
+                    if active.contains(def_name) {
+                        replace_back_edge(map);
+                    } else {
+                        visit_def(def_name, defs, active, visited);
+                    }
+                }
+            }
+            for value in map.values_mut() {
+                break_cycles_in_value(value, defs, active, visited);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                break_cycles_in_value(item, defs, active, visited);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_back_edge(map: &mut Map<String, Value>) {
+    map.remove("$ref");
+    map.entry("type".to_owned())
+        .or_insert_with(|| Value::String("object".to_owned()));
 }
 
 /// Whether `operation` is eligible to appear on any MCP profile or adapter.
@@ -711,4 +817,158 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
     }
     let _ = writeln!(out, "}};");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Map, Value};
+
+    use super::{break_ref_cycles, input_schema_for, is_mcp_eligible};
+    use crate::catalog::Product;
+    use crate::entries::operations_of;
+    use crate::page::LOCATOR_CLICK;
+
+    fn assert_no_ref_cycles(
+        op_name: &str,
+        node: &Value,
+        defs: &Map<String, Value>,
+        path: &mut Vec<String>,
+        active: &mut BTreeSet<String>,
+    ) {
+        match node {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    assert_ne!(
+                        reference, "#",
+                        "operation `{op_name}` has root self-reference `$ref: \"#\"`"
+                    );
+                    if let Some(def_name) = reference.strip_prefix("#/$defs/") {
+                        assert!(
+                            !active.contains(def_name),
+                            "operation `{op_name}` has recursive `$ref` cycle: {} -> {def_name}",
+                            path.join(" -> ")
+                        );
+                        if let Some(target) = defs.get(def_name) {
+                            active.insert(def_name.to_owned());
+                            path.push(def_name.to_owned());
+                            assert_no_ref_cycles(op_name, target, defs, path, active);
+                            path.pop();
+                            active.remove(def_name);
+                        }
+                    }
+                }
+                for (key, value) in map {
+                    if key != "$defs" {
+                        assert_no_ref_cycles(op_name, value, defs, path, active);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_ref_cycles(op_name, item, defs, path, active);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn all_mcp_input_schemas_are_acyclic() {
+        for product in [Product::Collie, Product::Foxhound] {
+            for op in operations_of(product).filter(|op| is_mcp_eligible(op)) {
+                let schema = input_schema_for(op);
+                let defs = schema
+                    .get("$defs")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut path = Vec::new();
+                let mut active = BTreeSet::new();
+                assert_no_ref_cycles(
+                    op.name,
+                    &Value::Object(schema),
+                    &defs,
+                    &mut path,
+                    &mut active,
+                );
+                for (def_name, def_schema) in &defs {
+                    active.insert(def_name.clone());
+                    path.push(def_name.clone());
+                    assert_no_ref_cycles(op.name, def_schema, &defs, &mut path, &mut active);
+                    path.pop();
+                    active.remove(def_name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locator_schema_keeps_composed_steps_and_breaks_only_back_edge() {
+        let schema = input_schema_for(&LOCATOR_CLICK);
+        let defs = schema["$defs"].as_object().expect("$defs object");
+        assert!(defs.contains_key("Locator"));
+        assert!(defs.contains_key("LocatorStep"));
+        assert!(defs.contains_key("LocatorQuery"));
+        assert_eq!(
+            defs["Locator"]["properties"]["steps"]["items"]["$ref"],
+            Value::String("#/$defs/LocatorStep".to_owned())
+        );
+        assert_eq!(
+            defs["LocatorQuery"]["properties"]["steps"]["items"],
+            serde_json::json!({ "type": "object" })
+        );
+    }
+
+    #[test]
+    fn break_ref_cycles_breaks_mutual_recursion_like_microdata() {
+        let mut schema: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": { "$ref": "#/$defs/MicrodataItem" }
+                }
+            },
+            "$defs": {
+                "MicrodataItem": {
+                    "type": "object",
+                    "properties": {
+                        "properties": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "array",
+                                "items": { "$ref": "#/$defs/MicrodataValue" }
+                            }
+                        }
+                    }
+                },
+                "MicrodataValue": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "$ref": "#/$defs/MicrodataItem" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+
+        break_ref_cycles(&mut schema);
+
+        let defs = schema["$defs"].as_object().expect("$defs object").clone();
+        let mut path = Vec::new();
+        let mut active = BTreeSet::new();
+        assert_no_ref_cycles(
+            "synthetic.microdata",
+            &Value::Object(schema),
+            &defs,
+            &mut path,
+            &mut active,
+        );
+        assert_eq!(
+            defs["MicrodataValue"]["anyOf"],
+            serde_json::json!([{ "type": "string" }, { "type": "object" }])
+        );
+    }
 }

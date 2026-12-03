@@ -154,56 +154,51 @@ impl IntoFuture for HandlerlessStart {
             .settings
             .within(SettingScope::Run)
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
-        Box::pin(async move {
-            let (settings, timeout) = checked?;
-            let detached = self.detached;
-            match self.target {
-                Target::Recipe(recipe) => {
-                    crate::run::start_recorded(
-                        self.core,
-                        RECIPE_START.name,
-                        self.recording,
+        let detached = self.detached;
+        match self.target {
+            Target::Recipe(recipe) => Box::pin(crate::run::start_recorded(
+                self.core,
+                RECIPE_START.name,
+                self.recording,
+                detached,
+                checked,
+                move |(settings, timeout), recording, recording_bytes, project| RecipeStartParams {
+                    recipe,
+                    run_id: self.run_id,
+                    tags: self.tags,
+                    settings,
+                    project,
+                    limits: self.limits,
+                    recording,
+                    recording_bytes,
+                    timeout,
+                    detached,
+                    group_member: self.group_member,
+                },
+            )),
+            Target::Catalog(target) => Box::pin(crate::run::start_recorded(
+                self.core,
+                CATALOG_RUN_START.name,
+                self.recording,
+                detached,
+                checked,
+                move |(settings, timeout), recording, recording_bytes, project| {
+                    CatalogRunStartParams {
+                        target,
+                        run_id: self.run_id,
+                        tags: self.tags,
+                        settings,
+                        project,
+                        limits: self.limits,
+                        recording,
+                        recording_bytes,
+                        timeout,
                         detached,
-                        |recording, recording_bytes, project| RecipeStartParams {
-                            recipe,
-                            run_id: self.run_id,
-                            tags: self.tags,
-                            settings,
-                            project,
-                            limits: self.limits,
-                            recording,
-                            recording_bytes,
-                            timeout,
-                            detached,
-                            group_member: self.group_member,
-                        },
-                    )
-                    .await
-                }
-                Target::Catalog(target) => {
-                    crate::run::start_recorded(
-                        self.core,
-                        CATALOG_RUN_START.name,
-                        self.recording,
-                        detached,
-                        |recording, recording_bytes, project| CatalogRunStartParams {
-                            target,
-                            run_id: self.run_id,
-                            tags: self.tags,
-                            settings,
-                            project,
-                            limits: self.limits,
-                            recording,
-                            recording_bytes,
-                            timeout,
-                            detached,
-                            group_member: self.group_member,
-                        },
-                    )
-                    .await
-                }
-            }
-        })
+                        group_member: self.group_member,
+                    }
+                },
+            )),
+        }
     }
 }
 

@@ -23,12 +23,14 @@ from goodfetch_test_support.case_log import (
 )
 from goodfetch_test_support.daemon import Daemon, DaemonNotRequested
 from goodfetch_test_support.environment import (
+    REPLAY_WARC,
     BrowserDownload,
     ProcessesAlive,
     Product,
     TestEnv,
     TestEnvError,
     project_script,
+    replay_warc_script,
     scripted_engine_client_methods,
     scripted_engine_env,
     scripted_engine_environment,
@@ -112,6 +114,7 @@ from goodfetch_test_support.webhook_signatures import (
 from goodfetch_test_support.workspace import WORKSPACE
 
 __all__ = [
+    "REPLAY_WARC",
     "WORKSPACE",
     "AirbyteIntegrationJourneyContext",
     "BrowserDownload",
@@ -187,6 +190,7 @@ __all__ = [
     "protocol_counts",
     "proving_ground_routes",
     "redact",
+    "replay_warc_script",
     "run_airbyte_integration_journey",
     "run_python_adapter_journey",
     "scripted_engine_client_methods",

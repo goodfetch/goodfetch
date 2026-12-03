@@ -40,6 +40,7 @@ export type CollieWireType =
   | "CertificatePin"
   | "CertsAcceptParams"
   | "CertsListed"
+  | "ChallengeUnsolvedDetails"
   | "Checkpoint"
   | "CheckpointBehindDetails"
   | "CheckpointSaveAsParams"
@@ -387,6 +388,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CertificatePin": { fields: { "changed_spki_sha256": "changedSpkiSha256", "pinned_at": ["pinnedAt", "time"], "run_id": "runId", "spki_sha256": "spkiSha256" } },
     "CertsAcceptParams": { fields: { "spki_sha256": "spkiSha256" } },
     "CertsListed": { fields: { "pins": ["pins", { items: { type: "CertificatePin" } }] } },
+    "ChallengeUnsolvedDetails": { fields: { "block_cause": "blockCause" } },
     "Checkpoint": { fields: { "journal_position": "journalPosition", "run_epoch": "runEpoch", "run_id": "runId", "time": ["time", "time"] } },
     "CheckpointBehindDetails": { fields: { "checkpoint": ["checkpoint", { type: "RunStatePosition" }], "run_file": ["runFile", { type: "RunStatePosition" }] } },
     "CheckpointSaveAsParams": { fields: { "run_id": "runId" } },

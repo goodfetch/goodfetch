@@ -11,8 +11,8 @@ use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{BROWSER_HEADLESS, CONTENT_EXTRACTOR};
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
-    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_NAVIGATION,
-    TIMEOUT_RUN,
+    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_CHALLENGE,
+    TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION, TIMEOUT_RUN,
 };
 
 /// Every Setting the catalog declares.
@@ -38,6 +38,8 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::politeness_is_the_runs_alone(&POLITENESS_DOMAIN_CONCURRENCY, &[Connection, Run])]
 #[case::a_runs_own_timeout_is_its_argument(&TIMEOUT_RUN, &[Connection])]
 #[case::a_run_wide_setting(&TIMEOUT_NAVIGATION, &[Connection, Run])]
+#[case::challenge_wait_applies_to_a_session(&TIMEOUT_CHALLENGE_WAIT, &[Connection, Run, Session])]
+#[case::challenge_ladder_timeout_applies_to_a_session(&TIMEOUT_CHALLENGE, &[Connection, Run, Session])]
 #[case::configuration_alone_sets_the_providers(&PROXY_PROVIDERS, &[])]
 fn a_setting_applies_to_the_scopes_adr_0083_gives_it(
     #[case] setting: &Setting,

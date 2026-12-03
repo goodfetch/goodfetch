@@ -308,6 +308,20 @@ impl PageLife {
             .unwrap_or_else(renderer_crashed)
     }
 
+    /// Waits until the page ends with a terminal error (`call_cancelled`,
+    /// `page_crashed`, `closed`, etc.), answering that error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting with no side effects.
+    pub(crate) async fn wait_ended(&self) -> CallError {
+        let mut ended = self.shared.ended.subscribe();
+        match ending(&mut ended).await {
+            Some(error) => error,
+            None => page_closed(&self.page_id()),
+        }
+    }
+
     /// Waits until the page is `Closed` or `Crashed`, after which every
     /// event of its target is late.
     ///

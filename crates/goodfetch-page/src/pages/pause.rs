@@ -578,7 +578,18 @@ impl Pages {
     async fn judge_after_pause(&self, page: &OpenPage, page_id: &PageId) -> Result<(), CallError> {
         self.judge_unjudged_once(page, page_id, Some(PAGE_PAUSE.name))
             .await
-            .map_err(|(error, _)| error)
+            .map_err(|outcome| match outcome {
+                super::UnjudgedOutcome::Error(error)
+                | super::UnjudgedOutcome::Recoverable { error, .. } => error,
+                super::UnjudgedOutcome::Challenge { initial, .. } => {
+                    let received = self
+                        .events(page_id)
+                        .ok()
+                        .and_then(|ev| ev.answered_at(&initial.response.request_id))
+                        .unwrap_or_else(|| page.clock.wall());
+                    super::blocked::blocked(initial.block, &initial.response, received)
+                }
+            })
     }
 
     /// Delivers a person's answer (`Done`, `HandBack`, or `Decline`) to the

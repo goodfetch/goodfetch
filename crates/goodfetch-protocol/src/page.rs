@@ -58,6 +58,7 @@ pub mod borrow;
 pub mod browser_host;
 pub mod cdp_session;
 pub mod cdp_url;
+pub mod challenge;
 pub mod dialog;
 pub mod emulation;
 pub mod events;

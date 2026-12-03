@@ -1838,6 +1838,18 @@ export interface FoxhoundSettings {
      */
     readonly ai?: number;
     /**
+     * How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.
+     *
+     * `timeout.challenge`.
+     */
+    readonly challenge?: number;
+    /**
+     * How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.
+     *
+     * `timeout.challenge_wait`.
+     */
+    readonly challengeWait?: number;
+    /**
      * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
@@ -3794,6 +3806,18 @@ export interface CrawlSettings {
      */
     readonly ai?: number;
     /**
+     * How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.
+     *
+     * `timeout.challenge`.
+     */
+    readonly challenge?: number;
+    /**
+     * How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.
+     *
+     * `timeout.challenge_wait`.
+     */
+    readonly challengeWait?: number;
+    /**
      * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
@@ -4715,6 +4739,8 @@ const SPELLING: Spelling = {
     action: "action",
     agent: "agent",
     ai: "ai",
+    challenge: "challenge",
+    challengeWait: "challenge_wait",
     close: "close",
     connect: "connect",
     datasetQuery: "dataset_query",

@@ -1275,6 +1275,8 @@ class Channel:
         owed = list(self._cancels_owed.items())
         self._cancels_owed.clear()
         for message_id, waiter in owed:
+            if waiter.cancel_sent:
+                continue
             waiter.cancel_sent = True
             if not waiter.answered:
                 await self._transmit_locked(

@@ -156,11 +156,11 @@ fn failed(path: &Path, error: &impl std::fmt::Display) -> RunStateError {
 /// (such as a Group member feeding the Lead Daemon's group Run index).
 const WRITE_FEED_CAPACITY: usize = 256;
 
-/// The Run index of one user and major, as one engine opens it: its writer
 /// JSON-RPC notification method carrying a consent-wall domain from a Browser
 /// host back to its driving engine's Run index so "Needs you" lists it (ADR 0048).
 pub const CONSENT_WALL_NOTIFICATION: &str = "$/consent_wall";
 
+/// The Run index of one user and major, as one engine opens it: its writer
 /// and the connection its reads keep, which its clones share.
 #[derive(Clone, Debug)]
 pub struct RunIndex {

@@ -4,19 +4,13 @@
 //! domain learned off by one Session must apply to all other Sessions of that
 //! Run. On a local engine (no Browser host mirror and no seeded domains), every
 //! check short-circuits on a single atomic load with zero lock or allocation.
-#![expect(
-    clippy::disallowed_types,
-    reason = "AtomicBool fast-path avoids locking on every non-Browser-host navigation (ADR 0060)"
-)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use goodfetch_protocol::run::RunId;
 use tokio::sync::mpsc;
 
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex, Ordering};
 use crate::wire;
 
 /// JSON-RPC notification method syncing learned blocking-off domains between

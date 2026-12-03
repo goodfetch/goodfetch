@@ -428,7 +428,7 @@ impl Progress {
         self.changes
             .send_modify(|progressing| progressing.remove_pause(id));
         if let Some(mirror) = &self.mirror {
-            mirror.try_send_notification(
+            mirror.send_notification_reliable(
                 HUMAN_PAUSE_ENDED_NOTIFICATION,
                 &serde_json::json!({ "pause_id": id }),
             );

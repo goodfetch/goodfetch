@@ -217,9 +217,6 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(mut slots) = self.shared.slots.lock_on_drop() {
-            slots.remove(&self.number);
-        }
         if (self.closed.is_cancelled() || self.run_cancelled.is_cancelled())
             && let Some(mut closed) = self.shared.closed_by_page.lock_on_drop()
         {
@@ -227,6 +224,9 @@ impl Drop for Slot {
                 closed.pop_first();
             }
             closed.insert(self.number);
+        }
+        if let Some(mut slots) = self.shared.slots.lock_on_drop() {
+            slots.remove(&self.number);
         }
         if let Some(waiting) = &self.waiting {
             waiting.send_modify(|waiting| *waiting = waiting.saturating_sub(1));

@@ -6304,12 +6304,12 @@ impl Registry {
         })
     }
 
-    /// The progress of the live Run `run_id`, as `start` is, whose every
-    /// change goes out as `run.progress` (ADR 0102).
     fn warnings(&self, state: &RunState, mask: crate::mask::Mask) -> ReportWarnings {
         ReportWarnings::new(state.clone(), mask, self.setup.trace_mirror.clone())
     }
 
+    /// The progress of the live Run `run_id`, as `start` is, whose every
+    /// change goes out as `run.progress` (ADR 0102).
     fn progress(&self, run_id: &RunId, start: Progressing) -> Progress {
         let progress = Progress::new(start, self.setup.trace_mirror.clone());
         self.for_one_run.spawn(progress::publish(

@@ -808,7 +808,7 @@ async fn serve_carried(
     );
     let trace_mirror = access.trace_mirror();
     if let Some(mirror) = &trace_mirror {
-        attach_browser_host_mirrors(mirror, &connection, &outgoing);
+        attach_browser_host_mirrors(mirror, &connection, &outgoing, owner);
     }
     let mut session = Session {
         dispatch,
@@ -908,8 +908,9 @@ fn attach_browser_host_mirrors(
     mirror: &crate::run_trace::TraceMirror,
     connection: &ConnectionContext,
     outgoing: &mpsc::Sender<Line>,
+    owner: &crate::tasks::TaskStarter,
 ) {
-    mirror.attach(outgoing.clone());
+    mirror.attach(outgoing.clone(), owner.clone());
     connection
         .engine
         .known_certificates()

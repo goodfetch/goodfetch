@@ -584,6 +584,12 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Lookup {
+        if refetch || !freshness::revalidates(request) {
+            return Lookup::Miss;
+        }
+        let Some(read) = partition::read_from(partition.keeper.as_ref(), request) else {
+            return Lookup::Miss;
+        };
         if let Some(transport) = self.remote_transport() {
             return remote::remote_lookup(
                 transport.as_ref(),
@@ -595,16 +601,9 @@ impl ResponseCache {
             )
             .await;
         }
-        if refetch
-            || self.running_without()
-            || self.erasure_sync_pending()
-            || !freshness::revalidates(request)
-        {
+        if self.running_without() || self.erasure_sync_pending() {
             return Lookup::Miss;
         }
-        let Some(read) = partition::read_from(partition.keeper.as_ref(), request) else {
-            return Lookup::Miss;
-        };
         let (partition, request, allowance, bounds) = (
             partition.clone(),
             request.clone(),
@@ -644,6 +643,7 @@ impl ResponseCache {
         head: &ResponseHead,
         now: SystemTime,
     ) -> Option<Hit> {
+        let headers = freshness::not_modified(&stale.entry.stored, request, head, now)?;
         if let Some(transport) = self.remote_transport() {
             return remote::remote_revalidate(transport.as_ref(), &stale, request, head, now).await;
         }
@@ -651,7 +651,6 @@ impl ResponseCache {
             return None;
         }
         let entry = stale.entry;
-        let headers = freshness::not_modified(&entry.stored, request, head, now)?;
         let updated = self
             .store
             .write(None, move |file, connection| {
@@ -704,6 +703,12 @@ impl ResponseCache {
         run_id: Option<&RunId>,
         now: SystemTime,
     ) -> bool {
+        let Some(variant) = freshness::storable(request, head) else {
+            return false;
+        };
+        let Some(kept_in) = partition::kept_in(partition.keeper.as_ref(), request, head) else {
+            return false;
+        };
         if let Some(transport) = self.remote_transport() {
             return remote::remote_store(
                 transport.as_ref(),
@@ -718,12 +723,6 @@ impl ResponseCache {
             )
             .await;
         }
-        let Some(variant) = freshness::storable(request, head) else {
-            return false;
-        };
-        let Some(kept_in) = partition::kept_in(partition.keeper.as_ref(), request, head) else {
-            return false;
-        };
         let keyed = Keyed {
             kept_in,
             variant,
@@ -764,6 +763,10 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Option<Hit> {
+        if refetch {
+            return None;
+        }
+        let read = partition::read_from(partition.keeper.as_ref(), request)?;
         if let Some(transport) = self.remote_transport() {
             return remote::remote_replay(
                 transport.as_ref(),
@@ -775,10 +778,9 @@ impl ResponseCache {
             )
             .await;
         }
-        if refetch || self.running_without() || self.erasure_sync_pending() {
+        if self.running_without() || self.erasure_sync_pending() {
             return None;
         }
-        let read = partition::read_from(partition.keeper.as_ref(), request)?;
         // Hashed once, before the request is handed to the reader.
         request.replay_key();
         let (partition, request, allowance, bounds) = (
@@ -855,6 +857,12 @@ impl ResponseCache {
         run_id: Option<&RunId>,
         now: SystemTime,
     ) -> bool {
+        let Some(variant) = freshness::variant(request, head) else {
+            return false;
+        };
+        let Some(kept_in) = partition::kept_in(partition.keeper.as_ref(), request, head) else {
+            return false;
+        };
         if let Some(transport) = self.remote_transport() {
             return remote::remote_store(
                 transport.as_ref(),
@@ -869,12 +877,6 @@ impl ResponseCache {
             )
             .await;
         }
-        let Some(variant) = freshness::variant(request, head) else {
-            return false;
-        };
-        let Some(kept_in) = partition::kept_in(partition.keeper.as_ref(), request, head) else {
-            return false;
-        };
         let keyed = Keyed {
             kept_in,
             variant,
@@ -900,12 +902,15 @@ impl ResponseCache {
         consent: &DomainList,
         wall: &WallAllowance,
     ) -> Result<u64, ResponseCacheError> {
-        if self.running_without() {
-            return Ok(0);
-        }
         let Some(partition_name) = Keeper::SavedIdentity(name.to_owned()).partition() else {
             return Ok(0);
         };
+        if let Some(transport) = self.remote_transport() {
+            return Ok(remote::remote_drop_unapproved(transport.as_ref(), name).await);
+        }
+        if self.running_without() {
+            return Ok(0);
+        }
         let (person, consent, wall) = (person.to_owned(), consent.clone(), wall.clone());
         self.store
             .write(Some(0), move |file, connection| {

@@ -162,6 +162,9 @@ pub(crate) struct Opening<'a> {
     /// A proxy kind override from a crawl's Session pool (spec #600),
     /// taking precedence over `proxy.kind` when set.
     pub(crate) proxy_kind: Option<ProxyKind>,
+    /// A reused Saved identity's proxy binding so hosted providers keep the
+    /// same sticky exit and `list` prefers the same server (ADR 0035).
+    pub(crate) saved_proxy: Option<&'a goodfetch_protocol::session_export::SavedProxyBinding>,
 }
 
 /// One proxy kind offered by a Run's configured Proxy provider, with
@@ -333,6 +336,8 @@ fn wanted(settings: &Resolved) -> Wanted {
             .transpose()
             .expect("invariant: `proxy.country`'s value was checked against its kind"),
         sticky_lifetime: settings.get(&PROXY_STICKY_LIFETIME),
+        sticky_session: None,
+        preferred_server: None,
     }
 }
 
@@ -583,6 +588,12 @@ impl SessionProxy {
         if let Some(kind) = opening.proxy_kind {
             ask.kind = Some(kind);
         }
+        if let Some(saved) = opening.saved_proxy
+            && saved.provider.as_deref() == Some(name)
+        {
+            ask.sticky_session.clone_from(&saved.sticky_session);
+            ask.preferred_server.clone_from(&saved.server);
+        }
         let chosen = driver
             .choose(&ask, &opening.session.0, opening.ordinal)
             .map_err(|refusal| refused(settings, &refusal))?;
@@ -813,7 +824,7 @@ impl SessionProxy {
                     .as_ref()
                     .map(|code| code.as_str().to_owned()),
                 kind: Some(provided.chosen.kind),
-                sticky_session: None,
+                sticky_session: provided.chosen.sticky_session.clone(),
             },
             None => goodfetch_protocol::session_export::SavedProxyBinding {
                 server: Some(self.server.to_string()),

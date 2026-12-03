@@ -36,6 +36,7 @@ mod gesture_order;
 mod guard;
 mod hiding;
 mod human_input;
+mod identity_binding;
 mod init_scripts;
 mod input;
 mod interception;

@@ -35,9 +35,8 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::identity::{
     IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExportStorageStateParams,
     IdentityExported, IdentityImportParams, IdentityList, IdentityStorageStateExported,
-    SAVED_IDENTITY_DELETED, SAVED_IDENTITY_EXPORTED, SAVED_IDENTITY_MISMATCH,
-    SAVED_IDENTITY_NOT_FOUND, SAVED_IDENTITY_REUSED, SAVED_IDENTITY_SAVED, SavedIdentityInfo,
-    SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails,
+    SAVED_IDENTITY_DELETED, SAVED_IDENTITY_EXPORTED, SAVED_IDENTITY_NOT_FOUND,
+    SAVED_IDENTITY_REUSED, SAVED_IDENTITY_SAVED, SavedIdentityInfo, SavedIdentityNotFoundDetails,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -72,6 +71,7 @@ pub(crate) struct LoadedForSession {
     pub(crate) timezone_id: Option<String>,
     pub(crate) proxy_binding: Option<SavedProxyBinding>,
     pub(crate) machine_binding: Option<String>,
+    pub(crate) was_lent: bool,
     pub(crate) carried: Carried,
 }
 
@@ -266,27 +266,7 @@ pub(crate) fn check_access_mode(
     saved: &LoadedForSession,
     requested: AccessMode,
 ) -> Result<(), CallError> {
-    let actual = requested.as_str();
-    if saved.access_mode != actual {
-        return Err(CallError::new(
-            &SAVED_IDENTITY_MISMATCH,
-            format!(
-                "Saved identity `{}` was saved under Access mode `{}` and cannot be reused under `{actual}` (ADR 0035).",
-                saved.name, saved.access_mode
-            ),
-            &SavedIdentityMismatchDetails {
-                name: saved.name.clone(),
-                field: "access_mode".to_owned(),
-                expected: saved.access_mode.clone(),
-                actual: actual.to_owned(),
-                fix: format!(
-                    "Open the Session with `browser.access_mode: \"{}\"` or open a fresh Session with `source: null`.",
-                    saved.access_mode
-                ),
-            },
-        ));
-    }
-    Ok(())
+    crate::identity_binding::check_access_mode(&saved.name, &saved.access_mode, requested)
 }
 
 /// Refuses reusing a Saved identity with an inconsistent proxy binding
@@ -295,66 +275,7 @@ pub(crate) fn check_proxy_binding(
     saved: &LoadedForSession,
     actual: Option<&SavedProxyBinding>,
 ) -> Result<(), CallError> {
-    match (&saved.proxy_binding, actual) {
-        (None, None) => Ok(()),
-        (None, Some(actual)) => Err(CallError::new(
-            &SAVED_IDENTITY_MISMATCH,
-            format!(
-                "Saved identity `{}` was saved with direct egress and cannot be reused through a proxy (ADR 0035).",
-                saved.name
-            ),
-            &SavedIdentityMismatchDetails {
-                name: saved.name.clone(),
-                field: "proxy".to_owned(),
-                expected: "direct".to_owned(),
-                actual: describe_proxy(actual),
-                fix: "Clear `proxy.server` / `proxy.provider` or open a fresh Session.".to_owned(),
-            },
-        )),
-        (Some(expected), None) => Err(CallError::new(
-            &SAVED_IDENTITY_MISMATCH,
-            format!(
-                "Saved identity `{}` was saved through proxy `{}` and cannot be reused with direct egress (ADR 0035).",
-                saved.name,
-                describe_proxy(expected)
-            ),
-            &SavedIdentityMismatchDetails {
-                name: saved.name.clone(),
-                field: "proxy".to_owned(),
-                expected: describe_proxy(expected),
-                actual: "direct".to_owned(),
-                fix: format!(
-                    "Configure a proxy matching `{}` or open a fresh Session.",
-                    describe_proxy(expected)
-                ),
-            },
-        )),
-        (Some(expected), Some(actual)) => {
-            if proxy_bindings_consistent(expected, actual) {
-                Ok(())
-            } else {
-                Err(CallError::new(
-                    &SAVED_IDENTITY_MISMATCH,
-                    format!(
-                        "Saved identity `{}` was saved with proxy `{}` which is inconsistent with `{}` (ADR 0035).",
-                        saved.name,
-                        describe_proxy(expected),
-                        describe_proxy(actual)
-                    ),
-                    &SavedIdentityMismatchDetails {
-                        name: saved.name.clone(),
-                        field: "proxy".to_owned(),
-                        expected: describe_proxy(expected),
-                        actual: describe_proxy(actual),
-                        fix: format!(
-                            "Use a proxy consistent with `{}` or open a fresh Session.",
-                            describe_proxy(expected)
-                        ),
-                    },
-                ))
-            }
-        }
-    }
+    crate::identity_binding::check_proxy_binding(&saved.name, saved.proxy_binding.as_ref(), actual)
 }
 
 /// Checks machine binding for a direct-egress Saved identity or export bundle
@@ -387,57 +308,6 @@ pub(crate) async fn check_machine_binding(
         ));
     }
     Ok(())
-}
-
-fn describe_proxy(binding: &SavedProxyBinding) -> String {
-    let mut parts = Vec::new();
-    if let Some(provider) = &binding.provider {
-        parts.push(format!("provider={provider}"));
-    }
-    if let Some(kind) = &binding.kind {
-        parts.push(format!("kind={}", kind.as_str()));
-    }
-    if let Some(country) = &binding.country {
-        parts.push(format!("country={country}"));
-    }
-    if let Some(server) = &binding.server {
-        parts.push(format!("server={server}"));
-    }
-    if parts.is_empty() {
-        "proxy".to_owned()
-    } else {
-        parts.join(", ")
-    }
-}
-
-fn proxy_bindings_consistent(expected: &SavedProxyBinding, actual: &SavedProxyBinding) -> bool {
-    // Provider-backed proxies match on provider (when both set), country, and kind (ADR 0035).
-    if expected.provider.is_some() || expected.country.is_some() || expected.kind.is_some() {
-        if let (Some(exp_p), Some(act_p)) = (&expected.provider, &actual.provider)
-            && exp_p != act_p
-        {
-            return false;
-        }
-        if let Some(exp_c) = &expected.country
-            && actual.country.as_deref() != Some(exp_c.as_str())
-        {
-            return false;
-        }
-        if let Some(exp_k) = expected.kind
-            && actual.kind != Some(exp_k)
-        {
-            return false;
-        }
-        if let Some(exp_s) = &expected.server
-            && expected.provider.is_none()
-            && actual.server.as_deref() != Some(exp_s.as_str())
-        {
-            return false;
-        }
-        return true;
-    }
-    // Direct `proxy.server` binding matches exact server scheme://host:port.
-    expected.server.is_some() && expected.server == actual.server
 }
 
 /// Loads and decrypts `name` from the per-major Saved identity store for
@@ -483,6 +353,7 @@ pub(crate) async fn load_for_session(
         timezone_id: loaded.info.timezone_id,
         proxy_binding: loaded.proxy_binding,
         machine_binding: loaded.machine_binding,
+        was_lent: loaded.info.was_lent,
         carried,
     })
 }
@@ -502,6 +373,7 @@ pub(crate) async fn audit_reused(
         json!({
             "name": saved.name,
             "access_mode": saved.access_mode,
+            "was_lent": saved.was_lent,
             "cookie_count": cookie_count,
             "origin_count": origin_count,
         }),

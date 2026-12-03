@@ -112,6 +112,7 @@ impl TransportProxy {
             ordinal,
             currencies: &currencies,
             proxy_kind,
+            saved_proxy: None,
         };
         // A fetch tier's Session has no owner of its own: its proxy's tasks
         // start on the Run's, which its end stops.

@@ -2501,9 +2501,9 @@ export class SampleRefusedError extends RefusedError<"sample_refused"> {
 }
 
 /**
- * The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.
+ * The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with and what was asked.
  */
-export class SavedIdentityMismatchError extends RefusedError<"saved_identity_mismatch"> {
+export class SavedIdentityMismatchError extends ProgramError<"saved_identity_mismatch"> {
   /**
    * The code's details, typed; `undefined` when they lack a field the type
    * requires, as those of an error a program builds without details do.
@@ -2511,7 +2511,7 @@ export class SavedIdentityMismatchError extends RefusedError<"saved_identity_mis
   readonly typedDetails: Readonly<SavedIdentityMismatchDetails> | undefined;
 
   constructor(message: string, fields: ErrorFields = {}) {
-    super(message, { ...fields, name: "SavedIdentityMismatchError", code: "saved_identity_mismatch", group: "refused", retryable: false });
+    super(message, { ...fields, name: "SavedIdentityMismatchError", code: "saved_identity_mismatch", group: "program", retryable: false });
     this.typedDetails = detailsOf<SavedIdentityMismatchDetails>(fields.details, ["name", "field", "expected", "actual"]);
   }
 }

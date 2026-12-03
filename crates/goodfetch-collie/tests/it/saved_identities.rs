@@ -274,3 +274,239 @@ fn cli_identity_commands_round_trip_and_refuse_clear_text_under_json() {
     let del_doc: Value = serde_json::from_str(deleted.stdout.trim()).unwrap();
     assert_eq!(del_doc["deleted"], true);
 }
+
+/// Covers: story:8-52, story:8-54, error:saved_identity_mismatch, setting:proxy.provider, setting:proxy.country, setting:proxy.kind
+#[cfg(unix)]
+#[test]
+fn stealth_saved_identity_reuses_hosted_proxy_sticky_exit_and_refuses_inconsistent_proxy() {
+    use std::collections::BTreeSet;
+
+    use crate::proxy::{PASSWORD_VARIABLE, adapter_configuration, sticky_relays};
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1042).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    env.user_configuration(&adapter_configuration(&proving_ground, "bright_data"));
+    let proxy_password = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .password
+        .clone();
+
+    // Run 1: stealth Session through bright_data residential US proxy -> save_identity.
+    let mut settings1 = serde_json::Map::new();
+    settings1.insert(
+        "browser".to_owned(),
+        json!({ "access_mode": "stealth", "headless": true }),
+    );
+    settings1.insert(
+        "stealth".to_owned(),
+        json!({ "fingerprint_method": "basic" }),
+    );
+    settings1.insert(
+        "proxy".to_owned(),
+        json!({ "provider": "bright_data", "kind": "residential", "country": "US" }),
+    );
+    let mut engine1 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-save-1",
+        &settings1,
+        |cmd| {
+            cmd.env(PASSWORD_VARIABLE, &proxy_password);
+        },
+    );
+    let s1 = session_of(&engine1.ask(2, "run.new_session", &json!({ "run_id": "sticky-save-1" })));
+    let p1 = page_in(&mut engine1, 3, &s1);
+    let url1 = proving_ground.url("scope.test", "/storage?mark=saved-sticky-1");
+    let nav1 = engine1.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": p1.page_id, "url": url1 }),
+    );
+    assert_eq!(nav1["result"]["response"]["status"], 200, "{nav1}");
+    let saved = engine1.ask(
+        5,
+        "session.save_identity",
+        &json!({ "session_id": s1, "name": "sticky-portal" }),
+    );
+    assert_eq!(saved["result"]["name"], "sticky-portal", "{saved}");
+    let _ = engine1.ask(6, "run.finish", &json!({ "run_id": "sticky-save-1" }));
+    assert!(engine1.finish().1);
+
+    let relays1 = sticky_relays(&proving_ground, "mark=saved-sticky-1");
+    assert!(!relays1.is_empty(), "expected relayed request in run 1");
+    let sticky1 = relays1[0].0["session"].as_str().unwrap().to_owned();
+    let exit1 = relays1[0].1.to_string();
+
+    // Encrypted store must not hold the sticky session token or provider in clear.
+    let store_path = goodfetch_engine::home::Home::new(env.home().to_path_buf())
+        .saved_identities(&goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap());
+    let store_bytes = std::fs::read(&store_path).unwrap();
+    assert!(
+        !store_bytes
+            .windows(sticky1.len())
+            .any(|w| w == sticky1.as_bytes()),
+        "sticky session token leaked in clear into {}",
+        store_path.display()
+    );
+    assert!(
+        !store_bytes
+            .windows(b"bright_data".len())
+            .any(|w| w == b"bright_data"),
+        "proxy provider leaked in clear into {}",
+        store_path.display()
+    );
+
+    // Run 2: reuse Saved identity with matching provider, kind, and country ->
+    // presents the EXACT SAME sticky exit token to the forward proxy.
+    let mut settings2 = settings1.clone();
+    settings2.insert(
+        "session".to_owned(),
+        json!({ "source": { "kind": "saved_identity", "name": "sticky-portal" } }),
+    );
+    let mut engine2 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-reuse-2",
+        &settings2,
+        |cmd| {
+            cmd.env(PASSWORD_VARIABLE, &proxy_password);
+        },
+    );
+    let s2 = session_of(&engine2.ask(2, "run.new_session", &json!({ "run_id": "sticky-reuse-2" })));
+    let p2 = page_in(&mut engine2, 3, &s2);
+    let url2 = proving_ground.url("scope.test", "/storage?mark=saved-sticky-2");
+    let nav2 = engine2.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": p2.page_id, "url": url2 }),
+    );
+    assert_eq!(nav2["result"]["response"]["status"], 200, "{nav2}");
+
+    // Mismatched country (`DE` vs `US`) -> saved_identity_mismatch (ProgramError).
+    let wrong_country = engine2.ask(
+        5,
+        "run.new_session",
+        &json!({
+            "run_id": "sticky-reuse-2",
+            "settings": { "proxy": { "provider": "bright_data", "kind": "residential", "country": "DE" } }
+        }),
+    );
+    assert_eq!(
+        wrong_country["error"]["data"]["code"], "saved_identity_mismatch",
+        "{wrong_country}"
+    );
+    assert_eq!(
+        wrong_country["error"]["code"], -32001,
+        "saved_identity_mismatch must be ProgramError (-32001): {wrong_country}"
+    );
+    assert_eq!(
+        wrong_country["error"]["data"]["retryable"], false,
+        "{wrong_country}"
+    );
+    assert_eq!(
+        wrong_country["error"]["data"]["field"], "proxy",
+        "{wrong_country}"
+    );
+    assert!(
+        wrong_country["error"]["data"]["expected"]
+            .as_str()
+            .is_some_and(|s| s.contains("country=US")),
+        "{wrong_country}"
+    );
+    assert!(
+        wrong_country["error"]["data"]["actual"]
+            .as_str()
+            .is_some_and(|s| s.contains("country=DE")),
+        "{wrong_country}"
+    );
+
+    // Mismatched proxy kind (`datacenter` vs `residential`) -> saved_identity_mismatch.
+    let wrong_kind = engine2.ask(
+        6,
+        "run.new_session",
+        &json!({
+            "run_id": "sticky-reuse-2",
+            "settings": { "proxy": { "provider": "bright_data", "kind": "datacenter", "country": "US" } }
+        }),
+    );
+    assert_eq!(
+        wrong_kind["error"]["data"]["code"], "saved_identity_mismatch",
+        "{wrong_kind}"
+    );
+    assert!(
+        wrong_kind["error"]["data"]["expected"]
+            .as_str()
+            .is_some_and(|s| s.contains("kind=residential")),
+        "{wrong_kind}"
+    );
+    assert!(
+        wrong_kind["error"]["data"]["actual"]
+            .as_str()
+            .is_some_and(|s| s.contains("kind=datacenter")),
+        "{wrong_kind}"
+    );
+    let _ = engine2.ask(7, "run.finish", &json!({ "run_id": "sticky-reuse-2" }));
+    assert!(engine2.finish().1);
+
+    // Verify Run 2 used the exact same sticky session token and exit as Run 1.
+    let relays2 = sticky_relays(&proving_ground, "mark=saved-sticky-2");
+    assert!(!relays2.is_empty(), "expected relayed request in run 2");
+    let stickies2: BTreeSet<String> = relays2
+        .iter()
+        .map(|(sticky, _)| sticky["session"].as_str().unwrap().to_owned())
+        .collect();
+    let exits2: BTreeSet<String> = relays2.iter().map(|(_, exit)| exit.to_string()).collect();
+    assert_eq!(
+        stickies2,
+        BTreeSet::from([sticky1]),
+        "reused Saved identity must present the same sticky session token"
+    );
+    assert_eq!(
+        exits2,
+        BTreeSet::from([exit1]),
+        "reused Saved identity must leave from the same sticky exit"
+    );
+
+    // Run 3: direct egress (no proxy) against proxy-bound Saved identity -> saved_identity_mismatch.
+    let mut settings3 = serde_json::Map::new();
+    settings3.insert(
+        "browser".to_owned(),
+        json!({ "access_mode": "stealth", "headless": true }),
+    );
+    settings3.insert(
+        "stealth".to_owned(),
+        json!({ "fingerprint_method": "basic" }),
+    );
+    settings3.insert(
+        "session".to_owned(),
+        json!({ "source": { "kind": "saved_identity", "name": "sticky-portal" } }),
+    );
+    let mut engine3 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-direct-3",
+        &settings3,
+        |_| {},
+    );
+    let direct_err = engine3.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "sticky-direct-3" }),
+    );
+    assert_eq!(
+        direct_err["error"]["data"]["code"], "saved_identity_mismatch",
+        "{direct_err}"
+    );
+    assert_eq!(
+        direct_err["error"]["data"]["actual"], "direct",
+        "{direct_err}"
+    );
+    let _ = engine3.ask(3, "run.finish", &json!({ "run_id": "sticky-direct-3" }));
+    assert!(engine3.finish().1);
+}

@@ -836,9 +836,9 @@ impl ErrorCode {
     /// The sample operation refused the text.
     pub const SAMPLE_REFUSED: Self = ErrorCode::from_static("sample_refused");
 
-    /// `saved_identity_mismatch`, in the `refused` group, not retryable.
+    /// `saved_identity_mismatch`, in the `program` group, not retryable.
     ///
-    /// The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.
+    /// The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with and what was asked.
     pub const SAVED_IDENTITY_MISMATCH: Self = ErrorCode::from_static("saved_identity_mismatch");
 
     /// `saved_identity_not_found`, in the `program` group, not retryable.

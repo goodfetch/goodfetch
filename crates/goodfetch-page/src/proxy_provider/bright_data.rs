@@ -16,7 +16,7 @@ use std::time::Duration;
 use goodfetch_protocol::page::proxy::{CountryCode, ProxyKind, ProxyProviderConfiguration};
 
 use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
-use super::{Offer, ProxyProvider, Sticky, account, hosted, sticky_session};
+use super::{Offer, ProxyProvider, Sticky, account, hosted};
 
 /// The adapter's name, as `proxy.provider` takes it.
 pub(super) const NAME: &str = "bright_data";
@@ -78,8 +78,7 @@ impl ProxyProvider for BrightData {
             .map_or(sticky.kind.as_str(), String::as_str);
         Some(format!(
             "brd-customer-{}-zone-{zone}{country}-session-{}",
-            self.customer,
-            sticky_session(sticky.session)
+            self.customer, sticky.session
         ))
     }
 

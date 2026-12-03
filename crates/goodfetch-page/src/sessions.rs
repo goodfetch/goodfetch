@@ -1336,7 +1336,18 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((&run, &owner), &settings, context, position, None).await?;
+        let saved_proxy = opened
+            .saved_identity()
+            .and_then(|saved| saved.proxy_binding.as_ref());
+        let proxy = open_proxy(
+            (&run, &owner),
+            &settings,
+            context,
+            position,
+            None,
+            saved_proxy,
+        )
+        .await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = opened.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -1453,7 +1464,13 @@ impl Sessions {
                 effective_locale,
                 effective_timezone,
                 machine_binding,
-                was_lent: std::sync::OnceLock::new(),
+                was_lent: {
+                    let lock = std::sync::OnceLock::new();
+                    if opened.saved_identity().is_some_and(|saved| saved.was_lent) {
+                        let _ = lock.set(());
+                    }
+                    lock
+                },
                 external_driver: std::sync::OnceLock::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
@@ -1468,6 +1485,18 @@ impl Sessions {
             self.watch_session(session.clone(), &open);
             (session, life, open)
         };
+        if let Some(saved) = opened.saved_identity() {
+            trace::provenance(
+                &run.trace,
+                crate::identity_binding::provenance_reused(
+                    &session,
+                    &saved.name,
+                    &saved.access_mode,
+                    saved.was_lent,
+                ),
+            )
+            .await;
+        }
         if borrowed.is_some_and(|target| !target.exclusive) {
             let guard = run
                 .send_window
@@ -1691,7 +1720,18 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((run, &owner), own, context, position, opener.proxy_kind()).await?;
+        let saved_proxy = source
+            .saved_identity()
+            .and_then(|saved| saved.proxy_binding.as_ref());
+        let proxy = open_proxy(
+            (run, &owner),
+            own,
+            context,
+            position,
+            opener.proxy_kind(),
+            saved_proxy,
+        )
+        .await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = source.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -1766,6 +1806,18 @@ impl Sessions {
             (Opener::Pool { .. }, true) => POOL_BORROWED,
         };
         let session = session_id(run.identity.id(), position);
+        if let Some(saved) = source.saved_identity() {
+            trace::provenance(
+                &run.trace,
+                crate::identity_binding::provenance_reused(
+                    &session,
+                    &saved.name,
+                    &saved.access_mode,
+                    saved.was_lent,
+                ),
+            )
+            .await;
+        }
         // The Run may have stopped while its record was written: a Session
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
@@ -1841,7 +1893,13 @@ impl Sessions {
             effective_locale,
             effective_timezone,
             machine_binding,
-            was_lent: std::sync::OnceLock::new(),
+            was_lent: {
+                let lock = std::sync::OnceLock::new();
+                if source.saved_identity().is_some_and(|saved| saved.was_lent) {
+                    let _ = lock.set(());
+                }
+                lock
+            },
             external_driver: {
                 let lock = std::sync::OnceLock::new();
                 if let Some(guard) = borrowed_external_driver {
@@ -3924,6 +3982,7 @@ async fn open_proxy(
     context: &CallContext,
     position: u32,
     proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    saved_proxy: Option<&goodfetch_protocol::session_export::SavedProxyBinding>,
 ) -> Result<Option<Arc<SessionProxy>>, CallError> {
     let Some(settings) = run.identity.settings() else {
         return match own.keys().next() {
@@ -3966,6 +4025,7 @@ async fn open_proxy(
         ordinal: u64::from(position),
         currencies: &currencies,
         proxy_kind,
+        saved_proxy,
     };
     Ok(
         SessionProxy::open(&resolved, &proxy_run(run, tasks), &opening)
@@ -5270,7 +5330,7 @@ async fn reopened_egress(
             no_certificate_exception_on(run, settings, Source::Borrowed, source_kind).err();
         return (None, None, failed);
     }
-    let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
+    let proxy = match open_proxy((run, tasks), settings, context, position, None, None).await {
         Ok(proxy) => proxy,
         Err(error) => return (None, None, Some(error)),
     };

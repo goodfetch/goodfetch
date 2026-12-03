@@ -10,7 +10,7 @@ use std::time::Duration;
 use goodfetch_protocol::page::proxy::{CountryCode, ProxyKind, ProxyProviderConfiguration};
 
 use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
-use super::{Offer, ProxyProvider, Sticky, account, hosted, sticky_session};
+use super::{Offer, ProxyProvider, Sticky, account, hosted};
 
 /// The adapter's name, as `proxy.provider` takes it.
 pub(super) const NAME: &str = "oxylabs";
@@ -59,8 +59,7 @@ impl ProxyProvider for Oxylabs {
             .unwrap_or_default();
         Some(format!(
             "customer-{}{country}-sessid-{}{lifetime}",
-            self.customer,
-            sticky_session(sticky.session)
+            self.customer, sticky.session
         ))
     }
 

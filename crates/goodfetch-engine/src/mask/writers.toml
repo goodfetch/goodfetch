@@ -355,7 +355,7 @@ how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`,
 [[writer]]
 path = "crates/goodfetch-engine/src/saved_identities.rs"
 count = 3
-how = "holds no value: every secret field (cookies and storage) is sealed with XChaCha20-Poly1305 under a wrapped per-identity data key before reaching SQLite, cookie_expiry_notifications records only identity names and RFC 3339 timestamps, and the lock file is empty"
+how = "holds no value: every secret field (cookies, storage, Identity profile seed, and proxy binding) is sealed with XChaCha20-Poly1305 under a wrapped per-identity data key before reaching SQLite, cookie_expiry_notifications records only identity names and RFC 3339 timestamps, and the lock file is empty"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/rpc/connection.rs"

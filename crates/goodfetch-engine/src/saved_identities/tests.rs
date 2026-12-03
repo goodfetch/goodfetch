@@ -771,6 +771,96 @@ async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails
     ));
 }
 
+/// Covers: story:8-52
+#[tokio::test]
+async fn seed_and_proxy_binding_are_sealed_in_encrypted_store_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+
+    // Distinctive 64-bit seed ("gf_seedB" in ASCII) so raw LE/BE/decimal/hex
+    // bytes would stand out immediately if ever written in clear to SQLite.
+    let secret_seed: u64 = 0x67_66_5f_73_65_65_64_42;
+    let proxy = SavedProxyBinding {
+        server: Some("http://canary-proxy.internal:3128".to_owned()),
+        provider: Some("bright_data".to_owned()),
+        country: Some("FR".to_owned()),
+        kind: Some(ProxyKind::Residential),
+        sticky_session: Some("sticky-exit-canary-9988".to_owned()),
+    };
+    let mut id = sample_identity("stealth-portal", "secret-cookie-1042");
+    id.access_mode = "stealth".to_owned();
+    id.identity_seed = secret_seed;
+    id.proxy_binding = Some(proxy.clone());
+
+    let info = store
+        .save(
+            id,
+            "secretfile:run-state-key".to_owned(),
+            kek("binding-kek"),
+            now,
+            age,
+        )
+        .await
+        .unwrap();
+    assert!(info.proxy_bound);
+
+    // Neither the seed (any byte order or text encoding) nor any proxy binding
+    // field may appear in clear anywhere under Goodfetch home.
+    let le = secret_seed.to_le_bytes();
+    let be = secret_seed.to_be_bytes();
+    let dec = secret_seed.to_string();
+    let hex_lo = format!("{secret_seed:x}");
+    let needles: Vec<(&str, &[u8])> = vec![
+        ("seed_le", &le),
+        ("seed_be", &be),
+        ("seed_dec", dec.as_bytes()),
+        ("seed_hex", hex_lo.as_bytes()),
+        ("proxy_server", b"canary-proxy.internal"),
+        ("proxy_provider", b"bright_data"),
+        ("sticky_session", b"sticky-exit-canary-9988"),
+    ];
+    for entry in walk(dir.path()) {
+        let bytes = std::fs::read(&entry).unwrap();
+        for (label, needle) in &needles {
+            assert!(
+                !bytes.windows(needle.len()).any(|window| window == *needle),
+                "{label} leaked in clear into {}",
+                entry.display()
+            );
+        }
+    }
+
+    // `list` reports `proxy_bound` metadata without decrypting.
+    let (listed, _) = store.list(now, age).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].proxy_bound);
+
+    // Wrong KEK cannot open; right KEK recovers exact seed and proxy binding.
+    let (sealed, _) = store
+        .load_sealed("stealth-portal".to_owned(), now, age, false)
+        .await
+        .unwrap();
+    let sealed = sealed.unwrap();
+    assert!(matches!(
+        sealed.clone().open(&kek("wrong-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
+    let loaded = sealed.open(&kek("binding-kek")).unwrap();
+    assert_eq!(loaded.identity_seed, secret_seed);
+    assert_eq!(loaded.proxy_binding, Some(proxy));
+}
+
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

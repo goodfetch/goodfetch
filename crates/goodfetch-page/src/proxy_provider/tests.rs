@@ -80,7 +80,7 @@ fn wanted(kind: Option<ProxyKind>, country_code: Option<&str>) -> Wanted {
     Wanted {
         kind,
         country: country_code.map(country),
-        sticky_lifetime: None,
+        ..Wanted::default()
     }
 }
 
@@ -634,4 +634,60 @@ fn offered_kinds_filters_by_country_and_computes_rotatable_per_matching_exits() 
         ],
         "hosted providers serve any country and rotate via sticky sessions"
     );
+}
+
+/// Covers: story:8-52
+#[rstest]
+#[case::bright_data("bright_data", json!({ "username": "acct" }))]
+#[case::oxylabs("oxylabs", json!({ "username": "acct" }))]
+#[case::apify("apify", json!({}))]
+fn hosted_provider_reuses_saved_sticky_session_across_sessions(
+    #[case] name: &str,
+    #[case] config: serde_json::Value,
+) {
+    let driver = adapter(name, &config);
+    let ask = Wanted {
+        kind: Some(ProxyKind::Residential),
+        country: Some(country("FR")),
+        ..Wanted::default()
+    };
+    let first = driver.choose(&ask, "run-1:session-1", 1).unwrap();
+    let token = first
+        .sticky_session
+        .clone()
+        .expect("hosted provider emits a sticky session token");
+
+    // Reusing the Saved identity in a new Run/Session keeps the exact sticky
+    // username when `sticky_session` is supplied.
+    let reused_ask = Wanted {
+        sticky_session: Some(token.clone()),
+        ..ask.clone()
+    };
+    let second = driver.choose(&reused_ask, "run-2:session-9", 1).unwrap();
+    assert_eq!(second.sticky_session.as_deref(), Some(token.as_str()));
+    assert_eq!(second.username, first.username);
+
+    // Without the saved sticky token, the second Session draws a distinct exit.
+    let fresh = driver.choose(&ask, "run-2:session-9", 1).unwrap();
+    assert_ne!(fresh.sticky_session, first.sticky_session);
+    assert_ne!(fresh.username, first.username);
+}
+
+/// Covers: story:8-52
+#[test]
+fn list_provider_prefers_saved_server_when_still_offered() {
+    let driver = listed(&json!([
+        { "server": "http://127.0.0.1:3001", "kind": "datacenter", "country": "US" },
+        { "server": "http://127.0.0.1:3002", "kind": "datacenter", "country": "US" },
+    ]));
+    let ask = Wanted {
+        kind: Some(ProxyKind::Datacenter),
+        country: Some(country("US")),
+        preferred_server: Some("http://127.0.0.1:3002".to_owned()),
+        ..Wanted::default()
+    };
+    // Ordinal 1 would normally select :3001, but preferred_server pins :3002.
+    let chosen = driver.choose(&ask, "run-2:session-1", 1).unwrap();
+    assert_eq!(chosen.server.to_string(), "http://127.0.0.1:3002");
+    assert_eq!(chosen.sticky_session, None);
 }

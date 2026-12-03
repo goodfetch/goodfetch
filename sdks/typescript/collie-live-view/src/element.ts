@@ -1,4 +1,4 @@
-// `<goodfetch-live-view>` Web Component (ADRs 0031, 0073, 0149).
+// `<goodfetch-live-view>` Web Component (ADRs 0031, 0073, 0149; issues #1020, #987).
 import {
   LiveViewChannel,
   type LiveViewConnectionEventDetail,
@@ -6,7 +6,15 @@ import {
   type LiveViewControlEventDetail,
   type LiveViewSessionEventDetail,
 } from "./channel.ts";
-import type { LiveViewControl, LiveViewScreen } from "./protocol.ts";
+import {
+  EscapeChordFilter,
+  TouchIdNormalizer,
+  escapeChordLabel,
+  isComposingKeyEvent,
+  mapClientPoint,
+  modifiersFromEvent,
+} from "./input.ts";
+import type { LiveViewControl, LiveViewInput, LiveViewScreen } from "./protocol.ts";
 
 /** Custom element tag name for Goodfetch Collie's Live view component. */
 export const GOODFETCH_LIVE_VIEW_TAG = "goodfetch-live-view" as const;
@@ -19,6 +27,7 @@ export interface GoodfetchLiveViewEventMap {
 }
 
 const OBSERVED_ATTRIBUTES: readonly string[] = ["url", "session", "token"];
+const TOUCH_MOUSE_GUARD_MS = 500;
 
 class SsrElement {
   readonly tagName: string = GOODFETCH_LIVE_VIEW_TAG;
@@ -48,21 +57,45 @@ const SHADOW_STYLES = `
   height: 100%;
 }
 .toolbar {
+  position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 8px 12px;
   background: #ffffff;
   border-bottom: 1px solid #d1d5db;
+}
+.status-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .status {
   font-size: 14px;
   line-height: 1.4;
   color: #111827;
 }
+.chord-hint {
+  display: inline-block;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: #111827;
+  background: #f3f4f6;
+  border: 1px solid #9ca3af;
+  border-radius: 4px;
+}
+.chord-hint[hidden] {
+  display: none;
+}
 .actions {
+  position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -79,15 +112,84 @@ button {
   border-radius: 4px;
   cursor: pointer;
 }
+button.secondary {
+  color: #111827;
+  background: #f3f4f6;
+  border-color: #6b7280;
+}
 button:disabled {
   color: #374151;
   background: #e5e7eb;
   border-color: #d1d5db;
   cursor: not-allowed;
 }
-button:focus-visible {
+button:focus-visible,
+input:focus-visible {
   outline: 2px solid #1d4ed8;
   outline-offset: 2px;
+}
+.menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 210px;
+  padding: 4px;
+  background: #ffffff;
+  border: 1px solid #6b7280;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+}
+.menu[hidden] {
+  display: none;
+}
+.menu button {
+  width: 100%;
+  text-align: left;
+  color: #111827;
+  background: #ffffff;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.menu button:hover:not(:disabled),
+.menu button:focus-visible {
+  background: #dbeafe;
+  border-color: #1d4ed8;
+}
+.menu button:disabled {
+  color: #4b5563;
+  background: #f3f4f6;
+  border-color: transparent;
+}
+.keyboard-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #f3f4f6;
+  border-bottom: 1px solid #d1d5db;
+}
+.keyboard-bar[hidden] {
+  display: none;
+}
+.keyboard-bar label {
+  font-size: 13px;
+  font-weight: 500;
+  color: #111827;
+}
+.keyboard-input {
+  flex: 1 1 180px;
+  min-height: 36px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 16px;
+  color: #111827;
+  background: #ffffff;
+  border: 1px solid #4b5563;
+  border-radius: 4px;
 }
 .stage {
   position: relative;
@@ -98,11 +200,33 @@ button:focus-visible {
   min-height: 240px;
   width: 100%;
 }
+.stage.focused {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+.stage.in-control canvas {
+  touch-action: none;
+}
 canvas {
   display: block;
   max-width: 100%;
   height: auto;
   background: #111827;
+}
+.ime-capture {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  resize: none;
+  color: #ffffff;
+  background: #111827;
+  pointer-events: none;
 }
 `;
 
@@ -122,31 +246,72 @@ function applyShadowStyles(root: ShadowRoot): void {
   root.appendChild(style);
 }
 
+const EXTERNAL_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not(:disabled)",
+  "input:not(:disabled):not([type='hidden'])",
+  "select:not(:disabled)",
+  "textarea:not(:disabled)",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
 /**
  * `<goodfetch-live-view>` custom element that opens a Live view channel with a
- * short-lived grant, renders incoming frames, and emits connection, control,
- * and Session events.
+ * short-lived grant, renders incoming frames, forwards pointer/wheel/keyboard/
+ * composition/touch input while in control, provides a phone pop-up keyboard
+ * field and the documented escape chord (`Ctrl+Alt+Shift` /
+ * `Control+Option+Shift` on macOS), and emits connection, control, and Session
+ * events.
  */
 export class GoodfetchLiveViewElement extends BaseElement {
   static readonly observedAttributes: readonly string[] = OBSERVED_ATTRIBUTES;
 
+  readonly #chordFilter = new EscapeChordFilter();
+  readonly #touchNormalizer = new TouchIdNormalizer();
+
   #channel: LiveViewChannel | null = null;
   #resizeObserver: ResizeObserver | null = null;
   #statusEl: HTMLSpanElement | null = null;
+  #chordHintEl: HTMLSpanElement | null = null;
   #controlButton: HTMLButtonElement | null = null;
+  #keyboardButton: HTMLButtonElement | null = null;
+  #menuButton: HTMLButtonElement | null = null;
+  #menuEl: HTMLDivElement | null = null;
+  #menuReturnItem: HTMLButtonElement | null = null;
+  #menuControlItem: HTMLButtonElement | null = null;
+  #menuKeyboardItem: HTMLButtonElement | null = null;
+  #keyboardBar: HTMLDivElement | null = null;
+  #keyboardInput: HTMLInputElement | null = null;
+  #imeCapture: HTMLTextAreaElement | null = null;
   #canvas: HTMLCanvasElement | null = null;
   #stage: HTMLDivElement | null = null;
+
   #connectionStatus: LiveViewConnectionStatus = "disconnected";
   #controlHolder: LiveViewControl = "automation";
   #connected = false;
   #connectScheduled = false;
   #renderingFrame = false;
   #renderGeneration = 0;
+  #frameWidth = 1280;
+  #frameHeight = 720;
+  #keyboardOpen = false;
+  #menuOpen = false;
+  #isComposing = false;
+  #lastKeyUnidentified = false;
+  #lastTouchTime = 0;
+  #lastExternalFocus: HTMLElement | null = null;
+  #escapeChordText: string = escapeChordLabel();
 
   constructor() {
     super();
     if (typeof document !== "undefined" && typeof this.attachShadow === "function") {
       this.#buildShadowDom();
+      this.addEventListener("focusin", (event) => {
+        const related = event.relatedTarget;
+        if (related instanceof HTMLElement && !this.contains(related)) {
+          this.#lastExternalFocus = related;
+        }
+      });
     }
   }
 
@@ -199,9 +364,16 @@ export class GoodfetchLiveViewElement extends BaseElement {
     return this.#controlHolder;
   }
 
+  /** The platform-appropriate escape chord label (`Ctrl+Alt+Shift` or `Control+Option+Shift`). */
+  get escapeChord(): string {
+    return this.#escapeChordText;
+  }
+
   connectedCallback(): void {
     this.#connected = true;
+    this.#escapeChordText = escapeChordLabel();
     this.#startResizeObserver();
+    this.#updateUi();
     this.#scheduleConnect();
   }
 
@@ -230,9 +402,12 @@ export class GoodfetchLiveViewElement extends BaseElement {
     if (url === "" || session === "" || token === "") {
       return;
     }
+    this.#resetInputState();
     this.#renderGeneration += 1;
     this.#renderingFrame = false;
     this.#controlHolder = "automation";
+    this.#keyboardOpen = false;
+    this.#menuOpen = false;
     if (this.#channel !== null) {
       this.#channel.disconnect();
       this.#channel = null;
@@ -253,9 +428,12 @@ export class GoodfetchLiveViewElement extends BaseElement {
 
   /** Disconnects the active Live view channel if open. */
   disconnect(): void {
+    this.#resetInputState();
     this.#renderGeneration += 1;
     this.#renderingFrame = false;
     this.#controlHolder = "automation";
+    this.#keyboardOpen = false;
+    this.#menuOpen = false;
     const channel = this.#channel;
     this.#channel = null;
     if (channel !== null) {
@@ -294,6 +472,45 @@ export class GoodfetchLiveViewElement extends BaseElement {
     this.#channel?.selectTab(page);
   }
 
+  /** Sends an ordered input event to the shown page. */
+  sendInput(input: LiveViewInput): void {
+    this.#channel?.sendInput(input);
+  }
+
+  /** Moves keyboard focus into the remote page's input capture surface when in control. */
+  focusRemotePage(): void {
+    if (this.#canForwardInput() && this.#imeCapture !== null) {
+      this.#imeCapture.focus({ preventScroll: true });
+    }
+  }
+
+  /** Opens or closes the pop-up keyboard field for phone / IME input. */
+  setKeyboardOpen(open: boolean): void {
+    const next = open && this.#canForwardInput();
+    this.#keyboardOpen = next;
+    this.#updateUi();
+    if (next && this.#keyboardInput !== null) {
+      this.#keyboardInput.focus();
+    }
+  }
+
+  #canForwardInput(): boolean {
+    return this.#connectionStatus === "connected" && this.#controlHolder === "you";
+  }
+
+  #resetInputState(): void {
+    this.#chordFilter.reset();
+    this.#touchNormalizer.reset();
+    this.#isComposing = false;
+    this.#lastKeyUnidentified = false;
+    if (this.#imeCapture !== null) {
+      this.#imeCapture.value = "";
+    }
+    if (this.#keyboardInput !== null) {
+      this.#keyboardInput.value = "";
+    }
+  }
+
   #buildShadowDom(): void {
     const root = this.attachShadow({ mode: "open" });
     applyShadowStyles(root);
@@ -306,11 +523,22 @@ export class GoodfetchLiveViewElement extends BaseElement {
     const toolbar = document.createElement("div");
     toolbar.className = "toolbar";
 
+    const statusGroup = document.createElement("div");
+    statusGroup.className = "status-group";
+
     const status = document.createElement("span");
     status.className = "status";
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.textContent = "Disconnected";
+
+    const chordHint = document.createElement("span");
+    chordHint.className = "chord-hint";
+    chordHint.hidden = true;
+    chordHint.textContent = `Leave remote page: ${this.#escapeChordText}`;
+
+    statusGroup.appendChild(status);
+    statusGroup.appendChild(chordHint);
 
     const actions = document.createElement("div");
     actions.className = "actions";
@@ -327,9 +555,121 @@ export class GoodfetchLiveViewElement extends BaseElement {
       }
     });
 
+    const keyboardButton = document.createElement("button");
+    keyboardButton.type = "button";
+    keyboardButton.className = "secondary";
+    keyboardButton.textContent = "Keyboard";
+    keyboardButton.disabled = true;
+    keyboardButton.setAttribute("aria-pressed", "false");
+    keyboardButton.addEventListener("click", () => {
+      this.setKeyboardOpen(!this.#keyboardOpen);
+    });
+
+    const menuButton = document.createElement("button");
+    menuButton.type = "button";
+    menuButton.className = "secondary";
+    menuButton.textContent = "Menu";
+    menuButton.setAttribute("aria-haspopup", "menu");
+    menuButton.setAttribute("aria-expanded", "false");
+    menuButton.setAttribute("aria-controls", "live-view-menu");
+    menuButton.addEventListener("click", () => {
+      if (this.#menuOpen) {
+        this.#closeMenu(true);
+      } else {
+        this.#openMenu();
+      }
+    });
+
+    const menu = document.createElement("div");
+    menu.id = "live-view-menu";
+    menu.className = "menu";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Live view menu");
+    menu.hidden = true;
+
+    const menuReturnItem = document.createElement("button");
+    menuReturnItem.type = "button";
+    menuReturnItem.setAttribute("role", "menuitem");
+    menuReturnItem.textContent = "Return focus to page";
+    menuReturnItem.addEventListener("click", () => {
+      this.#closeMenu(false);
+      this.#returnFocusToEmbeddingPage();
+    });
+
+    const menuControlItem = document.createElement("button");
+    menuControlItem.type = "button";
+    menuControlItem.setAttribute("role", "menuitem");
+    menuControlItem.textContent = "Take control";
+    menuControlItem.disabled = true;
+    menuControlItem.addEventListener("click", () => {
+      this.#closeMenu(true);
+      if (this.#controlHolder === "you") {
+        this.handBack();
+      } else {
+        this.takeControl();
+      }
+    });
+
+    const menuKeyboardItem = document.createElement("button");
+    menuKeyboardItem.type = "button";
+    menuKeyboardItem.setAttribute("role", "menuitem");
+    menuKeyboardItem.textContent = "Show keyboard";
+    menuKeyboardItem.disabled = true;
+    menuKeyboardItem.addEventListener("click", () => {
+      const open = !this.#keyboardOpen;
+      this.#closeMenu(!open);
+      this.setKeyboardOpen(open);
+    });
+
+    menu.appendChild(menuReturnItem);
+    menu.appendChild(menuControlItem);
+    menu.appendChild(menuKeyboardItem);
+    menu.addEventListener("keydown", (event) => this.#onMenuKeyDown(event));
+    menu.addEventListener("focusout", (event) => {
+      const next = event.relatedTarget;
+      if (this.#menuOpen && !(next instanceof Node && menu.contains(next))) {
+        this.#closeMenu(false);
+      }
+    });
+
     actions.appendChild(controlButton);
-    toolbar.appendChild(status);
+    actions.appendChild(keyboardButton);
+    actions.appendChild(menuButton);
+    actions.appendChild(menu);
+
+    toolbar.appendChild(statusGroup);
     toolbar.appendChild(actions);
+
+    const keyboardBar = document.createElement("div");
+    keyboardBar.className = "keyboard-bar";
+    keyboardBar.hidden = true;
+
+    const keyboardLabel = document.createElement("label");
+    keyboardLabel.htmlFor = "live-view-keyboard-input";
+    keyboardLabel.textContent = "Type into remote page";
+
+    const keyboardInput = document.createElement("input");
+    keyboardInput.id = "live-view-keyboard-input";
+    keyboardInput.className = "keyboard-input";
+    keyboardInput.type = "text";
+    keyboardInput.autocomplete = "off";
+    keyboardInput.setAttribute("autocorrect", "off");
+    keyboardInput.setAttribute("autocapitalize", "off");
+    keyboardInput.spellcheck = false;
+    keyboardInput.setAttribute("enterkeyhint", "send");
+
+    const closeKeyboardButton = document.createElement("button");
+    closeKeyboardButton.type = "button";
+    closeKeyboardButton.className = "secondary";
+    closeKeyboardButton.textContent = "Close keyboard";
+    closeKeyboardButton.addEventListener("click", () => {
+      this.setKeyboardOpen(false);
+      keyboardButton.focus();
+    });
+
+    keyboardBar.appendChild(keyboardLabel);
+    keyboardBar.appendChild(keyboardInput);
+    keyboardBar.appendChild(closeKeyboardButton);
 
     const stage = document.createElement("div");
     stage.className = "stage";
@@ -340,15 +680,448 @@ export class GoodfetchLiveViewElement extends BaseElement {
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", "Live view of the remote browser page");
 
+    const imeCapture = document.createElement("textarea");
+    imeCapture.className = "ime-capture";
+    imeCapture.tabIndex = -1;
+    imeCapture.autocomplete = "off";
+    imeCapture.setAttribute("autocorrect", "off");
+    imeCapture.setAttribute("autocapitalize", "off");
+    imeCapture.spellcheck = false;
+    imeCapture.setAttribute(
+      "aria-label",
+      `Remote browser page input (press ${this.#escapeChordText} to leave)`,
+    );
+
+    imeCapture.addEventListener("focus", () => {
+      stage.classList.add("focused");
+    });
+    imeCapture.addEventListener("blur", () => {
+      stage.classList.remove("focused");
+      this.#chordFilter.reset();
+      this.#isComposing = false;
+      this.#lastKeyUnidentified = false;
+      imeCapture.value = "";
+    });
+
+    this.#attachKeyboardHandlers(imeCapture, true);
+    this.#attachKeyboardHandlers(keyboardInput, false);
+    this.#attachPointerAndTouchHandlers(canvas);
+
     stage.appendChild(canvas);
+    stage.appendChild(imeCapture);
     section.appendChild(toolbar);
+    section.appendChild(keyboardBar);
     section.appendChild(stage);
     root.appendChild(section);
 
     this.#statusEl = status;
+    this.#chordHintEl = chordHint;
     this.#controlButton = controlButton;
+    this.#keyboardButton = keyboardButton;
+    this.#menuButton = menuButton;
+    this.#menuEl = menu;
+    this.#menuReturnItem = menuReturnItem;
+    this.#menuControlItem = menuControlItem;
+    this.#menuKeyboardItem = menuKeyboardItem;
+    this.#keyboardBar = keyboardBar;
+    this.#keyboardInput = keyboardInput;
+    this.#imeCapture = imeCapture;
     this.#canvas = canvas;
     this.#stage = stage;
+  }
+
+  #attachPointerAndTouchHandlers(canvas: HTMLCanvasElement): void {
+    const mapPointer = (event: MouseEvent): { readonly x: number; readonly y: number } | null => {
+      const rect = canvas.getBoundingClientRect();
+      return mapClientPoint(
+        event.clientX,
+        event.clientY,
+        rect,
+        this.#frameWidth,
+        this.#frameHeight,
+      );
+    };
+
+    const isSyntheticMouseAfterTouch = (): boolean =>
+      Date.now() - this.#lastTouchTime < TOUCH_MOUSE_GUARD_MS;
+
+    canvas.addEventListener("mousedown", (event) => {
+      if (!this.#canForwardInput() || isSyntheticMouseAfterTouch()) {
+        return;
+      }
+      event.preventDefault();
+      this.focusRemotePage();
+      const point = mapPointer(event);
+      if (point === null) {
+        return;
+      }
+      const modifiers = modifiersFromEvent(event);
+      this.sendInput({
+        device: "pointer",
+        press: "down",
+        x: point.x,
+        y: point.y,
+        button: event.button,
+        click: Math.max(1, event.detail),
+        ...(modifiers.length > 0 ? { modifiers } : {}),
+      });
+    });
+
+    canvas.addEventListener("mouseup", (event) => {
+      if (!this.#canForwardInput() || isSyntheticMouseAfterTouch()) {
+        return;
+      }
+      event.preventDefault();
+      const point = mapPointer(event);
+      if (point === null) {
+        return;
+      }
+      const modifiers = modifiersFromEvent(event);
+      this.sendInput({
+        device: "pointer",
+        press: "up",
+        x: point.x,
+        y: point.y,
+        button: event.button,
+        click: Math.max(1, event.detail),
+        ...(modifiers.length > 0 ? { modifiers } : {}),
+      });
+    });
+
+    canvas.addEventListener("mousemove", (event) => {
+      if (!this.#canForwardInput() || isSyntheticMouseAfterTouch()) {
+        return;
+      }
+      const point = mapPointer(event);
+      if (point === null) {
+        return;
+      }
+      const modifiers = modifiersFromEvent(event);
+      this.sendInput({
+        device: "pointer",
+        press: "move",
+        x: point.x,
+        y: point.y,
+        click: 0,
+        ...(modifiers.length > 0 ? { modifiers } : {}),
+      });
+    });
+
+    canvas.addEventListener("contextmenu", (event) => {
+      if (this.#canForwardInput()) {
+        event.preventDefault();
+      }
+    });
+
+    canvas.addEventListener(
+      "wheel",
+      (event) => {
+        if (!this.#canForwardInput()) {
+          return;
+        }
+        event.preventDefault();
+        const point = mapPointer(event);
+        if (point === null) {
+          return;
+        }
+        this.sendInput({
+          device: "wheel",
+          x: point.x,
+          y: point.y,
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+        });
+      },
+      { passive: false },
+    );
+
+    const handleTouch = (press: "down" | "move" | "up", event: TouchEvent): void => {
+      if (!this.#canForwardInput()) {
+        return;
+      }
+      event.preventDefault();
+      this.#lastTouchTime = Date.now();
+      const rect = canvas.getBoundingClientRect();
+      const active: Array<{
+        readonly identifier: number;
+        readonly clientX: number;
+        readonly clientY: number;
+      }> = [];
+      for (let i = 0; i < event.touches.length; i += 1) {
+        const touch = event.touches.item(i);
+        if (touch !== null) {
+          active.push({
+            identifier: touch.identifier,
+            clientX: touch.clientX,
+            clientY: touch.clientY,
+          });
+        }
+      }
+      const points = this.#touchNormalizer.mapPoints(
+        active,
+        rect,
+        this.#frameWidth,
+        this.#frameHeight,
+      );
+      this.sendInput({
+        device: "touch",
+        press,
+        points,
+      });
+    };
+
+    canvas.addEventListener("touchstart", (event) => handleTouch("down", event), {
+      passive: false,
+    });
+    canvas.addEventListener("touchmove", (event) => handleTouch("move", event), {
+      passive: false,
+    });
+    canvas.addEventListener("touchend", (event) => handleTouch("up", event), {
+      passive: false,
+    });
+    canvas.addEventListener("touchcancel", (event) => handleTouch("up", event), {
+      passive: false,
+    });
+  }
+
+  #attachKeyboardHandlers(
+    target: HTMLInputElement | HTMLTextAreaElement,
+    captureTab: boolean,
+  ): void {
+    const host: HTMLElement = target;
+
+    host.addEventListener("compositionstart", () => {
+      if (!this.#canForwardInput()) {
+        return;
+      }
+      this.#isComposing = true;
+      this.#chordFilter.reset();
+    });
+
+    host.addEventListener("compositionupdate", (event) => {
+      if (!this.#canForwardInput()) {
+        return;
+      }
+      this.#isComposing = true;
+      this.sendInput({
+        device: "composition",
+        text: event.data,
+        ended: false,
+      });
+    });
+
+    host.addEventListener("compositionend", (event) => {
+      const wasComposing = this.#isComposing;
+      this.#isComposing = false;
+      target.value = "";
+      if (!this.#canForwardInput() || !wasComposing) {
+        return;
+      }
+      this.sendInput({
+        device: "composition",
+        text: event.data,
+        ended: true,
+      });
+    });
+
+    host.addEventListener("keydown", (event) => {
+      if (!this.#canForwardInput()) {
+        return;
+      }
+      // Enter (or any key) during IME composition submits nothing and sends no Key message.
+      if (isComposingKeyEvent(event, this.#isComposing)) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+        }
+        return;
+      }
+      // Mobile soft keyboards often report `Unidentified` on keydown and emit text via `input`.
+      if (event.key === "Unidentified") {
+        this.#lastKeyUnidentified = true;
+        return;
+      }
+      this.#lastKeyUnidentified = false;
+
+      // In the pop-up keyboard bar, Tab navigates component controls rather than trapping focus.
+      if (!captureTab && event.key === "Tab") {
+        return;
+      }
+
+      const result = this.#chordFilter.handleKey({
+        press: "down",
+        code: event.code,
+        key: event.key,
+        modifiers: modifiersFromEvent(event),
+        repeat: event.repeat,
+      });
+      // Do not suppress browser dead-key resolution on `"Dead"` so the next key receives the composed character.
+      if (event.key !== "Dead") {
+        event.preventDefault();
+      }
+      for (const input of result.forward) {
+        this.sendInput(input);
+      }
+      if (result.escaped) {
+        this.#handleEscapeChord();
+      }
+    });
+
+    host.addEventListener("keyup", (event) => {
+      if (!this.#canForwardInput()) {
+        return;
+      }
+      if (isComposingKeyEvent(event, this.#isComposing) || event.key === "Unidentified") {
+        return;
+      }
+      if (!captureTab && event.key === "Tab") {
+        return;
+      }
+      const result = this.#chordFilter.handleKey({
+        press: "up",
+        code: event.code,
+        key: event.key,
+        modifiers: modifiersFromEvent(event),
+        repeat: event.repeat,
+      });
+      if (event.key !== "Dead") {
+        event.preventDefault();
+      }
+      for (const input of result.forward) {
+        this.sendInput(input);
+      }
+      if (result.escaped) {
+        this.#handleEscapeChord();
+      }
+    });
+
+    host.addEventListener("beforeinput", (event) => {
+      if (!this.#canForwardInput() || this.#isComposing) {
+        return;
+      }
+      if (
+        event instanceof InputEvent &&
+        event.inputType === "deleteContentBackward" &&
+        this.#lastKeyUnidentified
+      ) {
+        event.preventDefault();
+        this.sendInput({ device: "key", press: "down", code: "Backspace", key: "Backspace" });
+        this.sendInput({ device: "key", press: "up", code: "Backspace", key: "Backspace" });
+        this.#lastKeyUnidentified = false;
+      }
+    });
+
+    host.addEventListener("input", (event) => {
+      if (!this.#canForwardInput()) {
+        target.value = "";
+        return;
+      }
+      if (
+        this.#isComposing ||
+        (event instanceof InputEvent &&
+          (event.isComposing || event.inputType === "insertCompositionText"))
+      ) {
+        return;
+      }
+      const inserted = target.value;
+      target.value = "";
+      if (inserted.length > 0) {
+        this.sendInput({
+          device: "composition",
+          text: inserted,
+          ended: true,
+        });
+      }
+    });
+  }
+
+  #handleEscapeChord(): void {
+    this.#resetInputState();
+    this.#openMenu();
+  }
+
+  #openMenu(): void {
+    if (this.#menuEl === null || this.#menuButton === null) {
+      return;
+    }
+    this.#menuOpen = true;
+    this.#menuEl.hidden = false;
+    this.#menuButton.setAttribute("aria-expanded", "true");
+    const first = this.#enabledMenuItems()[0];
+    if (first !== undefined) {
+      first.focus();
+    }
+  }
+
+  #closeMenu(restoreTriggerFocus: boolean): void {
+    if (this.#menuEl === null || this.#menuButton === null) {
+      return;
+    }
+    this.#menuOpen = false;
+    this.#menuEl.hidden = true;
+    this.#menuButton.setAttribute("aria-expanded", "false");
+    if (restoreTriggerFocus) {
+      this.#menuButton.focus();
+    }
+  }
+
+  #enabledMenuItems(): readonly HTMLButtonElement[] {
+    const items = [this.#menuReturnItem, this.#menuControlItem, this.#menuKeyboardItem];
+    return items.filter((item): item is HTMLButtonElement => item !== null && !item.disabled);
+  }
+
+  #onMenuKeyDown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this.#closeMenu(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      this.#closeMenu(false);
+      return;
+    }
+    const items = this.#enabledMenuItems();
+    if (items.length === 0) {
+      return;
+    }
+    const active = this.shadowRoot?.activeElement;
+    const currentIndex = items.findIndex((item) => item === active);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      const next = items[(currentIndex + 1 + items.length) % items.length];
+      next?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      const prev = items[(currentIndex - 1 + items.length) % items.length];
+      prev?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }
+
+  #returnFocusToEmbeddingPage(): void {
+    if (
+      this.#lastExternalFocus !== null &&
+      this.#lastExternalFocus.isConnected &&
+      !this.contains(this.#lastExternalFocus)
+    ) {
+      this.#lastExternalFocus.focus();
+      return;
+    }
+    if (typeof document === "undefined") {
+      return;
+    }
+    const candidates = document.querySelectorAll<HTMLElement>(EXTERNAL_FOCUSABLE_SELECTOR);
+    for (const candidate of candidates) {
+      if (!this.contains(candidate) && candidate !== this) {
+        candidate.focus();
+        return;
+      }
+    }
+    this.#menuButton?.focus();
   }
 
   #scheduleConnect(): void {
@@ -390,18 +1163,33 @@ export class GoodfetchLiveViewElement extends BaseElement {
 
   #onConnection(detail: LiveViewConnectionEventDetail): void {
     this.#connectionStatus = detail.status;
+    if (detail.status !== "connected") {
+      this.#keyboardOpen = false;
+      this.#resetInputState();
+    }
     this.#updateUi();
     this.#emit("goodfetch-connection", detail);
   }
 
   #onControl(detail: LiveViewControlEventDetail): void {
+    const wasInControl = this.#controlHolder === "you";
     this.#controlHolder = detail.holder;
+    if (wasInControl && detail.holder !== "you") {
+      this.#keyboardOpen = false;
+      this.#resetInputState();
+    }
     this.#updateUi();
     this.#emit("goodfetch-control", detail);
   }
 
   #onSession(detail: LiveViewSessionEventDetail): void {
     if (detail.kind === "frame") {
+      if (detail.width > 0) {
+        this.#frameWidth = detail.width;
+      }
+      if (detail.height > 0) {
+        this.#frameHeight = detail.height;
+      }
       this.#drawFrame(detail.frame, detail.width, detail.height, detail.data);
     }
     this.#emit("goodfetch-session", detail);
@@ -458,10 +1246,12 @@ export class GoodfetchLiveViewElement extends BaseElement {
   }
 
   #updateUi(): void {
+    const connected = this.#connectionStatus === "connected";
+    const inControl = this.#canForwardInput();
+
     if (this.#statusEl !== null) {
-      if (this.#connectionStatus === "connected") {
-        this.#statusEl.textContent =
-          this.#controlHolder === "you" ? "Connected — You are in control" : "Connected";
+      if (connected) {
+        this.#statusEl.textContent = inControl ? "Connected — You are in control" : "Connected";
       } else if (this.#connectionStatus === "connecting") {
         this.#statusEl.textContent = "Connecting";
       } else if (this.#connectionStatus === "error") {
@@ -470,11 +1260,42 @@ export class GoodfetchLiveViewElement extends BaseElement {
         this.#statusEl.textContent = "Disconnected";
       }
     }
+    if (this.#chordHintEl !== null) {
+      this.#chordHintEl.hidden = !inControl;
+      this.#chordHintEl.textContent = `Leave remote page: ${this.#escapeChordText}`;
+    }
     if (this.#controlButton !== null) {
-      const connected = this.#connectionStatus === "connected";
       this.#controlButton.disabled = !connected;
-      this.#controlButton.textContent =
-        this.#controlHolder === "you" ? "Hand back" : "Take control";
+      this.#controlButton.textContent = inControl ? "Hand back" : "Take control";
+    }
+    if (this.#keyboardButton !== null) {
+      this.#keyboardButton.disabled = !inControl;
+      this.#keyboardButton.setAttribute("aria-pressed", String(this.#keyboardOpen && inControl));
+    }
+    if (this.#menuControlItem !== null) {
+      this.#menuControlItem.disabled = !connected;
+      this.#menuControlItem.textContent = inControl ? "Hand back" : "Take control";
+    }
+    if (this.#menuKeyboardItem !== null) {
+      this.#menuKeyboardItem.disabled = !inControl;
+      this.#menuKeyboardItem.textContent =
+        this.#keyboardOpen && inControl ? "Hide keyboard" : "Show keyboard";
+    }
+    if (this.#keyboardBar !== null) {
+      this.#keyboardBar.hidden = !(this.#keyboardOpen && inControl);
+    }
+    if (this.#stage !== null) {
+      this.#stage.classList.toggle("in-control", inControl);
+    }
+    if (this.#imeCapture !== null) {
+      this.#imeCapture.setAttribute(
+        "aria-label",
+        `Remote browser page input (press ${this.#escapeChordText} to leave)`,
+      );
+    }
+    if (this.#menuEl !== null && this.#menuButton !== null && !this.#menuOpen) {
+      this.#menuEl.hidden = true;
+      this.#menuButton.setAttribute("aria-expanded", "false");
     }
   }
 

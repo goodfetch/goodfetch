@@ -1,4 +1,4 @@
-// Covers: story:12-60 (ADRs 0031, 0068, 0149).
+// Covers: story:12-60, story:12-46, story:12-47, story:12-48 (ADRs 0031, 0068, 0073, 0149).
 import { afterEach, describe, expect, test } from "vitest";
 import {
   GOODFETCH_LIVE_VIEW_TAG,
@@ -12,8 +12,8 @@ afterEach(() => {
 
 describe("<goodfetch-live-view> web component", () => {
   test(
-    "registers the custom element and renders accessible region, status, canvas, and control toolbar",
-    { tags: ["story:12-60"] },
+    "registers the custom element and renders accessible region, status, canvas, menu, keyboard field, and control toolbar",
+    { tags: ["story:12-60", "story:12-47", "story:12-48"] },
     () => {
       defineLiveViewElement();
       expect(customElements.get(GOODFETCH_LIVE_VIEW_TAG)).toBe(GoodfetchLiveViewElement);
@@ -28,6 +28,51 @@ describe("<goodfetch-live-view> web component", () => {
       expect(shadow?.querySelector('[role="status"]')).not.toBeNull();
       expect(shadow?.querySelector("canvas")).not.toBeNull();
       expect(shadow?.querySelector("button")).not.toBeNull();
+      expect(shadow?.querySelector('[aria-haspopup="menu"]')).not.toBeNull();
+      expect(shadow?.querySelector('[role="menu"]')).not.toBeNull();
+      expect(shadow?.querySelector("#live-view-keyboard-input")).not.toBeNull();
+      expect(["Ctrl+Alt+Shift", "Control+Option+Shift"]).toContain(element.escapeChord);
+    },
+  );
+
+  test(
+    "menu opens from the Menu button, closes on Escape restoring focus, and Return focus moves focus out",
+    { tags: ["story:12-48"] },
+    () => {
+      defineLiveViewElement();
+      const outsideButton = document.createElement("button");
+      outsideButton.type = "button";
+      outsideButton.textContent = "Outside control";
+      document.body.appendChild(outsideButton);
+
+      const element = document.createElement(GOODFETCH_LIVE_VIEW_TAG);
+      document.body.appendChild(element);
+
+      const shadow = element.shadowRoot;
+      const menuButton = shadow?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]');
+      const menu = shadow?.querySelector<HTMLDivElement>('[role="menu"]');
+      const returnItem = shadow?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+      expect(menuButton).not.toBeNull();
+      expect(menu).not.toBeNull();
+      expect(returnItem).not.toBeNull();
+
+      outsideButton.focus();
+      menuButton?.click();
+      expect(menu?.hidden).toBe(false);
+      expect(menuButton?.getAttribute("aria-expanded")).toBe("true");
+      expect(shadow?.activeElement).toBe(returnItem);
+
+      // Escape closes the menu and restores focus to the trigger.
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(menu?.hidden).toBe(true);
+      expect(menuButton?.getAttribute("aria-expanded")).toBe("false");
+      expect(shadow?.activeElement).toBe(menuButton);
+
+      // Activating "Return focus to page" returns focus to the embedding page.
+      menuButton?.click();
+      returnItem?.click();
+      expect(menu?.hidden).toBe(true);
+      expect(document.activeElement).toBe(outsideButton);
     },
   );
 

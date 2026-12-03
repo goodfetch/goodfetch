@@ -117,168 +117,274 @@ impl ScreencastPage for PageDriver {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches all five LiveViewInput device variants (Pointer, Wheel, Key, Composition, Touch) to CDP"
-    )]
     fn dispatch_input(&self, input: LiveViewInput) -> Watching<'_, Result<(), Failure>> {
         Box::pin(async move {
-            match input {
-                LiveViewInput::Pointer {
-                    press,
-                    x,
-                    y,
-                    button,
-                    click,
-                    modifiers,
-                } => {
-                    let event_type = match press {
-                        LiveViewPress::Down => DispatchMouseEventType::MousePressed,
-                        LiveViewPress::Up => DispatchMouseEventType::MouseReleased,
-                        LiveViewPress::Move => DispatchMouseEventType::MouseMoved,
-                    };
-                    let button = match button {
-                        Some(0) => Some(MouseButton::Left),
-                        Some(1) => Some(MouseButton::Middle),
-                        Some(2) => Some(MouseButton::Right),
-                        Some(3) => Some(MouseButton::Back),
-                        Some(4) => Some(MouseButton::Forward),
-                        _ => Some(MouseButton::None),
-                    };
-                    let params = DispatchMouseEventParams {
-                        r#type: event_type,
-                        x,
-                        y,
-                        modifiers: modifier_bits(&modifiers),
-                        timestamp: None,
-                        button,
-                        buttons: None,
-                        click_count: (click > 0).then(|| i64::from(click)),
-                        force: None,
-                        tangential_pressure: None,
-                        tilt_x: None,
-                        tilt_y: None,
-                        twist: None,
-                        delta_x: None,
-                        delta_y: None,
-                        pointer_type: None,
-                    };
-                    self.command(&params).await.map(drop)
-                }
-                LiveViewInput::Wheel {
-                    x,
-                    y,
-                    delta_x,
-                    delta_y,
-                } => {
-                    let params = DispatchMouseEventParams {
-                        r#type: DispatchMouseEventType::MouseWheel,
-                        x,
-                        y,
-                        modifiers: None,
-                        timestamp: None,
-                        button: None,
-                        buttons: None,
-                        click_count: None,
-                        force: None,
-                        tangential_pressure: None,
-                        tilt_x: None,
-                        tilt_y: None,
-                        twist: None,
-                        delta_x: Some(delta_x),
-                        delta_y: Some(delta_y),
-                        pointer_type: None,
-                    };
-                    self.command(&params).await.map(drop)
-                }
-                LiveViewInput::Key {
-                    press,
-                    code,
-                    key,
-                    modifiers,
-                } => {
-                    let text = if press == LiveViewPress::Down && key.chars().count() == 1 {
-                        Some(key.clone())
-                    } else if press == LiveViewPress::Down && key == "Enter" {
-                        Some("\r".to_owned())
-                    } else {
-                        None
-                    };
-                    let event_type = match press {
-                        LiveViewPress::Down if text.is_some() => DispatchKeyEventType::KeyDown,
-                        LiveViewPress::Down | LiveViewPress::Move => {
-                            DispatchKeyEventType::RawKeyDown
-                        }
-                        LiveViewPress::Up => DispatchKeyEventType::KeyUp,
-                    };
-                    let params = DispatchKeyEventParams {
-                        r#type: event_type,
-                        modifiers: modifier_bits(&modifiers),
-                        timestamp: None,
-                        unmodified_text: text.clone(),
-                        text,
-                        key_identifier: None,
-                        code: Some(code),
-                        key: Some(key),
-                        windows_virtual_key_code: None,
-                        native_virtual_key_code: None,
-                        auto_repeat: None,
-                        is_keypad: None,
-                        is_system_key: None,
-                        location: None,
-                        commands: None,
-                    };
-                    self.command(&params).await.map(drop)
-                }
-                LiveViewInput::Composition { text, ended } => {
-                    if ended {
-                        self.command(&InsertTextParams { text }).await.map(drop)
-                    } else {
-                        let len = i64::try_from(text.encode_utf16().count()).unwrap_or(i64::MAX);
-                        self.command(&ImeSetCompositionParams {
-                            text,
-                            selection_start: len,
-                            selection_end: len,
-                            replacement_start: None,
-                            replacement_end: None,
-                        })
-                        .await
-                        .map(drop)
-                    }
-                }
-                LiveViewInput::Touch { press, points } => {
-                    let event_type = match press {
-                        LiveViewPress::Down => DispatchTouchEventType::TouchStart,
-                        LiveViewPress::Up => DispatchTouchEventType::TouchEnd,
-                        LiveViewPress::Move => DispatchTouchEventType::TouchMove,
-                    };
-                    let touch_points = points
-                        .into_iter()
-                        .map(|pt| TouchPoint {
-                            x: pt.x,
-                            y: pt.y,
-                            radius_x: None,
-                            radius_y: None,
-                            rotation_angle: None,
-                            force: None,
-                            tangential_pressure: None,
-                            tilt_x: None,
-                            tilt_y: None,
-                            twist: None,
-                            id: Some(f64::from(pt.id)),
-                        })
-                        .collect();
-                    self.command(&DispatchTouchEventParams {
-                        r#type: event_type,
-                        touch_points,
-                        modifiers: None,
-                        timestamp: None,
-                    })
-                    .await
-                    .map(drop)
-                }
+            match InputCdpCommand::from_input(input) {
+                InputCdpCommand::Mouse(params) => self.command(&params).await.map(drop),
+                InputCdpCommand::Key(params) => self.command(&params).await.map(drop),
+                InputCdpCommand::InsertText(params) => self.command(&params).await.map(drop),
+                InputCdpCommand::ImeSetComposition(params) => self.command(&params).await.map(drop),
+                InputCdpCommand::Touch(params) => self.command(&params).await.map(drop),
             }
         })
+    }
+}
+
+/// The single CDP command a [`LiveViewInput`] translates to (ADR 0140, C1:
+/// each input is one ordinary command).
+#[derive(Debug)]
+pub(super) enum InputCdpCommand {
+    Mouse(DispatchMouseEventParams),
+    Key(DispatchKeyEventParams),
+    InsertText(InsertTextParams),
+    ImeSetComposition(ImeSetCompositionParams),
+    Touch(DispatchTouchEventParams),
+}
+
+impl InputCdpCommand {
+    pub(super) fn from_input(input: LiveViewInput) -> Self {
+        match input {
+            LiveViewInput::Pointer {
+                press,
+                x,
+                y,
+                button,
+                click,
+                modifiers,
+            } => Self::Mouse(pointer_event_params(press, x, y, button, click, &modifiers)),
+            LiveViewInput::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => Self::Mouse(wheel_event_params(x, y, delta_x, delta_y)),
+            LiveViewInput::Key {
+                press,
+                code,
+                key,
+                modifiers,
+            } => Self::Key(key_event_params(press, code, key, &modifiers)),
+            LiveViewInput::Composition { text, ended } => {
+                if ended {
+                    Self::InsertText(InsertTextParams { text })
+                } else {
+                    let len = i64::try_from(text.encode_utf16().count()).unwrap_or(i64::MAX);
+                    Self::ImeSetComposition(ImeSetCompositionParams {
+                        text,
+                        selection_start: len,
+                        selection_end: len,
+                        replacement_start: None,
+                        replacement_end: None,
+                    })
+                }
+            }
+            LiveViewInput::Touch { press, points } => {
+                Self::Touch(touch_event_params(press, points))
+            }
+        }
+    }
+}
+
+fn pointer_event_params(
+    press: LiveViewPress,
+    x: f64,
+    y: f64,
+    button: Option<u8>,
+    click: u32,
+    modifiers: &[LiveViewModifier],
+) -> DispatchMouseEventParams {
+    let event_type = match press {
+        LiveViewPress::Down => DispatchMouseEventType::MousePressed,
+        LiveViewPress::Up => DispatchMouseEventType::MouseReleased,
+        LiveViewPress::Move => DispatchMouseEventType::MouseMoved,
+    };
+    let button = match button {
+        Some(0) => Some(MouseButton::Left),
+        Some(1) => Some(MouseButton::Middle),
+        Some(2) => Some(MouseButton::Right),
+        Some(3) => Some(MouseButton::Back),
+        Some(4) => Some(MouseButton::Forward),
+        _ => Some(MouseButton::None),
+    };
+    DispatchMouseEventParams {
+        r#type: event_type,
+        x,
+        y,
+        modifiers: modifier_bits(modifiers),
+        timestamp: None,
+        button,
+        buttons: None,
+        click_count: (click > 0).then(|| i64::from(click)),
+        force: None,
+        tangential_pressure: None,
+        tilt_x: None,
+        tilt_y: None,
+        twist: None,
+        delta_x: None,
+        delta_y: None,
+        pointer_type: None,
+    }
+}
+
+fn wheel_event_params(x: f64, y: f64, delta_x: f64, delta_y: f64) -> DispatchMouseEventParams {
+    DispatchMouseEventParams {
+        r#type: DispatchMouseEventType::MouseWheel,
+        x,
+        y,
+        modifiers: None,
+        timestamp: None,
+        button: None,
+        buttons: None,
+        click_count: None,
+        force: None,
+        tangential_pressure: None,
+        tilt_x: None,
+        tilt_y: None,
+        twist: None,
+        delta_x: Some(delta_x),
+        delta_y: Some(delta_y),
+        pointer_type: None,
+    }
+}
+
+fn key_event_params(
+    press: LiveViewPress,
+    code: String,
+    key: String,
+    modifiers: &[LiveViewModifier],
+) -> DispatchKeyEventParams {
+    let has_meta = modifiers.contains(&LiveViewModifier::Meta);
+    let has_ctrl = modifiers.contains(&LiveViewModifier::Control);
+    let has_alt = modifiers.contains(&LiveViewModifier::Alt);
+    // Shortcuts (Meta+key or Control+key without AltGr) never emit character text,
+    // while AltGr (Control+Alt on Windows/Linux) and macOS Option accents keep their text.
+    let shortcut = has_meta || (has_ctrl && !has_alt);
+    let text = if press == LiveViewPress::Down && !shortcut {
+        if key == "Enter" {
+            Some("\r".to_owned())
+        } else if is_printable_key(&key) {
+            Some(key.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let event_type = match press {
+        LiveViewPress::Down if text.is_some() => DispatchKeyEventType::KeyDown,
+        LiveViewPress::Down | LiveViewPress::Move => DispatchKeyEventType::RawKeyDown,
+        LiveViewPress::Up => DispatchKeyEventType::KeyUp,
+    };
+    let virtual_code = virtual_key_code(&key, &code);
+    DispatchKeyEventParams {
+        r#type: event_type,
+        modifiers: modifier_bits(modifiers),
+        timestamp: None,
+        unmodified_text: text.clone(),
+        text,
+        key_identifier: None,
+        code: (!code.is_empty()).then_some(code),
+        key: Some(key),
+        windows_virtual_key_code: virtual_code,
+        native_virtual_key_code: virtual_code,
+        auto_repeat: None,
+        is_keypad: None,
+        is_system_key: None,
+        location: None,
+        commands: None,
+    }
+}
+
+fn touch_event_params(
+    press: LiveViewPress,
+    points: Vec<goodfetch_protocol::live_view::LiveViewPoint>,
+) -> DispatchTouchEventParams {
+    let event_type = match press {
+        LiveViewPress::Down => DispatchTouchEventType::TouchStart,
+        LiveViewPress::Up => DispatchTouchEventType::TouchEnd,
+        LiveViewPress::Move => DispatchTouchEventType::TouchMove,
+    };
+    let touch_points = points
+        .into_iter()
+        .map(|pt| TouchPoint {
+            x: pt.x,
+            y: pt.y,
+            radius_x: None,
+            radius_y: None,
+            rotation_angle: None,
+            force: None,
+            tangential_pressure: None,
+            tilt_x: None,
+            tilt_y: None,
+            twist: None,
+            id: Some(f64::from(pt.id)),
+        })
+        .collect();
+    DispatchTouchEventParams {
+        r#type: event_type,
+        touch_points,
+        modifiers: None,
+        timestamp: None,
+    }
+}
+
+/// Whether `key` is a single printable character (`KeyboardEvent.key` for
+/// printable keys, excluding named keys like `"Dead"`, `"Enter"`, `"Shift"`
+/// and ASCII control characters).
+fn is_printable_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && !first.is_control()
+}
+
+/// Windows virtual key code for editing, navigation, modifier and ASCII keys
+/// so Blink handles Backspace, Delete, Tab, Enter, Arrows and Escape cleanly.
+fn virtual_key_code(key: &str, code: &str) -> Option<i64> {
+    let named = match key {
+        "Backspace" => Some(8),
+        "Tab" => Some(9),
+        "Enter" => Some(13),
+        "Shift" => Some(16),
+        "Control" => Some(17),
+        "Alt" | "AltGraph" => Some(18),
+        "Escape" => Some(27),
+        " " => Some(32),
+        "PageUp" => Some(33),
+        "PageDown" => Some(34),
+        "End" => Some(35),
+        "Home" => Some(36),
+        "ArrowLeft" => Some(37),
+        "ArrowUp" => Some(38),
+        "ArrowRight" => Some(39),
+        "ArrowDown" => Some(40),
+        "Insert" => Some(45),
+        "Delete" => Some(46),
+        "Meta" => Some(91),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    if key.len() == 1
+        && let Some(ch) = key.chars().next()
+    {
+        let upper = ch.to_ascii_uppercase();
+        if upper.is_ascii_alphabetic() || ch.is_ascii_digit() {
+            return Some(i64::from(u32::from(upper)));
+        }
+    }
+    match code {
+        "Backspace" => Some(8),
+        "Tab" => Some(9),
+        "Enter" | "NumpadEnter" => Some(13),
+        "ShiftLeft" | "ShiftRight" => Some(16),
+        "ControlLeft" | "ControlRight" => Some(17),
+        "AltLeft" | "AltRight" => Some(18),
+        "Escape" => Some(27),
+        "Space" => Some(32),
+        _ => None,
     }
 }
 

@@ -76,6 +76,55 @@ export interface LiveViewErrorObject {
   readonly message: string;
 }
 
+/** What a pointer, key, or touch finger did. */
+export type LiveViewPress = "down" | "up" | "move";
+
+/** A modifier key held during an input. */
+export type LiveViewModifier = "alt" | "control" | "meta" | "shift";
+
+/** One finger's place on the shown page, in CSS pixels. */
+export interface LiveViewPoint {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+/** A viewer's input in the shown page, in the order it happened. */
+export type LiveViewInput =
+  | {
+      readonly device: "pointer";
+      readonly press: LiveViewPress;
+      readonly x: number;
+      readonly y: number;
+      readonly button?: number | undefined;
+      readonly click: number;
+      readonly modifiers?: readonly LiveViewModifier[] | undefined;
+    }
+  | {
+      readonly device: "wheel";
+      readonly x: number;
+      readonly y: number;
+      readonly deltaX: number;
+      readonly deltaY: number;
+    }
+  | {
+      readonly device: "key";
+      readonly press: "down" | "up";
+      readonly code: string;
+      readonly key: string;
+      readonly modifiers?: readonly LiveViewModifier[] | undefined;
+    }
+  | {
+      readonly device: "composition";
+      readonly text: string;
+      readonly ended: boolean;
+    }
+  | {
+      readonly device: "touch";
+      readonly press: LiveViewPress;
+      readonly points: readonly LiveViewPoint[];
+    };
+
 /** A message a viewer sends on the Live view channel. */
 export type LiveViewViewerMessage =
   | {
@@ -91,6 +140,10 @@ export type LiveViewViewerMessage =
   | {
       readonly kind: "acknowledge";
       readonly frame: number;
+    }
+  | {
+      readonly kind: "input";
+      readonly input: LiveViewInput;
     }
   | {
       readonly kind: "control";
@@ -424,6 +477,61 @@ export function parseEngineMessage(raw: string): LiveViewEngineMessage | null {
   }
 }
 
+function serializeInput(input: LiveViewInput): Record<string, unknown> {
+  switch (input.device) {
+    case "pointer":
+      return {
+        device: "pointer",
+        press: input.press,
+        x: input.x,
+        y: input.y,
+        ...(input.button === undefined ? {} : { button: input.button }),
+        click: input.click,
+        ...(input.modifiers !== undefined && input.modifiers.length > 0
+          ? { modifiers: input.modifiers }
+          : {}),
+      };
+    case "wheel":
+      return {
+        device: "wheel",
+        x: input.x,
+        y: input.y,
+        delta_x: input.deltaX,
+        delta_y: input.deltaY,
+      };
+    case "key":
+      return {
+        device: "key",
+        press: input.press,
+        code: input.code,
+        key: input.key,
+        ...(input.modifiers !== undefined && input.modifiers.length > 0
+          ? { modifiers: input.modifiers }
+          : {}),
+      };
+    case "composition":
+      return {
+        device: "composition",
+        text: input.text,
+        ended: input.ended,
+      };
+    case "touch":
+      return {
+        device: "touch",
+        press: input.press,
+        points: input.points.map((point) => ({
+          id: point.id,
+          x: point.x,
+          y: point.y,
+        })),
+      };
+    default: {
+      const exhaustive: never = input;
+      return exhaustive;
+    }
+  }
+}
+
 /** Serializes a viewer message to the engine's snake_case wire format. */
 export function serializeViewerMessage(message: LiveViewViewerMessage): string {
   switch (message.kind) {
@@ -455,6 +563,8 @@ export function serializeViewerMessage(message: LiveViewViewerMessage): string {
       });
     case "acknowledge":
       return JSON.stringify({ kind: "acknowledge", frame: message.frame });
+    case "input":
+      return JSON.stringify({ kind: "input", input: serializeInput(message.input) });
     case "control":
       return JSON.stringify({ kind: "control", act: message.act });
     case "tab":

@@ -113,6 +113,8 @@ mod lending;
 mod live_view;
 #[cfg(unix)]
 mod live_view_grants;
+#[cfg(unix)]
+mod live_view_input;
 mod locator;
 mod log;
 mod mcp;

@@ -9,6 +9,7 @@ import {
   type LiveViewEnd,
   type LiveViewEngineMessage,
   type LiveViewErrorObject,
+  type LiveViewInput,
   type LiveViewPauseState,
   type LiveViewReleaseReason,
   type LiveViewScreen,
@@ -316,6 +317,11 @@ export class LiveViewChannel {
     if (this.#status === "connected") {
       this.#send({ kind: "screen", screen });
     }
+  }
+
+  /** Sends an ordered input event to the shown page (acted on only while holding control). */
+  sendInput(input: LiveViewInput): void {
+    this.#send({ kind: "input", input });
   }
 
   /** Requests control of the Session. */

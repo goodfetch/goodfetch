@@ -23,7 +23,9 @@ Pass `--mode view` for a view-only grant (the engine drops every input event), o
 
 ## Embedding with `<goodfetch-live-view>`
 
-Install `@goodfetch/collie-live-view` (or `@goodfetch/collie-live-view-react` for React) to embed the Live view in your own page. The component opens the channel with a short-lived grant, draws incoming frames, and emits `goodfetch-connection`, `goodfetch-control`, and `goodfetch-session` events.
+Install `@goodfetch/collie-live-view` (or `@goodfetch/collie-live-view-react` for React) to embed the Live view in your own page. The component opens the channel with a short-lived grant, draws incoming frames, forwards pointer, wheel, keyboard (with both `code` and `key` for non-QWERTY layouts and dead keys), IME composition, and touch input while you hold control, and emits `goodfetch-connection`, `goodfetch-control`, and `goodfetch-session` events.
+
+In control mode, the control bar shows the escape chord (`Ctrl+Alt+Shift`, or `Control+Option+Shift` on macOS) pressed and released together with no other key: it opens the component's menu, moves keyboard focus out of the remote page, and sends nothing to the remote page. Phones and touch devices can use the **Keyboard** button to open the pop-up keyboard field; pressing `Enter` during an IME composition submits nothing.
 
 ```ts
 import { strictEqual } from "node:assert";

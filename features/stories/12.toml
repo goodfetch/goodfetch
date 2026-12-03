@@ -269,6 +269,30 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 46
+title = "As a person with a non-QWERTY layout or an IME, I want keys sent with both `code` and `key` and composition forwarded, so that I type my own language correctly (ADRs 0031, 0073)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 47
+title = "As a person on a phone, I want touch input and a pop-up keyboard field, so that I can act from there (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 48
+title = "As a keyboard user of the Live view's component, I want a documented chord that always moves focus out, so that I am never trapped in the remote page (ADRs 0031, 0073)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 50
 title = "As a person, I want any number of people to watch a Session while taking control locks it for one, so that two people never type into one page (ADR 0031)."
 milestone = "M3 Browser automation"

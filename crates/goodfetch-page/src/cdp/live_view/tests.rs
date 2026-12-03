@@ -9,16 +9,21 @@ use goodfetch_cdp::generated::page::StartScreencastParams;
 use goodfetch_cdp::{
     Connection, Driver, Failure, Framer, SessionId as TargetSession, Subscription, SubscriptionEnd,
 };
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::live_view::{
     Diagnosis, FrameSize, SourceFrame, WatchFailure, WatchedSession, WatchedSessions, Watching,
 };
-use goodfetch_protocol::live_view::LiveViewTier;
+use goodfetch_protocol::live_view::{
+    LiveViewInput, LiveViewModifier, LiveViewPoint, LiveViewPress, LiveViewTier,
+};
 use goodfetch_protocol::page::{PageId, SessionId};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
 
-use super::{ScreencastCommand, ScreencastPage, WatchedTabs, events_ended, watch_failure};
+use super::{
+    InputCdpCommand, ScreencastCommand, ScreencastPage, WatchedTabs, events_ended, watch_failure,
+};
 
 /// The tab's session on the browser's connection.
 const TARGET: &str = "tab";
@@ -61,6 +66,39 @@ impl ScreencastPage for Tab {
                 ScreencastCommand::Stop => self
                     .connection
                     .send(target, &StopScreencastParams {}, forever)
+                    .await
+                    .map(drop),
+            }
+        })
+    }
+
+    fn dispatch_input(&self, input: LiveViewInput) -> Watching<'_, Result<(), Failure>> {
+        let (target, forever) = (Some(&self.target), Duration::MAX);
+        Box::pin(async move {
+            match InputCdpCommand::from_input(input) {
+                InputCdpCommand::Mouse(params) => self
+                    .connection
+                    .send(target, &params, forever)
+                    .await
+                    .map(drop),
+                InputCdpCommand::Key(params) => self
+                    .connection
+                    .send(target, &params, forever)
+                    .await
+                    .map(drop),
+                InputCdpCommand::InsertText(params) => self
+                    .connection
+                    .send(target, &params, forever)
+                    .await
+                    .map(drop),
+                InputCdpCommand::ImeSetComposition(params) => self
+                    .connection
+                    .send(target, &params, forever)
+                    .await
+                    .map(drop),
+                InputCdpCommand::Touch(params) => self
+                    .connection
+                    .send(target, &params, forever)
                     .await
                     .map(drop),
             }
@@ -421,4 +459,245 @@ fn a_sessions_tabs_follow_its_pages_until_it_closes() {
 fn the_start_command_sends_only_what_the_tier_sets() {
     let unset = serde_json::to_value(StartScreencastParams::default()).expect("it serializes");
     assert_eq!(unset, json!({}));
+}
+
+/// Every Live view input (AZERTY, QWERTZ, dead key, editing key, shortcut,
+/// `AltGr`, IME composition update/commit, and touch) dispatches as exactly one
+/// ordinary CDP command (C1: 1 encode, 1 send, 0 file opens per input).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "table of 11 LiveViewInput wire payloads and their exact expected CDP command assertions"
+)]
+fn live_view_inputs_dispatch_one_cdp_command_each_for_layouts_composition_and_touch() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (client, browser) = tokio::io::duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(client);
+        let work = CountedWork::default();
+        let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+        let tabs = WatchedTabs::default();
+        tabs.session_opened(&session());
+        tabs.page_opened(
+            &session(),
+            &page("p1"),
+            Arc::new(Tab {
+                connection,
+                target: TargetSession(TARGET.to_owned()),
+            }),
+        );
+        let mut watched = tabs.watch(&session()).expect("the Session is open");
+        let dispatcher = watched
+            .input_dispatcher
+            .take()
+            .expect("WatchedTabs provides an input dispatcher");
+        drop(watched);
+        let mut played = Played {
+            pipe: browser,
+            framer: Framer::default(),
+        };
+
+        let inputs = vec![
+            // AZERTY: physical KeyQ types 'a'.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "KeyQ".to_owned(),
+                key: "a".to_owned(),
+                modifiers: vec![],
+            },
+            // QWERTZ: physical KeyY types 'z'.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "KeyY".to_owned(),
+                key: "z".to_owned(),
+                modifiers: vec![],
+            },
+            // Dead key followed by resolved character.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "BracketLeft".to_owned(),
+                key: "Dead".to_owned(),
+                modifiers: vec![],
+            },
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "KeyE".to_owned(),
+                key: "ê".to_owned(),
+                modifiers: vec![],
+            },
+            // Editing key carries its Windows virtual key code for Blink.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "Backspace".to_owned(),
+                key: "Backspace".to_owned(),
+                modifiers: vec![],
+            },
+            // Control shortcut suppresses character text.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "KeyA".to_owned(),
+                key: "a".to_owned(),
+                modifiers: vec![LiveViewModifier::Control],
+            },
+            // AltGr (Control+Alt) keeps character text.
+            LiveViewInput::Key {
+                press: LiveViewPress::Down,
+                code: "Digit0".to_owned(),
+                key: "@".to_owned(),
+                modifiers: vec![LiveViewModifier::Control, LiveViewModifier::Alt],
+            },
+            // IME composition update uses UTF-16 code unit count (surrogate pair = 2).
+            LiveViewInput::Composition {
+                text: "日本😀".to_owned(),
+                ended: false,
+            },
+            // IME composition commit inserts final text.
+            LiveViewInput::Composition {
+                text: "日本語".to_owned(),
+                ended: true,
+            },
+            // Touch start and end.
+            LiveViewInput::Touch {
+                press: LiveViewPress::Down,
+                points: vec![LiveViewPoint {
+                    id: 0,
+                    x: 42.0,
+                    y: 84.0,
+                }],
+            },
+            LiveViewInput::Touch {
+                press: LiveViewPress::Up,
+                points: vec![],
+            },
+        ];
+        let count = inputs.len();
+
+        let browser_side = async {
+            let mut commands = Vec::with_capacity(count);
+            for _ in 0..count {
+                let cmd = played.command().await;
+                played.answer(&cmd, json!({})).await;
+                commands.push(json!([cmd["method"], cmd["params"]]));
+            }
+            commands
+        };
+        let dispatch_side = async {
+            let p1 = page("p1");
+            for input in inputs {
+                dispatcher
+                    .dispatch(&p1, input)
+                    .await
+                    .expect("input dispatches cleanly");
+            }
+            drop(dispatcher);
+            drop(tabs);
+        };
+        let (_, commands, ()) = tokio::join!(driver.run(), browser_side, dispatch_side);
+
+        assert_eq!(commands.len(), count);
+        assert_eq!(
+            commands[0],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "keyDown",
+                "text": "a",
+                "unmodifiedText": "a",
+                "code": "KeyQ",
+                "key": "a",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+            }])
+        );
+        assert_eq!(
+            commands[1],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "keyDown",
+                "text": "z",
+                "unmodifiedText": "z",
+                "code": "KeyY",
+                "key": "z",
+                "windowsVirtualKeyCode": 90,
+                "nativeVirtualKeyCode": 90,
+            }])
+        );
+        assert_eq!(
+            commands[2],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "rawKeyDown",
+                "code": "BracketLeft",
+                "key": "Dead",
+            }])
+        );
+        assert_eq!(
+            commands[3],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "keyDown",
+                "text": "ê",
+                "unmodifiedText": "ê",
+                "code": "KeyE",
+                "key": "ê",
+            }])
+        );
+        assert_eq!(
+            commands[4],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "rawKeyDown",
+                "code": "Backspace",
+                "key": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8,
+            }])
+        );
+        assert_eq!(
+            commands[5],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "rawKeyDown",
+                "modifiers": 2,
+                "code": "KeyA",
+                "key": "a",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+            }])
+        );
+        assert_eq!(
+            commands[6],
+            json!(["Input.dispatchKeyEvent", {
+                "type": "keyDown",
+                "modifiers": 3,
+                "text": "@",
+                "unmodifiedText": "@",
+                "code": "Digit0",
+                "key": "@",
+            }])
+        );
+        assert_eq!(
+            commands[7],
+            json!(["Input.imeSetComposition", {
+                "text": "日本😀",
+                "selectionStart": 4,
+                "selectionEnd": 4,
+            }])
+        );
+        assert_eq!(
+            commands[8],
+            json!(["Input.insertText", { "text": "日本語" }])
+        );
+        assert_eq!(
+            commands[9],
+            json!(["Input.dispatchTouchEvent", {
+                "type": "touchStart",
+                "touchPoints": [{ "x": 42.0, "y": 84.0, "id": 0.0 }],
+            }])
+        );
+        assert_eq!(
+            commands[10],
+            json!(["Input.dispatchTouchEvent", {
+                "type": "touchEnd",
+                "touchPoints": [],
+            }])
+        );
+
+        let expected = u64::try_from(count).expect("invariant: small test count");
+        assert_eq!(work.read(Row::CdpEncodes), expected);
+        assert_eq!(work.read(Row::CdpSends), expected);
+        assert_eq!(work.read(Row::CdpFileOpens), 0);
+    });
 }

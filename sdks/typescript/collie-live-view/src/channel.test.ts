@@ -131,11 +131,21 @@ describe("LiveViewChannel", () => {
 
       channel.acknowledge(1);
       channel.takeControl();
+      channel.sendInput({
+        device: "key",
+        press: "down",
+        code: "KeyQ",
+        key: "a",
+      });
       channel.handBack();
-      await server.waitForReceived(4);
-      expect(server.received.slice(1, 4)).toEqual([
+      await server.waitForReceived(5);
+      expect(server.received.slice(1, 5)).toEqual([
         { kind: "acknowledge", frame: 1 },
         { kind: "control", act: "take" },
+        {
+          kind: "input",
+          input: { device: "key", press: "down", code: "KeyQ", key: "a" },
+        },
         { kind: "control", act: "hand_back" },
       ]);
 

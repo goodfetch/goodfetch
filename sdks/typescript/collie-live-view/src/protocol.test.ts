@@ -210,18 +210,110 @@ describe("Live view channel protocol", () => {
     expect(parseEngineMessage(JSON.stringify({ kind: "unknown_future_kind" }))).toBeNull();
   });
 
-  test("serializes viewer messages to the wire schema", { tags: ["story:12-60"] }, () => {
-    const raw = serializeViewerMessage({
-      kind: "open",
-      token: "tok-1",
-      session: "ses-1",
-      screen: { width: 800, height: 600, devicePixelRatio: 2 },
-    });
-    expect(JSON.parse(raw)).toEqual({
-      kind: "open",
-      token: "tok-1",
-      session: "ses-1",
-      screen: { width: 800, height: 600, device_pixel_ratio: 2 },
-    });
-  });
+  test(
+    "serializes viewer messages to the wire schema",
+    { tags: ["story:12-60", "story:12-46", "story:12-47"] },
+    () => {
+      const raw = serializeViewerMessage({
+        kind: "open",
+        token: "tok-1",
+        session: "ses-1",
+        screen: { width: 800, height: 600, devicePixelRatio: 2 },
+      });
+      expect(JSON.parse(raw)).toEqual({
+        kind: "open",
+        token: "tok-1",
+        session: "ses-1",
+        screen: { width: 800, height: 600, device_pixel_ratio: 2 },
+      });
+
+      expect(
+        JSON.parse(
+          serializeViewerMessage({
+            kind: "input",
+            input: {
+              device: "key",
+              press: "down",
+              code: "KeyQ",
+              key: "a",
+              modifiers: ["shift"],
+            },
+          }),
+        ),
+      ).toEqual({
+        kind: "input",
+        input: {
+          device: "key",
+          press: "down",
+          code: "KeyQ",
+          key: "a",
+          modifiers: ["shift"],
+        },
+      });
+
+      expect(
+        JSON.parse(
+          serializeViewerMessage({
+            kind: "input",
+            input: {
+              device: "composition",
+              text: "日本語",
+              ended: true,
+            },
+          }),
+        ),
+      ).toEqual({
+        kind: "input",
+        input: {
+          device: "composition",
+          text: "日本語",
+          ended: true,
+        },
+      });
+
+      expect(
+        JSON.parse(
+          serializeViewerMessage({
+            kind: "input",
+            input: {
+              device: "touch",
+              press: "down",
+              points: [{ id: 0, x: 12, y: 34 }],
+            },
+          }),
+        ),
+      ).toEqual({
+        kind: "input",
+        input: {
+          device: "touch",
+          press: "down",
+          points: [{ id: 0, x: 12, y: 34 }],
+        },
+      });
+
+      expect(
+        JSON.parse(
+          serializeViewerMessage({
+            kind: "input",
+            input: {
+              device: "wheel",
+              x: 100,
+              y: 200,
+              deltaX: 0,
+              deltaY: 120,
+            },
+          }),
+        ),
+      ).toEqual({
+        kind: "input",
+        input: {
+          device: "wheel",
+          x: 100,
+          y: 200,
+          delta_x: 0,
+          delta_y: 120,
+        },
+      });
+    },
+  );
 });

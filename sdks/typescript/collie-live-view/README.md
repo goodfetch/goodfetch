@@ -29,6 +29,6 @@ await run.finish();
 await collie.close();
 ```
 
-In your HTML page served from `http://127.0.0.1:4321`, import `@goodfetch/collie-live-view` and listen for `goodfetch-connection`, `goodfetch-control`, and `goodfetch-session` events. A complete standalone page lives in `sample/index.html`.
+In your HTML page served from `http://127.0.0.1:4321`, import `@goodfetch/collie-live-view` and listen for `goodfetch-connection`, `goodfetch-control`, and `goodfetch-session` events. While in control, the component forwards pointer, wheel, layout-aware keyboard (`code` and `key`), IME composition, and touch input, offers a pop-up keyboard field for phones, and reserves `Ctrl+Alt+Shift` (`Control+Option+Shift` on macOS) pressed and released alone to open the component's menu and move focus out of the remote page. A complete standalone page lives in `sample/index.html`.
 
 Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).

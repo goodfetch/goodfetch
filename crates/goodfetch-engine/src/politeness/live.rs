@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::politeness::store::{POLITENESS_STORE, PolitenessStoreConfiguration};
 use goodfetch_protocol::politeness::{
@@ -232,6 +232,11 @@ struct Opening {
     opened: OnceCell<Politeness>,
     /// The Politeness of its own that its admission comes to hold.
     own: crate::sync::AsyncMutex<OwnHolding>,
+    /// Whether this Run's waiters and Delegations have already been withdrawn
+    /// (for example by `Admission::close`, or because its `OwnPoliteness` is
+    /// owned directly by `Admission`), so Run end does not send a duplicate
+    /// `STOP_WAITING` transaction.
+    stopped: crate::sync::AtomicBool,
     run_id: String,
     epoch: u64,
     folder: PathBuf,
@@ -274,6 +279,7 @@ impl RunPoliteness {
                 },
                 parts.owner,
             ),
+            stopped: crate::sync::AtomicBool::new(false),
             run_id: parts.run_id,
             epoch: parts.epoch,
             folder: parts.folder,
@@ -357,5 +363,45 @@ impl RunPoliteness {
     /// When the actor cannot start.
     pub(crate) fn serve(&self, own: OwnPoliteness) -> Result<(), PolitenessError> {
         self.0.shared.serve_own(own)
+    }
+
+    /// Marks this Run's Politeness waiters and Delegations as already
+    /// withdrawn or owned directly by its admission, so [`Self::stop_waiting`]
+    /// at Run end is a no-op.
+    pub(crate) fn mark_stopped(&self) {
+        self.0.stopped.store(true, crate::sync::Ordering::Release);
+    }
+
+    /// Withdraws this Run's waiters and releases any Delegations it still
+    /// holds on the shared Politeness, if this Run opened one and has not
+    /// already withdrawn them (ADR 0142).
+    ///
+    /// A Run that never opened Politeness does nothing, opening no file and
+    /// committing no transaction.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future leaves any remaining cleanup to another engine's
+    /// reclaim.
+    pub(crate) async fn stop_waiting(&self, now: SystemTime) {
+        let Some(politeness) = self.0.opened.get() else {
+            return;
+        };
+        if self.0.stopped.swap(true, crate::sync::Ordering::AcqRel) {
+            return;
+        }
+        let holder = Holder {
+            run_id: self.0.run_id.clone(),
+            epoch: self.0.epoch,
+            run_folder: self.0.folder.clone(),
+            delegates: true,
+        };
+        if let Err(error) = politeness.stop_waiting(&holder, now).await {
+            tracing::warn!(
+                %error,
+                run_id = %self.0.run_id,
+                "a stopped Run's Politeness waiters and Delegations were not withdrawn"
+            );
+        }
     }
 }

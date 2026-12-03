@@ -8431,6 +8431,14 @@ impl Closing {
             self.run.shared.stop.at_once(reason.clone());
         }
         self.run.owner.stop().await;
+        // Release any Politeness waiters and Delegations (such as proxy limits
+        // on Collie Runs without an Admission) once all Run tasks—including
+        // spawned `ProxyPermit::drop` give-backs—have finished (ADR 0142).
+        self.run
+            .shared
+            .politeness
+            .stop_waiting(self.clock.wall())
+            .await;
         if matches!(self.end, End::WriterPanicked) || self.writer.has_panicked() {
             tracing::warn!(
                 run_id = %self.run.identity.id(),

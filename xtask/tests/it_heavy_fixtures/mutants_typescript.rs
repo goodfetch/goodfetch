@@ -247,3 +247,63 @@ fn without_a_base_the_whole_runtime_is_mutated_into_the_full_runs_folder() {
         SURVIVORS
     );
 }
+
+#[test]
+fn weekly_sdk_mutation_workflow_runs_weekly_only_and_free() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let path = root.join(".github/workflows/mutants-sdks.yml");
+    let text = std::fs::read_to_string(&path).expect("mutants-sdks.yml workflow must exist");
+    let doc: serde_json::Value = serde_saphyr::from_str(&text).expect("valid workflow YAML");
+
+    let on = doc
+        .get("on")
+        .and_then(serde_json::Value::as_object)
+        .expect("workflow must declare `on:` triggers");
+    assert!(
+        on.contains_key("schedule") && on.contains_key("workflow_dispatch"),
+        "expected weekly schedule and workflow_dispatch triggers, got: {:?}",
+        on.keys().collect::<Vec<_>>()
+    );
+    for forbidden in ["pull_request", "pull_request_target", "push", "merge_group"] {
+        assert!(
+            !on.contains_key(forbidden),
+            "weekly mutation workflow must never trigger on `{forbidden}`"
+        );
+    }
+
+    let crons: Vec<&str> = on["schedule"]
+        .as_array()
+        .expect("schedule must be a list")
+        .iter()
+        .filter_map(|entry| entry.get("cron").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(!crons.is_empty(), "schedule must define a weekly cron");
+    for cron in &crons {
+        let fields: Vec<&str> = cron.split_whitespace().collect();
+        assert_eq!(fields.len(), 5, "invalid cron: {cron}");
+        assert_ne!(
+            fields[4], "*",
+            "cron `{cron}` must pin a day-of-week so it runs weekly, not daily"
+        );
+    }
+
+    let jobs = doc["jobs"].as_object().expect("workflow must define jobs");
+    assert_eq!(jobs.len(), 1);
+    let job = jobs
+        .get("mutants-sdks")
+        .expect("expected `mutants-sdks` job");
+    assert_eq!(
+        job.get("runs-on").and_then(serde_json::Value::as_str),
+        Some("ubuntu-24.04"),
+        "must run on GitHub's free standard ubuntu-24.04 runner (ADR 0076, ADR 0108)"
+    );
+    let serialized = serde_json::to_string(&doc).expect("serialize workflow JSON");
+    assert!(
+        !serialized.contains("secrets."),
+        "weekly SDK mutation workflow must require zero secrets"
+    );
+    assert!(
+        text.contains("just mutants-sdks"),
+        "workflow must invoke `just mutants-sdks`"
+    );
+}

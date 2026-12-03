@@ -630,7 +630,7 @@ async fn next_peer(rx: &mut tokio::sync::mpsc::Receiver<InMemoryPeer>) -> Peer {
 /// retries reads under their lease after backoff + `hello_ok`, and reports an
 /// unchecked in-flight Effect uncertain without retrying it blindly.
 ///
-/// Covers: story:7-34
+/// Covers: story:7-34, error:plugin_crashed
 #[tokio::test(start_paused = true)]
 async fn crash_fails_read_retried_under_lease_and_reports_unchecked_effect_uncertain() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -790,7 +790,7 @@ async fn backoff_doubles_from_one_second_to_thirty_seconds_on_paused_clock() {
 /// later calls with `plugin_quarantined`, record the quarantine in the Audit
 /// log, and send exactly one Notification.
 ///
-/// Covers: story:7-35
+/// Covers: story:7-35, error:plugin_quarantined
 #[tokio::test(start_paused = true)]
 async fn third_crash_in_ten_minutes_quarantines_with_audit_and_single_notification() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);

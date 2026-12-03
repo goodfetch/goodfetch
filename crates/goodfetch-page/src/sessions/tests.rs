@@ -840,10 +840,12 @@ fn a_sessions_own_source_with_a_domain_below_its_registrable_domain_is_setting_i
 fn interception_alone_holds_every_session_no_relay_is_under_and_never_a_relayed_one() {
     let cdp_url = CdpUrl {
         url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+        headers: BTreeMap::new(),
         origin: CdpUrlOrigin {
             layer: SettingsLayer::Run,
             acting_for_model: false,
         },
+        exclusive: false,
     };
     let held = |borrowed, relayed, proxied| match held_browser(borrowed, relayed, proxied) {
         None => "relayed",
@@ -1118,10 +1120,12 @@ fn exclusive_borrowed_source() -> ResolvedSource {
         opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
             cdp_url: CdpUrl {
                 url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+                headers: BTreeMap::new(),
                 origin: CdpUrlOrigin {
                     layer: SettingsLayer::Run,
                     acting_for_model: false,
                 },
+                exclusive: true,
             },
             running_browser_key: None,
             source_kind: "cdp_url",

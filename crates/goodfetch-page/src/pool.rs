@@ -662,7 +662,7 @@ impl Pool {
         } else {
             let created = Arc::new(BorrowedBrowser::new(
                 Arc::clone(&self.shared.run),
-                BorrowedSource::CdpUrl(cdp_url),
+                BorrowedSource::RunningBrowser(cdp_url),
             ));
             browsers.borrowed.push(Arc::clone(&created));
             browsers.running.insert(data_dir, Arc::clone(&created));
@@ -1729,6 +1729,14 @@ impl Seat {
         };
         self.shared.read(&page);
         Ok((page, in_browser))
+    }
+
+    /// Releases any held cloud-browser provider Politeness Permit synchronously
+    /// when a `cdp_url` Session ends, waking waiting Runs immediately.
+    pub(crate) async fn release_provider_permit(&self) {
+        if let Some(browser) = &self.shared.borrowed {
+            browser.release_provider_permit().await;
+        }
     }
 
     /// Whether all of this Seat's Borrowed browsers have stopped.

@@ -319,6 +319,7 @@ pub fn contribution_with(
             .with_needs_you_source(approvals.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
+            .with_politeness_tables(crate::cdp::provider_limits::TABLES)
             .with_clean_up_versions(pages.interception.versions())
             .with_recorded_weakening(
                 &goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION,

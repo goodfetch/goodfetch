@@ -1464,6 +1464,13 @@ number = 6
 kind = "operation"
 prefix = "page.formats"
 
+# Area 11, Client surfaces (spec #611): a page's HTML content on every tier
+# (ADR 0093, #1473).
+[[area]]
+number = 11
+kind = "operation"
+prefix = "page.content"
+
 # Area 6, Collection (spec #580): a page's fields read in one call on
 # every tier (ADR 0147, #2402).
 [[area]]

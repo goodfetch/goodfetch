@@ -2569,6 +2569,42 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1026
+title = "As a developer, I want one `CrawlContext` on every fetch tier, holding `request` (id, url, label, typed payload, depth, attempt), `page`, `response`, `tier()`, `run`, `enqueue`, `enqueueLinks`, `push`, `skip` and `retry`, so that moving a Label between `http` and `browser` is a setting, not a rewrite (ADR 0093; K03; P11, P49)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1027
+title = "As a developer, I want `ctx.page` to be Collie's `Page` with its AI verbs, served from the Crawl request's document on the document tiers and the browser's page on `browser`, each call bound to the lease and counted in the crawl's own Run, so that a handler reads a page one way on every tier and no Collie Run opens inside a crawl (ADRs 0085, 0093; P20, K03)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1029
+title = "As a developer, I want `ctx.response` to hold the final response after redirects with its status, headers as received, redirect chain (a refresh hop marked) and body, `text()` decoding with the document's own encoding so that it agrees with `page.content()`, and `json()` reading UTF-8, so that a handler reads the bytes the crawl saw (ADRs 0118, 0119; H16, H17, H25, D04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1032
+title = "As a developer, I want the context to have no `log`, `session`, `sendRequest`, selector API or `extendTimeout()`, the docs pointing at my own logger, `page.session()`, `page.request`, `page.locator` and the Label's `timeout.handler`, so that one way exists for each task (ADR 0093; S2, G4)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

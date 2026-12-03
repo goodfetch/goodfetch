@@ -1254,6 +1254,7 @@ class _ContextContractEngine(ByteStream):
         self._ready.set()
 
 
+@pytest.mark.covers("story:11-1026", "story:11-1029", "story:11-1032")
 @pytest.mark.anyio
 async def test_async_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> (
     None
@@ -1268,9 +1269,12 @@ async def test_async_crawl_context_exposes_depth_attempt_tier_response_skip_retr
     crawl = AsyncCrawl()
     page = crawl.label("page")
     observed: list[dict[str, object]] = []
+    excluded = ("log", "session", "send_request", "locator", "extend_timeout")
 
     @crawl.handle(page)
     async def handle(ctx: AsyncCrawlContext[None]) -> None:
+        for forbidden in excluded:
+            assert not hasattr(ctx, forbidden), f"unexpected member {forbidden}"
         observed.append(
             {
                 "id": ctx.request.id,
@@ -1325,6 +1329,7 @@ async def test_async_crawl_context_exposes_depth_attempt_tier_response_skip_retr
     assert err["data"]["code"] == "retry_requested"
 
 
+@pytest.mark.covers("story:11-1026", "story:11-1029", "story:11-1032")
 def test_sync_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> None:
     """Sync `CrawlContext` exposes depth, attempt, tier, response, skip and retry."""
     from goodfetch_foxhound.generated.errors import AttemptEndedError
@@ -1333,9 +1338,12 @@ def test_sync_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> 
     crawl = Crawl()
     page = crawl.label("page")
     tiers: dict[str, str] = {}
+    excluded = ("log", "session", "send_request", "locator", "extend_timeout")
 
     @crawl.handle(page)
     def handle(ctx: CrawlContext[None]) -> None:
+        for forbidden in excluded:
+            assert not hasattr(ctx, forbidden), f"unexpected member {forbidden}"
         tiers[ctx.request.id] = ctx.tier()
         assert ctx.response.status == 200
         assert len(ctx.response.redirect_chain) == 2

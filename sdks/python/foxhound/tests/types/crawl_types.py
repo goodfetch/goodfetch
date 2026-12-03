@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, assert_type
 from goodfetch_foxhound import CrawlRun, seed, sitemap
 
 if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.handles import AsyncPage, Page
     from goodfetch_collie_client.generated.models import RunProgress, RunReport
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.run import AsyncRun
@@ -375,3 +376,31 @@ async def adds_seeds_with_payload_of_its_labels_type(
     sync_run.add_seed("https://shop.test/shelf/1", shelf, {"number": 1})  # type: ignore[arg-type]
     sync_run.add_seed("https://shop.test/shelf/1", shelf)  # type: ignore[arg-type]
     sync_ctx.run.add_seed("https://shop.test/", listing, Shelf(number=1))  # type: ignore[misc]
+
+
+async def context_exposes_collie_page_and_excludes_non_context_members(
+    ctx: AsyncCrawlContext[None],
+    sync_ctx: CrawlContext[None],
+) -> None:
+    """`ctx.page` is Collie's Page and excluded helpers are absent."""
+
+    async def read_async_page(page: AsyncPage) -> str:
+        return await page.content()
+
+    def read_sync_page(page: Page) -> str:
+        return page.content()
+
+    _ = await read_async_page(ctx.page)
+    _ = read_sync_page(sync_ctx.page)
+
+    _ = ctx.log  # type: ignore[attr-defined]
+    _ = ctx.session  # type: ignore[attr-defined]
+    _ = ctx.send_request  # type: ignore[attr-defined]
+    _ = ctx.locator  # type: ignore[attr-defined]
+    _ = ctx.extend_timeout  # type: ignore[attr-defined]
+
+    _ = sync_ctx.log  # type: ignore[attr-defined]
+    _ = sync_ctx.session  # type: ignore[attr-defined]
+    _ = sync_ctx.send_request  # type: ignore[attr-defined]
+    _ = sync_ctx.locator  # type: ignore[attr-defined]
+    _ = sync_ctx.extend_timeout  # type: ignore[attr-defined]

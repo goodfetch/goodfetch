@@ -14,6 +14,7 @@ import {
   type RequestSeed,
   type Seed,
 } from "@goodfetch/foxhound";
+import type { Page } from "@goodfetch/collie-client";
 import { z } from "zod";
 
 const crawl = new Crawl();
@@ -133,4 +134,25 @@ export function typedHandlers(): void {
     const payload: undefined = ctx.request.payload;
     return payload;
   });
+}
+
+function readColliePage(colliePage: Page): Promise<string> {
+  return colliePage.content();
+}
+
+// `ctx.page` is Collie's `Page` type, and `CrawlContext` excludes `log`, `session`, `sendRequest`, selector APIs and `extendTimeout` (ADR 0093; stories 11-1027, 11-1032).
+export function contextPageAndExclusions(ctx: CrawlContext): Promise<string> {
+  // @ts-expect-error CrawlContext has no log (use the program's own logger)
+  void ctx.log;
+  // @ts-expect-error CrawlContext has no session (use ctx.page.session())
+  void ctx.session;
+  // @ts-expect-error CrawlContext has no sendRequest (use ctx.page.request)
+  void ctx.sendRequest;
+  // @ts-expect-error CrawlContext has no selector API (use ctx.page.locator)
+  void ctx.locator;
+  // @ts-expect-error CrawlContext has no $ selector helper (use ctx.page.locator)
+  void ctx.$;
+  // @ts-expect-error CrawlContext has no extendTimeout (use Label timeout.handler)
+  void ctx.extendTimeout;
+  return readColliePage(ctx.page);
 }

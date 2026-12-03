@@ -110,3 +110,50 @@ fn no_public_type_of_the_sdk_has_a_lifetime_parameter() {
     found.sort_unstable();
     assert_eq!(found, ["Crawl".to_owned(), "LabelDeclaration".to_owned()]);
 }
+
+/// `CrawlContext` and `blocking::CrawlContext` exclude `log`, `session`,
+/// `send_request`, selector helpers and `extend_timeout` in both source and
+/// manifest (ADR 0093).
+/// Covers: story:11-1032
+#[test]
+fn crawl_context_excludes_forbidden_members_in_source_and_manifest() {
+    let excluded = [
+        "log",
+        "session",
+        "send_request",
+        "locator",
+        "select",
+        "query_selector",
+        "extend_timeout",
+    ];
+    for source_path in ["src/crawl/context.rs", "src/blocking/crawl.rs"] {
+        let source = std::fs::read_to_string(crate_folder().join(source_path)).unwrap();
+        assert!(source.contains("pub fn page("), "{source_path}");
+        for forbidden in excluded {
+            let sig = format!("pub fn {forbidden}(");
+            assert!(
+                !source.contains(&sig),
+                "{source_path} unexpectedly exposes `{sig}`"
+            );
+        }
+    }
+
+    let manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(crate_folder().join("manifest.toml")).unwrap())
+            .unwrap();
+    let members = manifest["member"].as_array().unwrap();
+    for receiver in ["CrawlContext", "blocking::CrawlContext"] {
+        let declared: Vec<&str> = members
+            .iter()
+            .filter(|entry| entry.get("receiver").and_then(toml::Value::as_str) == Some(receiver))
+            .filter_map(|entry| entry.get("member").and_then(toml::Value::as_str))
+            .collect();
+        assert!(!declared.is_empty(), "no manifest entries for {receiver}");
+        for forbidden in excluded {
+            assert!(
+                !declared.contains(&forbidden),
+                "manifest for {receiver} unexpectedly lists `{forbidden}`: {declared:?}"
+            );
+        }
+    }
+}

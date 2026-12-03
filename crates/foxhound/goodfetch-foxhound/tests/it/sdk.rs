@@ -20,6 +20,7 @@ mod catalog;
 mod code_free;
 mod connect_options;
 mod crawl;
+mod crawl_context;
 mod crawl_report;
 mod datasets;
 mod enqueue;

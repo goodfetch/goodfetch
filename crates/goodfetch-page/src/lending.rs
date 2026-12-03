@@ -421,7 +421,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             //     the `Browser.close` reply or WebSocket close (ADR 0089; #921).
             task_shutdown.cancel();
             (on_detached)(ended.reason).await;
-            drop(ended.teardown_guard);
+            drop(ended.teardown_guard.take());
             // (d) Now send the deferred `Browser.close` `{}` reply (if any), flush a
             //     clean RFC 6455 WebSocket Close frame, and drop the socket.
             if let Some((id, session_id)) = ended.pending_close_reply.take() {

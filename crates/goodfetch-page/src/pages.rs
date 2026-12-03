@@ -366,6 +366,7 @@ pub fn contribution_with(
             }))
             .with_watched_sessions(Arc::new(pages.sessions.watched()))
             .with_needs_you_source(approvals.needs_you_source())
+            .with_needs_you_source(pages.pauses.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
             .with_politeness_tables(crate::cdp::provider_limits::TABLES)
@@ -2264,6 +2265,7 @@ impl Pages {
                 wait_until,
                 initial,
                 Some(events),
+                context.form(),
             ))
             .await?;
             self.complete_settled_navigation(
@@ -3172,6 +3174,7 @@ impl Pages {
                 Ok(()) => Ok(()),
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
+                    let form = context.map_or(Form::Catalog, CallContext::form);
                     Box::pin(self.run_challenge_ladder(
                         page_id,
                         page,
@@ -3179,6 +3182,7 @@ impl Pages {
                         WaitUntil::Load,
                         *initial,
                         events,
+                        form,
                     ))
                     .await?;
                     page.owner.interception().commit_cached_navigation().await;

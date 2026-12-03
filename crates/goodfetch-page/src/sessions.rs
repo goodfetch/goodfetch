@@ -761,6 +761,9 @@ pub(crate) struct OpenPageInner {
     /// browser, which counts as logged in to every site for Wall refetch
     /// eligibility (ADRs 0052 and 0056).
     pub(crate) always_logged_in: bool,
+    /// Whether the Session runs a headful browser window (or a Borrowed
+    /// browser) where a person can see and act on the page directly (#1067).
+    pub(crate) headful: bool,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
     admission: Arc<Permit>,

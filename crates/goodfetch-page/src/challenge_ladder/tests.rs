@@ -16,7 +16,9 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::table::{LadderEvent, LadderState, PresentSteps, TransitionOutcome, apply};
-use super::{BoundedWindow, ChallengeLadder, ChallengeTimeouts};
+use super::{
+    BoundedWindow, ChallengeLadder, ChallengeTimeouts, HumanChannels, human_pause_present,
+};
 
 use LadderEvent::*;
 use LadderState::*;
@@ -357,5 +359,74 @@ fn wait_window_caps_challenge_wait_by_remaining_ladder_budget() {
         assert_eq!(details.steps.len(), 1);
         assert_eq!(details.steps[0].outcome, ChallengeStepOutcome::TimedOut);
         assert_eq!(details.steps[0].reason, "timeout.challenge");
+    });
+}
+
+#[rstest]
+#[case::unattended_turns_off_human_pause_even_with_live_view(false, true, true, true, false)]
+#[case::no_human_channel_skips_human_pause(true, false, false, false, false)]
+#[case::headful_window_is_a_human_channel(true, true, false, false, true)]
+#[case::live_view_is_a_human_channel(true, false, true, false, true)]
+#[case::notifications_channel_is_a_human_channel(true, false, false, true, true)]
+fn human_pause_presence_requires_setting_and_human_channel(
+    #[case] human_pause_enabled: bool,
+    #[case] headful: bool,
+    #[case] live_view_active: bool,
+    #[case] notifications_configured: bool,
+    #[case] expected: bool,
+) {
+    assert_eq!(
+        human_pause_present(
+            human_pause_enabled,
+            HumanChannels {
+                headful,
+                live_view_active,
+                notifications_configured,
+            },
+        ),
+        expected
+    );
+}
+
+#[test]
+fn late_solver_answer_after_human_pause_ended_changes_nothing() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut ladder = ChallengeLadder::new(
+            BlockCause::Captcha,
+            "https://example.test/captcha".to_owned(),
+            200,
+            ALL_PRESENT,
+            ChallengeTimeouts {
+                wait: Duration::from_secs(15),
+                ladder: Duration::from_secs(180),
+            },
+            paused_clock(),
+        );
+        ladder.apply(FilterRetryEnded).unwrap();
+        ladder.apply(WaitEnded).unwrap();
+        ladder.apply(ReplacementEnded).unwrap();
+        ladder.apply(SolversEnded).unwrap();
+        ladder.apply(ModelEnded).unwrap();
+        assert_eq!(ladder.state(), HumanPaused);
+
+        assert_eq!(
+            ladder.apply(HumanPauseEnded).unwrap(),
+            TransitionOutcome::Changed { next: Unsolved }
+        );
+        // Late solver/model/page-check answers after the pause ended are no-ops.
+        for late in [
+            SolversEnded,
+            ModelEnded,
+            NeedsHumanConfirmed,
+            PageCheckPassed,
+        ] {
+            assert_eq!(ladder.apply(late).unwrap(), TransitionOutcome::Late);
+            assert_eq!(ladder.state(), Unsolved);
+        }
     });
 }

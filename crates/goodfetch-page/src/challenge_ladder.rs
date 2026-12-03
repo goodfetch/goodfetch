@@ -12,11 +12,15 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::settings::{RunSettings, Values};
 use goodfetch_protocol::block::BlockCause;
+use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
+use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::page::challenge::{
     ChallengeStep, ChallengeStepOutcome, ChallengeStepRecord, ChallengeUnsolvedDetails,
 };
 use goodfetch_protocol::page::{CHALLENGE_UNSOLVED, PageId, SessionId};
-use goodfetch_protocol::settings::{TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT};
+use goodfetch_protocol::settings::{
+    SESSION_RECOVERY_HUMAN_PAUSE, TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT,
+};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -71,6 +75,75 @@ fn read_duration(
                 .and_then(|e| e.value.as_u64())
         })
         .map_or(default, Duration::from_millis)
+}
+
+/// Which human channels can reach a person for a Challenge Human pause
+/// (ADRs 0006, 0035 and 0092; spec #599, ticket #1067).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HumanChannels {
+    /// Headful browser window (or Borrowed browser) directly visible to a person.
+    pub(crate) headful: bool,
+    /// Daemon Live view listener is active and `live_view.enabled` is on.
+    pub(crate) live_view_active: bool,
+    /// At least one `notifications.channels` entry is configured.
+    pub(crate) notifications_configured: bool,
+}
+
+impl HumanChannels {
+    /// Whether at least one channel can reach a person.
+    pub(crate) const fn any(self) -> bool {
+        self.headful || self.live_view_active || self.notifications_configured
+    }
+}
+
+/// Whether the Challenge ladder's Human pause step is present given the
+/// resolved `session.recovery.human_pause` flag and whether any human channel
+/// is configured (ADRs 0006, 0035 and 0092; spec #599, ticket #1067).
+pub(crate) const fn human_pause_present(
+    human_pause_enabled: bool,
+    channels: HumanChannels,
+) -> bool {
+    human_pause_enabled && channels.any()
+}
+
+/// Resolves whether the Challenge ladder's Human pause step is present for a
+/// Session from `session_own`, `run_settings`, whether the Session runs
+/// headful, and whether the engine serves Live view (ticket #1067).
+pub(crate) fn resolve_human_pause_present(
+    run_settings: Option<&RunSettings>,
+    session_own: &Values,
+    headful: bool,
+    has_live_view: bool,
+) -> bool {
+    let run_resolved = run_settings.map(RunSettings::resolved);
+    let human_pause_enabled = session_own
+        .get(SESSION_RECOVERY_HUMAN_PAUSE.name)
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            run_resolved
+                .and_then(|r| r.effective(&SESSION_RECOVERY_HUMAN_PAUSE))
+                .and_then(|e| e.value.as_bool())
+        })
+        .unwrap_or(true);
+    if !human_pause_enabled {
+        return false;
+    }
+    let live_view_enabled = run_resolved
+        .and_then(|r| r.effective(&LIVE_VIEW_ENABLED))
+        .and_then(|e| e.value.as_bool())
+        .unwrap_or(true);
+    let notifications_configured = run_resolved
+        .and_then(|r| r.effective(&NOTIFICATIONS_CHANNELS))
+        .and_then(|e| e.value.as_object())
+        .is_some_and(|channels| !channels.is_empty());
+    human_pause_present(
+        human_pause_enabled,
+        HumanChannels {
+            headful,
+            live_view_active: has_live_view && live_view_enabled,
+            notifications_configured,
+        },
+    )
 }
 
 /// Which timeout bounds the next non-Human-pause wait window.

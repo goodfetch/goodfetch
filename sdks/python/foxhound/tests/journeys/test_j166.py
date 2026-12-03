@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import tempfile
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import anyio.to_thread
@@ -194,216 +192,215 @@ async def test_j166(run: JourneyRun) -> None:
     partial_files: list[str] = []
     nothing_done: NothingDone | None = None
 
-    with tempfile.TemporaryDirectory(prefix="goodfetch-j166-") as tmp_dir:
-        try:
+    try:
 
-            async def step_crawl() -> None:
-                nonlocal foxhound, crawl_run, records, outcomes, saw_backoff
-                foxhound = await AsyncFoxhound.connect(env=run.env)
-                crawl_run = await foxhound.start_crawl(
-                    crawl,
-                    run_id=RUN_ID,
-                    seeds=[
-                        seed(
-                            listing_url,
-                            listing_label,
-                            ListingPayload(category="catalog", page=1),
-                        ),
-                        seed(
-                            url_500,
-                            product_label,
-                            ProductPayload(category="catalog", page=1),
-                        ),
-                        seed(url_429, backoff_label),
-                        seed(url_after_429, backoff_label),
-                    ],
-                    settings=_settings_for(proving_ground),
-                )
-                async for step in crawl_run.progress():
-                    for group in step.waiting or []:
-                        if group.reason == "backoff" and any(
-                            d.domain == EDGE_HOST and d.next_admitted_at is not None
-                            for d in group.domains
-                        ):
-                            saw_backoff = True
-                report = await crawl_run.finish()
-                assert report.lifecycle == Lifecycle.finished
-                records = [record async for record in crawl_run.records(products)]
-                outcomes = [outcome async for outcome in crawl_run.outcomes()]
+        async def step_crawl() -> None:
+            nonlocal foxhound, crawl_run, records, outcomes, saw_backoff
+            foxhound = await AsyncFoxhound.connect(env=run.env)
+            crawl_run = await foxhound.start_crawl(
+                crawl,
+                run_id=RUN_ID,
+                seeds=[
+                    seed(
+                        listing_url,
+                        listing_label,
+                        ListingPayload(category="catalog", page=1),
+                    ),
+                    seed(
+                        url_500,
+                        product_label,
+                        ProductPayload(category="catalog", page=1),
+                    ),
+                    seed(url_429, backoff_label),
+                    seed(url_after_429, backoff_label),
+                ],
+                settings=_settings_for(proving_ground),
+            )
+            async for step in crawl_run.progress():
+                for group in step.waiting or []:
+                    if group.reason == "backoff" and any(
+                        d.domain == EDGE_HOST and d.next_admitted_at is not None
+                        for d in group.domains
+                    ):
+                        saw_backoff = True
+            report = await crawl_run.finish()
+            assert report.lifecycle == Lifecycle.finished
+            records = [record async for record in crawl_run.records(products)]
+            outcomes = [outcome async for outcome in crawl_run.outcomes()]
 
-            await run.step(
-                "Crawl Proving ground catalog listing and product pages into a "
-                "typed, keyed Dataset while exercising 404, 500, 429 backoff, "
-                "missing-field skip, invalid Payload, off-site link and duplicate "
-                "checks",
-                step_crawl,
+        await run.step(
+            "Crawl Proving ground catalog listing and product pages into a "
+            "typed, keyed Dataset while exercising 404, 500, 429 backoff, "
+            "missing-field skip, invalid Payload, off-site link and duplicate "
+            "checks",
+            step_crawl,
+        )
+
+        async def step_export() -> None:
+            nonlocal exported_records, unwritable_error, partial_files
+            assert crawl_run is not None
+            out_dir = run.test_env.folder / "j166-export"
+            json_path = out_dir / "products.json"
+            dir_target = out_dir / "unwritable-dir"
+            await anyio.to_thread.run_sync(
+                lambda: dir_target.mkdir(parents=True, exist_ok=True)
             )
 
-            async def step_export() -> None:
-                nonlocal exported_records, unwritable_error, partial_files
-                assert crawl_run is not None
-                out_dir = Path(tmp_dir)
-                json_path = out_dir / "products.json"
-                dir_target = out_dir / "unwritable-dir"
-                await anyio.to_thread.run_sync(
-                    lambda: dir_target.mkdir(parents=True, exist_ok=True)
-                )
+            exported = await crawl_run.export(products, format="json")
+            saved = await exported.save_as(json_path)
+            assert saved.sha256 == exported.sha256
+            assert saved.size == exported.size
 
-                exported = await crawl_run.export(products, format="json")
-                saved = await exported.save_as(json_path)
-                assert saved.sha256 == exported.sha256
-                assert saved.size == exported.size
+            raw_text = await anyio.to_thread.run_sync(json_path.read_text, "utf-8")
+            raw_items = json.loads(raw_text)
+            assert isinstance(raw_items, list)
+            items_list = cast("list[object]", raw_items)
+            exported_records = [
+                ProductRecord.model_validate(item) for item in items_list
+            ]
 
-                raw_text = await anyio.to_thread.run_sync(json_path.read_text, "utf-8")
-                raw_items = json.loads(raw_text)
-                assert isinstance(raw_items, list)
-                items_list = cast("list[object]", raw_items)
-                exported_records = [
-                    ProductRecord.model_validate(item) for item in items_list
+            try:
+                await exported.save_as(dir_target)
+            except PathNotWritableError as error:
+                unwritable_error = error
+            partial_files = await anyio.to_thread.run_sync(
+                lambda: [
+                    entry.name
+                    for entry in out_dir.iterdir()
+                    if ".partial" in entry.name
                 ]
-
-                try:
-                    await exported.save_as(dir_target)
-                except PathNotWritableError as error:
-                    unwritable_error = error
-                partial_files = await anyio.to_thread.run_sync(
-                    lambda: [
-                        entry.name
-                        for entry in out_dir.iterdir()
-                        if ".partial" in entry.name
-                    ]
-                )
-
-            await run.step(
-                "Export the Dataset to a valid file and attempt to save it to an "
-                "unwritable path",
-                step_export,
             )
 
-            async def step_nothing_done() -> None:
-                nonlocal nothing_done
-                assert foxhound is not None
-                empty_crawl = AsyncCrawl()
-                page = empty_crawl.label("page")
+        await run.step(
+            "Export the Dataset to a valid file and attempt to save it to an "
+            "unwritable path",
+            step_export,
+        )
 
-                @empty_crawl.handle(page)
-                async def _noop(ctx: AsyncCrawlContext[None]) -> None:
-                    del ctx
+        async def step_nothing_done() -> None:
+            nonlocal nothing_done
+            assert foxhound is not None
+            empty_crawl = AsyncCrawl()
+            page = empty_crawl.label("page")
 
-                empty_run = await foxhound.start_crawl(
-                    empty_crawl,
-                    run_id=NOTHING_RUN_ID,
-                    seeds=[seed("ftp://catalog.test/catalog/1", page)],
-                    settings=_settings_for(proving_ground),
-                )
-                report = await empty_run.finish()
-                nothing_done = report.nothing_done
+            @empty_crawl.handle(page)
+            async def _noop(ctx: AsyncCrawlContext[None]) -> None:
+                del ctx
 
-            await run.step(
-                "Run a crawl whose seed cannot be handled and read its report",
-                step_nothing_done,
+            empty_run = await foxhound.start_crawl(
+                empty_crawl,
+                run_id=NOTHING_RUN_ID,
+                seeds=[seed("ftp://catalog.test/catalog/1", page)],
+                settings=_settings_for(proving_ground),
             )
+            report = await empty_run.finish()
+            nothing_done = report.nothing_done
 
-            async def check_dataset() -> None:
-                assert added_links == 10
-                assert duplicate_reason == "duplicate"
-                assert len(records) == 10
-                ids = [record.value.id for record in records]
-                assert ids.count("P-0001") == 1
-                for i in range(1, 11):
-                    assert f"P-{i:04d}" in ids
-                assert all(record.value.category == "catalog" for record in records)
+        await run.step(
+            "Run a crawl whose seed cannot be handled and read its report",
+            step_nothing_done,
+        )
 
-            await run.check(
-                "All catalog listing products commit once into the typed, keyed "
-                "Dataset with the duplicate link answered `duplicate` and "
-                "producing a single Record",
-                check_dataset,
+        async def check_dataset() -> None:
+            assert added_links == 10
+            assert duplicate_reason == "duplicate"
+            assert len(records) == 10
+            ids = [record.value.id for record in records]
+            assert ids.count("P-0001") == 1
+            for i in range(1, 11):
+                assert f"P-{i:04d}" in ids
+            assert all(record.value.category == "catalog" for record in records)
+
+        await run.check(
+            "All catalog listing products commit once into the typed, keyed "
+            "Dataset with the duplicate link answered `duplicate` and "
+            "producing a single Record",
+            check_dataset,
+        )
+
+        async def check_404_and_500() -> None:
+            outcome_404 = next(
+                (o for o in outcomes if o.root.request.url == url_404), None
             )
+            assert outcome_404 is not None
+            root_404 = outcome_404.root
+            assert root_404.attempts == 1
+            assert root_404.kind == "failed"
+            assert root_404.error.code == "response_not_ok"
+            assert root_404.error.details is not None
+            assert root_404.error.details.get("status") == 404
 
-            async def check_404_and_500() -> None:
-                outcome_404 = next(
-                    (o for o in outcomes if o.root.request.url == url_404), None
-                )
-                assert outcome_404 is not None
-                root_404 = outcome_404.root
-                assert root_404.attempts == 1
-                assert root_404.kind == "failed"
-                assert root_404.error.code == "response_not_ok"
-                assert root_404.error.details is not None
-                assert root_404.error.details.get("status") == 404
-
-                outcome_500 = next(
-                    (o for o in outcomes if o.root.request.url == url_500), None
-                )
-                assert outcome_500 is not None
-                root_500 = outcome_500.root
-                assert root_500.attempts == 2
-                assert root_500.kind == "failed"
-                assert root_500.error.code == "response_unavailable"
-                assert root_500.error.details is not None
-                assert root_500.error.details.get("status") == 500
-
-            await run.check(
-                "The 404 page fails at once with `response_not_ok`, and the 500 "
-                "page fails after its retries with `response_unavailable`",
-                check_404_and_500,
+            outcome_500 = next(
+                (o for o in outcomes if o.root.request.url == url_500), None
             )
+            assert outcome_500 is not None
+            root_500 = outcome_500.root
+            assert root_500.attempts == 2
+            assert root_500.kind == "failed"
+            assert root_500.error.code == "response_unavailable"
+            assert root_500.error.details is not None
+            assert root_500.error.details.get("status") == 500
 
-            async def check_429_backoff() -> None:
-                assert saw_backoff is True
+        await run.check(
+            "The 404 page fails at once with `response_not_ok`, and the 500 "
+            "page fails after its retries with `response_unavailable`",
+            check_404_and_500,
+        )
 
-            await run.check(
-                "The 429 page backs off its domain with `progress().waiting` "
-                "naming `backoff`",
-                check_429_backoff,
+        async def check_429_backoff() -> None:
+            assert saw_backoff is True
+
+        await run.check(
+            "The 429 page backs off its domain with `progress().waiting` "
+            "naming `backoff`",
+            check_429_backoff,
+        )
+
+        async def check_skip_payload_and_scope() -> None:
+            outcome_missing = next(
+                (o for o in outcomes if o.root.request.url == url_missing_field),
+                None,
             )
+            assert outcome_missing is not None
+            root_missing = outcome_missing.root
+            assert root_missing.kind == "skipped"
+            assert root_missing.reason == "handler"
+            assert bad_payload_refused is True
+            assert offsite_reason == "out_of_scope"
 
-            async def check_skip_payload_and_scope() -> None:
-                outcome_missing = next(
-                    (o for o in outcomes if o.root.request.url == url_missing_field),
-                    None,
-                )
-                assert outcome_missing is not None
-                root_missing = outcome_missing.root
-                assert root_missing.kind == "skipped"
-                assert root_missing.reason == "handler"
-                assert bad_payload_refused is True
-                assert offsite_reason == "out_of_scope"
+        await run.check(
+            "The missing-field page ends `skipped` with reason `handler`, the "
+            "bad Payload is refused with `payload_invalid` at enqueue, and "
+            "the off-site link is answered `out_of_scope`",
+            check_skip_payload_and_scope,
+        )
 
-            await run.check(
-                "The missing-field page ends `skipped` with reason `handler`, the "
-                "bad Payload is refused with `payload_invalid` at enqueue, and "
-                "the off-site link is answered `out_of_scope`",
-                check_skip_payload_and_scope,
-            )
+        async def check_export() -> None:
+            assert exported_records == [record.value for record in records]
+            assert unwritable_error is not None
+            assert unwritable_error.retryable is False
+            assert partial_files == []
 
-            async def check_export() -> None:
-                assert exported_records == [record.value for record in records]
-                assert unwritable_error is not None
-                assert unwritable_error.retryable is False
-                assert partial_files == []
+        await run.check(
+            "Export writes the Dataset whole to a valid path, and an "
+            "unwritable Export path raises `path_not_writable` leaving no "
+            "partial file",
+            check_export,
+        )
 
-            await run.check(
-                "Export writes the Dataset whole to a valid path, and an "
-                "unwritable Export path raises `path_not_writable` leaving no "
-                "partial file",
-                check_export,
-            )
+        async def check_nothing_done() -> None:
+            assert nothing_done is not None
+            root = nothing_done.root
+            assert root.reason == "no_seed_handled"
+            assert root.seeds is not None
+            assert len(root.seeds) == 1
+            assert root.seeds[0].reason == "unsupported_scheme"
+            assert root.seeds[0].count == 1
 
-            async def check_nothing_done() -> None:
-                assert nothing_done is not None
-                root = nothing_done.root
-                assert root.reason == "no_seed_handled"
-                assert root.seeds is not None
-                assert len(root.seeds) == 1
-                assert root.seeds[0].reason == "unsupported_scheme"
-                assert root.seeds[0].count == 1
-
-            await run.check(
-                "The crawl of nothing reports `nothingDone`",
-                check_nothing_done,
-            )
-        finally:
-            if foxhound is not None:
-                await foxhound.close()
+        await run.check(
+            "The crawl of nothing reports `nothingDone`",
+            check_nothing_done,
+        )
+    finally:
+        if foxhound is not None:
+            await foxhound.close()

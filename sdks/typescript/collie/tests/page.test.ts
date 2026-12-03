@@ -6,7 +6,7 @@
 // `Response`, whose body reads, decodes and fails as ADRs 0085, 0118 and 0119
 // say; Rust's `tests/it/sdk/page.rs` and Python's `test_page_attached.py` are
 // their twins.
-import { BlockedError, Collie } from "@goodfetch/collie";
+import { BlockedError, ChallengeUnsolvedError, Collie } from "@goodfetch/collie";
 import {
   failure,
   goodfetchFailure,
@@ -439,7 +439,7 @@ describe(
     );
 
     test(
-      "raises BlockedError on a challenge page and a 429 with retryAfter without retiring the Session or Page",
+      "raises ChallengeUnsolvedError on a challenge page and BlockedError with retryAfter on a 429 without retiring the Session or Page",
       { tags: ["story:8-63", "error:blocked", "operation:page.goto"] },
       async ({ env, provingGround }) => {
         const corpusBase = await taskStartUrl(provingGround, "access/5");
@@ -448,20 +448,28 @@ describe(
         const article = new URL("/corpus/article", corpusBase).href;
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env });
-        const run = await collie.start();
+        const run = await collie.start({
+          settings: {
+            timeout: { challengeWait: 100 },
+            session: { recovery: { humanPause: false } },
+          },
+        });
         const session = await run.newSession();
         const page = await session.newPage();
         const pagesBefore = await session.pages();
         expect(pagesBefore).toHaveLength(1);
 
         const challenge = await goodfetchFailure(page.goto(interstitial));
-        expect(challenge).toBeInstanceOf(BlockedError);
+        expect(challenge).toBeInstanceOf(ChallengeUnsolvedError);
         expect(challenge).toMatchObject({
-          code: "blocked",
+          code: "challenge_unsolved",
           url: interstitial,
-          retryAfter: null,
-          details: { cause: "challenge", status: 403, retry_after: null },
+          typedDetails: { blockCause: "challenge", status: 403 },
         });
+        if (!(challenge instanceof ChallengeUnsolvedError)) {
+          throw new Error("expected ChallengeUnsolvedError on /corpus/interstitial");
+        }
+        expect(challenge.typedDetails?.steps?.length).toBeGreaterThan(0);
         expect(page.session()).toBe(session);
         expect(await session.pages()).toEqual(pagesBefore);
 

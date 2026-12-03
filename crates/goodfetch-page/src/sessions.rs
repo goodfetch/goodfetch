@@ -50,6 +50,8 @@ pub(crate) mod lifecycle;
 mod memory;
 mod robots_txt;
 mod session_pages;
+#[cfg(test)]
+pub(crate) use session_pages::is_visible_headful;
 mod spare;
 mod spare_store;
 #[cfg(test)]
@@ -423,6 +425,10 @@ struct Session {
     /// if outside the saving Run's `consent.domains` without touching login
     /// cookies or other session state.
     accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// The browser window mode resolved when the Session opened (ADRs 0048,
+    /// 0129), reused by Human pause channel detection so policy lives in one
+    /// place (`placement`).
+    window: Window,
     /// Re-importable source metadata (`state_file`, `cookie_header`,
     /// `saved_identity`, or `installed_browser`) kept for lost-login recovery
     /// Step 2 (ADR 0006; ticket #747).
@@ -703,6 +709,9 @@ pub(crate) struct OpenPageInner {
     /// browser, which counts as logged in to every site for Wall refetch
     /// eligibility (ADRs 0052 and 0056).
     pub(crate) always_logged_in: bool,
+    /// Whether the Session runs a headful browser window (or a Borrowed
+    /// browser) where a person can see and act on the page directly (#1067).
+    pub(crate) headful: bool,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
     admission: Arc<Permit>,
@@ -716,6 +725,53 @@ pub(crate) struct OpenPageInner {
     open_popups: Arc<std::sync::atomic::AtomicU32>,
     /// When this page is a popup, decrements its opener's `open_popups` on drop.
     _popup_of: Option<Arc<PopupOfOpener>>,
+    /// The `Page.addScriptToEvaluateOnNewDocument` identifier for
+    /// `js_injection`'s fingerprint script, so re-apply after a Lent page
+    /// detaches replaces it without duplicating scripts (#921).
+    pub(crate) fingerprint_script: Arc<crate::sync::Mutex<Option<String>>>,
+    /// Blocks subsequent engine actions on this page while a Lent page's
+    /// detach cleanup and Identity profile re-apply are running (ADR 0089; #921).
+    pub(crate) lend_teardown: LendTeardownGate,
+}
+
+/// Gate held while a Lent page's detach cleanup and re-apply run so the next
+/// engine action on the page waits until re-apply finishes (ADR 0089; #921).
+#[derive(Clone)]
+pub(crate) struct LendTeardownGate {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// Releases [`LendTeardownGate`] when dropped, even on task cancellation.
+pub(crate) struct LendTeardownGuard {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for LendTeardownGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(false);
+    }
+}
+
+impl LendTeardownGate {
+    pub(super) fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    pub(crate) fn begin(&self) -> LendTeardownGuard {
+        let _ = self.tx.send(true);
+        LendTeardownGuard {
+            tx: Arc::clone(&self.tx),
+        }
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        if !*rx.borrow() {
+            return;
+        }
+        let _ = rx.wait_for(|busy| !*busy).await;
+    }
 }
 
 /// Decrements a page's active popup count when a popup it opened closes.
@@ -1388,11 +1444,13 @@ impl Sessions {
                 None => None,
             };
             let runs = reached(&mut state, &run.identity)?;
+            let (browser_placement, window) =
+                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
             let seat = open_seat(
                 &runs.pool,
                 borrowed,
                 carried,
-                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile()),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -1458,6 +1516,7 @@ impl Sessions {
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
+                window,
                 reimport_source: resolved_source.reimport_source.clone(),
                 saved_state,
             });
@@ -1736,13 +1795,15 @@ impl Sessions {
         } else {
             None
         };
+        let (browser_placement, window) =
+            placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let seat = match (borrowed, local_cdp) {
             (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
             _ => open_seat(
                 &pool,
                 borrowed,
                 carried,
-                placement(run, own, fingerprint.as_ref(), gpc, source.profile()),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -1852,6 +1913,7 @@ impl Sessions {
             accepted_consent: Arc::new(Mutex::new(
                 crate::consent_walls::ConsentAcceptedState::default(),
             )),
+            window,
             reimport_source: resolved.reimport_source.clone(),
             saved_state,
         });
@@ -2141,6 +2203,7 @@ impl Sessions {
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
+                window: Window::Headful,
                 reimport_source: None,
                 saved_state: Arc::default(),
             });
@@ -3357,9 +3420,12 @@ impl Sessions {
     }
 
     /// The page `page_id` this engine holds; `page_crashed` again for a
-    /// crashed one a close released, else `closed`.
+    /// crashed one a close released, else `closed`. Waits if a Lent page's
+    /// detach cleanup and re-apply are in progress so the next engine action
+    /// always runs after re-apply (ADR 0089; #921).
     pub(crate) async fn page(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
         if let Some(page) = self.index.page(page_id) {
+            page.lend_teardown.wait().await;
             return Ok(page);
         }
         // A page that ends goes into the ended pages before it leaves its
@@ -3395,13 +3461,18 @@ impl Sessions {
     }
 
     /// Re-applies `session`'s state (emulation, permissions, identity locale,
-    /// and stealth fingerprint overrides) to `page` and transitions `session`
-    /// back from `Lent` to `Open` when its attach ends (ADR 0089).
-    pub(crate) async fn end_lend(&self, session: &SessionId, page_id: &PageId, page: &PageDriver) {
+    /// and stealth Fingerprint method overrides) to `page` after a CDP session
+    /// detaches from a Lent page (ADR 0089; #921).
+    pub(crate) async fn reapply_lent_page(
+        &self,
+        session: &SessionId,
+        page_id: &PageId,
+        page: &OpenPage,
+    ) {
         let Some(open) = self.index.session(session) else {
             return;
         };
-        if let Err(error) = open.seat.reapply_after_attach(page).await {
+        if let Err(error) = open.seat.reapply_after_attach(&page.driver).await {
             tracing::debug!(
                 %error,
                 session_id = %session.0,
@@ -3409,19 +3480,41 @@ impl Sessions {
             );
         }
         if let Some(fingerprint) = &open.fingerprint {
-            let cdp_page = crate::cdp::CdpPage::of(page);
-            if let Err(error) = fingerprint
-                .mask(&cdp_page, (&open.run, session, page_id), &open.injections)
+            let cdp_page = crate::cdp::CdpPage::of(&page.driver);
+            let previous_script = page.fingerprint_script.lock().clone();
+            match fingerprint
+                .reapply(
+                    &cdp_page,
+                    (&open.run, session, page_id),
+                    &open.injections,
+                    previous_script.as_deref(),
+                )
                 .await
             {
-                tracing::debug!(
-                    %error,
-                    session_id = %session.0,
-                    "could not re-apply fingerprint overrides after lend ended"
-                );
+                Ok(new_script) => {
+                    if let Some(id) = new_script {
+                        *page.fingerprint_script.lock() = Some(id);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        session_id = %session.0,
+                        "could not re-apply fingerprint overrides after lend ended"
+                    );
+                }
             }
         }
-        let _ = open.life.apply(SessionEvent::AttachEnded, None);
+    }
+
+    /// Re-applies `session`'s state (emulation, permissions, identity locale,
+    /// and stealth fingerprint overrides) to `page` and transitions `session`
+    /// back from `Lent` to `Open` when its attach ends (ADR 0089; #921).
+    pub(crate) async fn end_lend(&self, session: &SessionId, page_id: &PageId, page: &OpenPage) {
+        self.reapply_lent_page(session, page_id, page).await;
+        if let Some(open) = self.index.session(session) {
+            let _ = open.life.apply(SessionEvent::AttachEnded, None);
+        }
     }
 
     /// The open Session `session`, reaching its Run first when this engine
@@ -4291,6 +4384,7 @@ async fn reopened_session(
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     );
+    let (browser_placement, window) = placement(run, &settings, fingerprint.as_ref(), gpc, None);
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -4313,7 +4407,7 @@ async fn reopened_session(
         None => (
             Seat::with_carried(
                 pool,
-                placement(run, &settings, fingerprint.as_ref(), gpc, None),
+                (browser_placement, window),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
                 carried,
@@ -4374,6 +4468,7 @@ async fn reopened_session(
         accepted_consent: Arc::new(Mutex::new(
             crate::consent_walls::ConsentAcceptedState::default(),
         )),
+        window,
         reimport_source,
         saved_state,
     })

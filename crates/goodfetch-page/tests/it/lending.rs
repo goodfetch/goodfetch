@@ -249,6 +249,7 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
 
             // Open two pages in Session 1 and one page in Session 2.
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
             let session1_id = p1["result"]["session_id"].as_str().unwrap().to_owned();
 
@@ -642,6 +643,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
                 .await;
             assert!(started.get("result").is_some(), "run.start: {started}");
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
 
             // Effect opened BEFORE page.lend.
@@ -713,4 +715,193 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
         assert!(ended.is_ok(), "engine2 ended with error: {ended:?}");
     });
     fake2.shutdown();
+}
+
+/// Covers: story:8-101, setting:stealth.allow_runtime, setting:stealth.fingerprint_method, operation:page.lend, operation:cdp_endpoint.close
+#[test]
+fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": { "access_mode": "stealth", "headless": false },
+                            "stealth": {
+                                "fingerprint_method": "basic",
+                                "human_input": false,
+                                "allow_runtime": true
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            assert!(p1.get("result").is_some(), "run.new_page: {p1}");
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            // Lend #1: library attaches, mutates overrides, and ends attach via Browser.close.
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth), None).await.expect("ws connects");
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let client_sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Emulation.setUserAgentOverride",
+                Some(&client_sid),
+                json!({ "userAgent": "LibraryOverride/1.0" }),
+            )
+            .await;
+            let _ = ws_send_and_recv(
+                &mut ws,
+                4,
+                "Emulation.setDeviceMetricsOverride",
+                Some(&client_sid),
+                json!({ "width": 412, "height": 317, "deviceScaleFactor": 1, "mobile": false }),
+            )
+            .await;
+
+            // Browser.close returns ONLY AFTER Target.detachFromTarget, state/fingerprint
+            // re-apply, and Provenance finish (no polling or sleep needed).
+            let (close_resp, _) =
+                ws_send_and_recv(&mut ws, 5, "Browser.close", None, json!({})).await;
+            assert!(close_resp.get("result").is_some(), "Browser.close: {close_resp}");
+            drop(ws);
+
+            let log = fake.received();
+            let detach_pos = log
+                .iter()
+                .rposition(|cmd| cmd.method == "Target.detachFromTarget")
+                .expect("Target.detachFromTarget sent on Browser.close");
+            let after_detach: Vec<&str> = log[detach_pos + 1..]
+                .iter()
+                .map(|cmd| cmd.method.as_str())
+                .collect();
+            assert!(
+                after_detach.contains(&"Emulation.setUserAgentOverride")
+                    && after_detach.contains(&"Emulation.setDeviceMetricsOverride")
+                    && after_detach.contains(&"Emulation.setHardwareConcurrencyOverride"),
+                "basic fingerprint overrides must re-apply strictly after Target.detachFromTarget: {after_detach:?}"
+            );
+
+            // Provenance already records fingerprint_reapplied and lent_page_ended before the next action.
+            let prov_path = goodfetch_test_client::HomeLayout::of(home.path())
+                .run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "integration test reads its own temporary Run trace file"
+            )]
+            let raw_prov = std::fs::read_to_string(&prov_path).expect("provenance.jsonl written");
+            let prov: Vec<Value> = raw_prov
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect();
+            assert!(
+                prov.iter().any(|e| {
+                    e.get("action").and_then(Value::as_str) == Some("fingerprint_reapplied")
+                        && e.get("method").and_then(Value::as_str) == Some("basic")
+                        && e.get("page_id").and_then(Value::as_str) == Some(page1_id.as_str())
+                        && e.get("applied").and_then(Value::as_bool) == Some(true)
+                }),
+                "Provenance must show fingerprint_reapplied before next action: {prov:?}"
+            );
+            assert!(
+                prov.iter().any(|e| {
+                    e.get("action").and_then(Value::as_str) == Some("lent_page_ended")
+                        && e.get("reapplied").and_then(Value::as_bool) == Some(true)
+                }),
+                "Provenance must show lent_page_ended with reapplied=true: {prov:?}"
+            );
+
+            // Lend #2: end via cdp_endpoint.close while library is still connected;
+            // re-apply must still run strictly after Target.detachFromTarget.
+            let lent2 = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent2.get("result").is_some(), "second page.lend: {lent2}");
+            let ep2 = lent2["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url2 = lent2["result"]["url"].as_str().unwrap().to_owned();
+            let auth2 = lent2["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws2 = ws_connect(&url2, Some(&auth2), None).await.expect("ws2 connects");
+            let (attached2, _) = ws_send_and_recv(
+                &mut ws2,
+                10,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            assert!(attached2["result"]["sessionId"].is_string());
+
+            let before_close2 = fake.received().len();
+            let closed2 = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep2 }))
+                .await;
+            assert!(closed2.get("result").is_some(), "cdp_endpoint.close: {closed2}");
+            drop(ws2);
+
+            let log2 = fake.received();
+            let slice2 = &log2[before_close2..];
+            let detach2 = slice2
+                .iter()
+                .position(|cmd| cmd.method == "Target.detachFromTarget")
+                .expect("cdp_endpoint.close detaches client session");
+            let after_detach2: Vec<&str> = slice2[detach2 + 1..]
+                .iter()
+                .map(|cmd| cmd.method.as_str())
+                .collect();
+            assert!(
+                after_detach2.contains(&"Emulation.setUserAgentOverride")
+                    && after_detach2.contains(&"Emulation.setHardwareConcurrencyOverride"),
+                "cdp_endpoint.close must re-apply strictly after Target.detachFromTarget: {after_detach2:?}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
 }

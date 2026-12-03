@@ -262,7 +262,7 @@ fn the_page_suite_proves_the_extractor_against_collies_attached_engine() {
     prove(FORMATS_EXTRACTOR);
 }
 
-/// Covers: story:5-56, story:5-11, story:8-1, story:8-13, setting:browser.access_mode, setting:stealth.fingerprint_method, operation:run.new_page, operation:page.goto
+/// Covers: story:5-56, story:5-11, story:8-1, story:8-13, story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:run.new_page, operation:page.goto, operation:page.lend, operation:cdp_endpoint.close
 #[test]
 fn the_page_suite_proves_launch_against_collies_attached_engine() {
     if skipped_without_gui_session(

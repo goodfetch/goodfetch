@@ -637,6 +637,10 @@ fn yes() -> Value {
     Value::Bool(true)
 }
 
+fn fifteen_seconds() -> Value {
+    json!(15_000)
+}
+
 fn thirty_seconds() -> Value {
     json!(30_000)
 }
@@ -651,6 +655,10 @@ fn one_minute() -> Value {
 
 fn two_minutes() -> Value {
     json!(120_000)
+}
+
+fn three_minutes() -> Value {
+    json!(180_000)
 }
 
 fn ten_minutes() -> Value {
@@ -1416,6 +1424,36 @@ pub const TIMEOUT_HUMAN_PAUSE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `timeout.challenge_wait` (ADRs 0035, 0080 and 0083; spec #599).
+pub const TIMEOUT_CHALLENGE_WAIT: Setting = Setting {
+    name: "timeout.challenge_wait",
+    description: "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
+    kind: ValueKind::Duration,
+    default: fifteen_seconds,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `timeout.challenge` (ADRs 0035, 0080 and 0093; spec #599).
+pub const TIMEOUT_CHALLENGE: Setting = Setting {
+    name: "timeout.challenge",
+    description: "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+    kind: ValueKind::Duration,
+    default: three_minutes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `admission.max_requests_per_minute` (RT-02, ADR 0004).
 pub const ADMISSION_MAX_REQUESTS_PER_MINUTE: Setting = Setting {
     name: "admission.max_requests_per_minute",
@@ -1492,6 +1530,8 @@ pub const ENTRIES: Entries = Entries {
         TIMEOUT_AI,
         TIMEOUT_MODEL,
         TIMEOUT_HUMAN_PAUSE,
+        TIMEOUT_CHALLENGE_WAIT,
+        TIMEOUT_CHALLENGE,
         ADMISSION_MAX_REQUESTS_PER_MINUTE,
     ],
     hook_stages: &[],

@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from goodfetch_collie_client.duration import Duration
 from goodfetch_collie_client.generated.open_values import (
     BlockCause,
+    BlockCause2,
     CancelledBy,
     Claim,
     ClosedValue,
@@ -914,6 +915,97 @@ class ChallengeSolverUnavailableDetails(BaseModel):
     )
     solver: str
     """The Challenge solver's name."""
+
+
+class ChallengeStep(StrEnum):
+    """One step of the Challenge ladder (ADR 0035; spec #599)."""
+
+    filter_retry = "filter_retry"
+    """
+    ADR 0047's one retry with Filter-list blocking off when lists touched
+    the challenged navigation.
+    """
+    timed_wait = "timed_wait"
+    """
+    Timed wait for an invisible challenge to clear in the genuine browser
+    (`timeout.challenge_wait`).
+    """
+    replace_session = "replace_session"
+    """Replacement with a new `stealth` Session (Foxhound Session pools only)."""
+    challenge_solver = "challenge_solver"
+    """Challenge solver adapter, Plugin or SDK handler (`challenge.solve`)."""
+    ask_model = "ask_model"
+    """Vision-model solving step (`challenge.ai`)."""
+    human_pause = "human_pause"
+    """
+    Human pause waiting for a person to clear the challenge
+    (`session.recovery.human_pause`).
+    """
+
+
+class ChallengeStepOutcome(StrEnum):
+    """How one step of the Challenge ladder ended (spec #599)."""
+
+    passed = "passed"
+    """The Page check declared the challenge passed."""
+    skipped = "skipped"
+    """The step did not run (disabled, absent, or not configured)."""
+    timed_out = "timed_out"
+    """
+    The step's deadline (`timeout.challenge_wait`, `timeout.challenge`, or
+    `timeout.human_pause`) ran out before the challenge cleared.
+    """
+    not_cleared = "not_cleared"
+    """The step ran and ended without clearing the challenge."""
+    service_failed = "service_failed"
+    """A Challenge solver service failed; `reason` carries its failure variant."""
+    needs_human_refused = "needs_human_refused"
+    """
+    A solver asked for a Human pause, but the engine's re-check found the
+    challenged page had changed or was no longer challenged.
+    """
+    cancelled = "cancelled"
+    """The call or its page closed under the ladder."""
+
+
+class ChallengeStepRecord(BaseModel):
+    """
+    One step recorded in `challenge_unsolved`'s `steps` detail (ADRs 0035 and
+    0092; spec #599).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    outcome: ChallengeStepOutcome
+    """How it ended."""
+    reason: str
+    """Why it ended, was skipped, or failed."""
+    step: ChallengeStep
+    """Which step of the Challenge ladder."""
+
+
+class ChallengeUnsolvedDetails(BaseModel):
+    """
+    What `challenge_unsolved` details (ADRs 0035, 0038, 0079 and 0092;
+    spec #599).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    block_cause: BlockCause2
+    """The Block cause (`challenge` or `captcha`)."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status."""
+    steps: Annotated[
+        list[ChallengeStepRecord] | None, Field(validate_default=True)
+    ] = []
+    """
+    Each step tried by the Challenge ladder, with its outcome and why it
+    ended.
+    """
 
 
 class CheckpointSaved(BaseModel):

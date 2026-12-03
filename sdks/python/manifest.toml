@@ -1682,6 +1682,64 @@ form = "read"
 [[member]]
 package = "goodfetch_collie"
 receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
 member = "SecretRequest"
 entry = "none"
 reason = "What the engine passes to `resolve_secret` for a `caller:<name>` Secret reference (ADR 0092)."

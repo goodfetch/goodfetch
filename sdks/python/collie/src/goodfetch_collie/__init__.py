@@ -381,8 +381,10 @@ from goodfetch_collie_client.schedules import (
 from goodfetch_collie_client.schema import JSONSchema
 from goodfetch_collie_client.secrets import (
     AsyncSecretResolver,
+    SecretPlaceholder,
     SecretRequest,
     SecretResolver,
+    secret,
 )
 from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.webhook import verify_webhook
@@ -694,6 +696,7 @@ __all__ = [
     "SecretHandler",
     "SecretHandlerFailedError",
     "SecretInputRefusedError",
+    "SecretPlaceholder",
     "SecretProviderNotSharedError",
     "SecretRequest",
     "SecretResolveParams",
@@ -732,5 +735,6 @@ __all__ = [
     "UpgradeSourceUnsupportedError",
     "ValueInvalidError",
     "WebhookInvalidError",
+    "secret",
     "verify_webhook",
 ]

@@ -215,8 +215,117 @@ impl futures_core::Stream for SecretRequestItems {
     }
 }
 
-/// C-SEND-SYNC: a `SecretRequest` moves between threads and is `Send + Sync + 'static`.
+/// A Secret placeholder name passed to text input actions (`fill`,
+/// `press_sequentially`) so the engine resolves the Secret at the moment of
+/// use without exposing its value to program code (ADR 0092).
+///
+/// Construct with [`secret`]. Intentionally implements neither
+/// `serde::Serialize` nor `serde::Deserialize` so a placeholder cannot be
+/// serialized into page function arguments or arbitrary JSON payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretPlaceholder {
+    name: String,
+}
+
+impl SecretPlaceholder {
+    /// The placeholder's name, bound in `secrets.placeholders`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Builds a [`SecretPlaceholder`] for `name`, bound in `secrets.placeholders`
+/// (ADR 0092).
+#[must_use]
+pub fn secret(name: impl Into<String>) -> SecretPlaceholder {
+    SecretPlaceholder { name: name.into() }
+}
+
+/// Text passed to a locator input action (`fill`, `press_sequentially`),
+/// either plain text or a [`SecretPlaceholder`] built with [`secret`]
+/// (ADR 0092).
+///
+/// Intentionally implements neither `serde::Serialize` nor
+/// `serde::Deserialize` so a Secret placeholder cannot cross into generic JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextInput(TextInputInner);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextInputInner {
+    Plain(String),
+    Secret(SecretPlaceholder),
+}
+
+impl TextInput {
+    /// Splits this input into the wire `(text, secret)` pair: plain text leaves
+    /// `secret` absent (`None`), while a [`SecretPlaceholder`] sends an empty
+    /// text alongside `Some(name)` (ADR 0092).
+    pub(crate) fn into_wire(self) -> (String, Option<String>) {
+        match self.0 {
+            TextInputInner::Plain(text) => (text, None),
+            TextInputInner::Secret(placeholder) => (String::new(), Some(placeholder.name)),
+        }
+    }
+}
+
+impl From<&str> for TextInput {
+    fn from(value: &str) -> Self {
+        Self(TextInputInner::Plain(value.to_owned()))
+    }
+}
+
+impl From<String> for TextInput {
+    fn from(value: String) -> Self {
+        Self(TextInputInner::Plain(value))
+    }
+}
+
+impl From<SecretPlaceholder> for TextInput {
+    fn from(value: SecretPlaceholder) -> Self {
+        Self(TextInputInner::Secret(value))
+    }
+}
+
+impl From<&SecretPlaceholder> for TextInput {
+    fn from(value: &SecretPlaceholder) -> Self {
+        Self(TextInputInner::Secret(value.clone()))
+    }
+}
+
+/// C-SEND-SYNC: `SecretRequest`, `SecretPlaceholder` and `TextInput` move
+/// between threads and are `Send + Sync + 'static`.
 const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static>() {}
     send_sync_static::<SecretRequest>();
+    send_sync_static::<SecretPlaceholder>();
+    send_sync_static::<TextInput>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{SecretPlaceholder, TextInput, secret};
+
+    #[test]
+    fn secret_placeholder_and_text_input_wire_conversion() {
+        let placeholder: SecretPlaceholder = secret("shop_password");
+        assert_eq!(placeholder.name(), "shop_password");
+
+        assert_eq!(
+            TextInput::from("plain").into_wire(),
+            ("plain".to_owned(), None)
+        );
+        assert_eq!(
+            TextInput::from(String::from("owned")).into_wire(),
+            ("owned".to_owned(), None)
+        );
+        assert_eq!(
+            TextInput::from(&placeholder).into_wire(),
+            (String::new(), Some("shop_password".to_owned()))
+        );
+        assert_eq!(
+            TextInput::from(placeholder).into_wire(),
+            (String::new(), Some("shop_password".to_owned()))
+        );
+    }
+}

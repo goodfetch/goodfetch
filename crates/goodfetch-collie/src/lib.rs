@@ -75,9 +75,9 @@ pub use goodfetch_collie_client::{
     Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities, KeyValueStore,
     KeyValueStoreView, Limits, Locator, Money, MoneyError, Page, PartialOutput, Query, RawCall,
     RecordingSaved, Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
-    SchemaError, SecretRequest, Session, Start, StoredBytes, TraceSaved, UsageKind,
-    VerifyWebhookOptions, events, logging, plugins, schemars, settings, verify_webhook,
-    verify_webhook_with,
+    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
+    TraceSaved, UsageKind, VerifyWebhookOptions, events, logging, plugins, schemars, secret,
+    settings, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

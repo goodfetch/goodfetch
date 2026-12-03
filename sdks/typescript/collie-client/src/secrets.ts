@@ -10,6 +10,35 @@ import { SecretUnavailableError } from "./generated/errors.ts";
 /** The handler request the engine sends for a `caller:<name>` Secret reference. */
 export const SECRETS_RESOLVE = "secrets.resolve";
 
+let createSecretPlaceholder: (name: string) => SecretPlaceholder;
+
+/**
+ * A Secret placeholder name passed to text input actions (`locator.fill`,
+ * `locator.pressSequentially`) so the engine resolves the Secret at the moment
+ * of use without exposing its value to program code (ADR 0092). Construct with
+ * {@link secret}.
+ */
+export class SecretPlaceholder {
+  static {
+    createSecretPlaceholder = (name: string) => new SecretPlaceholder(name);
+  }
+
+  /** The placeholder's name, bound in `secrets.placeholders`. */
+  readonly name: string;
+
+  private constructor(name: string) {
+    this.name = name;
+  }
+}
+
+/**
+ * Builds a {@link SecretPlaceholder} for `name`, bound in
+ * `secrets.placeholders` (ADR 0092).
+ */
+export function secret(name: string): SecretPlaceholder {
+  return createSecretPlaceholder(name);
+}
+
 /** What the engine passes to `resolveSecret` for a `caller:<name>` reference (ADR 0092). */
 export interface SecretRequest {
   /** The reference's name, what follows `caller:`. */

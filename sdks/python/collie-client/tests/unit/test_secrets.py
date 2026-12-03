@@ -14,7 +14,9 @@ from goodfetch_collie_client.generated.errors import SecretUnavailableError
 from goodfetch_collie_client.secrets import (
     SECRETS_RESOLVE,
     AsyncSecretResolver,
+    SecretPlaceholder,
     SecretRequest,
+    secret,
     serve_secret_resolver,
     sync_secret_resolver,
 )
@@ -138,3 +140,11 @@ async def test_sync_secret_resolver_runs_on_worker_thread() -> None:
     assert reply == {"result": {"value": "value-for-tok"}}
     assert len(ran_on) == 1
     assert ran_on[0] != loop_thread
+
+
+def test_secret_builds_frozen_placeholder() -> None:
+    """`secret(name)` returns a frozen `SecretPlaceholder` holding `name`."""
+    placeholder = secret("shop_password")
+    assert isinstance(placeholder, SecretPlaceholder)
+    assert placeholder.name == "shop_password"
+    assert placeholder == SecretPlaceholder(name="shop_password")

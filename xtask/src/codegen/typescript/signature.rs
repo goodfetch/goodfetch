@@ -2,8 +2,10 @@
 //! parameter list, positional parameters then the options object, and the
 //! object it sends; an overload's narrows the types to its forms.
 
+use std::collections::BTreeMap;
+
 use super::super::handles::{Overload, Parameters};
-use super::super::naming::camel;
+use super::super::naming::{camel, pascal};
 use super::super::settings_tree::SETTINGS;
 use super::{FIELDS, TIMEOUT, TIMEOUT_OF, settings};
 
@@ -96,24 +98,48 @@ pub(super) fn signature(
     typed: Option<&str>,
     timeout_setting: Option<&str>,
     settings_type: Option<&str>,
+    secret_params: &BTreeMap<String, String>,
+    handle_params: &BTreeMap<String, &'static str>,
     overload: Overload<'_>,
 ) -> (String, String) {
     let mut declared = Vec::new();
     let mut entries = vec![format!("{}: this.#host.id", camel(id))];
     for name in &parameters.positional {
         let local = positional_name(name);
+        let field = camel(name);
         if typed == Some(name.as_str()) {
             declared.push(format!("{local}: {FIELDS}"));
+            entries.push(if local == field {
+                local
+            } else {
+                format!("{field}: {local}")
+            });
+        } else if let Some(secret_wire) = secret_params.get(name) {
+            let field_ty = format!("types.{type_name}[{field:?}]");
+            declared.push(format!(
+                "{local}: {} | SecretPlaceholder",
+                narrowed(&field_ty, name, overload)
+            ));
+            let secret_field = camel(secret_wire);
+            entries.push(format!(
+                "{field}: {local} instanceof SecretPlaceholder ? \"\" : {local}"
+            ));
+            entries.push(format!(
+                "{secret_field}: {local} instanceof SecretPlaceholder ? {local}.name : undefined"
+            ));
+        } else if let Some(&namespace) = handle_params.get(name) {
+            let class = pascal(namespace);
+            declared.push(format!("{local}: {class}"));
+            entries.push(format!("{field}: idOf{class}({local})"));
         } else {
-            let field = format!("types.{type_name}[{:?}]", camel(name));
-            declared.push(format!("{local}: {}", narrowed(&field, name, overload)));
+            let field_ty = format!("types.{type_name}[{field:?}]");
+            declared.push(format!("{local}: {}", narrowed(&field_ty, name, overload)));
+            entries.push(if local == field {
+                local
+            } else {
+                format!("{field}: {local}")
+            });
         }
-        let field = camel(name);
-        entries.push(if local == field {
-            local
-        } else {
-            format!("{field}: {local}")
-        });
     }
     let mut options = Vec::new();
     for name in &parameters.named {
@@ -166,7 +192,7 @@ pub(super) fn signature(
     let object = format!("{{ {} }}", entries.join(", "));
     // An optional parameter left out is left out of the object, never sent
     // as `undefined`.
-    let object = if parameters.optional.is_empty() {
+    let object = if parameters.optional.is_empty() && secret_params.is_empty() {
         object
     } else {
         format!("defined({object})")

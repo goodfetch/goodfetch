@@ -3299,6 +3299,43 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "(crate)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` and intentionally non-`Serialize` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, bound in `secrets.placeholders` (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextInput"
+entry = "none"
+reason = "Text passed to a locator input action (`fill`, `press_sequentially`), either plain text or a `SecretPlaceholder`, intentionally non-`Serialize` (ADR 0092)."
+only = "Rust accepts plain strings or `SecretPlaceholder` through a dedicated non-`Serialize` wrapper; TypeScript and Python use a union type."
+words = ["text", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
 member = "SecretRequest"
 entry = "none"
 reason = "One `secrets.resolve` request from the engine for a `caller:<name>` Secret reference (ADRs 0092 and 0104)."

@@ -681,6 +681,10 @@ const RAW_CALL_MODULE: &str = "../raw-call.ts";
 /// by the fields its call declares (ADR 0147).
 const FIELD_VALUES_MODULE: &str = "../field-values.ts";
 
+/// The hand-written module of Collie's client package that holds
+/// `SecretPlaceholder` (ADR 0092).
+const SECRETS_MODULE: &str = "../secrets.ts";
+
 /// The type parameter of a member typed by the fields its caller declares.
 const FIELDS: &str = "Fields";
 
@@ -762,6 +766,8 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
             typed.map(|typed| typed.param.as_str()),
             member.timeout_setting.as_deref(),
             settings_type,
+            &member.secret_params,
+            &member.handle_params,
             overload,
         )
     };
@@ -911,8 +917,20 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
+    let has_secrets = handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(|member| !member.secret_params.is_empty())
+    });
+    let secrets = if has_secrets {
+        format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -958,6 +976,8 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
 /// The methods of `handle` that build a value without a call (ADR 0099).
 fn builder_members(handle: &Handle<'_>) -> String {
     let mut text = String::new();
+    let empty_secrets = std::collections::BTreeMap::new();
+    let empty_handles = std::collections::BTreeMap::new();
     for builder in &handle.builders {
         let built = pascal(&builder.builds);
         let (declared, value) = signature(
@@ -968,6 +988,8 @@ fn builder_members(handle: &Handle<'_>) -> String {
             None,
             None,
             None,
+            &empty_secrets,
+            &empty_handles,
             Overload::Every,
         );
         text.push('\n');

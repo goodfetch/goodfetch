@@ -6,6 +6,7 @@ import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
 import { Response } from "../response.ts";
 import { Checkpoint, RunTrace } from "../run-copies.ts";
+import { SecretPlaceholder } from "../secrets.ts";
 import { collieEvents } from "./events.ts";
 import type { CollieOperationTypes } from "./operations.ts";
 import { settingsOnWire, type PageSettings, type SessionSettings } from "./settings.ts";
@@ -967,9 +968,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async dragTo(target: types.DragToParams["target"], options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async dragTo(target: Locator, options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.drag_to");
-    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target, force: options.force }), { signal: options.signal });
+    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target: idOfLocator(target), force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -987,9 +988,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async fill(value: types.FillParams["value"], options: { readonly force?: types.FillParams["force"] | undefined; readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async fill(value: types.FillParams["value"] | SecretPlaceholder, options: { readonly force?: types.FillParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.fill");
-    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, force: options.force, secret: options.secret }), { signal: options.signal });
+    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value: value instanceof SecretPlaceholder ? "" : value, secret: value instanceof SecretPlaceholder ? value.name : undefined, force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -1047,9 +1048,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async pressSequentially(text: types.PressSequentiallyParams["text"], options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly secret?: types.PressSequentiallyParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async pressSequentially(text: types.PressSequentiallyParams["text"] | SecretPlaceholder, options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.press_sequentially");
-    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text, delay: options.delay, force: options.force, secret: options.secret }), { signal: options.signal });
+    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text: text instanceof SecretPlaceholder ? "" : text, secret: text instanceof SecretPlaceholder ? text.name : undefined, delay: options.delay, force: options.force }), { signal: options.signal });
   }
 
   /**

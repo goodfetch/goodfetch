@@ -1274,12 +1274,12 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn drag_to(
         &self,
-        target: ::goodfetch_protocol::page::Locator,
+        target: &Locator,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::DragToParams,
     > {
-        crate::blocking::Call::new(self.inner.drag_to(target), self.inner.host.runtime())
+        crate::blocking::Call::new(self.inner.drag_to(&target.inner), self.inner.host.runtime())
     }
 
     /// Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -1308,7 +1308,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn fill(
         &self,
-        value: impl Into<String>,
+        value: impl Into<crate::TextInput>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::FillParams,
@@ -1400,7 +1400,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn press_sequentially(
         &self,
-        text: impl Into<String>,
+        text: impl Into<crate::TextInput>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::PressSequentiallyParams,
@@ -1743,12 +1743,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
-    }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::GotoParams> {
@@ -1835,12 +1829,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::PressSeque
     /// back to `action.force`.
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
-    }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
     }
 }
 

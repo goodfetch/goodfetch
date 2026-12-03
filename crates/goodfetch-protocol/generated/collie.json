@@ -6111,6 +6111,7 @@
         },
         "secret": {
           "arrived_in": "0.1",
+          "catalog_only": true,
           "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
           "type": [
             "string",
@@ -6120,6 +6121,7 @@
         "value": {
           "arrived_in": "0.1",
           "description": "The text the field holds afterwards, or a `%name%` Secret placeholder\n(ADR 0092); an empty text clears it (or accompanies `secret`).",
+          "secret_field": "secret",
           "type": "string"
         }
       },
@@ -16099,6 +16101,7 @@
         },
         "secret": {
           "arrived_in": "0.1",
+          "catalog_only": true,
           "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
           "type": [
             "string",
@@ -16108,6 +16111,7 @@
         "text": {
           "arrived_in": "0.1",
           "description": "The text typed one character at a time; empty when `secret` is given.",
+          "secret_field": "secret",
           "type": "string"
         }
       },

@@ -4032,6 +4032,33 @@ form = "round_trip"
 [[member]]
 package = "@goodfetch/collie-client"
 receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `pressSequentially`), constructed with `secret(name)` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, bound in `secrets.placeholders` (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
 member = "SecretRequest"
 entry = "none"
 reason = "What the engine passes to `resolveSecret` for a `caller:<name>` Secret reference (ADR 0092)."

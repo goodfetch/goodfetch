@@ -49,6 +49,8 @@ mod popups;
 pub(crate) mod replay;
 mod service_workers;
 mod targets;
+#[cfg(test)]
+mod tests;
 pub(crate) mod world;
 
 use std::borrow::Cow;
@@ -95,7 +97,7 @@ pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
 use super::launch::{Launcher, Window, launch};
-use super::provider_limits::{ProviderLimits, ProviderPermit};
+use super::provider_limits::{PermitOutcome, ProviderLimits, ProviderPermit};
 use super::{FrameId, TargetId};
 use crate::browser_run::BrowserRun;
 use crate::egress_relay::EgressRelay;
@@ -244,6 +246,9 @@ pub(crate) struct Browser {
     request: Option<RequestValue>,
     /// Its Run's deadlines, which its commands wait under.
     deadlines: Arc<Deadlines>,
+    /// Its Run's clock, bounding retry loops without reading wall time directly
+    /// (ADR 0059).
+    clock: Clock,
     /// Its Run's Counted work, where its commands and its pages' reads
     /// count (ADR 0140's C2, C3 and C7).
     work: CountedWork,
@@ -357,8 +362,15 @@ impl Browser {
                 action: Deadline::declared(&TIMEOUT_ACTION),
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
+            clock: Clock::system(),
             work,
         }
+    }
+
+    /// Replaces this test browser's clock (e.g. with a paused test [`Clock`]).
+    fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -452,6 +464,7 @@ impl Browser {
     ) -> Result<C::Returns, Failure> {
         self.leased::<C>()?;
         self.counted();
+        let started = self.clock.now();
         match self.connection.send(session, params, limit).await {
             Err(
                 failure @ Failure::Refused {
@@ -460,7 +473,7 @@ impl Browser {
                 },
             ) => match session {
                 Some(target) => {
-                    Box::pin(self.retry_when_active(target, params, limit, failure)).await
+                    Box::pin(self.retry_when_active(target, params, limit, started, failure)).await
                 }
                 None => Err(failure),
             },
@@ -475,18 +488,34 @@ impl Browser {
         target: &TargetSession,
         params: &C,
         limit: Duration,
+        started: tokio::time::Instant,
         initial: Failure,
     ) -> Result<C::Returns, Failure> {
         /// Maximum retries after waiting out a navigation transition.
         const MAX_PAGE_NOT_ACTIVE_RETRIES: usize = 5;
 
-        let wait_limit = limit.min(self.deadlines.navigation.duration());
+        let remaining = || -> Result<Duration, Failure> {
+            if limit == UNBOUNDED {
+                return Ok(UNBOUNDED);
+            }
+            let elapsed = self.clock.now().saturating_duration_since(started);
+            let left = limit.saturating_sub(elapsed);
+            if left.is_zero() {
+                Err(Failure::TimedOut {
+                    method: Cow::Borrowed(C::METHOD),
+                })
+            } else {
+                Ok(left)
+            }
+        };
+
         let mut last = initial;
         for _ in 0..MAX_PAGE_NOT_ACTIVE_RETRIES {
             if self.closing.is_cancelled() {
                 return Err(last);
             }
             self.leased::<C>()?;
+            let wait_limit = remaining()?.min(self.deadlines.navigation.duration());
             // DevTools holds back commands routed to the renderer from a
             // navigation's start until the browser finishes making the new
             // document active, so one round trip answers once the page is
@@ -495,20 +524,34 @@ impl Browser {
                 .connection
                 .send(Some(target), &runtime::GetIsolateIdParams {}, wait_limit)
                 .await
-                && matches!(
-                    wait_failure,
-                    Failure::Disconnected
-                        | Failure::TimedOut { .. }
-                        | Failure::Refused {
-                            refusal: Refusal::TargetGone,
-                            ..
-                        }
-                )
             {
-                return Err(wait_failure);
+                match wait_failure {
+                    Failure::TimedOut { .. } if limit != UNBOUNDED => {
+                        return Err(Failure::TimedOut {
+                            method: Cow::Borrowed(C::METHOD),
+                        });
+                    }
+                    Failure::Disconnected
+                    | Failure::TimedOut { .. }
+                    | Failure::Refused {
+                        refusal: Refusal::TargetGone,
+                        ..
+                    } => return Err(wait_failure),
+                    _ => {}
+                }
             }
             self.leased::<C>()?;
-            match self.connection.send(Some(target), params, limit).await {
+            let retry_limit = remaining()?;
+            match self
+                .connection
+                .send(Some(target), params, retry_limit)
+                .await
+            {
+                Err(Failure::TimedOut { .. }) if limit != UNBOUNDED => {
+                    return Err(Failure::TimedOut {
+                        method: Cow::Borrowed(C::METHOD),
+                    });
+                }
                 Err(
                     failure @ Failure::Refused {
                         refusal: Refusal::PageNotActive,
@@ -983,7 +1026,12 @@ pub(crate) struct BorrowedBrowser {
     connected: OnceCell<Browser>,
     /// Cloud-browser provider Politeness Permit held for this `cdp_url`
     /// Session's lifetime (ADRs 0040, 0053, 0088; #743).
-    provider_permit: Mutex<Option<ProviderPermit>>,
+    provider_permit: SyncMutex<Option<ProviderPermit>>,
+    /// Canonical `cdp_url:<ws_address>` key set once an `http(s)://` or
+    /// `ws(s)://` `cdp_url` connects to a single already-running browser
+    /// instance (`/devtools/browser/<id>`), so Sessions enforce
+    /// `browser_borrowed` on the reached browser (ADR 0056).
+    reached_instance_key: std::sync::OnceLock<String>,
 }
 
 impl BorrowedBrowser {
@@ -1007,6 +1055,7 @@ impl BorrowedBrowser {
             }
         };
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
+        let provider_permit = SyncMutex::owned(None, owner.state_owner());
         Self {
             run,
             source,
@@ -1014,7 +1063,8 @@ impl BorrowedBrowser {
             state,
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
-            provider_permit: Mutex::new(None),
+            provider_permit,
+            reached_instance_key: std::sync::OnceLock::new(),
         }
     }
 
@@ -1098,7 +1148,8 @@ impl BorrowedBrowser {
     /// (called when a `cdp_url` Session closes so waiting Runs wake immediately)
     /// and closes the engine's connection for single-Session `cdp_url` browsers.
     pub(crate) async fn release_provider_permit(&self) {
-        if let Some(permit) = self.provider_permit.lock().await.take() {
+        let permit = self.provider_permit.lock().take();
+        if let Some(permit) = permit {
             permit.release().await;
         }
         if matches!(self.source, BorrowedOrigin::CdpUrl(_)) {
@@ -1107,10 +1158,17 @@ impl BorrowedBrowser {
     }
 
     pub(crate) async fn stop(&self) {
-        if let Some(permit) = self.provider_permit.lock().await.take() {
+        let permit = self.provider_permit.lock().take();
+        if let Some(permit) = permit {
             permit.release().await;
         }
         self.owner.stop().await;
+    }
+
+    /// Canonical key of the single browser instance reached by this `cdp_url`
+    /// connection, when its WebSocket path targets `/devtools/browser/<id>`.
+    pub(crate) fn reached_browser_key(&self) -> Option<&str> {
+        self.reached_instance_key.get().map(String::as_str)
     }
 
     /// Whether this Borrowed browser's connection has been stopped.
@@ -1152,6 +1210,16 @@ impl Connect for BorrowedBrowser {
 }
 
 impl BorrowedBrowser {
+    async fn abort_connect(&self, browser: Browser, permit: Option<ProviderPermit>) {
+        if let Some(held) = permit {
+            held.abandoned().await;
+        }
+        drop(browser);
+        if !matches!(self.source, BorrowedOrigin::Relayed { .. }) {
+            self.owner.stop().await;
+        }
+    }
+
     async fn connect_once(&self) -> Result<Browser, CallError> {
         let tasks = self.run.identity.starting_on(&self.owner);
         let (connection, address, ownership, mut permit, cdp_probe) =
@@ -1173,36 +1241,40 @@ impl BorrowedBrowser {
             request: None,
             counting: None,
             deadlines: Deadlines::of(&self.run.identity),
+            clock: self.run.identity.clock(),
             work: self.run.identity.metrics().counted_work().clone(),
         };
         let product = if let Some((cdp_url, connected)) = cdp_probe {
             match self.verify_cdp_browser(&browser, cdp_url, &connected).await {
                 Ok(product) => product,
                 Err(err) => {
-                    if let Some(held) = permit.take() {
-                        held.abandoned().await;
-                    }
+                    self.abort_connect(browser, permit.take()).await;
                     return Err(err);
                 }
             }
         } else {
-            browser
+            match browser
                 .send(None, &browser::GetVersionParams {}, &browser.launching())
                 .await
-                .map_err(|error| self.map_open_failure(error))?
-                .product
+            {
+                Ok(version) => version.product,
+                Err(error) => {
+                    let mapped = self.map_open_failure(error);
+                    self.abort_connect(browser, permit.take()).await;
+                    return Err(mapped);
+                }
+            }
         };
         browser.product = Some(Arc::from(product));
         if self.is_borrowed()
             && let Err(error) = service_workers::start(&browser, &tasks).await
         {
-            if let Some(held) = permit.take() {
-                held.abandoned().await;
-            }
-            return Err(self.map_open_failure(error));
+            let mapped = self.map_open_failure(error);
+            self.abort_connect(browser, permit.take()).await;
+            return Err(mapped);
         }
         if let Some(held) = permit {
-            *self.provider_permit.lock().await = Some(held);
+            *self.provider_permit.lock() = Some(held);
         }
         Ok(browser)
     }
@@ -1237,13 +1309,24 @@ impl BorrowedBrowser {
                     )
                     .await
                 {
-                    limits.take().await
+                    match limits.take().await {
+                        PermitOutcome::Granted(permit) => Some(permit),
+                        PermitOutcome::Unlimited => None,
+                        PermitOutcome::Cancelled => {
+                            return Err(borrowed::unreachable(
+                                &cdp_url.address(),
+                                cdp_url.origin.layer,
+                                goodfetch_protocol::page::cdp_url::CdpUrlConnectFailure::ConnectionReset,
+                                "cancelled while waiting for a browser provider Permit",
+                            ));
+                        }
+                    }
                 } else {
                     None
                 };
                 let connected = match borrowed::connect((&self.run, tasks), cdp_url).await {
                     Ok(connected) => connected,
-                    Err(ConnectError::RateLimited(err)) => {
+                    Err(ConnectError::TooManyRequests(err)) => {
                         if let Some(held) = permit.take() {
                             held.refused().await;
                         }
@@ -1256,6 +1339,15 @@ impl BorrowedBrowser {
                         return Err(err);
                     }
                 };
+                if connected.ws_path.starts_with("/devtools/browser/") {
+                    let _ = self.reached_instance_key.set(format!(
+                        "cdp_url:{}",
+                        connected.ws_address.trim_end_matches('/')
+                    ));
+                    if let Some(held) = permit.take() {
+                        held.abandoned().await;
+                    }
+                }
                 let conn = connected.connection.clone();
                 let ownership = if cdp_url.exclusive {
                     BrowserOwnership::Exclusive
@@ -1720,6 +1812,7 @@ impl Connect for LocalBrowser {
                     request: None,
                     counting: None,
                     deadlines: Deadlines::of(&self.run.identity),
+                    clock: self.run.identity.clock(),
                     work: self.run.identity.metrics().counted_work().clone(),
                 };
                 // The first answer says the browser is up.

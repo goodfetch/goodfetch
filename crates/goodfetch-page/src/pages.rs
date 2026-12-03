@@ -2158,27 +2158,25 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_detected) = match self
-            .unless_blocking_broke_it(page_id, page, first, events)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                page.owner.interception().discard_cached_navigation();
-                let recovered = Box::pin(self.recover_logged_out(
-                    page_id,
-                    page,
-                    destination,
-                    wait_until,
-                    page.driver.navigation_deadline(timeout)?,
-                    error,
-                    Some(events),
-                    Some(context),
-                ))
-                .await?;
-                (recovered, false)
-            }
-        };
+        let (navigated, consent_detected) =
+            match Box::pin(self.unless_blocking_broke_it(page_id, page, first, events)).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    page.owner.interception().discard_cached_navigation();
+                    let recovered = Box::pin(self.recover_logged_out(
+                        page_id,
+                        page,
+                        destination,
+                        wait_until,
+                        page.driver.navigation_deadline(timeout)?,
+                        error,
+                        Some(events),
+                        Some(context),
+                    ))
+                    .await?;
+                    (recovered, false)
+                }
+            };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self

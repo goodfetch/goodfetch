@@ -1739,6 +1739,15 @@ impl Seat {
         }
     }
 
+    /// Canonical key of the single browser instance reached by this Seat's
+    /// `cdp_url` connection, when its WebSocket path targets `/devtools/browser/<id>`.
+    pub(crate) fn reached_browser_key(&self) -> Option<&str> {
+        self.shared
+            .borrowed
+            .as_ref()
+            .and_then(|browser| browser.reached_browser_key())
+    }
+
     /// Whether all of this Seat's Borrowed browsers have stopped.
     pub(crate) fn is_borrowed_stopped(&self) -> bool {
         let relayed = lock(&self.shared.relayed_browsers);

@@ -28,6 +28,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::browser_run::BrowserRun;
+use data_encoding::BASE64;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use goodfetch_cdp::{CommandLog, Connection, Framer, MAX_FRAME};
 use goodfetch_counted_work::CountedWork;
@@ -53,6 +54,7 @@ use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
     SESSION_SOURCE, SETTING_INVALID, SettingInvalidDetails, SettingsLayer, TIMEOUT_LAUNCH,
 };
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
@@ -231,14 +233,14 @@ impl AsyncWrite for Transport {
 /// refusals (which lower the learned cloud-browser provider ceiling) from
 /// other probe errors.
 pub(crate) enum ConnectError {
-    RateLimited(CallError),
+    TooManyRequests(CallError),
     Other(CallError),
 }
 
 impl ConnectError {
     pub(crate) fn into_error(self) -> CallError {
         match self {
-            Self::RateLimited(err) | Self::Other(err) => err,
+            Self::TooManyRequests(err) | Self::Other(err) => err,
         }
     }
 }
@@ -260,6 +262,7 @@ pub(crate) struct VersionProbeTarget {
 /// for post-upgrade browser/target verification.
 pub(crate) struct ConnectedBorrowed {
     pub(crate) connection: Connection,
+    pub(crate) ws_address: String,
     pub(crate) ws_path: String,
     pub(crate) deadline: Deadline,
     pub(crate) started: Instant,
@@ -331,8 +334,8 @@ pub(crate) async fn connect(
         .map_err(ConnectError::Other)?;
     let mut trust_cache: Option<Trust> = None;
 
-    let (ws_url, ws_endpoint, ws_addresses) = if endpoint.is_http {
-        discover_http_ws(
+    let (ws_url, ws_endpoint, ws_addresses, same_origin) = if endpoint.is_http {
+        let (ws_url, ws_ep, ws_addrs) = discover_http_ws(
             run,
             cdp_url,
             &endpoint,
@@ -343,9 +346,25 @@ pub(crate) async fn connect(
             &clock,
             (&deadline, started, deadline_at),
         )
-        .await?
+        .await?;
+        let same_origin =
+            ws_ep.host.eq_ignore_ascii_case(&endpoint.host) && ws_ep.port == endpoint.port;
+        (ws_url, ws_ep, ws_addrs, same_origin)
     } else {
-        (cdp_url.url.clone(), endpoint, addresses)
+        (cdp_url.url.clone(), endpoint, addresses, true)
+    };
+
+    let ws_headers: Vec<(String, SecretString)> = if same_origin {
+        let mut headers = resolved_headers.clone();
+        if !has_authorization_header(&headers)
+            && basic_auth_from_url(&ws_url).is_none()
+            && let Some(basic) = basic_auth_from_url(&cdp_url.url)
+        {
+            headers.push(("Authorization".to_owned(), basic));
+        }
+        headers
+    } else {
+        Vec::new()
     };
 
     let ws_trust = if ws_endpoint.tls {
@@ -357,7 +376,7 @@ pub(crate) async fn connect(
         addresses: ws_addresses.clone(),
         host: ws_endpoint.host.clone(),
         host_header: ws_endpoint.host_header.clone(),
-        resolved_headers: resolved_headers.clone(),
+        resolved_headers: ws_headers.clone(),
         trust: ws_trust.clone(),
         deadline_at,
     };
@@ -367,7 +386,7 @@ pub(crate) async fn connect(
         &ws_url,
         &ws_endpoint,
         &ws_addresses,
-        &resolved_headers,
+        &ws_headers,
         ws_trust.as_ref(),
         &probe_target,
         &clock,
@@ -380,6 +399,7 @@ pub(crate) async fn connect(
         .map_err(ConnectError::Other)?;
     Ok(ConnectedBorrowed {
         connection,
+        ws_address: cdp_url_address(&ws_url),
         ws_path: ws_endpoint.path,
         deadline,
         started,
@@ -430,11 +450,13 @@ async fn discover_http_ws(
     )
     .await
     .map_err(ConnectError::Other)?;
+    let url_basic_auth = basic_auth_from_url(&cdp_url.url);
     let answer = http_get(
         transport,
         &endpoint.host_header,
         &request_path,
         resolved_headers,
+        url_basic_auth.as_ref(),
         clock,
         (deadline, started, deadline_at),
         (&original_address, layer),
@@ -451,7 +473,7 @@ async fn discover_http_ws(
         )));
     }
     if answer.status == 429 {
-        return Err(ConnectError::RateLimited(rate_limited(
+        return Err(ConnectError::TooManyRequests(too_many_requests(
             &original_address,
             layer,
         )));
@@ -461,11 +483,17 @@ async fn discover_http_ws(
         let browser_url = if requested_version {
             None
         } else {
+            let mut probe_headers = resolved_headers.to_vec();
+            if !has_authorization_header(&probe_headers)
+                && let Some(basic) = url_basic_auth
+            {
+                probe_headers.push(("Authorization".to_owned(), basic));
+            }
             let probe = VersionProbeTarget {
                 addresses: addresses.to_vec(),
                 host: endpoint.host.clone(),
                 host_header: endpoint.host_header.clone(),
-                resolved_headers: resolved_headers.to_vec(),
+                resolved_headers: probe_headers,
                 trust,
                 deadline_at,
             };
@@ -479,12 +507,31 @@ async fn discover_http_ws(
         )));
     }
 
-    resolve_discovered_ws(run, cdp_url, &answer).await
+    resolve_discovered_ws(run, cdp_url, endpoint, &answer).await
+}
+
+fn check_discovered_ws_origin(
+    endpoint: &ParsedEndpoint,
+    ws_ep: &ParsedEndpoint,
+    has_headers: bool,
+) -> Result<(), &'static str> {
+    if endpoint.tls && !ws_ep.tls {
+        return Err("refused TLS downgrade from https:// to ws:// in `/json/version`");
+    }
+    if has_headers
+        && (!ws_ep.host.eq_ignore_ascii_case(&endpoint.host) || ws_ep.port != endpoint.port)
+    {
+        return Err(
+            "refused cross-origin `webSocketDebuggerUrl` in `/json/version` while `headers` are set",
+        );
+    }
+    Ok(())
 }
 
 async fn resolve_discovered_ws(
     run: &BrowserRun,
     cdp_url: &CdpUrl,
+    endpoint: &ParsedEndpoint,
     answer: &HttpAnswer,
 ) -> Result<(String, ParsedEndpoint, Vec<SocketAddr>), ConnectError> {
     let original_address = cdp_url.address();
@@ -521,6 +568,14 @@ async fn resolve_discovered_ws(
             None,
         )));
     };
+    if let Err(reason) = check_discovered_ws_origin(endpoint, &ws_ep, !cdp_url.headers.is_empty()) {
+        return Err(ConnectError::Other(not_browser(
+            &original_address,
+            layer,
+            reason.to_owned(),
+            None,
+        )));
+    }
     let ws_addrs = validate_endpoint(run, &version.ws_url, cdp_url.origin, &ws_ep)
         .await
         .map_err(ConnectError::Other)?;
@@ -586,7 +641,7 @@ async fn upgrade_websocket(
                 )));
             }
             if status == 429 {
-                return Err(ConnectError::RateLimited(rate_limited(
+                return Err(ConnectError::TooManyRequests(too_many_requests(
                     &original_address,
                     layer,
                 )));
@@ -711,6 +766,59 @@ async fn resolve_headers(
     Ok(resolved)
 }
 
+fn percent_decode_into(raw: &str, out: &mut Vec<u8>) {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Builds a `Basic <base64>` `Authorization` value from credentials embedded in
+/// `raw_url` (`http(s)://user:pass@…` or `ws(s)://user:pass@…`), percent-decoding
+/// username and password and zeroizing intermediate buffers.
+fn basic_auth_from_url(raw_url: &str) -> Option<SecretString> {
+    let parsed = Url::parse(raw_url).ok()?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    percent_decode_into(parsed.username(), &mut raw);
+    raw.push(b':');
+    if let Some(password) = parsed.password() {
+        percent_decode_into(password, &mut raw);
+    }
+    let encoded = Zeroizing::new(BASE64.encode(&raw));
+    let mut value = Zeroizing::new(String::with_capacity(6 + encoded.len()));
+    value.push_str("Basic ");
+    value.push_str(&encoded);
+    Some(SecretString::from(value.as_str()))
+}
+
+fn has_authorization_header(headers: &[(String, SecretString)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
 fn build_ws_request(
     ws_url: &str,
     headers: &[(String, SecretString)],
@@ -719,6 +827,15 @@ fn build_ws_request(
     let mut request = ws_url
         .into_client_request()
         .map_err(|_| invalid_cdp_url(cdp_url))?;
+    if !has_authorization_header(headers)
+        && let Some(basic) = basic_auth_from_url(ws_url)
+    {
+        let header_value = HeaderValue::from_str(basic.expose_secret())
+            .expect("invariant: base64 Basic authorization value is valid ASCII");
+        request
+            .headers_mut()
+            .append(HeaderName::from_static("authorization"), header_value);
+    }
     for (name, value) in headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .expect("invariant: header name validated in resolve_headers");
@@ -806,18 +923,30 @@ pub(crate) struct HttpAnswer {
     pub(crate) body: Vec<u8>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal HTTP/1.1 probe request sharing transport, headers, Basic Auth, and deadline"
+)]
 async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     host_header: &str,
     path_and_query: &str,
     headers: &[(String, SecretString)],
+    url_basic_auth: Option<&SecretString>,
     clock: &Clock,
     (deadline, started, deadline_at): (&Deadline, Instant, Instant),
     (original_address, layer): (&str, SettingsLayer),
 ) -> Result<HttpAnswer, CallError> {
-    let mut head = format!(
+    let mut head = Zeroizing::new(format!(
         "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
-    );
+    ));
+    if !has_authorization_header(headers)
+        && let Some(basic) = url_basic_auth
+    {
+        head.push_str("Authorization: ");
+        head.push_str(basic.expose_secret());
+        head.push_str("\r\n");
+    }
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");
@@ -999,19 +1128,31 @@ async fn read_http_body<S: AsyncRead + Unpin>(
             body.extend_from_slice(&chunk[..take]);
         }
     } else if head.chunked {
-        while body.len() < MAX_HTTP_RESPONSE && decode_chunked(&body).is_none() {
+        loop {
+            match decode_chunked(&body) {
+                Ok(Some(decoded)) => {
+                    body = decoded;
+                    break;
+                }
+                Ok(None) => {}
+                Err(why) => return Err(HttpReadError::Malformed(why.to_owned())),
+            }
+            if body.len() >= MAX_HTTP_RESPONSE {
+                return Err(HttpReadError::Malformed(
+                    "incomplete chunked HTTP body".to_owned(),
+                ));
+            }
             let n = stream
                 .read(&mut chunk)
                 .await
                 .map_err(|e| HttpReadError::Reset(e.to_string()))?;
             if n == 0 {
-                break;
+                return Err(HttpReadError::Malformed(
+                    "incomplete chunked HTTP body".to_owned(),
+                ));
             }
             let take = (MAX_HTTP_RESPONSE - body.len()).min(n);
             body.extend_from_slice(&chunk[..take]);
-        }
-        if let Some(decoded) = decode_chunked(&body) {
-            body = decoded;
         }
     } else {
         while body.len() < MAX_HTTP_RESPONSE {
@@ -1035,22 +1176,47 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
+fn decode_chunked(mut input: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     let mut out = Vec::new();
     loop {
-        let crlf = input.windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(&input[..crlf]).ok()?;
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
-        input = &input[crlf + 2..];
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line =
+            std::str::from_utf8(&input[..crlf]).map_err(|_| "non-UTF-8 chunk size line")?;
+        let size_hex = size_line
+            .split(';')
+            .next()
+            .ok_or("empty chunk size line")?
+            .trim();
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| "invalid chunk size")?;
+        let Some(total) = size.checked_add(2) else {
+            return Err("chunk size overflow");
+        };
+        if size > MAX_HTTP_RESPONSE {
+            return Err("chunk size exceeds response limit");
+        }
+        let Some(after_line) = input.get(crlf + 2..) else {
+            return Ok(None);
+        };
+        input = after_line;
         if size == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
-        if input.len() < size + 2 {
-            return None;
+        if input.len() < total {
+            return Ok(None);
         }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        if input.get(size..total) != Some(b"\r\n") {
+            return Err("missing CRLF after chunk body");
+        }
+        let Some(data) = input.get(..size) else {
+            return Err("chunk slice out of bounds");
+        };
+        if out.len().saturating_add(size) > MAX_HTTP_RESPONSE {
+            return Err("decoded chunked body exceeds response limit");
+        }
+        out.extend_from_slice(data);
+        input = input.get(total..).ok_or("chunk slice out of bounds")?;
     }
 }
 
@@ -1080,6 +1246,7 @@ pub(crate) async fn probe_browser_url(
         &target.host_header,
         "/json/version",
         &target.resolved_headers,
+        None,
         clock,
         (&dummy_deadline, started, target.deadline_at),
         ("", SettingsLayer::Run),
@@ -1375,7 +1542,7 @@ pub(crate) fn unreachable(
     )
 }
 
-fn rate_limited(address: &str, layer: SettingsLayer) -> CallError {
+fn too_many_requests(address: &str, layer: SettingsLayer) -> CallError {
     CallError::new(
         &CDP_URL_UNREACHABLE,
         format!(
@@ -1385,9 +1552,8 @@ fn rate_limited(address: &str, layer: SettingsLayer) -> CallError {
             url: address.to_owned(),
             layer,
             failure: CdpUrlConnectFailure::ConnectionRefused,
-            fix:
-                "retry once a slot frees on the browser provider, or raise your provider plan limit"
-                    .to_owned(),
+            fix: "retry once room frees on the browser provider, or raise your provider plan limit"
+                .to_owned(),
         },
     )
 }

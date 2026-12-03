@@ -137,8 +137,12 @@ impl Kept {
         if let Some(whole) = &mut self.whole {
             whole.remove(&id);
         }
-        if committed >= self.seen_commits && !matches!(self.known.get(&id), Some(Known::InFlight)) {
-            self.known.insert(id, Known::Gone(committed));
+        if !matches!(self.known.get(&id), Some(Known::InFlight)) {
+            if committed >= self.seen_commits {
+                self.known.insert(id, Known::Gone(committed));
+            } else {
+                self.known.remove(&id);
+            }
         }
     }
 
@@ -166,7 +170,7 @@ impl Kept {
                 None => Known::Gone(committed),
             };
             self.known.insert(id, known);
-        } else {
+        } else if matches!(self.known.get(&id), Some(Known::InFlight)) {
             self.known.remove(&id);
         }
     }

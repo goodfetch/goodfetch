@@ -547,6 +547,7 @@ fn a_document_is_read_only_where_code_names_the_file_itself(
     write(root.path(), "crates/goodfetch-collie/tests/it.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let paths: Vec<RepoPath> = paths.iter().map(|path| RepoPath::new(*path)).collect();
 
@@ -582,6 +583,7 @@ fn xtask_reads_a_document_only_through_a_path_from_its_folder(
     write(root.path(), "xtask/tests/it/notes.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
 
     let selection = select_with_readers(
@@ -658,6 +660,7 @@ fn a_document_tests_read_by_part_selects_only_the_readers_of_its_changed_parts(
     write(root.path(), "xtask/tests/it/budgets.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let testing = RepoPath::new("TESTING.md");
     let after = TESTING_BEFORE.replace(edit.0, edit.1);
@@ -1128,6 +1131,7 @@ fn selection_with_one_reader(reader: &str, text: &str, changed: &str) -> (Select
     write(root.path(), changed, "");
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let selection = select_with_readers(
         root.path(),
@@ -1235,6 +1239,7 @@ fn workspace_input_change_selects_everything() {
 fn the_members_that_own_a_visual_test_are_known() {
     let members = super::WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
 
     assert!(members.owns_a_visual_test("widgets"));
@@ -1416,6 +1421,7 @@ fn selection_with_readers(files: &[(&str, &str)], changed: &str) -> (Selection, 
     write(root.path(), changed, "// witness test fixture\n");
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let selection = select_with_readers(
         root.path(),
@@ -1725,7 +1731,10 @@ fn dual_manifest_adapter_folders_preserve_per_runner_identity_for_python_ts_and_
     }
 
     // WorkspaceMembers emits prefixed identities for dual-manifest folders and resolves folders back.
-    let members = WorkspaceMembers { workspace };
+    let members = WorkspaceMembers {
+        workspace,
+        cargo_packages: Vec::new(),
+    };
     let all: BTreeSet<String> = members.all().map(|(name, _)| name).collect();
     assert!(all.contains("ts:adapters/collie/langchain"));
     assert!(all.contains("pytest:adapters/collie/langchain"));

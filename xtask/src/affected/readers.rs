@@ -240,14 +240,14 @@ impl<'a> CrateTestsGroup<'a> {
             }
             if !reader.prose && !own {
                 for &(pattern, prefix) in &seg.globs {
-                    if self.folder.starts_with(prefix) || prefix.starts_with(self.folder) {
-                        if let Some(entry) = self.files.iter().find(|entry| {
+                    if (self.folder.starts_with(prefix) || prefix.starts_with(self.folder))
+                        && let Some(entry) = self.files.iter().find(|entry| {
                             (self.folder.starts_with(prefix)
                                 || entry.path.as_str().starts_with(prefix))
                                 && glob_matches(pattern, entry.path.as_str())
-                        }) {
-                            return Some(entry.path);
-                        }
+                        })
+                    {
+                        return Some(entry.path);
                     }
                 }
             }
@@ -258,7 +258,10 @@ impl<'a> CrateTestsGroup<'a> {
                 return Some(matched_path);
             }
             if reader.prose {
-                if seg.is_table_row && names_the_crate(seg.whole_line, &self.names) {
+                if seg.from_tests
+                    && is_markdown_table_row(seg.whole_line)
+                    && names_the_crate(seg.whole_line, &self.names)
+                {
                     return Some(matched_path);
                 }
                 continue;
@@ -325,12 +328,11 @@ struct TestsSegment<'a> {
     piece: &'a str,
     joined: Joined,
     from_tests: bool,
-    is_table_row: bool,
     anchored: bool,
 }
 
 /// Extracts every valid `tests` path segment from `code` once per file.
-fn parse_tests_segments<'a>(code: &'a str, prose: bool) -> Vec<TestsSegment<'a>> {
+fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
     let mut segments = Vec::new();
     let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
     for (start, _) in code.match_indices(TESTS_FOLDER) {
@@ -371,7 +373,6 @@ fn parse_tests_segments<'a>(code: &'a str, prose: bool) -> Vec<TestsSegment<'a>>
         };
         let (piece, joined, expression) = preceding(before);
         let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
-        let is_table_row = prose && from_tests && is_markdown_table_row(whole_line);
         let last = piece.rsplit('.').next().unwrap_or(piece);
         let anchored = (LOCATIONS.contains(&last) || CLIMBS.contains(&last))
             && starts_from_a_location(expression);
@@ -383,7 +384,6 @@ fn parse_tests_segments<'a>(code: &'a str, prose: bool) -> Vec<TestsSegment<'a>>
             piece,
             joined,
             from_tests,
-            is_table_row,
             anchored,
         });
     }

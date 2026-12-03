@@ -43,8 +43,8 @@ use super::subblock_cache::{
 };
 use super::subblock_exec;
 use super::subblock_key::{
-    GitTreeIndex, StressTier, SubblockKeyContext, SubblockKind, SubblockSpec, SubblockSuite,
-    compute_subblock_key_detailed,
+    GitTreeIndex, PrecomputedKeyData, StressTier, SubblockKeyContext, SubblockKind, SubblockSpec,
+    SubblockSuite, compute_subblock_key_detailed,
 };
 use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
@@ -167,6 +167,20 @@ impl DeterministicPhase {
 
     const fn is_crate_nextest(self) -> bool {
         matches!(self, Self::NextestT3 | Self::DockerSinks)
+    }
+
+    /// Whether this phase computes any Rust sub-block key requiring Cargo
+    /// dep-info (`evidence::rust_inputs`). Non-Rust phases (`TsPython`,
+    /// `Visual`, `LintDocs`) hash git blobs only and skip dep-info scanning.
+    const fn needs_rust_inputs(self) -> bool {
+        matches!(
+            self,
+            Self::NextestT3
+                | Self::DockerSinks
+                | Self::Journeys
+                | Self::Conformance
+                | Self::HeavyStress
+        )
     }
 }
 
@@ -816,28 +830,76 @@ fn runner_of_junit_filename(rel: &str) -> Option<JournalRunner> {
     }
 }
 
+struct SubblockContextInputs {
+    tree_index: GitTreeIndex,
+    workspace: WorkspaceMembers,
+    rust_inputs: Option<evidence::RustInputs>,
+    tests_read_elsewhere: BTreeSet<String>,
+    precomputed: PrecomputedKeyData,
+}
+
+impl SubblockContextInputs {
+    fn as_context<'a>(
+        &'a self,
+        root: &'a Path,
+        head: &'a str,
+        tree: &'a str,
+        host_fingerprint: &'a str,
+        order_seed: Option<&'a str>,
+    ) -> SubblockKeyContext<'a> {
+        SubblockKeyContext {
+            root,
+            head,
+            tree,
+            tree_index: &self.tree_index,
+            host_fingerprint,
+            workspace: &self.workspace,
+            rust_inputs: self.rust_inputs.as_ref(),
+            tests_read_elsewhere: &self.tests_read_elsewhere,
+            order_seed,
+            skipped_txt_digest: None,
+            docs_samples_manifest_digest: None,
+            docs_site_build_digest: None,
+            precomputed: Some(&self.precomputed),
+        }
+    }
+}
+
 fn build_subblock_context_inputs(
     root: &Path,
     cargo: &std::ffi::OsStr,
+    records: &Path,
     tree: &str,
+    phase: DeterministicPhase,
     target_dir: Option<&Path>,
-) -> Result<(
-    GitTreeIndex,
-    WorkspaceMembers,
-    Option<evidence::RustInputs>,
-    BTreeSet<String>,
-)> {
+) -> Result<SubblockContextInputs> {
     let tree_index = GitTreeIndex::from_git(root, tree)?;
     let workspace = WorkspaceMembers::read(cargo, root)?;
-    let target = target_dir.map_or_else(|| root.join("target"), Path::to_path_buf);
-    let rust_inputs = if target.is_dir() {
-        evidence::rust_inputs(root, cargo, &target, &workspace).ok()
+    let rust_inputs = if phase.needs_rust_inputs() {
+        let target = target_dir.map_or_else(|| root.join("target"), Path::to_path_buf);
+        if target.is_dir() {
+            evidence::rust_inputs(root, cargo, &target, &workspace).ok()
+        } else {
+            None
+        }
     } else {
         None
     };
-    let tests_read_elsewhere =
-        SubblockKeyContext::discover_tests_read_elsewhere(root, &workspace, &tree_index)?;
-    Ok((tree_index, workspace, rust_inputs, tests_read_elsewhere))
+    let (tests_read_elsewhere, precomputed) = PrecomputedKeyData::load_or_build_for_tree(
+        records,
+        root,
+        tree,
+        &workspace,
+        &tree_index,
+        rust_inputs.as_ref(),
+    )?;
+    Ok(SubblockContextInputs {
+        tree_index,
+        workspace,
+        rust_inputs,
+        tests_read_elsewhere,
+        precomputed,
+    })
 }
 
 #[derive(Default)]
@@ -983,33 +1045,25 @@ fn run_phase_plan(args: &PhasePlanArguments, environment: &Environment) -> Resul
     let target_dir = args.target_dir.as_deref().map(|p| environment.path(p));
     let restore_dir = args.restore_junit.as_deref().map(|p| environment.path(p));
 
-    let (tree_index, workspace, rust_inputs, tests_read_elsewhere) =
-        build_subblock_context_inputs(root, &environment.cargo, &tree, target_dir.as_deref())?;
-    let base_ctx = SubblockKeyContext {
+    let inputs = build_subblock_context_inputs(
         root,
-        head: &head,
-        tree: &tree,
-        tree_index: &tree_index,
-        host_fingerprint: &host_fp,
-        workspace: &workspace,
-        rust_inputs: rust_inputs.as_ref(),
-        tests_read_elsewhere: &tests_read_elsewhere,
-        order_seed: order_seed.as_deref(),
-        skipped_txt_digest: None,
-        docs_samples_manifest_digest: None,
-        docs_site_build_digest: None,
-        precomputed: None,
-    };
-    let precomputed = base_ctx.precompute()?;
-    let ctx = SubblockKeyContext {
-        precomputed: Some(&precomputed),
-        ..base_ctx
-    };
+        &environment.cargo,
+        &records,
+        &tree,
+        args.phase,
+        target_dir.as_deref(),
+    )?;
+    let ctx = inputs.as_context(root, &head, &tree, &host_fp, order_seed.as_deref());
 
     let stress_base_oid = (args.phase == DeterministicPhase::HeavyStress)
         .then(|| resolve_stress_base_oid(root, args.stress_base.as_deref()))
         .transpose()?;
-    let specs = t3_subblock_specs(args.phase, &workspace, stress_base_oid.as_deref(), None);
+    let specs = t3_subblock_specs(
+        args.phase,
+        &inputs.workspace,
+        stress_base_oid.as_deref(),
+        None,
+    );
     let l1_store = SubblockStore::new(records.clone());
     let l2_store = JournalStore::new(records);
     let policy = SubblockCachePolicy::from_flags(Layer::Merge, (false, no_resume), (false, false));
@@ -1826,28 +1880,15 @@ fn run_phase_record(args: &PhaseRecordArguments, environment: &Environment) -> R
     let target_dir = args.target_dir.as_deref().map(|p| environment.path(p));
     let junit_dir = args.junit_dir.as_deref().map(|p| environment.path(p));
 
-    let (tree_index, workspace, rust_inputs, tests_read_elsewhere) =
-        build_subblock_context_inputs(root, &environment.cargo, &tree, target_dir.as_deref())?;
-    let base_ctx = SubblockKeyContext {
+    let inputs = build_subblock_context_inputs(
         root,
-        head: &head,
-        tree: &tree,
-        tree_index: &tree_index,
-        host_fingerprint: &host_fp,
-        workspace: &workspace,
-        rust_inputs: rust_inputs.as_ref(),
-        tests_read_elsewhere: &tests_read_elsewhere,
-        order_seed: order_seed.as_deref(),
-        skipped_txt_digest: None,
-        docs_samples_manifest_digest: None,
-        docs_site_build_digest: None,
-        precomputed: None,
-    };
-    let precomputed = base_ctx.precompute()?;
-    let ctx = SubblockKeyContext {
-        precomputed: Some(&precomputed),
-        ..base_ctx
-    };
+        &environment.cargo,
+        &records,
+        &tree,
+        args.phase,
+        target_dir.as_deref(),
+    )?;
+    let ctx = inputs.as_context(root, &head, &tree, &host_fp, order_seed.as_deref());
 
     let crates_filter: Option<BTreeSet<String>> = args.crates.as_deref().and_then(|raw| {
         let set: BTreeSet<String> = raw.split_whitespace().map(str::to_owned).collect();
@@ -1860,7 +1901,7 @@ fn run_phase_record(args: &PhaseRecordArguments, environment: &Environment) -> R
     };
     let specs = t3_subblock_specs(
         args.phase,
-        &workspace,
+        &inputs.workspace,
         stress_base_oid.as_deref(),
         crates_filter.as_ref(),
     );

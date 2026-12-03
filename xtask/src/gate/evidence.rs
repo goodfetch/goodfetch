@@ -86,18 +86,9 @@ fn integration_tests(packages: &[metadata::Package]) -> BTreeMap<String, BTreeSe
         .collect()
 }
 
-/// Reads the dep-info and build-script outputs of every profile's build
-/// under `target`, and the test targets `cargo metadata` lists.
-pub(crate) fn rust_inputs(
-    root: &Path,
-    cargo: &OsStr,
-    target: &Path,
-    members: &WorkspaceMembers,
-) -> Result<RustInputs> {
-    let packages = metadata::packages(cargo, root)?;
-    let integration_tests = integration_tests(&packages);
-    let test_targets: BTreeMap<String, BTreeSet<String>> = packages
-        .into_iter()
+fn collect_test_targets(packages: &[metadata::Package]) -> BTreeMap<String, BTreeSet<String>> {
+    packages
+        .iter()
         .map(|package| {
             let names = package
                 .targets
@@ -113,9 +104,28 @@ pub(crate) fn rust_inputs(
                 })
                 .map(|target| target.name.replace('-', "_"))
                 .collect();
-            (package.name, names)
+            (package.name.clone(), names)
         })
-        .collect();
+        .collect()
+}
+
+/// Reads the dep-info and build-script outputs of every profile's build
+/// under `target`, and the test targets `cargo metadata` lists.
+pub(crate) fn rust_inputs(
+    root: &Path,
+    cargo: &OsStr,
+    target: &Path,
+    members: &WorkspaceMembers,
+) -> Result<RustInputs> {
+    let owned_packages;
+    let packages = if members.cargo_packages().is_empty() {
+        owned_packages = metadata::packages(cargo, root)?;
+        owned_packages.as_slice()
+    } else {
+        members.cargo_packages()
+    };
+    let integration_tests = integration_tests(packages);
+    let test_targets = collect_test_targets(packages);
     let mut seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let root =
         std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;

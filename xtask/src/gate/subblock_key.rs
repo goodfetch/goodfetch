@@ -26,10 +26,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::evidence::{Read as EvidenceRead, RustInputs};
@@ -507,18 +509,86 @@ impl GitTreeIndex {
     }
 }
 
+/// Directory under `<records>` holding persisted per-`HEAD^{tree}` key indexes.
+pub(crate) const TREE_KEY_INDEX_DIR: &str = "t3-key-index";
+
+/// Schema version for `<records>/t3-key-index/<tree>.json`.
+pub(crate) const TREE_KEY_INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of `<tree>.json` files retained under `<records>/t3-key-index/`.
+pub(crate) const TREE_KEY_INDEX_MAX_ENTRIES: usize = 8;
+
+/// Immutable per-`HEAD^{tree}` index persisted at
+/// `<records>/t3-key-index/<tree>.json` so warm `phase-plan` / `phase-record`
+/// invocations skip scanning all tracked source files and git blobs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedTreeKeyIndex {
+    schema_version: u32,
+    tree: String,
+    tests_read_elsewhere: BTreeSet<String>,
+    /// Sorted unowned repo paths matching `UnownedLiteralIndex::entries`.
+    unowned_paths: Vec<String>,
+    /// Sparse map of `"<blob_oid>:<syntax_tag>"` -> sorted indices into
+    /// `unowned_paths` (only blobs with >= 1 match are stored).
+    blob_literal_matches: BTreeMap<String, Vec<usize>>,
+}
+
+/// Syntax family for comment stripping and string-literal delimiters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LiteralSyntax {
+    Rust,
+    Python,
+    JsTs,
+}
+
+impl LiteralSyntax {
+    fn from_ext(ext: &str) -> Self {
+        match ext {
+            "rs" => Self::Rust,
+            "py" => Self::Python,
+            _ => Self::JsTs,
+        }
+    }
+
+    const fn tag(self) -> char {
+        match self {
+            Self::Rust => 'r',
+            Self::Python => 'p',
+            Self::JsTs => 'j',
+        }
+    }
+
+    const fn ext_sample(self) -> &'static str {
+        match self {
+            Self::Rust => "rs",
+            Self::Python => "py",
+            Self::JsTs => "ts",
+        }
+    }
+}
+
+fn blob_match_key(oid: &str, syntax: LiteralSyntax) -> String {
+    let mut key = String::with_capacity(oid.len() + 2);
+    key.push_str(oid);
+    key.push(':');
+    key.push(syntax.tag());
+    key
+}
+
 /// Precomputed lookup tables shared across all sub-blocks of a gate invocation
 /// so `RustInputs::reached`, unowned path/directory-prefix indexing, and
-/// `git cat-file --batch` blob reads happen once instead of $O(N^2)$ per crate.
+/// per-blob unowned literal matching happen once instead of $O(N^2)$ per crate.
 pub(crate) struct PrecomputedKeyData {
     missing_dep_info: BTreeMap<String, EvidenceRead>,
     unowned_index: UnownedLiteralIndex,
-    source_blobs: BTreeMap<String, String>,
+    /// Memoized per-`(blob_oid, syntax)` matches into `unowned_index.entries`.
+    blob_literal_matches: BTreeMap<String, Vec<usize>>,
 }
 
 impl PrecomputedKeyData {
     /// Builds all precomputed indexes for `(root, workspace, tree_index, rust_inputs)`
-    /// in a single pass + a single `git cat-file --batch` invocation.
+    /// in a single pass + a single `git cat-file --batch` invocation, memoizing
+    /// unowned literal matches once per unique `(blob_oid, syntax)`.
     pub(crate) fn build(
         root: &Path,
         workspace: &WorkspaceMembers,
@@ -529,22 +599,241 @@ impl PrecomputedKeyData {
             .map(|inputs| inputs.reached(workspace, &BTreeSet::new()))
             .unwrap_or_default();
         let unowned_index = UnownedLiteralIndex::build(workspace, tree_index);
-        let source_oids: BTreeSet<&str> = if unowned_index.is_empty() {
-            BTreeSet::new()
-        } else {
-            tree_index
-                .iter()
-                .filter(|(path, _)| is_literal_source_path(path))
-                .map(|(_, oid)| oid)
-                .collect()
-        };
-        let source_blobs = git_cat_file_batch(root, &source_oids)?;
+        let blob_literal_matches = compute_blob_literal_matches(root, tree_index, &unowned_index)?;
         Ok(Self {
             missing_dep_info,
             unowned_index,
-            source_blobs,
+            blob_literal_matches,
         })
     }
+
+    /// Loads `(tests_read_elsewhere, PrecomputedKeyData)` from
+    /// `<records>/t3-key-index/<tree>.json` on a valid warm hit, or computes
+    /// and atomically persists it (pruning to the latest 8 trees) on a miss,
+    /// schema/tree mismatch, or corrupt file (fail-open to recompute).
+    pub(crate) fn load_or_build_for_tree(
+        records: &Path,
+        root: &Path,
+        tree: &str,
+        workspace: &WorkspaceMembers,
+        tree_index: &GitTreeIndex,
+        rust_inputs: Option<&RustInputs>,
+    ) -> Result<(BTreeSet<String>, Self)> {
+        let missing_dep_info = rust_inputs
+            .map(|inputs| inputs.reached(workspace, &BTreeSet::new()))
+            .unwrap_or_default();
+        let unowned_index = UnownedLiteralIndex::build(workspace, tree_index);
+
+        if let Some((tests_read_elsewhere, blob_literal_matches)) =
+            try_load_tree_key_index(records, tree, &unowned_index)
+        {
+            return Ok((
+                tests_read_elsewhere,
+                Self {
+                    missing_dep_info,
+                    unowned_index,
+                    blob_literal_matches,
+                },
+            ));
+        }
+
+        let tests_read_elsewhere =
+            SubblockKeyContext::discover_tests_read_elsewhere(root, workspace, tree_index)?;
+        let blob_literal_matches = compute_blob_literal_matches(root, tree_index, &unowned_index)?;
+
+        let persisted = PersistedTreeKeyIndex {
+            schema_version: TREE_KEY_INDEX_SCHEMA_VERSION,
+            tree: tree.to_owned(),
+            tests_read_elsewhere: tests_read_elsewhere.clone(),
+            unowned_paths: unowned_index
+                .entries
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect(),
+            blob_literal_matches: blob_literal_matches.clone(),
+        };
+        let _ = save_and_prune_tree_key_index(records, &persisted);
+
+        Ok((
+            tests_read_elsewhere,
+            Self {
+                missing_dep_info,
+                unowned_index,
+                blob_literal_matches,
+            },
+        ))
+    }
+
+    fn literal_matches(&self, oid: &str, ext: &str) -> &[usize] {
+        let key = blob_match_key(oid, LiteralSyntax::from_ext(ext));
+        self.blob_literal_matches
+            .get(&key)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+fn tree_key_index_dir(records: &Path) -> PathBuf {
+    records.join(TREE_KEY_INDEX_DIR)
+}
+
+fn tree_key_index_path(records: &Path, tree: &str) -> PathBuf {
+    tree_key_index_dir(records).join(format!("{tree}.json"))
+}
+
+fn is_valid_tree_oid(tree: &str) -> bool {
+    tree.len() == 40
+        && tree
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+type LoadedTreeKeyIndex = (BTreeSet<String>, BTreeMap<String, Vec<usize>>);
+
+fn try_load_tree_key_index(
+    records: &Path,
+    tree: &str,
+    unowned_index: &UnownedLiteralIndex,
+) -> Option<LoadedTreeKeyIndex> {
+    if !is_valid_tree_oid(tree) {
+        return None;
+    }
+    let path = tree_key_index_path(records, tree);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: PersistedTreeKeyIndex = serde_json::from_str(&raw).ok()?;
+    if parsed.schema_version != TREE_KEY_INDEX_SCHEMA_VERSION || parsed.tree != tree {
+        return None;
+    }
+    if parsed.unowned_paths.len() != unowned_index.entries.len() {
+        return None;
+    }
+    for (cached_path, (expected_path, _)) in parsed
+        .unowned_paths
+        .iter()
+        .zip(unowned_index.entries.iter())
+    {
+        if cached_path != expected_path {
+            return None;
+        }
+    }
+    let max_idx = unowned_index.entries.len();
+    for indices in parsed.blob_literal_matches.values() {
+        if indices.iter().any(|&idx| idx >= max_idx) {
+            return None;
+        }
+    }
+    Some((parsed.tests_read_elsewhere, parsed.blob_literal_matches))
+}
+
+fn save_and_prune_tree_key_index(records: &Path, index: &PersistedTreeKeyIndex) -> Result<()> {
+    if !is_valid_tree_oid(&index.tree) {
+        return Ok(());
+    }
+    let dir = tree_key_index_dir(records);
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating tree key index directory {}", dir.display()))?;
+    let dest = tree_key_index_path(records, &index.tree);
+    let tmp = dir.join(format!(".tmp-{}-{}.json", index.tree, std::process::id()));
+    let encoded = serde_json::to_vec(index).context("serializing persisted t3-key-index JSON")?;
+    std::fs::write(&tmp, encoded)
+        .with_context(|| format!("writing temporary tree key index {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest).with_context(|| {
+        format!(
+            "atomically installing tree key index {} -> {}",
+            tmp.display(),
+            dest.display()
+        )
+    })?;
+    prune_tree_key_index_dir(&dir, &dest, TREE_KEY_INDEX_MAX_ENTRIES)?;
+    Ok(())
+}
+
+fn prune_tree_key_index_dir(dir: &Path, keep_path: &Path, max_entries: usize) -> Result<()> {
+    let mut entries: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".tmp-")
+            || !Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        entries.push((mtime, path));
+    }
+    if entries.len() <= max_entries {
+        return Ok(());
+    }
+    // Sort newest first; break ties deterministically by path so `keep_path` is
+    // always retained.
+    entries.sort_by(|left, right| {
+        let left_keep = left.1 == keep_path;
+        let right_keep = right.1 == keep_path;
+        right_keep
+            .cmp(&left_keep)
+            .then_with(|| right.0.cmp(&left.0))
+            .then_with(|| right.1.cmp(&left.1))
+    });
+    for (_, stale) in entries.into_iter().skip(max_entries) {
+        let _ = std::fs::remove_file(stale);
+    }
+    Ok(())
+}
+
+fn compute_blob_literal_matches(
+    root: &Path,
+    tree_index: &GitTreeIndex,
+    unowned_index: &UnownedLiteralIndex,
+) -> Result<BTreeMap<String, Vec<usize>>> {
+    if unowned_index.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut source_oids: BTreeSet<&str> = BTreeSet::new();
+    let mut unique_blob_syntaxes: BTreeSet<(&str, LiteralSyntax)> = BTreeSet::new();
+    for (path, oid) in tree_index.iter() {
+        let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !LITERAL_SOURCE_EXTENSIONS.contains(&ext) {
+            continue;
+        }
+        source_oids.insert(oid);
+        unique_blob_syntaxes.insert((oid, LiteralSyntax::from_ext(ext)));
+    }
+    if source_oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let source_blobs = git_cat_file_batch(root, &source_oids)?;
+    let mut matches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut matched_set = BTreeSet::new();
+    let mut literals = Vec::new();
+    for (oid, syntax) in unique_blob_syntaxes {
+        let Some(text) = source_blobs.get(oid) else {
+            continue;
+        };
+        matched_set.clear();
+        scan_blob_literals(
+            text,
+            syntax.ext_sample(),
+            unowned_index,
+            &mut literals,
+            &mut matched_set,
+        );
+        if !matched_set.is_empty() {
+            matches.insert(
+                blob_match_key(oid, syntax),
+                matched_set.iter().copied().collect(),
+            );
+        }
+    }
+    Ok(matches)
 }
 
 /// Inverted index over tracked unowned files (excluding `rnd/`) supporting
@@ -1622,13 +1911,6 @@ fn hash_ancestor_conftest_files(index: &GitTreeIndex, hasher: &mut Sha256, packa
     }
 }
 
-fn is_literal_source_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| LITERAL_SOURCE_EXTENSIONS.contains(&ext))
-}
-
 /// Scans committed source blobs inside `folders` (each paired with whether its
 /// `tests/` subfolder is included) for string literals naming any tracked
 /// unowned file or directory prefix in `ctx.tree_index`, and hashes the git
@@ -1681,35 +1963,19 @@ fn hash_literal_readers(
         return Ok(());
     }
 
-    let owned_blobs;
-    let blobs = if let Some(pre) = ctx.precomputed {
-        &pre.source_blobs
-    } else {
-        owned_blobs = git_cat_file_batch(ctx.root, &needed_oids)?;
-        &owned_blobs
-    };
-
     let mut matched_indices = BTreeSet::new();
-    let mut literals = Vec::new();
-    for (_, oid, ext) in source_files {
-        let Some(text) = blobs.get(oid) else {
-            continue;
-        };
-        let markers: &[&str] = if ext == "py" {
-            &["#"]
-        } else {
-            &["//", "/*", "*"]
-        };
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            if markers.iter().any(|marker| trimmed.starts_with(marker)) {
+    if let Some(pre) = ctx.precomputed {
+        for (_, oid, ext) in source_files {
+            matched_indices.extend(pre.literal_matches(oid, ext).iter().copied());
+        }
+    } else {
+        let blobs = git_cat_file_batch(ctx.root, &needed_oids)?;
+        let mut literals = Vec::new();
+        for (_, oid, ext) in source_files {
+            let Some(text) = blobs.get(oid) else {
                 continue;
-            }
-            literals.clear();
-            extract_quoted_literals(line, ext, &mut literals);
-            for lit in &literals {
-                index.match_literal(lit, &mut matched_indices);
-            }
+            };
+            scan_blob_literals(text, ext, index, &mut literals, &mut matched_indices);
         }
     }
 
@@ -1720,9 +1986,36 @@ fn hash_literal_readers(
     Ok(())
 }
 
+/// Scans one source blob's non-comment lines for string literals matching any
+/// tracked unowned file or directory prefix in `index`.
+fn scan_blob_literals<'a>(
+    text: &'a str,
+    ext: &str,
+    index: &UnownedLiteralIndex,
+    literals: &mut Vec<&'a str>,
+    matched_indices: &mut BTreeSet<usize>,
+) {
+    let markers: &[&str] = if ext == "py" {
+        &["#"]
+    } else {
+        &["//", "/*", "*"]
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if markers.iter().any(|marker| trimmed.starts_with(marker)) {
+            continue;
+        }
+        literals.clear();
+        extract_quoted_literals(line, ext, literals);
+        for lit in literals.iter() {
+            index.match_literal(lit, matched_indices);
+        }
+    }
+}
+
 /// Extracts quoted string literal contents from one source line using
 /// extension-aware delimiters (avoiding Rust `'a` lifetime false splits).
-fn extract_quoted_literals(line: &str, ext: &str, out: &mut Vec<String>) {
+fn extract_quoted_literals<'a>(line: &'a str, ext: &str, out: &mut Vec<&'a str>) {
     let quotes: &[u8] = match ext {
         "rs" => b"\"",
         "py" => b"\"'",
@@ -1752,7 +2045,7 @@ fn extract_quoted_literals(line: &str, ext: &str, out: &mut Vec<String>) {
                     if let Ok(lit) = std::str::from_utf8(&bytes[start..i])
                         && !lit.is_empty()
                     {
-                        out.push(lit.to_owned());
+                        out.push(lit);
                     }
                     i += 1;
                     break;
@@ -3044,5 +3337,156 @@ edition = "2021"
             compute_subblock_key(&ctx3, &smoke_pytest).unwrap(),
             "smoke:pytest must invalidate on ancestor conftest.py change"
         );
+    }
+
+    #[test]
+    fn tree_key_index_persists_hits_and_invalidates_on_schema_or_tree_mismatch() {
+        let (dir, workspace, head, tree, idx) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let records = tempfile::tempdir().unwrap();
+        let spec = base_rust_spec("app-b", SubblockSuite::T3);
+
+        // Cold build creates `<records>/t3-key-index/<tree>.json` and matches unprecomputed key.
+        let (tests_cold, pre_cold) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        let index_file = tree_key_index_path(records.path(), &tree);
+        assert!(index_file.is_file());
+
+        let ctx_unpre = make_ctx(
+            root,
+            &head,
+            &tree,
+            &idx,
+            &workspace,
+            Some(&rust_inputs),
+            &tests_cold,
+        );
+        let key_unpre = compute_subblock_key(&ctx_unpre, &spec).unwrap();
+        let ctx_cold = SubblockKeyContext {
+            precomputed: Some(&pre_cold),
+            ..ctx_unpre
+        };
+        let key_cold = compute_subblock_key(&ctx_cold, &spec).unwrap();
+        assert_eq!(key_unpre, key_cold);
+
+        // Warm hit: inject a distinct marker in `tests_read_elsewhere` inside the persisted file
+        // to prove warm load reads from disk rather than rescanning.
+        let mut persisted: PersistedTreeKeyIndex =
+            serde_json::from_str(&std::fs::read_to_string(&index_file).unwrap()).unwrap();
+        persisted
+            .tests_read_elsewhere
+            .insert("cached-marker-crate".to_owned());
+        std::fs::write(&index_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let (tests_warm, pre_warm) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        assert!(tests_warm.contains("cached-marker-crate"));
+        let ctx_warm = SubblockKeyContext {
+            precomputed: Some(&pre_warm),
+            ..ctx_unpre
+        };
+        assert_eq!(key_cold, compute_subblock_key(&ctx_warm, &spec).unwrap());
+
+        // Schema version mismatch must fail-open to recompute and overwrite the stale index.
+        persisted.schema_version = TREE_KEY_INDEX_SCHEMA_VERSION + 99;
+        std::fs::write(&index_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let (tests_schema_miss, _) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        assert!(!tests_schema_miss.contains("cached-marker-crate"));
+        assert_eq!(tests_schema_miss, tests_cold);
+
+        // Tree OID mismatch inside the file must fail-open to recompute.
+        persisted.schema_version = TREE_KEY_INDEX_SCHEMA_VERSION;
+        persisted.tree = "0".repeat(40);
+        std::fs::write(&index_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let (tests_tree_miss, _) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        assert!(!tests_tree_miss.contains("cached-marker-crate"));
+        assert_eq!(tests_tree_miss, tests_cold);
+    }
+
+    #[test]
+    fn tree_key_index_recovers_from_corruption_and_prunes_to_eight_trees() {
+        let (dir, workspace, _, tree, idx) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let records = tempfile::tempdir().unwrap();
+
+        let (tests_cold, _) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        let index_file = tree_key_index_path(records.path(), &tree);
+
+        // Corrupt JSON must fail-open to recompute (never crash).
+        std::fs::write(&index_file, "{not-valid-json").unwrap();
+        let (tests_corrupt_miss, _) = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        assert_eq!(tests_corrupt_miss, tests_cold);
+
+        // Pruning: populate 10 fake tree entries and ensure writing a new tree prunes to 8.
+        let index_dir = tree_key_index_dir(records.path());
+        for i in 0..10_u8 {
+            let fake_tree = format!("{i:02x}{}", "a".repeat(38));
+            std::fs::write(index_dir.join(format!("{fake_tree}.json")), "{}").unwrap();
+        }
+        std::fs::remove_file(&index_file).unwrap();
+        let _ = PrecomputedKeyData::load_or_build_for_tree(
+            records.path(),
+            root,
+            &tree,
+            &workspace,
+            &idx,
+            Some(&rust_inputs),
+        )
+        .unwrap();
+        let remaining: Vec<PathBuf> = std::fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(remaining.len(), TREE_KEY_INDEX_MAX_ENTRIES);
+        assert!(index_file.is_file());
     }
 }

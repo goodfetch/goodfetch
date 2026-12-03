@@ -22,6 +22,7 @@ use goodfetch_protocol::page::emulation::{
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{
     FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions, RedirectLimit,
+    SelectorInvalidDetails, TargetNotUniqueDetails, TargetUnsupportedDetails,
     TooManyRedirectsDetails,
 };
 use goodfetch_protocol::run::Lifecycle;
@@ -922,23 +923,57 @@ fn select_value(value: &str) -> SelectOption {
     }
 }
 
-/// Dependent-fields form (`quotes/1`) filled and read through semantic
-/// locators without a sleep, judged by the Proving ground's oracle (ADR 0085).
-/// Covers: story:11-78, story:11-79, story:11-80, operation:locator.select_option, operation:locator.fill, operation:locator.click, operation:locator.count
+struct ProvingGroundLocatorsOutcome {
+    quote_count: u64,
+    quote_items_len: usize,
+    records: Vec<Value>,
+    items_count: u64,
+    items_all_len: usize,
+    first_vis_hid: (bool, bool),
+    last_vis_hid: (bool, bool),
+    absent_visible: bool,
+    absent_count: u64,
+    items_not_unique: Error,
+    role_not_unique: Error,
+    unsupported: Error,
+    invalid_text_engine: Error,
+    invalid_has_text: Error,
+}
+
+/// The `locators-on-proving-ground-pages` client conformance case (ADR 0085):
+/// fills and reads the dependent-fields `quotes/1` form without a sleep and
+/// passes the Proving ground oracle, checks immediate `target_not_unique`
+/// (with matches in Rust's spelling) and instant `is_visible`/`is_hidden`/
+/// `count`/`all` on `actionability/34`, and checks `target_unsupported` and
+/// `selector_invalid` on `actionability/35`.
+/// Covers: story:11-78, story:11-79, story:11-80, operation:locator.select_option, operation:locator.fill, operation:locator.click, operation:locator.count, operation:locator.is_visible, operation:locator.is_hidden, error:target_not_unique, error:target_unsupported, error:selector_invalid
 #[expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single client conformance case combining quotes/1, actionability/34, and actionability/35 on one Run"
+)]
 #[test]
-fn dependent_fields_quotes_form_is_filled_without_sleep_and_verified_by_oracle() {
+fn locators_on_proving_ground_pages() {
+    let mut case = ClientCaseRun::start(
+        case_logs().as_deref(),
+        "locators-on-proving-ground-pages",
+        RustMode::Linked,
+    )
+    .unwrap();
     let env = TestEnv::new();
     let proving_ground = proving_ground(&env);
-    let search = proving_ground.start_url("quotes/1").unwrap();
-    let (count, items_len, records) = real_time_runtime().block_on(async {
+    let quotes_url = proving_ground.start_url("quotes/1").unwrap();
+    let action34_url = proving_ground.start_url("actionability/34").unwrap();
+    let action35_url = proving_ground.start_url("actionability/35").unwrap();
+
+    let outcome = real_time_runtime().block_on(async {
         let collie = Collie::connect(options(&env)).await.unwrap();
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
-        page.goto(&search).await.unwrap();
+        page.goto(&quotes_url).await.unwrap();
 
         page.get_by_label("Author", TextOptions::default())
             .select_option(vec![select_value("Cleo Marsh")])
@@ -988,8 +1023,8 @@ fn dependent_fields_quotes_form_is_filled_without_sleep_and_verified_by_oracle()
         .unwrap();
 
         let quotes = page.locator("ul.quotes li.quote");
-        let count = quotes.count().await.unwrap();
-        let items_len = quotes.all().await.unwrap().len();
+        let quote_count = quotes.count().await.unwrap();
+        let quote_items_len = quotes.all().await.unwrap().len();
         let records_value = quotes
             .evaluate_all(
                 "(els) => els.map((el) => ({ \
@@ -1007,19 +1042,138 @@ fn dependent_fields_quotes_form_is_filled_without_sleep_and_verified_by_oracle()
             .cloned()
             .expect("quote records array");
 
+        // actionability/34: instant queries and immediate target_not_unique
+        page.goto(&action34_url).await.unwrap();
+        let items = page.locator("#items li");
+        let items_count = items.count().await.unwrap();
+        let items_all_len = items.all().await.unwrap().len();
+        let first_visible = items.first().is_visible().await.unwrap();
+        let first_hidden = items.first().is_hidden().await.unwrap();
+        let last_visible = items.last().is_visible().await.unwrap();
+        let last_hidden = items.last().is_hidden().await.unwrap();
+        let absent = page.locator("#does-not-exist");
+        let absent_visible = absent.is_visible().await.unwrap();
+        let absent_count = absent.count().await.unwrap();
+        let (_, items_not_unique) = failure(items.is_visible().await);
+
+        // actionability/35: semantic target_not_unique, target_unsupported, selector_invalid
+        page.goto(&action35_url).await.unwrap();
+        let (_, role_not_unique) = failure(
+            page.get_by_role(AriaRole::Button, RoleOptions::default().name("save"))
+                .is_visible()
+                .await,
+        );
+        let (_, unsupported) = failure(page.locator("#text-wrap").fill("hi").await);
+        let (_, invalid_text_engine) = failure(page.locator("text=Save Draft").click().await);
+        let (_, invalid_has_text) = failure(page.locator("button:has-text('Save')").click().await);
+
         run.finish().await.unwrap();
         collie.close().await.unwrap();
-        (count, items_len, records)
+        ProvingGroundLocatorsOutcome {
+            quote_count,
+            quote_items_len,
+            records,
+            items_count,
+            items_all_len,
+            first_vis_hid: (first_visible, first_hidden),
+            last_vis_hid: (last_visible, last_hidden),
+            absent_visible,
+            absent_count,
+            items_not_unique,
+            role_not_unique,
+            unsupported,
+            invalid_text_engine,
+            invalid_has_text,
+        }
     });
 
-    assert!(count >= 1, "expected at least one quote");
-    assert_eq!(
-        u64::try_from(items_len).unwrap(),
-        count,
-        "`all()` returns one locator per `count()` match"
+    case.check(
+        "quotes/1 dependent-fields form is filled without sleep and verified by the oracle",
+        || {
+            assert!(outcome.quote_count >= 1, "expected at least one quote");
+            assert_eq!(
+                u64::try_from(outcome.quote_items_len).unwrap(),
+                outcome.quote_count,
+                "`all()` returns one locator per `count()` match"
+            );
+            let answer = proving_ground
+                .judge_records("quotes/1", ToolStatus::Success, &outcome.records)
+                .unwrap();
+            assert_eq!(answer["outcome"], "verified", "{answer}");
+        },
     );
-    let answer = proving_ground
-        .judge_records("quotes/1", ToolStatus::Success, &records)
-        .unwrap();
-    assert_eq!(answer["outcome"], "verified", "{answer}");
+    case.check(
+        "instant count, all, is_visible and is_hidden answer immediately on actionability/34",
+        || {
+            assert_eq!(outcome.items_count, 4);
+            assert_eq!(outcome.items_all_len, 4);
+            assert_eq!(outcome.first_vis_hid, (true, false));
+            assert_eq!(outcome.last_vis_hid, (false, true));
+            assert!(!outcome.absent_visible);
+            assert_eq!(outcome.absent_count, 0);
+        },
+    );
+    case.check(
+        "target_not_unique carries matches in Rust spelling with elapsed 0",
+        || {
+            assert_eq!(
+                outcome.items_not_unique.code(),
+                ErrorCode::TARGET_NOT_UNIQUE
+            );
+            let items_details: TargetNotUniqueDetails = outcome.items_not_unique.details().unwrap();
+            assert_eq!(items_details.elapsed, 0);
+            assert!(items_details.limit.is_none());
+            assert_eq!(items_details.matches.len(), 4);
+            assert_eq!(
+                items_details.matches[0].locator,
+                "page.locator(\"#items li\").nth(0)"
+            );
+
+            assert_eq!(outcome.role_not_unique.code(), ErrorCode::TARGET_NOT_UNIQUE);
+            let role_details: TargetNotUniqueDetails = outcome.role_not_unique.details().unwrap();
+            assert_eq!(role_details.elapsed, 0);
+            assert_eq!(role_details.matches.len(), 3);
+            assert_eq!(
+                role_details.matches[0].locator,
+                "page.get_by_role(\"button\", { name: \"save\" }).nth(0)"
+            );
+        },
+    );
+    case.check(
+        "target_unsupported names action, accepts and found on actionability/35",
+        || {
+            assert_eq!(outcome.unsupported.code(), ErrorCode::TARGET_UNSUPPORTED);
+            let details: TargetUnsupportedDetails = outcome.unsupported.details().unwrap();
+            assert_eq!(details.action, "locator.fill");
+            assert_ne!(details.accepts, "");
+            assert!(details.found.starts_with("<div"), "{}", details.found);
+        },
+    );
+    case.check(
+        "selector_invalid rejects text= and :has-text() naming the locator method",
+        || {
+            assert_eq!(
+                outcome.invalid_text_engine.code(),
+                ErrorCode::SELECTOR_INVALID
+            );
+            let text_details: SelectorInvalidDetails =
+                outcome.invalid_text_engine.details().unwrap();
+            assert_eq!(text_details.selector, "text=Save Draft");
+            assert!(
+                text_details.fix.contains("getByText"),
+                "{}",
+                text_details.fix
+            );
+
+            assert_eq!(outcome.invalid_has_text.code(), ErrorCode::SELECTOR_INVALID);
+            let has_text_details: SelectorInvalidDetails =
+                outcome.invalid_has_text.details().unwrap();
+            assert_eq!(has_text_details.selector, "button:has-text('Save')");
+            assert!(
+                has_text_details.fix.contains("hasText"),
+                "{}",
+                has_text_details.fix
+            );
+        },
+    );
 }

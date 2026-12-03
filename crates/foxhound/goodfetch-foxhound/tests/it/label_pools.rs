@@ -19,8 +19,8 @@ use goodfetch_test_support::{
 };
 use serde_json::{Value, json};
 
-use crate::attached_with;
 use crate::frontier::{Inside, crawl_declaring};
+use crate::{attached_with, cli_engine, send_progress_poll};
 
 /// The Proving ground's seed.
 const SEED: u64 = 773;
@@ -34,19 +34,6 @@ fn engine(env: &TestEnv) -> Attached {
     attached_with(env, Some(Duration::from_secs(60)), |command| {
         command.env(BROWSERS_PATH_VARIABLE, &cache);
     })
-}
-
-/// Like [`engine`], connected as the CLI surface so a test may answer
-/// engine-raised Human pauses with `page.pause_answer` (ADR 0092).
-fn cli_engine(env: &TestEnv) -> Attached {
-    let cache = browser_cache(env).expect("Playwright's Chrome for Testing is installed");
-    crate::opened_by(
-        Attached::start_with(env, crate::FOXHOUND, Duration::from_secs(60), |command| {
-            command.env(BROWSERS_PATH_VARIABLE, &cache);
-        }),
-        goodfetch_test_client::Hello::needing(goodfetch_protocol::catalog::Product::Foxhound)
-            .surface(goodfetch_protocol::connection::Surface::Cli),
-    )
 }
 
 /// The settings of a crawl that reaches every host of `proving_ground`,
@@ -446,21 +433,6 @@ fn an_anonymous_label_and_a_logged_in_label_do_not_share_sessions() {
     );
 }
 
-/// Sends one `run.progress` poll on `engine` for `run_id`.
-fn send_progress_poll(engine: &mut Attached, run_id: &str, seq: &mut u64, after: Option<u64>) {
-    *seq += 1;
-    let mut params = json!({ "run_id": run_id });
-    if let Some(after) = after {
-        params["after"] = json!(after);
-    }
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": format!("progress-{seq}"),
-        "method": "run.progress",
-        "params": params,
-    }));
-}
-
 /// Answers any newly seen Human pause in a `run.progress` `result` and chains
 /// the next `run.progress` poll.
 fn answer_progress_pauses(
@@ -830,4 +802,88 @@ fn borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_
         "seen: {seen:?}"
     );
     let _ = debugged.process.stop();
+}
+
+/// An exempt `profile_directory` Label running on a non-browser tier
+/// (`fetch.tier: "browser_fetch"`) escalates a retiring 403 `ip_block` to the
+/// browser and raises a `challenge_ladder` Human pause with zero rotation or
+/// retirement (ADR 0056).
+///
+/// Covers: story:6-254
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test prepares a temporary Profile directory from outside any async worker"
+)]
+fn exempt_profile_directory_on_browser_fetch_escalates_retiring_block_to_human_pause() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = cli_engine(&env);
+
+    let profile = tempfile::tempdir().unwrap();
+    let marker = profile.path().join("Default").join("Preferences");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
+    std::fs::write(profile.path().join("Last Version"), "135.0.0.0").unwrap();
+
+    let mut run_settings = settings(&proving_ground, "browser_fetch");
+    run_settings["session"]["pool"]["max_uses"] = json!(1);
+
+    let no_cookie = |_: &str, _: usize| None;
+    let (finished, pauses, seen) = crawl_answering_pauses(
+        &mut engine,
+        "exempt-browser-fetch",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "mine"),
+            seed(&proving_ground, "/corpus/ip-block", "mine"),
+            seed(&proving_ground, "/corpus/article?n=2", "mine"),
+        ],
+        &json!({
+            "mine": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "profile_directory",
+                            "path": profile.path(),
+                            "browser": "chromium",
+                            "domains": [HOST],
+                        }
+                    }
+                }
+            },
+        }),
+        &run_settings,
+        &no_cookie,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        pauses.len(),
+        1,
+        "expected exactly 1 Human pause on browser_fetch ip_block: {pauses:?}"
+    );
+    assert_eq!(
+        pauses[0]["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" })
+    );
+    let mine_sessions: std::collections::BTreeSet<&str> = seen
+        .iter()
+        .filter(|entry| entry.label == "mine")
+        .map(|entry| entry.session.as_str())
+        .collect();
+    assert_eq!(
+        mine_sessions,
+        ["mine.session-1"].into(),
+        "exempt Session must never rotate or retire: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|entry| entry.tier == json!("browser_fetch")),
+        "expected non-blocked pages to serve on browser_fetch: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|entry| entry.tier == json!("browser")),
+        "expected blocked page to escalate to browser for Human pause: {seen:?}"
+    );
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
 }

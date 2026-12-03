@@ -984,3 +984,94 @@ fn placed_run_start_error_reply_does_not_cache_route() {
         lead_owner.stop().await;
     });
 }
+
+/// `[group_member.<name>]` `session.pool.sources` advertises machine-bound
+/// source keys in `MemberCapabilities.session_sources` (deduplicated against
+/// `session.source`).
+///
+/// Covers: story:6-252, story:6-254
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test writes a temporary user configuration file from outside any async worker"
+)]
+fn read_local_capabilities_advertises_group_member_session_pool_sources() {
+    use crate::group::placement::machine_bound_source_key;
+    use crate::home::Home;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let id = identity();
+    let files = SettingsFiles::of(&home, &id.product_version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        r#"
+version = "0.1"
+
+[group_member.member-a.session.source]
+kind = "profile_directory"
+path = "/srv/profiles/shared"
+browser = "chrome"
+domains = ["example.com"]
+
+[[group_member.member-a.session.pool.sources]]
+kind = "cdp_url"
+url = "ws://127.0.0.1:9222/devtools/browser/pool"
+domains = ["example.com"]
+"#,
+    )
+    .unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let settings = Settings::new(files, Product::Foxhound, owner.part("settings"));
+        settings.set_group_member(Some("member-a".to_owned()));
+
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            PeerServices {
+                settings: Some(settings),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
+        let caps = member_a.peering.read_local_capabilities().await;
+        let expected_profile = machine_bound_source_key(&SessionSource::ProfileDirectory {
+            path: "/srv/profiles/shared".to_owned(),
+            browser: BrowserName::Chrome,
+            chromium_profile: None,
+            domains: vec!["example.com".to_owned()],
+        })
+        .unwrap();
+        let expected_cdp = machine_bound_source_key(&SessionSource::CdpUrl {
+            url: "ws://127.0.0.1:9222/devtools/browser/pool".to_owned(),
+            headers: None,
+            exclusive: None,
+            domains: Some(vec!["example.com".to_owned()]),
+        })
+        .unwrap();
+        assert!(
+            caps.session_sources.contains(&expected_profile),
+            "expected {expected_profile} in {:?}",
+            caps.session_sources
+        );
+        assert!(
+            caps.session_sources.contains(&expected_cdp),
+            "expected {expected_cdp} in {:?}",
+            caps.session_sources
+        );
+
+        drop(member_a);
+        owner.stop().await;
+        lead_owner.stop().await;
+    });
+}

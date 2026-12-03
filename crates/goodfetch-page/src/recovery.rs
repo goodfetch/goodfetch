@@ -780,6 +780,12 @@ pub fn is_login_redirect(requested: &str, reached: &str) -> bool {
     login_path(reached) && !same_document(requested, reached)
 }
 
+/// Whether `url`'s last path segment, any extension aside, is a login page's
+/// (ADR 0006).
+pub fn is_login_path(url: &str) -> bool {
+    login_path(url)
+}
+
 /// Whether `url`'s last path segment, any extension aside, is a login
 /// page's.
 fn login_path(url: &str) -> bool {

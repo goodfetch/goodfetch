@@ -143,6 +143,39 @@ fn opened_by(mut engine: Attached, hello: Hello) -> Attached {
     engine.declaring_by_default(&PUSHED_INTO)
 }
 
+/// An Attached Foxhound engine connected as the CLI surface so tests may
+/// answer engine-raised Human pauses with `page.pause_answer` (ADR 0092).
+pub(crate) fn cli_engine(env: &TestEnv) -> Attached {
+    let cache = goodfetch_test_support::browser_cache(env)
+        .expect("Playwright's Chrome for Testing is installed");
+    opened_by(
+        Attached::start_with(env, FOXHOUND, Duration::from_secs(60), |command| {
+            command.env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &cache);
+        }),
+        Hello::needing(Product::Foxhound).surface(goodfetch_protocol::connection::Surface::Cli),
+    )
+}
+
+/// Sends one `run.progress` poll on `engine` for `run_id`.
+pub(crate) fn send_progress_poll(
+    engine: &mut Attached,
+    run_id: &str,
+    seq: &mut u64,
+    after: Option<u64>,
+) {
+    *seq += 1;
+    let mut params = serde_json::json!({ "run_id": run_id });
+    if let Some(after) = after {
+        params["after"] = serde_json::json!(after);
+    }
+    engine.send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": format!("progress-{seq}"),
+        "method": "run.progress",
+        "params": params,
+    }));
+}
+
 mod addresses;
 mod admission;
 mod analysis_budget;

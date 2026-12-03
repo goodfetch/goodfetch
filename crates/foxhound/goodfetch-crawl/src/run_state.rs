@@ -66,9 +66,7 @@ use goodfetch_fetch_tier::{
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_session_pool::{
-    Effect, LabelPools, PoolKey, PoolSettings, SendsFrom, SessionPool, Wanted,
-};
+use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom, SessionPool, Wanted};
 use rusqlite::Connection;
 
 use crate::hooks::Hooks;
@@ -162,6 +160,12 @@ pub(crate) struct DrawnSession {
     pub(crate) local: Local,
     /// The client it sends from.
     pub(crate) sends_from: SendsFrom,
+    /// Whether this Session's pool is exempt from rotation and retirement
+    /// (ADR 0056: a Profile directory used in place or a Borrowed browser).
+    pub(crate) exempt: bool,
+    /// Whether this Session's pool holds a login (from `session.source`,
+    /// `session.pool.sources`, or a Label's `login` step).
+    pub(crate) holds_login: bool,
 }
 
 /// A work item leased, with the Session drawn for its attempt, how its
@@ -937,7 +941,7 @@ impl RunState {
             )
             .expect("invariant: a draw that holds a place always draws a Session");
         self.drawn_session(
-            (&escalated.labels.pools, &escalated.pool),
+            (&escalated.labels, &escalated.pool),
             session,
             (SendsFrom::Browser, escalated.place.clone()),
         )
@@ -1344,18 +1348,14 @@ impl RunState {
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
-        let session = self.drawn_session((&labels.pools, key), session, (sends_from, place));
+        let session = self.drawn_session((labels, key), session, (sends_from, place));
         let transport_wanted = Wanted {
             sends_from: SendsFrom::Transport,
             ..wanted
         };
         let transport = planned.from_transport.then(|| {
             let transport = self.transport(key, &transport_wanted, drawing);
-            self.drawn_session(
-                (&labels.pools, key),
-                transport,
-                untaken(SendsFrom::Transport),
-            )
+            self.drawn_session((labels, key), transport, untaken(SendsFrom::Transport))
         });
         // A site file is never read from a browser page, nor from a client
         // other than a Session's own transport (#2422). A pool that holds a
@@ -1381,11 +1381,7 @@ impl RunState {
                 })
                 .flatten()
                 .map(|reader| {
-                    self.drawn_session(
-                        (&labels.pools, &reading),
-                        reader,
-                        untaken(SendsFrom::Transport),
-                    )
+                    self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
                 });
         let Planned { leased, chosen, .. } = planned;
         Ok(Drawn {
@@ -1416,24 +1412,35 @@ impl RunState {
     /// first page, with its local addresses.
     fn drawn_session(
         &self,
-        (pools, key): (&LabelPools, &PoolKey),
+        (labels, key): (&crate::labels::Declared, &PoolKey),
         session: ServingSession,
         (sends_from, place): (SendsFrom, HeldPlace),
     ) -> DrawnSession {
+        let source = labels
+            .pools
+            .source_at(key, self.pool.source_ordinal(&session.id));
+        let source_origin = (*key == PoolKey::Run && source.as_ref().is_some_and(Option::is_some))
+            .then(|| labels.run_pool_sources_origin())
+            .flatten();
         let in_browser = PooledSession {
             id: session.id.clone(),
-            source: pools.source_at(key, self.pool.source_ordinal(&session.id)),
+            source,
+            source_origin,
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
             local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
+        let exempt = sends_from == SendsFrom::Browser && self.pool.is_exempt(key);
+        let holds_login = labels.pool_holds_login(key);
         DrawnSession {
             session,
             in_browser,
             local,
             sends_from,
+            exempt,
+            holds_login,
         }
     }
 

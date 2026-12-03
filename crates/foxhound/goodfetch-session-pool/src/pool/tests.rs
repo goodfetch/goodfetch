@@ -1791,6 +1791,8 @@ fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate
     let mut pool = pool(7)
         .with_ladder(ladder)
         .with_exempt_pools(BTreeSet::from([exempt_pool.clone()]));
+    assert!(pool.is_exempt(&exempt_pool));
+    assert!(!pool.is_exempt(&rotating_pool));
     let settings = PoolSettings {
         max_size: 1,
         max_uses: 1,

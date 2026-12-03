@@ -34,6 +34,7 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_HANDLER_FAILED, FETCH_KIND, FETCH_REQUEST, FetchBackendUnavailableDetails,
     FetchHandlerFailedDetails, FetchRequestParams, FetchRequestResult,
 };
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::page::access_mode::BROWSER_ACCESS_MODE;
 use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchHeader};
 use goodfetch_protocol::result_document::Outcome;
@@ -878,23 +879,32 @@ impl Transport for FetchBackendTransport {
     }
 }
 
-/// Whether `resolved` configures a logged-in Session (`session.source`) or
-/// HTTP credentials (`session.http_credentials`), which must never cross into
-/// a Fetch backend (story 7-205).
+/// Whether `resolved` configures a logged-in Session (`session.source`,
+/// `session.pool.sources`) or HTTP credentials (`session.http_credentials`),
+/// which must never cross into a Fetch backend (story 7-205, story 6-252).
 fn resolved_carries_session_credentials(resolved: &Resolved) -> bool {
     !resolved.value(&SESSION_SOURCE).is_null()
+        || resolved
+            .value(&SESSION_POOL_SOURCES)
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
         || resolved
             .value(&SESSION_HTTP_CREDENTIALS)
             .as_array()
             .is_some_and(|entries| !entries.is_empty())
 }
 
-/// Whether a Label's `session.*` overrides set `session.source` or non-empty
-/// `session.http_credentials` (story 7-205).
+/// Whether a Label's `session.*` overrides set `session.source`, non-empty
+/// `session.pool.sources`, or non-empty `session.http_credentials`
+/// (story 7-205, story 6-252).
 fn values_carry_session_credentials(values: &Values) -> bool {
     values
         .get(SESSION_SOURCE.name)
         .is_some_and(|v| !v.is_null())
+        || values
+            .get(SESSION_POOL_SOURCES.name)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| !entries.is_empty())
         || values
             .get(SESSION_HTTP_CREDENTIALS.name)
             .and_then(serde_json::Value::as_array)
@@ -1912,5 +1922,67 @@ mod tests {
         )
         .unwrap();
         assert!(super::resolved_carries_session_credentials(&with_creds));
+    }
+
+    /// Run-level and Label-level non-empty `session.pool.sources` mark
+    /// `authenticated_session` so `FetchBackendTransport` bypasses the Fetch
+    /// backend even on forced `fetch.tier: "http"`, while empty `[]` and
+    /// `null` do not.
+    ///
+    /// Covers: story:6-252, story:7-205, story:7-207
+    #[test]
+    fn session_credentials_detection_flags_non_empty_session_pool_sources() {
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_protocol::catalog::Product;
+        use serde_json::{Map, json};
+
+        let mut pool_map = Map::new();
+        pool_map.insert(
+            "session".to_owned(),
+            json!({
+                "pool": {
+                    "sources": [{ "kind": "saved_identity", "name": "member" }]
+                }
+            }),
+        );
+        let pool_values = Values::read(SettingsLayer::Run, &pool_map, Product::Foxhound).unwrap();
+        assert!(super::values_carry_session_credentials(&pool_values));
+        let run_pooled = resolve(
+            &Layers {
+                run: pool_values,
+                ..Default::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        assert!(super::resolved_carries_session_credentials(&run_pooled));
+
+        for empty in [json!([]), json!(null)] {
+            let mut empty_map = Map::new();
+            empty_map.insert(
+                "session".to_owned(),
+                json!({ "pool": { "sources": empty } }),
+            );
+            let empty_values =
+                Values::read(SettingsLayer::Run, &empty_map, Product::Foxhound).unwrap();
+            assert!(
+                !super::values_carry_session_credentials(&empty_values),
+                "empty/null session.pool.sources must not flag credentials: {empty}"
+            );
+            let run_empty = resolve(
+                &Layers {
+                    run: empty_values,
+                    ..Default::default()
+                },
+                Product::Foxhound,
+                Product::Foxhound,
+            )
+            .unwrap();
+            assert!(
+                !super::resolved_carries_session_credentials(&run_empty),
+                "empty/null session.pool.sources must not flag resolved credentials: {empty}"
+            );
+        }
     }
 }

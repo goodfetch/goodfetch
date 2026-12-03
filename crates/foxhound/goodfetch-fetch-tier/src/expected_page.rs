@@ -145,6 +145,37 @@ fn found(
 /// What names a document's robots `meta` elements, among others.
 pub(crate) const ROBOTS: &str = "meta[name]";
 
+/// What names a document's typed `input` elements, for ADR 0006's built-in
+/// password-field check on resumed non-browser pages.
+const INPUT_TYPE: &str = "input[type]";
+
+/// Whether `html` served at `url` is a non-login path containing an
+/// `<input type="password">` without `autocomplete="new-password"` (ADR 0006).
+pub(crate) fn has_login_password_input(url: &str, html: &str, work: &CountedWork) -> bool {
+    if goodfetch_page::is_login_path(url) {
+        return false;
+    }
+    let mut parsed = None;
+    let inputs = work.literal_selector(Row::PageSelectorCompilations, INPUT_TYPE);
+    let document = parsed_once(&mut parsed, html, work);
+    document
+        .select_matcher(&inputs)
+        .nodes()
+        .iter()
+        .filter(|input| {
+            input
+                .attr("type")
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("password"))
+        })
+        .any(|input| {
+            !input.attr("autocomplete").is_some_and(|value| {
+                value
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("new-password"))
+            })
+        })
+}
+
 /// The `content` of each robots `meta` element of `document`, `named`
 /// being [`ROBOTS`]' matcher.
 pub(crate) fn robots_in(document: &ParsedHtml, named: &dom_query::Matcher) -> Vec<String> {

@@ -60,6 +60,7 @@ use goodfetch_protocol::foxhound::fetch::{
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
@@ -67,6 +68,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
     SettingsLayer,
@@ -261,7 +263,8 @@ impl FetchTiers {
         labels: &LabelSettings,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        goodfetch_page::run_signing_plan(settings, context)?;
+        let pool_sources = run_pool_sources(settings);
+        goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;
@@ -759,6 +762,7 @@ impl FetchTiers {
         let light_pooled = PooledSession {
             id: light_session_id(&pooled.id),
             source: Some(None),
+            source_origin: None,
             address_ordinal: pooled.address_ordinal,
             proxy_kind: pooled.proxy_kind,
             place: pooled.place.clone(),
@@ -1216,6 +1220,30 @@ impl FetchTiers {
                 Unserved::Refused(error) => Judged::Failed(error),
             },
         })
+    }
+
+    /// Whether the served page `page_id` is an HTML document on a non-login
+    /// path containing an `<input type="password">` without
+    /// `autocomplete="new-password"` (ADR 0006, #2393). Invoked only when a
+    /// resumed pool Session's first page (`revalidate: true`) has no declared
+    /// `session.page_check`.
+    pub async fn has_login_password_input(&self, page_id: &PageId) -> bool {
+        let Some(page) = self.served_page(page_id) else {
+            return false;
+        };
+        if page.not_document().is_some() {
+            return false;
+        }
+        let document = Arc::clone(page.document());
+        let run = Arc::clone(&document.run);
+        let identity = &run.identity;
+        let work = identity.metrics().counted_work().clone();
+        identity
+            .owner()
+            .analysis(identity.metrics().counted_work(), move || {
+                expected_page::has_login_password_input(&document.url, &document.html, &work)
+            })
+            .await
     }
 
     /// The Block cause of the served page `page_id`'s document, as the
@@ -1973,4 +2001,15 @@ impl HandlerPages for FetchTiers {
     fn opened(&self, pages: Arc<dyn BrowserPages>) {
         self.served.set_browser(pages);
     }
+}
+
+/// The Run's resolved `session.pool.sources` list, empty when unset or `null`.
+pub(crate) fn run_pool_sources(settings: &Resolved) -> Vec<SessionSource> {
+    let Some(effective) = settings.effective(&SESSION_POOL_SOURCES) else {
+        return Vec::new();
+    };
+    serde_json::from_value::<Option<Vec<SessionSource>>>(effective.value.clone())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }

@@ -1024,6 +1024,60 @@ fn session_pool_sources_refuses_a_subdomain_in_domains() {
     );
 }
 
+/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn session_pool_sources_refuses_exempt_sources_in_multi_entry_list_and_allows_single_entry() {
+    for list in [
+        json!([
+            { "kind": "saved_identity", "name": "alice" },
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] }
+        ]),
+        json!([
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] },
+            { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1", "domains": ["example.com"] }
+        ]),
+    ] {
+        let refused = Values::read(
+            SettingsLayer::Run,
+            &json!({ "session": { "pool": { "sources": list } } })
+                .as_object()
+                .unwrap()
+                .clone(),
+            Product::Foxhound,
+        )
+        .expect_err("multi-entry session.pool.sources with an exempt source must be refused");
+
+        assert!(
+            matches!(
+                refused,
+                SettingsError::Invalid { ref key, .. } if key == "session.pool.sources"
+            ),
+            "{refused:?}"
+        );
+    }
+
+    Values::read(
+        SettingsLayer::Run,
+        &json!({
+            "session": {
+                "pool": {
+                    "sources": [{
+                        "kind": "profile_directory",
+                        "path": "/tmp/profile",
+                        "browser": "chrome",
+                        "domains": ["example.com"],
+                    }]
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        Product::Foxhound,
+    )
+    .expect("single-entry exempt session.pool.sources remains valid");
+}
+
 /// Covers: story:3-90, setting:session.source
 #[test]
 fn a_recipe_exposes_session_source_for_its_users_to_set() {

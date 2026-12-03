@@ -399,6 +399,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         plan_members_raw: Option<&str>,
         step_evidence_dirs: &[String],
+        docs_site_prebuilt: Option<bool>,
     ) -> bool {
         if !self.run_mode.is_planned()
             || self.planned_head == "none"
@@ -431,6 +432,12 @@ impl ProcessStepExecutor {
             && let Some(filter) = &self.vitest_t2_tags_filter
         {
             extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
+        }
+        if let Some(prebuilt) = docs_site_prebuilt {
+            extra_env.push((
+                "GOODFETCH_DOCS_SITE_PREBUILT",
+                if prebuilt { "1" } else { "0" }.to_owned(),
+            ));
         }
         let extra_env_refs: Vec<(&str, &str)> =
             extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -860,7 +867,12 @@ impl ProcessStepExecutor {
         let log_path = self.root.join(format!("target/t2-logs/{step_name}.log"));
         let log_opt = self.fail_fast.then_some(log_path.as_path());
         let suite_args = suite_command_args(request, suite_name);
-        let extra_env_owned = self.unplanned_suite_env(step_name, &ev_dir, &suite_args);
+        let docs_site_prebuilt = self
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file();
+        let extra_env_owned =
+            self.unplanned_suite_env(step_name, &ev_dir, &suite_args, docs_site_prebuilt);
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -919,6 +931,7 @@ impl ProcessStepExecutor {
             nextest_status,
             audit_failed,
             elapsed,
+            docs_site_prebuilt,
         )
     }
 
@@ -927,6 +940,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         ev_dir: &str,
         suite_args: &[String],
+        docs_site_prebuilt: bool,
     ) -> Vec<(&'static str, String)> {
         let docs_counts_dir = self.root.join("target/docs-samples-counts");
         let _ = std::fs::create_dir_all(&docs_counts_dir);
@@ -950,11 +964,7 @@ impl ProcessStepExecutor {
                 expected_docs_products(suite_args).to_owned(),
             ),
         ];
-        if self
-            .root
-            .join("target/docs-site/build/sitemap.xml")
-            .is_file()
-        {
+        if docs_site_prebuilt {
             env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1".to_owned()));
         }
         if step_name == "t2-suite" {
@@ -981,6 +991,7 @@ impl ProcessStepExecutor {
         nextest_status: i32,
         audit_failed: bool,
         elapsed: u64,
+        docs_site_prebuilt: bool,
     ) -> Result<RawExecutionResult, FatalGateError> {
         let step_evidence_dirs = vec![ev_dir.to_owned()];
         let raw_exit = status;
@@ -998,6 +1009,7 @@ impl ProcessStepExecutor {
                 step_name,
                 request.plan_members_raw.as_deref(),
                 &step_evidence_dirs,
+                Some(docs_site_prebuilt),
             );
         if inv_failed && status == 0 {
             status = 1;
@@ -1420,6 +1432,10 @@ impl ProcessStepExecutor {
         rust_crates: &[String],
     ) -> Result<RawExecutionResult, FatalGateError> {
         let target = self.root.join("target");
+        let docs_site_prebuilt = self
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file();
         let owned_paths = prepare_chunked_dirs(&target, step_name);
         let paths = owned_paths.as_paths();
         let chunked_rust =
@@ -1499,6 +1515,7 @@ impl ProcessStepExecutor {
                 state.doctests_failed,
                 request.node.demand,
                 chunked_rust,
+                docs_site_prebuilt,
                 &paths,
             )?;
             non_rust_waived = state.merge_non_rust(nr, self.is_dirty_halted());
@@ -1510,6 +1527,7 @@ impl ProcessStepExecutor {
             &paths,
             state,
             non_rust_waived,
+            docs_site_prebuilt,
             start,
             started_epoch,
             cg_dir.as_deref(),
@@ -1561,6 +1579,7 @@ impl ProcessStepExecutor {
         paths: &ChunkedPaths<'_>,
         mut state: ChunkedSuiteState,
         non_rust_waived: bool,
+        docs_site_prebuilt: bool,
         start: Instant,
         started_epoch: i64,
         cg_dir: Option<&Path>,
@@ -1589,6 +1608,7 @@ impl ProcessStepExecutor {
                 step_name,
                 request.plan_members_raw.as_deref(),
                 &ev_dirs_snapshot,
+                Some(docs_site_prebuilt),
             )
         {
             inv_failed = true;
@@ -1930,6 +1950,7 @@ impl ProcessStepExecutor {
         doctests_failed: bool,
         parent_demand: ResourceDemand,
         tools_already_built: bool,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
     ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
@@ -1970,7 +1991,7 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
-            extra_env: build_non_rust_extra_env(&self.root, extra_env, paths),
+            extra_env: build_non_rust_extra_env(extra_env, paths, docs_site_prebuilt),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
@@ -2166,9 +2187,9 @@ fn build_rust_chunk_env(
 }
 
 fn build_non_rust_extra_env(
-    root: &Path,
     extra_env: &[(&str, &str)],
     paths: &ChunkedPaths<'_>,
+    docs_site_prebuilt: bool,
 ) -> Vec<(String, String)> {
     let mut sub_extra: Vec<(String, String)> = extra_env
         .iter()
@@ -2201,7 +2222,7 @@ fn build_non_rust_extra_env(
     ));
     sub_extra.push(("GOODFETCH_DOCS_AXE_SEPARATE".to_owned(), "1".to_owned()));
     sub_extra.push(("GOODFETCH_DOCS_LINKS_SEPARATE".to_owned(), "1".to_owned()));
-    if root.join("target/docs-site/build/sitemap.xml").is_file() {
+    if docs_site_prebuilt {
         sub_extra.push(("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned()));
     }
     sub_extra
@@ -2502,6 +2523,7 @@ impl ProcessStepExecutor {
                 step,
                 request.plan_members_raw.as_deref(),
                 &step_evidence_dirs,
+                None,
             );
         if inv_failed && status == 0 {
             status = 1;

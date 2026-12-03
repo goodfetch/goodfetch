@@ -1014,18 +1014,16 @@ fn live_listing_bytes(
     {
         extra_args.push(format!("--tags-filter={}", filter.trim()));
     }
-    let mut extra_env: Vec<(&str, &str)> = Vec::new();
-    if runner == Runner::Playwright && matches!(step, "t2-suite" | "pre-merge") {
-        extra_env.push(("GOODFETCH_DOCS_AXE_SEPARATE", "1"));
-        extra_env.push(("GOODFETCH_DOCS_LINKS_SEPARATE", "1"));
-        if environment
-            .root
-            .join("target/docs-site/build/sitemap.xml")
-            .is_file()
-        {
-            extra_env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1"));
-        }
-    }
+    let prebuilt_override = std::env::var("GOODFETCH_DOCS_SITE_PREBUILT").ok();
+    let extra_env = if runner == Runner::Playwright {
+        playwright_listing_extra_env(
+            environment.root.as_path(),
+            step,
+            prebuilt_override.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
     listing::output_with_options(
         runner,
         environment.root.as_path(),
@@ -1041,6 +1039,29 @@ fn live_listing_bytes(
             extra_env: &extra_env,
         },
     )
+}
+
+fn playwright_listing_extra_env(
+    root: &Path,
+    step: &str,
+    prebuilt_override: Option<&str>,
+) -> Vec<(&'static str, &'static str)> {
+    if !matches!(step, "t2-suite" | "pre-merge") {
+        return Vec::new();
+    }
+    let mut extra_env = vec![
+        ("GOODFETCH_DOCS_AXE_SEPARATE", "1"),
+        ("GOODFETCH_DOCS_LINKS_SEPARATE", "1"),
+    ];
+    let prebuilt = match prebuilt_override.map(str::trim).filter(|v| !v.is_empty()) {
+        Some("1") => true,
+        Some(_) => false,
+        None => root.join("target/docs-site/build/sitemap.xml").is_file(),
+    };
+    if prebuilt {
+        extra_env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1"));
+    }
+    extra_env
 }
 
 /// Maps a gate step name and CI flag to `(cargo_profile, nextest_profile)`,
@@ -1649,5 +1670,42 @@ tests in `` modules: skipped, empty pattern ignored\n";
         let listed = parse_expected_listing(Runner::Vitest, root, json.as_bytes()).unwrap();
         let names: Vec<&str> = listed.iter().map(|t| t.test.as_str()).collect();
         assert_eq!(names, vec!["J-002@sdk-typescript", "legacy-no-mode"]);
+    }
+
+    #[test]
+    fn playwright_listing_env_honors_explicit_prebuilt_zero_even_when_sitemap_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sitemap = root.join("target/docs-site/build/sitemap.xml");
+        std::fs::create_dir_all(sitemap.parent().unwrap()).unwrap();
+        std::fs::write(&sitemap, "<urlset/>").unwrap();
+
+        let with_zero = playwright_listing_extra_env(root, "t2-suite", Some("0"));
+        assert!(
+            !with_zero
+                .iter()
+                .any(|&(k, _)| k == "GOODFETCH_DOCS_SITE_PREBUILT"),
+            "explicit GOODFETCH_DOCS_SITE_PREBUILT=0 must not be overridden by post-hoc sitemap.xml: {with_zero:?}"
+        );
+
+        let with_unset = playwright_listing_extra_env(root, "t2-suite", None);
+        assert!(
+            with_unset.contains(&("GOODFETCH_DOCS_SITE_PREBUILT", "1")),
+            "unset override should fall back to sitemap.xml on disk: {with_unset:?}"
+        );
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let with_one = playwright_listing_extra_env(empty_dir.path(), "pre-merge", Some("1"));
+        assert!(
+            with_one.contains(&("GOODFETCH_DOCS_SITE_PREBUILT", "1")),
+            "explicit GOODFETCH_DOCS_SITE_PREBUILT=1 must apply even without sitemap.xml: {with_one:?}"
+        );
+        let with_unset_missing = playwright_listing_extra_env(empty_dir.path(), "pre-merge", None);
+        assert!(
+            !with_unset_missing
+                .iter()
+                .any(|&(k, _)| k == "GOODFETCH_DOCS_SITE_PREBUILT"),
+            "unset override without sitemap.xml must not set prebuilt: {with_unset_missing:?}"
+        );
     }
 }

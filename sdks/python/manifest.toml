@@ -997,6 +997,15 @@ form = "read"
 [[member]]
 package = "goodfetch_collie"
 receiver = "Response"
+member = "redirect_chain"
+entry = "none"
+reason = "Redirect hops followed to reach this response, in order, each refresh hop marked (ADR 0118)."
+words = ["redirect", "chain"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Response"
 member = "body"
 entry = "response.body"
 words = ["body"]
@@ -1100,6 +1109,15 @@ member = "from_service_worker"
 entry = "none"
 reason = "Whether a site's service worker supplied it, from its own cache or through its own fetch (ADR 0121)."
 words = ["from", "service", "worker"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncResponse"
+member = "redirect_chain"
+entry = "none"
+reason = "Redirect hops followed to reach this response, in order, each refresh hop marked (ADR 0118)."
+words = ["redirect", "chain"]
 form = "read"
 
 [[member]]

@@ -33,6 +33,7 @@ fn leased(n: u64, domains: u64) -> Leased {
             url: format!("https://site-{n}.test/"),
             label: "seed".to_owned(),
             payload: None,
+            depth: 0,
             method: HttpMethod::get(),
             body: None,
             headers: std::collections::BTreeMap::new(),

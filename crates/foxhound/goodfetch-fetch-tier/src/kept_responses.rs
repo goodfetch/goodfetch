@@ -383,6 +383,7 @@ impl ResponseObserver for KeptResponses {
                 encoding: None,
                 request_id: response.request_id.to_owned(),
                 from_service_worker: response.from_service_worker,
+                redirect_chain: Vec::new(),
             };
             let body_len = u64::try_from(response.body_length).unwrap_or(u64::MAX);
             let kept_body = match body {

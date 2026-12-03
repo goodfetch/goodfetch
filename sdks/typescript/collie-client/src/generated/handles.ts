@@ -651,6 +651,16 @@ export class Page extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.
+   *
+   * @experimental
+   */
+  async content(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageContent["content"]> {
+    warnExperimental("page.content");
+    return (await this.#host.call("page.content", { pageId: this.#host.id }, { signal: options.signal })).content;
+  }
+
+  /**
    * Runs a page function in the page's main frame with its one JSON argument, in the main world, where the page's globals are, or in an isolated world the page neither sees nor hooks, and answers its result, awaited, as JSON; a result of `undefined` answers no value. A value outside JSON in the result raises `page_value_invalid` naming its path and kind, and an exception thrown in the page `page_function_failed`. It is no gesture: it runs beside the page's actions. A main-world call is marked in the Session's Provenance.
    *
    * @experimental

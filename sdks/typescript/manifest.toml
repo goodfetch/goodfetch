@@ -2236,6 +2236,15 @@ form = "read"
 [[member]]
 package = "@goodfetch/collie-client"
 receiver = "Response"
+member = "redirectChain"
+entry = "none"
+reason = "Redirect hops followed to reach this response, in order, each refresh hop marked (ADR 0118)."
+words = ["redirect", "chain"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Response"
 member = "body"
 entry = "response.body"
 words = ["body"]

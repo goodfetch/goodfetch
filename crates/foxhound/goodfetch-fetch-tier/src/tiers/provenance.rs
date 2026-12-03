@@ -556,5 +556,6 @@ pub(in crate::tiers) fn page_response(
         encoding: None,
         request_id,
         from_service_worker: false,
+        redirect_chain: Vec::new(),
     }
 }

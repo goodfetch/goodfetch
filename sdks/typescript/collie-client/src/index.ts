@@ -142,6 +142,7 @@ export type {
   RecordingMode,
   RecordingSaved,
   Reported,
+  ResponseRedirect,
   RunOrigin,
   RunProgress,
   RunReport,

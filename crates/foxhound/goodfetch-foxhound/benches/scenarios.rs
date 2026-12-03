@@ -762,6 +762,7 @@ impl BrowserPages for ScriptedBrowser {
                 encoding: Some("UTF-8".to_owned()),
                 request_id: format!("scripted-request-{number}"),
                 from_service_worker: false,
+                redirect_chain: Vec::new(),
             };
             Ok((
                 page_id,

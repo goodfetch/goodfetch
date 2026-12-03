@@ -571,7 +571,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
     let mut statement = connection.prepare_cached("UPDATE work_items SET status = 'leased', attempts = attempts + 1, lease_epoch = lease_epoch + 1
          WHERE id = ?1 AND status = 'pending'
          RETURNING id, url, label, attempts, lease_epoch, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers")?;
+             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers, depth")?;
     leased_rows(connection, &mut statement, ids)
 }
 
@@ -581,7 +581,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
 pub(crate) fn leasable(connection: &Connection, ids: &[String]) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, url, label, attempts + 1, lease_epoch + 1, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers
+             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers, depth
          FROM work_items WHERE id = ?1 AND status = 'pending'",
     )?;
     leased_rows(connection, &mut statement, ids)
@@ -616,7 +616,7 @@ pub(crate) fn leasable_revisits(
     let mut statement = connection.prepare_cached(
         "SELECT w.id, w.url, w.label, w.attempts + 1, w.lease_epoch + 1, w.domain_key,
                 w.priority, w.position, w.forefront IS NOT NULL, w.method, w.body, 1, w.headers,
-                w.initial_interval_ms, w.secret_headers
+                w.initial_interval_ms, w.secret_headers, w.depth
          FROM work_items w
          WHERE w.id = ?1 AND w.status IN ('succeeded', 'failed', 'unchanged')",
     )?;
@@ -734,6 +734,7 @@ fn leased_rows(
                         url: row.get(1)?,
                         label: row.get(2)?,
                         payload: None,
+                        depth: row.get(15)?,
                         method: HttpMethod::parse(&row.get::<_, String>(9)?).map_err(|error| {
                             rusqlite::Error::FromSqlConversionFailure(
                                 9,

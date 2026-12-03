@@ -412,6 +412,10 @@
           },
           {
             "commands": [],
+            "name": "content"
+          },
+          {
+            "commands": [],
             "name": "formats"
           },
           {
@@ -1086,6 +1090,10 @@
           {
             "commands": [],
             "name": "go-forward"
+          },
+          {
+            "commands": [],
+            "name": "content"
           },
           {
             "commands": [],

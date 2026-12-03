@@ -92,9 +92,10 @@ use goodfetch_protocol::page::session_pages::{
 };
 use goodfetch_protocol::page::{
     Acted, ClickParams, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_CLICK,
-    LOCATOR_FILL, LOCATOR_PRESS, Locator, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK,
-    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams,
-    PageResponse, PressParams, RUN_NEW_PAGE, SessionId, WaitUntil,
+    LOCATOR_FILL, LOCATOR_PRESS, Locator, Navigated, NewPageParams, PAGE_CONTENT, PAGE_FORMATS,
+    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageContent, PageContentParams,
+    PageFormats, PageId, PageOpened, PageParams, PageResponse, PressParams, RUN_NEW_PAGE,
+    SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
@@ -1182,10 +1183,17 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
         ))
 }
 
-/// Adds the handlers of the page's reads, `page.formats` and `page.read`.
+/// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (formatting, reading) = (pages.clone(), pages.clone());
+    let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
     contribution
+        .with_handler(Handler::new(
+            &PAGE_CONTENT,
+            move |params: PageContentParams, context: CallContext| {
+                let pages = content.clone();
+                async move { pages.content(params, Some(&context)).await }
+            },
+        ))
         .with_handler(Handler::new(
             &PAGE_FORMATS,
             move |params: FormatsParams, context: CallContext| {
@@ -2872,6 +2880,38 @@ impl Pages {
     /// page's document, its shadow roots included, on a blocking thread of
     /// its Run's, the Clean-up rules of its Session applied before the main
     /// content (ADR 0047), on a document a fetch tier served those of its
+    /// Reads the page's current HTML document: on a document tier, returns the
+    /// already-decoded HTML directly with zero parses or CPU hand-offs; on a
+    /// browser tier, serializes the live DOM via [`page_reads::document`].
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_CONTENT.name, run_id = tracing::field::Empty))]
+    async fn content(
+        &self,
+        params: PageContentParams,
+        context: Option<&CallContext>,
+    ) -> Result<PageContent, CallError> {
+        if let Some(served) = self.product.document(&params.page_id) {
+            tracing::Span::current().record("run_id", served.run.identity.id().as_str());
+            return Ok(PageContent {
+                content: served.html.to_string(),
+            });
+        }
+        let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
+        let (page, _) = self.open(&params.page_id, deadline, context).await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let cdp = CdpPage::of(&page.driver);
+        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let document = page
+            .life
+            .call(
+                PageEvent::read(for_model),
+                page_reads::document(&cdp, page.run.identity.settings()),
+            )
+            .await?;
+        Ok(PageContent {
+            content: Serialization::Dom.as_content(&document.html),
+        })
+    }
+
     /// Run, as in every tier; Provenance records each call with the rules'
     /// version and what they removed (G6).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]

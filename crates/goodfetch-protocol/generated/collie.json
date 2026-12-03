@@ -11280,6 +11280,39 @@
       "description": "What `page.close` answers.",
       "type": "object"
     },
+    "PageContent": {
+      "description": "What `page.content` answers: the page's current HTML document, decoded as\nUTF-8 text (ADR 0085, ADR 0119).",
+      "properties": {
+        "content": {
+          "arrived_in": "0.1",
+          "description": "The document's HTML content.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "PageContentParams": {
+      "additionalProperties": false,
+      "description": "What `page.content` takes: the page whose HTML content it reads.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
+    },
     "PageCrashedDetails": {
       "description": "What `page_crashed` details.",
       "properties": {
@@ -12163,6 +12196,14 @@
           "arrived_in": "0.1",
           "description": "Its headers, their names lower-cased, as the browser received them.",
           "type": "object"
+        },
+        "redirect_chain": {
+          "arrived_in": "0.1",
+          "description": "Redirect hops followed to reach this response, in order, each refresh\nhop marked (`refresh: true`; ADR 0118). Empty when no redirect occurred.",
+          "items": {
+            "$ref": "#/$defs/ResponseRedirect"
+          },
+          "type": "array"
         },
         "request_id": {
           "arrived_in": "0.1",
@@ -16515,6 +16556,34 @@
         "recording",
         "nearest",
         "fix"
+      ],
+      "type": "object"
+    },
+    "ResponseRedirect": {
+      "description": "One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a\n`Refresh` header / `<meta http-equiv=\"refresh\">` stub (ADR 0118).",
+      "properties": {
+        "refresh": {
+          "arrived_in": "0.1",
+          "description": "Whether this hop was a refresh stub (`Refresh` header or\n`<meta http-equiv=\"refresh\">`) rather than an HTTP 3xx redirect.",
+          "type": "boolean"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "Its HTTP status (such as `301`, `302`, or `200` for a refresh stub).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL that redirected.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "status"
       ],
       "type": "object"
     },
@@ -29083,6 +29152,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/PageClosed"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.content",
+      "params": {
+        "$ref": "#/$defs/PageContentParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/PageContent"
       },
       "stability": "experimental"
     },

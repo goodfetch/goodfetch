@@ -336,6 +336,23 @@ pub struct PageParams {
     pub timeout: Option<Option<u64>>,
 }
 
+/// One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a
+/// `Refresh` header / `<meta http-equiv="refresh">` stub (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseRedirect {
+    /// The URL that redirected.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// Its HTTP status (such as `301`, `302`, or `200` for a refresh stub).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: u16,
+    /// Whether this hop was a refresh stub (`Refresh` header or
+    /// `<meta http-equiv="refresh">`) rather than an HTTP 3xx redirect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub refresh: bool,
+}
+
 /// The response to a request of a page, such as a navigation's document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PageResponse {
@@ -366,6 +383,11 @@ pub struct PageResponse {
     /// through its own fetch (ADR 0121).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub from_service_worker: bool,
+    /// Redirect hops followed to reach this response, in order, each refresh
+    /// hop marked (`refresh: true`; ADR 0118). Empty when no redirect occurred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub redirect_chain: Vec<ResponseRedirect>,
 }
 
 /// What a navigation answers: the document's response, or none for a
@@ -2014,6 +2036,42 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
     schema
 }
 
+/// What `page.content` takes: the page whose HTML content it reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageContentParams {
+    /// The page.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: PageId,
+}
+
+/// What `page.content` answers: the page's current HTML document, decoded as
+/// UTF-8 text (ADR 0085, ADR 0119).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PageContent {
+    /// The document's HTML content.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content: String,
+}
+
+/// `page.content`.
+pub const PAGE_CONTENT: Operation = Operation {
+    name: "page.content",
+    description: "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<PageContentParams>,
+    result: schema_of::<PageContent>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `page.formats`.
 pub const PAGE_FORMATS: Operation = Operation {
     name: "page.formats",
@@ -2044,6 +2102,7 @@ pub const ENTRIES: Entries = Entries {
         PAGE_RELOAD,
         PAGE_GO_BACK,
         PAGE_GO_FORWARD,
+        PAGE_CONTENT,
         PAGE_FORMATS,
         read::PAGE_READ,
         PAGE_BODY,

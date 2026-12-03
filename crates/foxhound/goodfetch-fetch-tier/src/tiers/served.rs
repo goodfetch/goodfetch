@@ -31,7 +31,9 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
-use goodfetch_protocol::page::{BodyHandle, PageAttempt, PageId, PageResponse, SessionId};
+use goodfetch_protocol::page::{
+    BodyHandle, PageAttempt, PageId, PageResponse, ResponseRedirect, SessionId,
+};
 use goodfetch_protocol::run::RunId;
 use tokio::sync::oneshot;
 use url::Url;
@@ -523,6 +525,14 @@ impl Served {
         let page_id = PageId(format!("document-{}", pages.next));
         let mut response = page_response(url, status, headers, format!("{}-response", page_id.0));
         response.encoding = read.map(|read| read.encoding.name().to_owned());
+        response.redirect_chain = redirects
+            .iter()
+            .map(|hop| ResponseRedirect {
+                url: hop.from.to_string(),
+                status: hop.status,
+                refresh: hop.refresh,
+            })
+            .collect();
         pages.open.insert(
             page_id.clone(),
             Arc::new(ServedPage {

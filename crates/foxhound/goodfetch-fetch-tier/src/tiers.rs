@@ -63,7 +63,7 @@ use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, Encodin
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
-    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, ResponseRedirect, SessionId,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -1511,7 +1511,20 @@ impl FetchTiers {
             page_reuse: page_reuse_enabled(&hand_over.run().identity),
             attempt: Some(&attempt),
         };
-        let opened = pages.open(run_id, pooled, own, context).await?;
+        let mut opened = pages.open(run_id, pooled, own, context).await?;
+        let chain = hand_over.browser_chain.redirects();
+        if !chain.is_empty()
+            && let Some(response) = &mut opened.1.response
+        {
+            response.redirect_chain = chain
+                .iter()
+                .map(|hop| ResponseRedirect {
+                    url: hop.from.to_string(),
+                    status: hop.status,
+                    refresh: hop.refresh,
+                })
+                .collect();
+        }
         if let Some(kept) = &hand_over.kept_responses {
             kept.bind_page(&opened.0);
             if let Some(response) = &opened.1.response {

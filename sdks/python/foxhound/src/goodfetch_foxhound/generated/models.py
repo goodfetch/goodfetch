@@ -3039,6 +3039,11 @@ class CrawlRequest(BaseModel):
     )
     body: HttpBody | None = None
     """The body it is sent with, if any."""
+    depth: Annotated[int | None, Field(ge=0)] = 0
+    """
+    Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued
+    child request (ADR 0093).
+    """
     headers: dict[str, str] | None = None
     """Extra request headers carried from its seed or enqueue, if any."""
     id: str

@@ -615,6 +615,7 @@ mod sampled_browser {
                             encoding: Some("UTF-8".to_owned()),
                             request_id: format!("sample-req-{n}"),
                             from_service_worker: false,
+                            redirect_chain: Vec::new(),
                         }),
                     },
                 ))

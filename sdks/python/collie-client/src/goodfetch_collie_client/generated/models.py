@@ -3626,6 +3626,19 @@ class PageClosed(BaseModel):
     )
 
 
+class PageContent(BaseModel):
+    """
+    What `page.content` answers: the page's current HTML document, decoded as
+    UTF-8 text (ADR 0085, ADR 0119).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content: str
+    """The document's HTML content."""
+
+
 class PageCrashedDetails(BaseModel):
     """What `page_crashed` details."""
 
@@ -3871,39 +3884,6 @@ class PageRequestParams(BaseModel):
     """
     url: str
     """The URL."""
-
-
-class PageResponse(BaseModel):
-    """The response to a request of a page, such as a navigation's document."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    encoding: str | None = None
-    """
-    For a navigation's document, the encoding the browser decoded it
-    with, as `document.characterSet` names it, such as `Shift_JIS` (ADR
-    0119); none for another response, and for a navigation that answered
-    at `commit`, before its document was decoded.
-    """
-    from_service_worker: bool
-    """
-    Whether a site's service worker supplied it, from its own cache or
-    through its own fetch (ADR 0121).
-    """
-    headers: dict[str, str]
-    """Its headers, their names lower-cased, as the browser received them."""
-    request_id: str
-    """
-    The engine's ID for its request's hop, which `response.body` takes:
-    its request's `request_id`.
-    """
-    status: Annotated[int, Field(ge=0, le=65535)]
-    """Its HTTP status."""
-    status_text: str
-    """Its status text."""
-    url: str
-    """Its final URL."""
 
 
 class PageStorageResult1(BaseModel):
@@ -5584,6 +5564,26 @@ class ResponseOrigin2(BaseModel):
     kind: Literal["response_recording"]
     recorded_at: PointInTime
     """When the recorded response was received."""
+
+
+class ResponseRedirect(BaseModel):
+    """
+    One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a
+    `Refresh` header / `<meta http-equiv="refresh">` stub (ADR 0118).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    refresh: bool | None = None
+    """
+    Whether this hop was a refresh stub (`Refresh` header or
+    `<meta http-equiv="refresh">`) rather than an HTTP 3xx redirect.
+    """
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status (such as `301`, `302`, or `200` for a refresh stub)."""
+    url: str
+    """The URL that redirected."""
 
 
 class ResponseTruncatedDetails(BaseModel):
@@ -10770,22 +10770,6 @@ class NameNotResolvedDetails(BaseModel):
     """The resolver that found no address."""
 
 
-class Navigated(BaseModel):
-    """
-    What a navigation answers: the document's response, or none for a
-    navigation within the same document, to a URL no server answers, such as
-    `about:blank`, to a file the browser downloads instead of showing, which
-    `page.download` reports, or back or forward from the last entry of the
-    page's history. A 404 or a 500 is a response, a value.
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    response: PageResponse | None = None
-    """The document's response."""
-
-
 class NeedsYouChange2(BaseModel):
     """An item left the list."""
 
@@ -11061,6 +11045,16 @@ class PageCloseParams(BaseModel):
     """
 
 
+class PageContentParams(BaseModel):
+    """What `page.content` takes: the page whose HTML content it reads."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+
+
 class PageDownload(BaseModel):
     """
     What `page.download` reports: a navigation of a page that the browser
@@ -11190,6 +11184,44 @@ class PageRequest(BaseModel):
     """
     url: str
     """Its URL."""
+
+
+class PageResponse(BaseModel):
+    """The response to a request of a page, such as a navigation's document."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    encoding: str | None = None
+    """
+    For a navigation's document, the encoding the browser decoded it
+    with, as `document.characterSet` names it, such as `Shift_JIS` (ADR
+    0119); none for another response, and for a navigation that answered
+    at `commit`, before its document was decoded.
+    """
+    from_service_worker: bool
+    """
+    Whether a site's service worker supplied it, from its own cache or
+    through its own fetch (ADR 0121).
+    """
+    headers: dict[str, str]
+    """Its headers, their names lower-cased, as the browser received them."""
+    redirect_chain: list[ResponseRedirect] | None = None
+    """
+    Redirect hops followed to reach this response, in order, each refresh
+    hop marked (`refresh: true`; ADR 0118). Empty when no redirect occurred.
+    """
+    request_id: str
+    """
+    The engine's ID for its request's hop, which `response.body` takes:
+    its request's `request_id`.
+    """
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status."""
+    status_text: str
+    """Its status text."""
+    url: str
+    """Its final URL."""
 
 
 class PageRouteParams(BaseModel):
@@ -13638,6 +13670,22 @@ class ModelAllowance(BaseModel):
     """The setting that set it, its value and its layer."""
     value: Annotated[int, Field(ge=0)]
     """What it allows: a count, or millionths of the currency."""
+
+
+class Navigated(BaseModel):
+    """
+    What a navigation answers: the document's response, or none for a
+    navigation within the same document, to a URL no server answers, such as
+    `about:blank`, to a file the browser downloads instead of showing, which
+    `page.download` reports, or back or forward from the last entry of the
+    page's history. A 404 or a 500 is a response, a value.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    response: PageResponse | None = None
+    """The document's response."""
 
 
 class NeedsYouChange1(BaseModel):

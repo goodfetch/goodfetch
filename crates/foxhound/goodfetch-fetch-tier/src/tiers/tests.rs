@@ -240,6 +240,8 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
             to: Url::parse("https://site.test/target").unwrap(),
             method: http::Method::POST,
             body: Some(body.clone()),
+            status: 302,
+            refresh: false,
         },
         http::Method::GET,
         None,
@@ -263,6 +265,8 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
             to: Url::parse("https://other.test/blocked").unwrap(),
             method: http::Method::GET,
             body: None,
+            status: 302,
+            refresh: false,
         },
         http::Method::GET,
         None,
@@ -278,6 +282,8 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
             to: Url::parse("https://site.test/kept").unwrap(),
             method: http::Method::POST,
             body: Some(body.clone()),
+            status: 307,
+            refresh: false,
         },
         http::Method::POST,
         Some(body.clone()),
@@ -294,9 +300,16 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
     chain.stage_refresh(
         Url::parse("https://site.test/kept").unwrap(),
         Url::parse("https://site.test/refreshed").unwrap(),
+        200,
     );
     let pending = chain.take_pending().expect("staged refresh hop");
     chain.commit_pending(pending);
+    let redirects = chain.redirects();
+    assert_eq!(redirects.len(), 2);
+    assert_eq!(redirects[0].status, 307);
+    assert!(!redirects[0].refresh);
+    assert_eq!(redirects[1].status, 200);
+    assert!(redirects[1].refresh);
     let final_refresh = chain
         .final_hop("req-2", "https://site.test/refreshed")
         .expect("valid URL");

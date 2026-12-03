@@ -827,6 +827,17 @@
       ]
     },
     {
+      "id": "command:page.content",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:page.formats",
       "kind": "command",
       "area": 11,
@@ -6332,6 +6343,17 @@
       "id": "operation:page.close",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.content",
+      "kind": "operation",
+      "area": null,
       "milestone": null,
       "status": "active",
       "products": [

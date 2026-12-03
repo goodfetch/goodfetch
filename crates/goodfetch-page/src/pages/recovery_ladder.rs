@@ -706,6 +706,7 @@ impl Pages {
                     encoding: None,
                     from_service_worker: false,
                     request_id: format!("recovery-{}", page_id.0),
+                    redirect_chain: Vec::new(),
                 };
                 return self
                     .detect_and_judge_recovered(page, page_id, destination, response, false)
@@ -741,7 +742,7 @@ impl Pages {
         let response = match events {
             Some(events) => arrival::arrived(page_id, arrived, events).await,
             None => match arrived {
-                Arrived::Document(response) => response,
+                Arrived::Document(response) => response.map(|response| *response),
                 Arrived::Download { .. } => None,
             },
         };

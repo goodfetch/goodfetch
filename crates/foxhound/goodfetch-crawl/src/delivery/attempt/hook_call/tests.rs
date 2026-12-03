@@ -23,6 +23,7 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             url: "https://example.com/".to_owned(),
             label: "detail".to_owned(),
             payload: Some(json!({ "page": 2 })),
+            depth: 0,
             method: HttpMethod::get(),
             body: None,
             headers: std::collections::BTreeMap::new(),

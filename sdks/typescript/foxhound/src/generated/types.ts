@@ -1268,6 +1268,11 @@ export interface CrawlRequest {
    */
   body?: HttpBody | null;
   /**
+   * Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued
+   * child request (ADR 0093).
+   */
+  depth?: number;
+  /**
    * Extra request headers carried from its seed or enqueue, if any.
    */
   headers?: {

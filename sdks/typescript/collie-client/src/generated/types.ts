@@ -8966,6 +8966,11 @@ export interface PageResponse {
     [k: string]: string;
   };
   /**
+   * Redirect hops followed to reach this response, in order, each refresh
+   * hop marked (`refresh: true`; ADR 0118). Empty when no redirect occurred.
+   */
+  redirectChain?: ResponseRedirect[];
+  /**
    * The engine's ID for its request's hop, which `response.body` takes:
    * its request's `request_id`.
    */
@@ -8980,6 +8985,28 @@ export interface PageResponse {
   statusText: string;
   /**
    * Its final URL.
+   */
+  url: string;
+}
+/**
+ * One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a
+ * `Refresh` header / `<meta http-equiv="refresh">` stub (ADR 0118).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ResponseRedirect".
+ */
+export interface ResponseRedirect {
+  /**
+   * Whether this hop was a refresh stub (`Refresh` header or
+   * `<meta http-equiv="refresh">`) rather than an HTTP 3xx redirect.
+   */
+  refresh?: boolean;
+  /**
+   * Its HTTP status (such as `301`, `302`, or `200` for a refresh stub).
+   */
+  status: number;
+  /**
+   * The URL that redirected.
    */
   url: string;
 }
@@ -9763,6 +9790,31 @@ export interface PageCloseParams {
  * via the `definition` "PageClosed".
  */
 export interface PageClosed {}
+/**
+ * What `page.content` answers: the page's current HTML document, decoded as
+ * UTF-8 text (ADR 0085, ADR 0119).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageContent".
+ */
+export interface PageContent {
+  /**
+   * The document's HTML content.
+   */
+  content: string;
+}
+/**
+ * What `page.content` takes: the page whose HTML content it reads.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageContentParams".
+ */
+export interface PageContentParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
+}
 /**
  * What `page_crashed` details.
  *

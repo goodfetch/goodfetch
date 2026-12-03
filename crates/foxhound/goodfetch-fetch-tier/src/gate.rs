@@ -470,13 +470,15 @@ impl BrowserChain {
 
     /// Stages a refresh-stub hop from `from` to `to`, turning the next hop
     /// into a body-less `GET` (ADR 0118).
-    pub(crate) fn stage_refresh(&self, from: Url, to: Url) {
+    pub(crate) fn stage_refresh(&self, from: Url, to: Url, status: u16) {
         let mut state = self.0.lock();
         let redirected = Redirected {
             from,
             to,
             method: state.current_method.clone(),
             body: state.current_body.clone(),
+            status,
+            refresh: true,
         };
         state.pending = Some(PendingHop {
             redirected,
@@ -1255,6 +1257,8 @@ impl NavigationGate for Gate {
                     to: next.url,
                     method: hop.method,
                     body: hop.body,
+                    status: response.status,
+                    refresh: false,
                 },
                 next.method,
                 next.body,

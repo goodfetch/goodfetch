@@ -86,8 +86,8 @@ use goodfetch_protocol::page::waits::{
     Reached, WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{
-    GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_FORMATS, PAGE_GO_BACK,
-    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageId, PageResponse, RedirectLimit,
+    GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_CONTENT, PAGE_FORMATS,
+    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageId, PageResponse, RedirectLimit,
     SITE_PREFERENCES_REFUSED, SitePreferencesRefusedDetails, TOO_MANY_REDIRECTS,
     TooManyRedirectsDetails,
 };
@@ -130,6 +130,7 @@ pub(super) fn answer(
         return Some(refused);
     }
     match operation {
+        name if name == PAGE_CONTENT.name => None,
         name if name == PAGE_FORMATS.name => None,
         name if name == PAGE_READ.name => Some(fields_read(page, read(params)?)),
         name if name == PAGE_CLOSE.name => {

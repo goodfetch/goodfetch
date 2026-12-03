@@ -498,6 +498,14 @@ class AsyncPage(AsyncHandle):
             params.run_before_unload = run_before_unload
         await self._host.close("page.close", params)
 
+    async def content(self) -> str:
+        """Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.content")
+        return result_of(models.PageContent, await self._host.call("page.content", models.PageContentParams(page_id=self._host.id))).content
+
     async def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame with its one JSON argument, in the main world, where the page's globals are, or in an isolated world the page neither sees nor hooks, and answers its result, awaited, as JSON; a result of `undefined` answers no value. A value outside JSON in the result raises `page_value_invalid` naming its path and kind, and an exception thrown in the page `page_function_failed`. It is no gesture: it runs beside the page's actions. A main-world call is marked in the Session's Provenance.
 
@@ -1456,6 +1464,14 @@ class Page(Handle):
         if not isinstance(run_before_unload, NotGiven):
             params.run_before_unload = run_before_unload
         self._host.close("page.close", params)
+
+    def content(self) -> str:
+        """Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.content")
+        return result_of(models.PageContent, self._host.call("page.content", models.PageContentParams(page_id=self._host.id))).content
 
     def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame with its one JSON argument, in the main world, where the page's globals are, or in an isolated world the page neither sees nor hooks, and answers its result, awaited, as JSON; a result of `undefined` answers no value. A value outside JSON in the result raises `page_value_invalid` naming its path and kind, and an exception thrown in the page `page_function_failed`. It is no gesture: it runs beside the page's actions. A main-world call is marked in the Session's Provenance.

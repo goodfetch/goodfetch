@@ -1022,7 +1022,7 @@ pub(crate) fn variant_tests(
 }
 
 /// Every Journey of the working tree's catalog, which must parse.
-fn working_journeys(root: &Path) -> Result<Vec<Journey>> {
+pub(crate) fn working_journeys(root: &Path) -> Result<Vec<Journey>> {
     journey_files(root)?
         .into_iter()
         .map(|path| {

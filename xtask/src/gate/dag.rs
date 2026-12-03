@@ -1632,6 +1632,116 @@ impl<'a> SchedulerState<'a> {
             interrupted_signal,
         }
     }
+
+    fn run(mut self) -> Result<DagSummary, FatalGateError> {
+        let mut active_stage: Option<Stage> = None;
+
+        loop {
+            if let Some(sig) = self.executor.stop_signal() {
+                return Ok(self.finish_on_signal(sig));
+            }
+
+            if self.dirty_halted.is_some() {
+                if self.running_count > 0 {
+                    if let Err(fatal) = self.wait_one_completion() {
+                        self.abort_running();
+                        return Err(fatal);
+                    }
+                    continue;
+                }
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                break;
+            }
+
+            let next_stage = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.states[*i] != NodeState::Done)
+                .map(|(_, n)| n.stage)
+                .min();
+
+            let Some(stage) = next_stage else {
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                break;
+            };
+
+            if let Some(prev_stage) = active_stage
+                && stage != prev_stage
+            {
+                if self.running_count > 0 {
+                    if let Err(fatal) = self.wait_one_completion() {
+                        self.abort_running();
+                        return Err(fatal);
+                    }
+                    continue;
+                }
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                if self.config.fail_fast && !self.red.is_empty() {
+                    self.halt_remaining_stages(prev_stage, stage);
+                    break;
+                }
+            }
+            active_stage = Some(stage);
+
+            let only_after_left = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| n.stage == stage && self.states[*i] != NodeState::Done)
+                .all(|(_, n)| n.kind == Kind::After);
+            if only_after_left
+                && self.running_count == 0
+                && !self.deferred_beside.is_empty()
+                && let Err(fatal) = self.flush_deferred_beside()
+            {
+                self.abort_running();
+                return Err(fatal);
+            }
+
+            let admitted_any = match self.admit_ready_in_stage(stage) {
+                Ok(admitted) => admitted,
+                Err(fatal) => {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+            };
+
+            if self.running_count > 0 {
+                if let Err(fatal) = self.wait_one_completion() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+            } else if !admitted_any {
+                if self
+                    .pool
+                    .lock()
+                    .expect("invariant: token pool lock not poisoned")
+                    .has_used_compute()
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                self.abort_running();
+                return Err(FatalGateError {
+                    exit_code: 1,
+                    message: "gate step DAG deadlocked: no pending step could be admitted"
+                        .to_owned(),
+                });
+            }
+        }
+
+        Ok(self.take_summary(None))
+    }
 }
 
 fn outcome_from_execution(
@@ -1683,111 +1793,7 @@ pub(crate) fn schedule_dag_with_pool(
     executor: &Arc<dyn StepExecutor>,
     pool: Arc<Mutex<TokenPool>>,
 ) -> Result<DagSummary, FatalGateError> {
-    let mut scheduler = SchedulerState::new(nodes, config, executor, pool);
-    let mut active_stage: Option<Stage> = None;
-
-    loop {
-        if let Some(sig) = executor.stop_signal() {
-            return Ok(scheduler.finish_on_signal(sig));
-        }
-
-        if scheduler.dirty_halted.is_some() {
-            if scheduler.running_count > 0 {
-                if let Err(fatal) = scheduler.wait_one_completion() {
-                    scheduler.abort_running();
-                    return Err(fatal);
-                }
-                continue;
-            }
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            break;
-        }
-
-        let next_stage = nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| scheduler.states[*i] != NodeState::Done)
-            .map(|(_, n)| n.stage)
-            .min();
-
-        let Some(stage) = next_stage else {
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            break;
-        };
-
-        if let Some(prev_stage) = active_stage
-            && stage != prev_stage
-        {
-            if scheduler.running_count > 0 {
-                if let Err(fatal) = scheduler.wait_one_completion() {
-                    scheduler.abort_running();
-                    return Err(fatal);
-                }
-                continue;
-            }
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            if config.fail_fast && !scheduler.red.is_empty() {
-                scheduler.halt_remaining_stages(prev_stage, stage);
-                break;
-            }
-        }
-        active_stage = Some(stage);
-
-        let only_after_left = nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, n)| n.stage == stage && scheduler.states[*i] != NodeState::Done)
-            .all(|(_, n)| n.kind == Kind::After);
-        if only_after_left
-            && scheduler.running_count == 0
-            && !scheduler.deferred_beside.is_empty()
-            && let Err(fatal) = scheduler.flush_deferred_beside()
-        {
-            scheduler.abort_running();
-            return Err(fatal);
-        }
-
-        let admitted_any = match scheduler.admit_ready_in_stage(stage) {
-            Ok(admitted) => admitted,
-            Err(fatal) => {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-        };
-
-        if scheduler.running_count > 0 {
-            if let Err(fatal) = scheduler.wait_one_completion() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-        } else if !admitted_any {
-            if scheduler
-                .pool
-                .lock()
-                .expect("invariant: token pool lock not poisoned")
-                .has_used_compute()
-            {
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            scheduler.abort_running();
-            return Err(FatalGateError {
-                exit_code: 1,
-                message: "gate step DAG deadlocked: no pending step could be admitted".to_owned(),
-            });
-        }
-    }
-
-    Ok(scheduler.take_summary(None))
+    SchedulerState::new(nodes, config, executor, pool).run()
 }
 
 #[cfg(test)]

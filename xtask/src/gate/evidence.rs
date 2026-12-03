@@ -40,6 +40,9 @@ pub(crate) struct RustInputs {
     /// What its integration tests, its `test` targets, alone read: a change
     /// to one reaches the crate's tests alone (#2238).
     by_tests: BTreeMap<String, BTreeSet<String>>,
+    /// What each individual target `(crate_name, dep_info_name)` read from
+    /// Cargo's dep-info (`target/<profile>/deps/<dep_info_name>-<hash>.d`).
+    by_target: BTreeMap<(String, String), BTreeSet<String>>,
     /// Each crate's targets that a test build compiles (its library, its
     /// executables and its `tests/` targets), by their dep-info name.
     test_targets: BTreeMap<String, BTreeSet<String>>,
@@ -86,18 +89,9 @@ fn integration_tests(packages: &[metadata::Package]) -> BTreeMap<String, BTreeSe
         .collect()
 }
 
-/// Reads the dep-info and build-script outputs of every profile's build
-/// under `target`, and the test targets `cargo metadata` lists.
-pub(crate) fn rust_inputs(
-    root: &Path,
-    cargo: &OsStr,
-    target: &Path,
-    members: &WorkspaceMembers,
-) -> Result<RustInputs> {
-    let packages = metadata::packages(cargo, root)?;
-    let integration_tests = integration_tests(&packages);
-    let test_targets: BTreeMap<String, BTreeSet<String>> = packages
-        .into_iter()
+fn collect_test_targets(packages: &[metadata::Package]) -> BTreeMap<String, BTreeSet<String>> {
+    packages
+        .iter()
         .map(|package| {
             let names = package
                 .targets
@@ -113,9 +107,28 @@ pub(crate) fn rust_inputs(
                 })
                 .map(|target| target.name.replace('-', "_"))
                 .collect();
-            (package.name, names)
+            (package.name.clone(), names)
         })
-        .collect();
+        .collect()
+}
+
+/// Reads the dep-info and build-script outputs of every profile's build
+/// under `target`, and the test targets `cargo metadata` lists.
+pub(crate) fn rust_inputs(
+    root: &Path,
+    cargo: &OsStr,
+    target: &Path,
+    members: &WorkspaceMembers,
+) -> Result<RustInputs> {
+    let owned_packages;
+    let packages = if members.cargo_packages().is_empty() {
+        owned_packages = metadata::packages(cargo, root)?;
+        owned_packages.as_slice()
+    } else {
+        members.cargo_packages()
+    };
+    let integration_tests = integration_tests(packages);
+    let test_targets = collect_test_targets(packages);
     let mut seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let root =
         std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
@@ -126,6 +139,7 @@ pub(crate) fn rust_inputs(
         .collect();
     let mut by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut by_tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut by_target: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for profile in folders(target)? {
         for file in files(&profile.join("deps"))? {
             if file.extension() != Some(OsStr::new("d")) {
@@ -149,6 +163,10 @@ pub(crate) fn rust_inputs(
                 seen.entry(owner.clone())
                     .or_default()
                     .insert(name.to_owned());
+                by_target
+                    .entry((owner.clone(), name.to_owned()))
+                    .or_default()
+                    .extend(paths.iter().cloned());
                 let tests_alone = integration_tests
                     .get(&owner)
                     .is_some_and(|tests| tests.contains(name));
@@ -189,6 +207,7 @@ pub(crate) fn rust_inputs(
     Ok(RustInputs {
         by_crate,
         by_tests,
+        by_target,
         test_targets,
         seen,
         target: target.to_path_buf(),
@@ -218,6 +237,7 @@ impl RustInputs {
         Self {
             by_crate,
             by_tests: BTreeMap::new(),
+            by_target: BTreeMap::new(),
             test_targets: BTreeMap::new(),
             seen: BTreeMap::new(),
             target: PathBuf::new(),
@@ -227,6 +247,45 @@ impl RustInputs {
     /// Repository paths read solely by `krate`'s integration `test` targets.
     pub(crate) fn test_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
         self.by_tests.get(krate)
+    }
+
+    /// Repository paths read by a specific Cargo target (`dep_info_name`, e.g.
+    /// `"it_gate"` or `"xtask"`) of `krate`.
+    pub(crate) fn target_inputs(
+        &self,
+        krate: &str,
+        dep_info_name: &str,
+    ) -> Option<&BTreeSet<String>> {
+        self.by_target
+            .get(&(krate.to_owned(), dep_info_name.to_owned()))
+    }
+
+    /// Returns a fail-closed reason when `krate` lacks Cargo dep-info for any
+    /// target in `required_dep_info_names`.
+    pub(crate) fn missing_targets_reason(
+        &self,
+        krate: &str,
+        required_dep_info_names: &[String],
+    ) -> Option<String> {
+        let seen = self.seen.get(krate);
+        if seen.is_none()
+            && !self.by_crate.contains_key(krate)
+            && !self.by_tests.contains_key(krate)
+        {
+            return Some(format!(
+                "no dep-info of its build under {}, so nothing shows what it read",
+                self.target.display()
+            ));
+        }
+        for target in required_dep_info_names {
+            if seen.is_none_or(|targets| !targets.contains(target)) {
+                return Some(format!(
+                    "no dep-info of its test target `{target}` under {}, so nothing shows what it read",
+                    self.target.display()
+                ));
+            }
+        }
+        None
     }
 
     /// Each crate a changed path reaches through what its build read, and

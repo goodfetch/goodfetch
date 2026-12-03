@@ -126,7 +126,10 @@ pub(crate) struct Package {
     pub(crate) loaded_by_every_run: bool,
 }
 
-pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
+pub(crate) fn read_with_packages(
+    cargo: &OsStr,
+    root: &Path,
+) -> Result<(Workspace, Vec<metadata::Package>)> {
     // cargo metadata reports canonical paths; folders are named from the root.
     let root = &root
         .canonicalize()
@@ -136,31 +139,35 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     let mut visual_tests = Vec::new();
     find_visual_tests(root, root, &mut visual_tests)?;
     visual_tests.sort();
-    let crates = crates(cargo, root, &packages)?;
+    let cargo_packages = metadata::packages(cargo, root)?;
+    let crates = crates(root, &cargo_packages, &packages)?;
     let kennel = kennel(cargo, root, &crates)?;
     let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
     let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
-    Ok(Workspace {
-        crates,
-        packages,
-        visual_tests,
-        models: tlc::models(root)?
-            .into_iter()
-            .map(|model| Model {
-                name: model.name,
-                folder: RepoPath::new(model.folder),
-                traces: model
-                    .traces
-                    .into_iter()
-                    .chain(model.trace_files)
-                    .map(RepoPath::new)
-                    .collect(),
-            })
-            .collect(),
-        miri_crates,
-        loom_crates,
-        kennel,
-    })
+    Ok((
+        Workspace {
+            crates,
+            packages,
+            visual_tests,
+            models: tlc::models(root)?
+                .into_iter()
+                .map(|model| Model {
+                    name: model.name,
+                    folder: RepoPath::new(model.folder),
+                    traces: model
+                        .traces
+                        .into_iter()
+                        .chain(model.trace_files)
+                        .map(RepoPath::new)
+                        .collect(),
+                })
+                .collect(),
+            miri_crates,
+            loom_crates,
+            kennel,
+        },
+        cargo_packages,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -286,8 +293,7 @@ fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
     Ok(RepoPath::new(segments.join("/")))
 }
 
-fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>> {
-    let packages = metadata::packages(cargo, root)?;
+fn crates(root: &Path, packages: &[metadata::Package], non_rust: &[Package]) -> Result<Vec<Crate>> {
     let members: BTreeSet<&str> = packages
         .iter()
         .map(|package| package.name.as_str())

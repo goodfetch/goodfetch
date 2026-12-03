@@ -1,18 +1,30 @@
-//! Single consolidated integration test harness for `goodfetch-bench` Layer 1
-//! atomic microbenchmarks (`TESTING.md`, one harness per crate).
+//! Single consolidated integration test harness for `goodfetch-bench`
+//! (`TESTING.md`, one harness per crate).
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration tests spawn the goodfetch-bench CLI and read emitted JSON artifacts synchronously"
+    reason = "integration tests spawn the goodfetch-bench CLI, inspect fixtures, and read emitted JSON artifacts synchronously"
 )]
 
 mod ablation;
 mod browser_cdp;
+mod calibrate_baseline;
+mod compare_two_axis_pgo;
 mod core;
 mod extraction;
 mod frontier_storage;
 mod http_parse;
+#[cfg(target_os = "linux")]
+mod linux_host_backend;
+#[cfg(target_os = "macos")]
+mod macos_host_backend;
 mod memory_politeness_ipc;
 mod open_loop;
+mod publish_results;
+mod validate_core_competitors;
+mod validate_scaffolds;
+mod views_stats_release_gate;
+#[cfg(target_os = "windows")]
+mod windows_host_backend;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

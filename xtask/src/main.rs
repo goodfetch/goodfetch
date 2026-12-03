@@ -569,6 +569,11 @@ enum Command {
         /// Check only Rust nextest/doctest tiers, skipping Vitest workspace listing.
         #[arg(long)]
         rust_only: bool,
+        /// Print the canonical `.config/nextest.toml` `default-filter` expression
+        /// for a Rust cost tier (`hermetic`, `browser`, `container`, `heavy`)
+        /// instead of running the completeness check.
+        #[arg(long, value_enum)]
+        print_filter: Option<test_tiers::CostTier>,
     },
     /// Builds the commit's executables that tests run with the tests' own
     /// Cargo profile and writes the test tool manifest of their paths, which
@@ -946,8 +951,17 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
         Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
         Command::TestSlice(arguments) => test_slice::run(&arguments, environment),
-        Command::TestTiers { rust_only } => {
-            Ok(check::report(&test_tiers::check(root, cargo, rust_only)?))
+        Command::TestTiers {
+            rust_only,
+            print_filter,
+        } => {
+            if let Some(tier) = print_filter {
+                let expr = test_tiers::tier_filter_expr(root, tier)?;
+                output::line(&expr);
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(check::report(&test_tiers::check(root, cargo, rust_only)?))
+            }
         }
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),

@@ -1115,7 +1115,7 @@ fn verify_green_evidence(dir: &Path, manifest: &junit_manifest::EvidenceManifest
             let full = dir.join(rel);
             let text = std::fs::read_to_string(&full)
                 .with_context(|| format!("reading JUnit XML {}", full.display()))?;
-            let cases = junit::test_cases(&runner.runner, &text)
+            let cases = junit::test_case_outcomes(&runner.runner, &text)
                 .with_context(|| format!("parsing JUnit XML {}", full.display()))?;
             if let Some(failed) = cases.iter().find(|case| case.ending == Ending::Failed) {
                 bail!(

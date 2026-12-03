@@ -153,13 +153,23 @@ pub(crate) enum Kind {
 /// pnpm or uv package by its folder.
 pub(crate) struct WorkspaceMembers {
     workspace: Workspace,
+    cargo_packages: Vec<crate::metadata::Package>,
 }
 
 impl WorkspaceMembers {
     pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Self> {
+        let (workspace, cargo_packages) = workspace::read_with_packages(cargo, root)?;
         Ok(Self {
-            workspace: workspace::read(cargo, root)?,
+            workspace,
+            cargo_packages,
         })
+    }
+
+    /// Cargo workspace packages already loaded from `cargo metadata` when
+    /// constructing this [`WorkspaceMembers`], allowing callers such as
+    /// `evidence::rust_inputs` to avoid spawning `cargo metadata` a second time.
+    pub(crate) fn cargo_packages(&self) -> &[crate::metadata::Package] {
+        &self.cargo_packages
     }
 
     /// Whether `member` owns a visual test, which the visual job runs.

@@ -732,8 +732,10 @@ const fn in_the_t2_form(step: Step) -> bool {
 /// The quick form's steps: the checks that judge the whole change, early
 /// cross-compile, lint, the Quick suite, fast counts, the Journey task lists,
 /// xtask's codegen tests, and (when `Job::Docs` is selected) docs-site build,
-/// offline links, incremental `N4` accessibility check, and changed
-/// `docs-samples` execution (`N5`, spec `#4339` / `#4344`).
+/// offline links, and changed `docs-samples` execution (`N5`, spec `#4339` /
+/// `#4344`). `Step::DocsSiteAxe` stays in `Form::Docs`, `Form::T2`, and
+/// `Form::All` so non-docs `T1` / `--quick` runs do not pay for a 32-shard
+/// Playwright sweep.
 const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
@@ -746,7 +748,6 @@ const fn in_the_quick_form(step: Step) -> bool {
                 | Step::CodegenTests
                 | Step::DocsSiteBuild
                 | Step::DocsSiteLinks
-                | Step::DocsSiteAxe
                 | Step::DocsSamplesChanged
         )
 }

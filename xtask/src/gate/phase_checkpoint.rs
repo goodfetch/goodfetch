@@ -28,7 +28,6 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use super::host;
 use super::plan::{is_valid_commit_sha, past_max_age};
 use super::runs::{Key, host_tag, signed_line};
 use super::store_fs::{
@@ -36,9 +35,11 @@ use super::store_fs::{
     ensure_real_dir_under,
 };
 use super::subblock_cache::{ArtifactDigest, compute_artifact_digest};
-use super::t3::T3Mode;
+use super::t3_common::{
+    T3Mode, no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
+};
 use crate::environment::Environment;
-use crate::{git, output};
+use crate::output;
 
 /// Directory under `<records>` holding signed same-commit `T3` checkpoints.
 pub(crate) const CHECKPOINTS_DIR: &str = "t3-checkpoints";
@@ -181,12 +182,6 @@ pub(crate) struct CheckCheckpointQuery<'a> {
     /// Optional destination folder (e.g. `target/t3-junit/<phase>/`) into which
     /// verified JUnit XML files are restored on hit.
     pub(crate) restore_junit_dir: Option<&'a Path>,
-}
-
-/// Returns whether `--no-resume` or a truthy `GOODFETCH_GATE_NO_RESUME`
-/// environment variable disables resumption.
-pub(crate) fn no_resume_enabled(flag: bool, environment: &Environment) -> bool {
-    flag || environment.gate_cache.no_resume
 }
 
 /// Same-commit signed checkpoint store rooted at `<records>/t3-checkpoints/`.
@@ -683,39 +678,6 @@ pub(crate) struct RecordArguments {
     /// snapshot alongside this checkpoint.
     #[arg(long)]
     junit_dir: Option<PathBuf>,
-}
-
-pub(super) fn resolve_clean_head_and_tree(
-    root: &Path,
-    expected_head: Option<&str>,
-) -> Result<Option<(String, String)>> {
-    let dirty = !git::bytes(root, &["status", "--porcelain"])?.is_empty();
-    if dirty {
-        return Ok(None);
-    }
-    let live_head = git::line(root, &["rev-parse", "--verify", "HEAD"])?;
-    if let Some(expected) = expected_head {
-        ensure!(
-            expected == live_head,
-            "refusing T3 phase checkpoint for commit {expected}: worktree HEAD is {live_head}"
-        );
-    }
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    Ok(Some((live_head, tree)))
-}
-
-pub(super) fn resolve_host_fingerprint(
-    environment: &Environment,
-    explicit_host: Option<&str>,
-    env_vars: &str,
-) -> Result<String> {
-    if let Some(host_fp) = explicit_host {
-        return Ok(host_fp.to_owned());
-    }
-    let root = environment.root.as_path();
-    let worktree = host::worktree(root)?;
-    let variables = host::step_variables(env_vars, &worktree);
-    Ok(host::host_fingerprint(root, &environment.cargo, &variables))
 }
 
 /// Dispatches `xtask gate phase-checkpoint {check, record}`.

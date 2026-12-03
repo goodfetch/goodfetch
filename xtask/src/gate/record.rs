@@ -394,7 +394,7 @@ fn collect_evidence_junit(
         && non_rust_junit.iter().any(|(runner, path)| {
             std::fs::read_to_string(path)
                 .ok()
-                .and_then(|text| crate::junit::test_cases(runner, &text).ok())
+                .and_then(|text| crate::junit::test_case_outcomes(runner, &text).ok())
                 .is_some_and(|cases| {
                     cases
                         .iter()

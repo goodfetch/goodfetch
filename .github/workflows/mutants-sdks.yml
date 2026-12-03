@@ -4,8 +4,11 @@
 # in each Python SDK package), strictly excluding every `generated/` folder
 # and every test file. Surviving mutants never fail the run.
 #
-# Stays disabled in the repository's Actions settings on merge until the
-# hosted-CI spec (#3373) enables scheduled workflows (AGENTS.md, Merging).
+# Must be disabled in repository Actions settings immediately upon merge
+# (`gh workflow disable mutants-sdks.yml`, per `docs/testing/merging.md`).
+# Its scheduled trigger is additionally gated on
+# `vars.GOODFETCH_WEEKLY_MUTANTS == 'true'` until the hosted-CI spec (#3373)
+# enables scheduled workflows (AGENTS.md, Merging).
 # Triggers only on a weekly schedule and manual dispatch — never on
 # pull_request, pull_request_target, push, or merge_group. Runs on GitHub's
 # free standard `ubuntu-24.04` runner (ADR 0076, ADR 0108) with zero secrets.
@@ -35,6 +38,7 @@ concurrency:
 jobs:
   mutants-sdks:
     name: mutants-sdks
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.GOODFETCH_WEEKLY_MUTANTS == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:

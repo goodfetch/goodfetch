@@ -15,17 +15,9 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from goodfetch_test_support import WORKSPACE
 
-
-def _find_repo_root() -> Path:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "sdks" / "python").is_dir() and (parent / "justfile").is_file():
-            return parent
-    raise AssertionError("could not locate repository root containing sdks/python/")
-
-
-REPO_ROOT = _find_repo_root()
-PYTHON_SDKS_ROOT = REPO_ROOT / "sdks" / "python"
+PYTHON_SDKS_ROOT = WORKSPACE / "sdks" / "python"
 EXPECTED_PACKAGES = ("collie", "collie-client", "foxhound")
 
 _INSPECT_MUTMUT_SCRIPT = """
@@ -52,26 +44,31 @@ def _python_sdk_packages() -> list[Path]:
     )
 
 
-def test_every_python_sdk_package_declares_mutmut_config() -> None:
-    """Every Python SDK package declares a [tool.mutmut] table rooted at src."""
-    packages = _python_sdk_packages()
-    names = tuple(pkg.name for pkg in packages)
+def test_python_sdk_package_inventory_matches_expected() -> None:
+    """Every Python SDK package in `sdks/python/` is covered by this suite."""
+    names = tuple(pkg.name for pkg in _python_sdk_packages())
     assert names == EXPECTED_PACKAGES
 
-    for pkg in packages:
-        manifest = tomllib.loads((pkg / "pyproject.toml").read_text(encoding="utf-8"))
-        raw_tool: object = manifest.get("tool")
-        assert isinstance(raw_tool, dict), f"{pkg.name}/pyproject.toml missing [tool]"
-        tool = cast("dict[str, object]", raw_tool)
-        raw_mutmut = tool.get("mutmut")
-        assert isinstance(raw_mutmut, dict), (
-            f"{pkg.name}/pyproject.toml missing [tool.mutmut]"
-        )
-        mutmut_table = cast("dict[str, object]", raw_mutmut)
-        assert mutmut_table.get("source_paths") == ["src"]
+
+@pytest.mark.parametrize("package_name", EXPECTED_PACKAGES, ids=EXPECTED_PACKAGES)
+def test_python_sdk_package_declares_mutmut_config(package_name: str) -> None:
+    """Each Python SDK package declares a [tool.mutmut] table rooted at src."""
+    package_dir = PYTHON_SDKS_ROOT / package_name
+    manifest = tomllib.loads(
+        (package_dir / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    raw_tool: object = manifest.get("tool")
+    assert isinstance(raw_tool, dict), f"{package_name}/pyproject.toml missing [tool]"
+    tool = cast("dict[str, object]", raw_tool)
+    raw_mutmut = tool.get("mutmut")
+    assert isinstance(raw_mutmut, dict), (
+        f"{package_name}/pyproject.toml missing [tool.mutmut]"
+    )
+    mutmut_table = cast("dict[str, object]", raw_mutmut)
+    assert mutmut_table.get("source_paths") == ["src"]
 
 
-@pytest.mark.parametrize("package_name", EXPECTED_PACKAGES)
+@pytest.mark.parametrize("package_name", EXPECTED_PACKAGES, ids=EXPECTED_PACKAGES)
 def test_mutmut_includes_hand_written_runtime_and_skips_generated(
     package_name: str,
 ) -> None:
@@ -97,7 +94,7 @@ def test_mutmut_includes_hand_written_runtime_and_skips_generated(
         f"{[str(path) for path in mutated if 'generated' in path.parts]}"
     )
 
-    generated_files = sorted(package_dir.glob("src/*/generated/*.py"))
+    generated_files = sorted(package_dir.glob("src/*/generated/**/*.py"))
     if generated_files:
         assert len(skipped) == len(generated_files), (
             f"{package_name} expected {len(generated_files)} generated files skipped, "
@@ -105,9 +102,13 @@ def test_mutmut_includes_hand_written_runtime_and_skips_generated(
         )
         assert all("generated" in path.parts for path in skipped)
 
-    for suite in ("tests/unit", "tests/integration"):
-        if (package_dir / suite).is_dir():
-            assert suite in report["test_selection"], (
-                f"{package_name} [tool.mutmut].pytest_add_cli_args_test_selection "
-                f"is missing existing suite {suite!r}"
-            )
+    expected_suites = {
+        suite
+        for suite in ("tests/unit", "tests/integration")
+        if (package_dir / suite).is_dir()
+    }
+    missing_suites = sorted(expected_suites - set(report["test_selection"]))
+    assert expected_suites <= set(report["test_selection"]), (
+        f"{package_name} [tool.mutmut].pytest_add_cli_args_test_selection "
+        f"is missing existing suites: {missing_suites}"
+    )

@@ -16,7 +16,6 @@ goodfetch-collie-client = { workspace = true }
 # no generated module; `tests/types` holds type checkers' files, not tests.
 [tool.mutmut]
 source_paths = ["src"]
-do_not_mutate = ["src/goodfetch_collie/generated/*"]
 pytest_add_cli_args = [
   "--case-list=../../../../conformance/clients/cases.toml",
   "--mutation-children",

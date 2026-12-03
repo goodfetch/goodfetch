@@ -17,11 +17,17 @@ from pathlib import Path
 
 import goodfetch_foxhound
 import pytest
-from goodfetch_test_support import Product, TestEnv, scripted_engine_env
+from goodfetch_test_support import WORKSPACE, Product, TestEnv, scripted_engine_env
 
 PROGRAM = (
-    Path(__file__).parents[3] / "collie" / "tests" / "programs"
-) / "foxhound_installed.py"
+    WORKSPACE
+    / "sdks"
+    / "python"
+    / "collie"
+    / "tests"
+    / "programs"
+    / "foxhound_installed.py"
+)
 """The program that connects with no engine-path variable of Foxhound's."""
 
 PROGRAM_DEADLINE_SECONDS = 60.0

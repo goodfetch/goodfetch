@@ -11,11 +11,15 @@
 //! - [`Approvals`] tracks every pending Human pause waiting for a person's
 //!   approval (unlisted domain navigation, or a model's / Recipe's login
 //!   import, borrow, save, deletion, or export), publishes each as an
-//!   `approval_requested` "Needs you" item (and as a `run.progress` Human
+//!   `human_pause` "Needs you" item (and as a `run.progress` Human
 //!   pause whenever inside a Run), and resolves it when a person calls
-//!   `needs_you.answer_approval` (or `page.pause_answer` for a page-level
-//!   navigation pause). `session.recovery.human_pause: false` never skips
-//!   these approvals, which wait under `timeout.human_pause`.
+//!   `human_pause.answer`, `needs_you.answer_approval`, or `page.pause_answer`.
+//!   `session.recovery.human_pause: false` never skips these approvals, which
+//!   wait under `timeout.human_pause`.
+//!
+//! Size: `SourceDomains`, `ApprovalAction`, the `Approvals` pending table, its
+//! "Needs you" source, and its Audit log helpers share the single login-approval
+//! boundary and domain-widening policy in one module.
 #![expect(
     clippy::disallowed_types,
     reason = "AtomicU64 generates approval IDs outside loom tests (ADR 0060)"
@@ -34,15 +38,18 @@ use goodfetch_engine::{CallContext, CallError, EngineContext, host_name};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::connection::{CancelledBy, ClosedValue, WaitedFor};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::needs_you::NeedsYouItem;
 use goodfetch_protocol::page::pause::{
-    APPROVAL_REQUESTED_KIND, ApprovalAnswered, HUMAN_PAUSE_DECLINED, HumanPauseDeclinedDetails,
-    NEEDS_YOU_ANSWER_APPROVAL, PagePauseAnswered, PauseAnswer,
+    ApprovalAnswered, HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_DECLINED, HUMAN_PAUSE_KIND,
+    HumanPauseAnswerChoice, HumanPauseAnswered, HumanPauseDeclinedDetails, PagePauseAnswered,
+    PauseAnswer,
 };
 use goodfetch_protocol::page::session::{
     DOMAIN_NOT_ALLOWED, DomainNotAllowedDetails, SESSION_SOURCE_DOMAINS_WIDENED,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin, RunId};
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
@@ -206,7 +213,53 @@ fn normalize_domain(domain: &str) -> Option<String> {
     Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
 }
 
-/// What a pending Human pause is asking a person to approve (ADR 0056; #745).
+/// Which positive `human_pause.answer` choice resolves a pending approval pause
+/// (ADRs 0056 and 0092; ticket #1079).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalAnswerKind {
+    /// General login import, borrow, save, delete, or export approval (`approve`).
+    Approve,
+    /// Widening a bound Session source's `domains` (`add_domain`).
+    AddDomain,
+    /// Approving a login re-import during recovery (`approve_reimport`).
+    ApproveReimport,
+}
+
+impl ApprovalAnswerKind {
+    const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::AddDomain => "add_domain",
+            Self::ApproveReimport => "approve_reimport",
+        }
+    }
+}
+
+/// Computes newly added domains when overwriting an existing Saved identity
+/// with a wider domain set (ADR 0056; #745/#1079).
+pub(crate) fn widened_identity_domains(existing: &[String], next: &[String]) -> Vec<String> {
+    if existing.is_empty() || existing.iter().any(|d| d == "*") {
+        return Vec::new();
+    }
+    let existing_set: BTreeSet<String> = existing
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .collect();
+    let mut added = BTreeSet::new();
+    for domain in next {
+        if domain == "*" {
+            added.insert("*".to_owned());
+        } else if let Some(normalized) = normalize_domain(domain)
+            && !existing_set.contains(&normalized)
+        {
+            added.insert(normalized);
+        }
+    }
+    added.into_iter().collect()
+}
+
+/// What a pending Human pause is asking a person to approve (ADRs 0056 and 0092;
+/// tickets #745 and #1079).
 #[derive(Clone, Debug)]
 pub(crate) enum ApprovalAction {
     /// Navigating a bound Session's page to an unlisted registrable domain.
@@ -223,6 +276,15 @@ pub(crate) enum ApprovalAction {
         source_kind: &'static str,
         domains: Vec<String>,
         target: String,
+        added_domains: Vec<String>,
+    },
+    /// Re-importing a Session's login from its source during login recovery.
+    ReimportLogin {
+        session_id: SessionId,
+        page_id: Option<PageId>,
+        source_kind: &'static str,
+        domains: Vec<String>,
+        target: String,
     },
     /// Borrowing a browser login (`running_browser`, `cdp_url`, or `client_browser`).
     BorrowLogin {
@@ -235,11 +297,12 @@ pub(crate) enum ApprovalAction {
         session_id: SessionId,
         name: String,
         domains: Vec<String>,
+        added_domains: Vec<String>,
     },
     /// Deleting a Saved identity from the per-major store.
-    DeleteIdentity { name: String },
+    DeleteIdentity { name: String, domains: Vec<String> },
     /// Exporting a Saved identity to an encrypted session bundle.
-    ExportIdentity { name: String },
+    ExportIdentity { name: String, domains: Vec<String> },
 }
 
 impl ApprovalAction {
@@ -248,10 +311,50 @@ impl ApprovalAction {
         match self {
             Self::NavigateUnlistedDomain { .. } => "navigate_unlisted_domain",
             Self::ImportLogin { .. } => "import_login",
+            Self::ReimportLogin { .. } => "reimport_login",
             Self::BorrowLogin { .. } => "borrow_login",
             Self::SaveIdentity { .. } => "save_identity",
             Self::DeleteIdentity { .. } => "delete_identity",
             Self::ExportIdentity { .. } => "export_identity",
+        }
+    }
+
+    /// Which positive `human_pause.answer` choice resolves this approval pause.
+    pub(crate) const fn expected_answer(&self) -> ApprovalAnswerKind {
+        match self {
+            Self::NavigateUnlistedDomain { .. } => ApprovalAnswerKind::AddDomain,
+            Self::ReimportLogin { .. } => ApprovalAnswerKind::ApproveReimport,
+            Self::ImportLogin { .. }
+            | Self::BorrowLogin { .. }
+            | Self::SaveIdentity { .. }
+            | Self::DeleteIdentity { .. }
+            | Self::ExportIdentity { .. } => ApprovalAnswerKind::Approve,
+        }
+    }
+
+    /// Whether approving this pause widens a source's or Saved identity's `domains`.
+    pub(crate) fn widens_domains(&self) -> bool {
+        match self {
+            Self::NavigateUnlistedDomain { .. } => true,
+            Self::ImportLogin { added_domains, .. } | Self::SaveIdentity { added_domains, .. } => {
+                !added_domains.is_empty()
+            }
+            Self::ReimportLogin { .. }
+            | Self::BorrowLogin { .. }
+            | Self::DeleteIdentity { .. }
+            | Self::ExportIdentity { .. } => false,
+        }
+    }
+
+    /// The `PauseOrigin` recorded on the `human_pause` item and `run.progress`.
+    const fn pause_origin(&self) -> PauseOrigin {
+        match self {
+            Self::ReimportLogin { .. } => PauseOrigin::Engine {
+                step: EngineStep::LoginRecovery,
+            },
+            _ => PauseOrigin::Engine {
+                step: EngineStep::Approval,
+            },
         }
     }
 
@@ -273,8 +376,28 @@ impl ApprovalAction {
                 source_kind,
                 domains,
                 target,
+                added_domains,
+            } => {
+                if added_domains.is_empty() {
+                    format!(
+                        "Allow importing login from `{source_kind}` into {target} (domains: {})",
+                        format_domains(domains),
+                    )
+                } else {
+                    format!(
+                        "Allow importing login from `{source_kind}` into {target} (domains: {}; widens domains with: {})",
+                        format_domains(domains),
+                        format_domains(added_domains),
+                    )
+                }
+            }
+            Self::ReimportLogin {
+                source_kind,
+                domains,
+                target,
+                ..
             } => format!(
-                "Allow importing login from `{source_kind}` into {target} (domains: {})",
+                "Allow re-importing login from `{source_kind}` into {target} (domains: {})",
                 format_domains(domains),
             ),
             Self::BorrowLogin {
@@ -289,26 +412,59 @@ impl ApprovalAction {
                 session_id,
                 name,
                 domains,
-            } => format!(
-                "Allow saving Session `{}` as Saved identity `{name}` (domains: {})",
-                session_id.0,
+                added_domains,
+            } => {
+                if added_domains.is_empty() {
+                    format!(
+                        "Allow saving Session `{}` as Saved identity `{name}` (domains: {})",
+                        session_id.0,
+                        format_domains(domains),
+                    )
+                } else {
+                    format!(
+                        "Allow saving Session `{}` as Saved identity `{name}` (domains: {}; widens domains with: {})",
+                        session_id.0,
+                        format_domains(domains),
+                        format_domains(added_domains),
+                    )
+                }
+            }
+            Self::DeleteIdentity { name, domains } => format!(
+                "Allow deleting Saved identity `{name}` from this Product major's store (domains: {})",
                 format_domains(domains),
             ),
-            Self::DeleteIdentity { name } => {
-                format!("Allow deleting Saved identity `{name}` from this Product major's store")
-            }
-            Self::ExportIdentity { name } => {
-                format!("Allow exporting Saved identity `{name}` as an encrypted session bundle")
-            }
+            Self::ExportIdentity { name, domains } => format!(
+                "Allow exporting Saved identity `{name}` as an encrypted session bundle (domains: {})",
+                format_domains(domains),
+            ),
         }
     }
 
-    /// Structured details included on the `NeedsYouItem`.
-    fn details(&self, actor: &str) -> Map<String, Value> {
+    /// Structured details included on the `human_pause` `NeedsYouItem`.
+    fn details(
+        &self,
+        actor: &str,
+        since: std::time::SystemTime,
+        deadline: Option<std::time::SystemTime>,
+    ) -> Map<String, Value> {
         let mut map = Map::new();
+        let summary = self.summary();
         map.insert("action".to_owned(), json!(self.kind_name()));
-        map.insert("what_would_happen".to_owned(), json!(self.summary()));
+        map.insert("reason".to_owned(), json!(summary));
+        map.insert("what_would_happen".to_owned(), json!(summary));
         map.insert("actor".to_owned(), json!(actor));
+        map.insert("raised_by".to_owned(), json!(self.pause_origin()));
+        if let Ok(since_rfc3339) = point_in_time::to_rfc3339(since) {
+            map.insert("since".to_owned(), Value::String(since_rfc3339));
+        }
+        if let Some(deadline_at) = deadline
+            && let Ok(deadline_rfc3339) = point_in_time::to_rfc3339(deadline_at)
+        {
+            map.insert("deadline".to_owned(), Value::String(deadline_rfc3339));
+        }
+        if self.widens_domains() {
+            map.insert("widens_domains".to_owned(), json!(true));
+        }
         match self {
             Self::NavigateUnlistedDomain {
                 session_id,
@@ -318,6 +474,8 @@ impl ApprovalAction {
                 url,
                 allowed,
             } => {
+                map.insert("session".to_owned(), json!(session_id.0));
+                map.insert("page".to_owned(), json!(page_id.0));
                 map.insert("session_id".to_owned(), json!(session_id.0));
                 map.insert("page_id".to_owned(), json!(page_id.0));
                 map.insert("source_kind".to_owned(), json!(source_kind));
@@ -329,8 +487,33 @@ impl ApprovalAction {
                 source_kind,
                 domains,
                 target,
+                added_domains,
+            } => {
+                map.insert("source_kind".to_owned(), json!(source_kind));
+                map.insert("domains".to_owned(), json!(domains));
+                map.insert("target".to_owned(), json!(target));
+                if !added_domains.is_empty() {
+                    map.insert("added_domains".to_owned(), json!(added_domains));
+                }
             }
-            | Self::BorrowLogin {
+            Self::ReimportLogin {
+                session_id,
+                page_id,
+                source_kind,
+                domains,
+                target,
+            } => {
+                map.insert("session".to_owned(), json!(session_id.0));
+                map.insert("session_id".to_owned(), json!(session_id.0));
+                if let Some(page_id) = page_id {
+                    map.insert("page".to_owned(), json!(page_id.0));
+                    map.insert("page_id".to_owned(), json!(page_id.0));
+                }
+                map.insert("source_kind".to_owned(), json!(source_kind));
+                map.insert("domains".to_owned(), json!(domains));
+                map.insert("target".to_owned(), json!(target));
+            }
+            Self::BorrowLogin {
                 source_kind,
                 domains,
                 target,
@@ -343,13 +526,19 @@ impl ApprovalAction {
                 session_id,
                 name,
                 domains,
+                added_domains,
             } => {
+                map.insert("session".to_owned(), json!(session_id.0));
                 map.insert("session_id".to_owned(), json!(session_id.0));
                 map.insert("identity_name".to_owned(), json!(name));
                 map.insert("domains".to_owned(), json!(domains));
+                if !added_domains.is_empty() {
+                    map.insert("added_domains".to_owned(), json!(added_domains));
+                }
             }
-            Self::DeleteIdentity { name } | Self::ExportIdentity { name } => {
+            Self::DeleteIdentity { name, domains } | Self::ExportIdentity { name, domains } => {
                 map.insert("identity_name".to_owned(), json!(name));
+                map.insert("domains".to_owned(), json!(domains));
             }
         }
         map
@@ -362,6 +551,14 @@ impl ApprovalAction {
                 page_id,
                 ..
             } => (session_id.0.clone(), page_id.0.clone()),
+            Self::ReimportLogin {
+                session_id,
+                page_id,
+                ..
+            } => (
+                session_id.0.clone(),
+                page_id.as_ref().map_or_else(String::new, |p| p.0.clone()),
+            ),
             Self::SaveIdentity { session_id, .. } => (session_id.0.clone(), String::new()),
             Self::ImportLogin { .. }
             | Self::BorrowLogin { .. }
@@ -373,6 +570,7 @@ impl ApprovalAction {
     fn page_id(&self) -> Option<PageId> {
         match self {
             Self::NavigateUnlistedDomain { page_id, .. } => Some(page_id.clone()),
+            Self::ReimportLogin { page_id, .. } => page_id.clone(),
             _ => None,
         }
     }
@@ -404,6 +602,7 @@ struct ApprovalDecision {
 struct PendingApproval {
     item: NeedsYouItem,
     page_id: Option<PageId>,
+    expected: ApprovalAnswerKind,
     tx: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
@@ -459,18 +658,20 @@ impl Approvals {
         let id = format!("approval-{seq}");
         let summary = action.summary();
         let page_id = action.page_id();
+        let expected = action.expected_answer();
+        let raised_by = action.pause_origin();
         let (session_name, page_name) = action.session_and_page();
         let run_id = run.map(|r| r.identity.id().clone());
 
         let item = NeedsYouItem {
             id: id.clone(),
-            kind: APPROVAL_REQUESTED_KIND.to_owned(),
+            kind: HUMAN_PAUSE_KIND.to_owned(),
             since,
             run: run_id.clone(),
             schedule: None,
             summary: summary.clone(),
-            actions: vec![NEEDS_YOU_ANSWER_APPROVAL.name.to_owned()],
-            details: action.details(&actor),
+            actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
+            details: action.details(&actor, since, deadline_at),
         };
 
         let (tx, rx) = oneshot::channel();
@@ -481,6 +682,7 @@ impl Approvals {
                 PendingApproval {
                     item,
                     page_id,
+                    expected,
                     tx: Some(tx),
                 },
             );
@@ -497,9 +699,7 @@ impl Approvals {
                 page: page_name,
                 reason: Some(summary.clone()),
                 until: None,
-                raised_by: PauseOrigin::Engine {
-                    step: EngineStep::Approval,
-                },
+                raised_by,
                 since,
                 deadline: deadline_at,
             })
@@ -542,6 +742,58 @@ impl Approvals {
             Ok(decision.person)
         } else {
             Err(declined_error(Some(decision.person), decision.note))
+        }
+    }
+
+    /// Delivers a person's `human_pause.answer` to a pending approval pause
+    /// `id`, if one is waiting under that ID. Returns `None` when `id` is not
+    /// in this table so the caller can look elsewhere.
+    ///
+    /// Note: when `#1138` / `#1143` add passkey step-up (`step_up_required`),
+    /// an answer whose pending approval has `widens_domains` will require
+    /// step-up on a Daemon with accounts before resolving.
+    pub(crate) fn answer_human_pause(
+        &self,
+        id: &str,
+        choice: HumanPauseAnswerChoice,
+        person: String,
+        note: Option<String>,
+    ) -> Option<Result<HumanPauseAnswered, CallError>> {
+        let expected = {
+            let pending = self.0.pending.lock();
+            pending.get(id).map(|entry| entry.expected)
+        }?;
+        let approve = match (choice, expected) {
+            (HumanPauseAnswerChoice::Decline, _) => false,
+            (HumanPauseAnswerChoice::Approve, ApprovalAnswerKind::Approve)
+            | (HumanPauseAnswerChoice::AddDomain, ApprovalAnswerKind::AddDomain)
+            | (HumanPauseAnswerChoice::ApproveReimport, ApprovalAnswerKind::ApproveReimport) => {
+                true
+            }
+            _ => {
+                return Some(Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{id}` expects `{}` or `decline`",
+                        expected.wire_name()
+                    ),
+                )));
+            }
+        };
+        let answered = self.answer(id, approve, person, note);
+        if answered.accepted {
+            Some(Ok(HumanPauseAnswered {
+                pause: id.to_owned(),
+                accepted: true,
+                persisted_domain: None,
+            }))
+        } else {
+            Some(Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                answered
+                    .reason
+                    .unwrap_or_else(|| format!("Human pause `{id}` already ended")),
+            )))
         }
     }
 
@@ -789,6 +1041,43 @@ pub(crate) async fn record_source_domains_widened(
     }
 }
 
+/// Records `session_source_domains_widened` in the Audit log when a person
+/// approves an import or save that widens an existing Saved identity's domains
+/// (ADRs 0056, 0092; #745/#1079).
+pub(crate) async fn record_saved_identity_domains_widened(
+    engine: &EngineContext,
+    run_id: Option<RunId>,
+    person: &str,
+    identity_name: &str,
+    before: &[String],
+    after: &[String],
+    added: &[String],
+) {
+    let origin = Origin {
+        actor: Actor::Person {
+            name: person.to_owned(),
+        },
+        surface: None,
+        layer: None,
+        run_id,
+    };
+    let now = engine.clock().timestamp();
+    let details = json!({
+        "scope": "saved_identity",
+        "identity_name": identity_name,
+        "before": before,
+        "after": after,
+        "added": added,
+    });
+    if let Err(error) = engine
+        .audit()
+        .record(&origin, &SESSION_SOURCE_DOMAINS_WIDENED, details, now)
+        .await
+    {
+        tracing::warn!(%error, "could not record saved_identity domain widening in Audit log");
+    }
+}
+
 /// Records one Audit log entry for a login import or borrow with the caller's
 /// actor (ADRs 0056 and 0140).
 pub(crate) async fn record_login_audit(
@@ -875,15 +1164,24 @@ pub(crate) fn approval_action_for_source(source: &SessionSource, run_id: &RunId)
             source_kind: source.kind(),
             domains,
             target,
+            added_domains: Vec::new(),
         },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_protocol::page::pause::{
+        HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_KIND, HumanPauseAnswerChoice,
+    };
+    use goodfetch_protocol::page::{PageId, SessionId};
     use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+    use tokio::sync::oneshot;
 
-    use super::SourceDomains;
+    use super::{
+        ApprovalAction, ApprovalAnswerKind, Approvals, PendingApproval, SourceDomains,
+        widened_identity_domains,
+    };
 
     /// `*` in `session.source.domains` allows any domain only when written
     /// explicitly (ADR 0056).
@@ -916,5 +1214,154 @@ mod tests {
         .expect("star source");
         assert!(star.check_url("https://other.test/page").is_ok());
         assert!(star.check_domain(".other.test").is_ok());
+    }
+
+    /// Overwriting an existing Saved identity with extra domains detects the
+    /// exact widened registrable domains (ADR 0056; #745/#1079).
+    #[test]
+    fn widened_identity_domains_detects_added_domains_only() {
+        assert_eq!(
+            widened_identity_domains(&["example.com".to_owned()], &["example.com".to_owned()]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            widened_identity_domains(
+                &["example.com".to_owned()],
+                &["sub.example.com".to_owned(), "other.test".to_owned()],
+            ),
+            vec!["other.test".to_owned()]
+        );
+        assert_eq!(
+            widened_identity_domains(&["*".to_owned()], &["other.test".to_owned()]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            widened_identity_domains(&[], &["example.com".to_owned()]),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Every approval pause publishes `domains` and its expected answer kind,
+    /// and `answer_human_pause` enforces the matching answer kind without
+    /// dropping the waiting pause on a mismatched choice (ADR 0056; #1079).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven test checking all five approval action variants"
+    )]
+    #[test]
+    fn approval_human_pause_validates_answer_kind_and_preserves_waiting_pause() {
+        let approvals = Approvals::default();
+        let now = std::time::SystemTime::UNIX_EPOCH;
+
+        for (id, action, valid_choice, wrong_choice) in [
+            (
+                "approval-import",
+                ApprovalAction::ImportLogin {
+                    source_kind: "cookie_header",
+                    domains: vec!["site.test".to_owned()],
+                    target: "Saved identity `acct`".to_owned(),
+                    added_domains: vec!["other.test".to_owned()],
+                },
+                HumanPauseAnswerChoice::Approve,
+                HumanPauseAnswerChoice::AddDomain,
+            ),
+            (
+                "approval-add",
+                ApprovalAction::NavigateUnlistedDomain {
+                    session_id: SessionId("r.session-1".to_owned()),
+                    page_id: PageId("r.page-1".to_owned()),
+                    source_kind: "running_browser",
+                    domain: "other.test".to_owned(),
+                    url: "https://other.test/login".to_owned(),
+                    allowed: vec!["site.test".to_owned()],
+                },
+                HumanPauseAnswerChoice::AddDomain,
+                HumanPauseAnswerChoice::Approve,
+            ),
+            (
+                "approval-reimport",
+                ApprovalAction::ReimportLogin {
+                    session_id: SessionId("r.session-1".to_owned()),
+                    page_id: Some(PageId("r.page-1".to_owned())),
+                    source_kind: "state_file",
+                    domains: vec!["site.test".to_owned()],
+                    target: "Session `r.session-1`".to_owned(),
+                },
+                HumanPauseAnswerChoice::ApproveReimport,
+                HumanPauseAnswerChoice::Done,
+            ),
+            (
+                "approval-delete",
+                ApprovalAction::DeleteIdentity {
+                    name: "acct".to_owned(),
+                    domains: vec!["site.test".to_owned()],
+                },
+                HumanPauseAnswerChoice::Approve,
+                HumanPauseAnswerChoice::ApproveReimport,
+            ),
+            (
+                "approval-export",
+                ApprovalAction::ExportIdentity {
+                    name: "acct".to_owned(),
+                    domains: vec!["site.test".to_owned()],
+                },
+                HumanPauseAnswerChoice::Approve,
+                HumanPauseAnswerChoice::ThisRun,
+            ),
+        ] {
+            let details = action.details("mcp", now, None);
+            assert!(
+                details.get("domains").is_some(),
+                "approval {id} must include domains: {details:?}"
+            );
+            assert!(
+                details.get("reason").is_some(),
+                "approval {id} must include reason: {details:?}"
+            );
+            let (tx, mut rx) = oneshot::channel();
+            let item = goodfetch_protocol::needs_you::NeedsYouItem {
+                id: id.to_owned(),
+                kind: HUMAN_PAUSE_KIND.to_owned(),
+                since: now,
+                run: None,
+                schedule: None,
+                summary: action.summary(),
+                actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
+                details,
+            };
+            approvals.0.pending.lock().insert(
+                id.to_owned(),
+                PendingApproval {
+                    item,
+                    page_id: action.page_id(),
+                    expected: action.expected_answer(),
+                    tx: Some(tx),
+                },
+            );
+            let mismatched = approvals
+                .answer_human_pause(id, wrong_choice, "alice".to_owned(), None)
+                .expect("pending approval exists");
+            assert!(
+                mismatched.is_err(),
+                "mismatched choice {wrong_choice:?} must fail for {id}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "mismatched choice must not resolve {id}"
+            );
+
+            let ok = approvals
+                .answer_human_pause(id, valid_choice, "alice".to_owned(), None)
+                .expect("approval still waiting after mismatch")
+                .expect("matching choice succeeds");
+            assert!(ok.accepted);
+            let decision = rx.try_recv().expect("decision delivered");
+            assert!(decision.approved);
+            assert_eq!(decision.person, "alice");
+            assert_eq!(
+                action.expected_answer() == ApprovalAnswerKind::AddDomain,
+                matches!(action, ApprovalAction::NavigateUnlistedDomain { .. })
+            );
+        }
     }
 }

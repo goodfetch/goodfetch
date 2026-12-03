@@ -1312,7 +1312,8 @@ export type PauseOrigin =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HumanPauseAnswerChoice".
  */
-export type HumanPauseAnswerChoice = "done" | "decline" | "this_run" | "always";
+export type HumanPauseAnswerChoice =
+  "done" | "decline" | "this_run" | "always" | "approve" | "add_domain" | "approve_reimport";
 /**
  * What ended a Human pause that succeeded (ADR 0092).
  *

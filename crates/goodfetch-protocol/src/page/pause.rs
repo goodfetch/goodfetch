@@ -198,7 +198,7 @@ pub const HUMAN_PAUSE_KIND: &str = "human_pause";
 pub const HUMAN_PAUSE: SharedTypeValue = SharedTypeValue {
     shared_type: SharedType::NeedsYouKind,
     name: HUMAN_PAUSE_KIND,
-    description: "A Session waits in a Human pause for a person to finish a step, answer a consent wall, or decline; details carry `session`, `page`, `raised_by`, `since`, optional `reason`, `until`, `deadline`, and `consent_domain` when raised for a consent wall (ADRs 0031, 0048, 0092 and 0113).",
+    description: "A Session or Client waits in a Human pause for a person to finish a step, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline; details carry `raised_by`, `since`, optional `session`, `page`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0031, 0048, 0056, 0092 and 0113).",
     arrived_in: ARRIVED_IN,
 };
 
@@ -242,6 +242,15 @@ pub enum HumanPauseAnswerChoice {
     /// Accepts a consent-wall Human pause and adds its domain to
     /// `consent.domains` in user configuration (ADR 0048).
     Always,
+    /// Approves a pending login import, borrow, save, delete, or export
+    /// approval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).
+    Approve,
+    /// Approves adding an unlisted domain to a bound Session source's
+    /// `domains`, widening it for the Session (ADRs 0056, 0092).
+    AddDomain,
+    /// Approves re-importing fresh cookies and storage from a Session's source
+    /// during login recovery (ADRs 0006, 0056).
+    ApproveReimport,
 }
 
 /// What `human_pause.answer` takes: the waiting pause's ID, the person's
@@ -280,7 +289,7 @@ pub struct HumanPauseAnswered {
 /// `human_pause.answer` (ADRs 0048, 0056, 0092 and 0149).
 pub const HUMAN_PAUSE_ANSWER: Operation = Operation {
     name: "human_pause.answer",
-    description: "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), or for a consent-wall pause `this_run` (accept for this run only) or `always` (accept and persist the domain to `consent.domains` in user configuration). Offered only on a person's Client.",
+    description: "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), `this_run` or `always` for a consent-wall pause, `approve` for a login import, borrow, save, delete or export approval pause, `add_domain` to widen a bound Session source's `domains`, or `approve_reimport` to approve a login re-import. Offered only on a person's Client.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::PersonOnly,

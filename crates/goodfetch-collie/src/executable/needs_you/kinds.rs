@@ -128,7 +128,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Done",
                 operation: &HUMAN_PAUSE_ANSWER,
-                applies: |item| !is_consent_wall_pause(item),
+                applies: |item| !is_consent_wall_pause(item) && !is_approval_pause(item),
                 input: |_| None,
                 confirmation: |item, _| {
                     Ok(Confirmation {
@@ -137,6 +137,70 @@ const COLLIES: &[ItemPrompt] = &[
                         params: json!(HumanPauseAnswerParams {
                             pause: item.id.clone(),
                             answer: HumanPauseAnswerChoice::Done,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Approve",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: is_general_approval_pause,
+                input: |_| None,
+                confirmation: |item, _| {
+                    let what = detail(item, "what_would_happen").unwrap_or(&item.summary);
+                    let warning = widens_domains(item).then(|| {
+                        "Approving widens the Saved identity's domains for later runs.".to_owned()
+                    });
+                    Ok(Confirmation {
+                        question: format!("{what}?"),
+                        warning,
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::Approve,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Add domain",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: is_add_domain_pause,
+                input: |_| None,
+                confirmation: |item, _| {
+                    let domain = detail(item, "target_domain")?;
+                    Ok(Confirmation {
+                        question: format!(
+                            "Add `{domain}` to this Session source's allowed domains?"
+                        ),
+                        warning: Some(format!(
+                            "Adding `{domain}` widens this Session source's `domains` so the Session can reach `{domain}`."
+                        )),
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::AddDomain,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Approve re-import",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: is_reimport_pause,
+                input: |_| None,
+                confirmation: |item, _| {
+                    let what = detail(item, "what_would_happen").unwrap_or(&item.summary);
+                    Ok(Confirmation {
+                        question: format!("{what}?"),
+                        warning: None,
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::ApproveReimport,
                             note: None,
                         }),
                         then: None,
@@ -441,6 +505,35 @@ fn is_consent_wall_pause(item: &NeedsYouItem) -> bool {
         .get("consent_domain")
         .and_then(serde_json::Value::as_str)
         .is_some()
+}
+
+/// Whether `item` is an approval Human pause (carrying `action`).
+fn is_approval_pause(item: &NeedsYouItem) -> bool {
+    item.details
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+}
+
+/// Whether `item` is an approval Human pause asking to add an unlisted domain.
+fn is_add_domain_pause(item: &NeedsYouItem) -> bool {
+    item.details.get("action") == Some(&json!("navigate_unlisted_domain"))
+}
+
+/// Whether `item` is an approval Human pause asking to approve a login re-import.
+fn is_reimport_pause(item: &NeedsYouItem) -> bool {
+    item.details.get("action") == Some(&json!("reimport_login"))
+}
+
+/// Whether `item` is a general approval Human pause (import, borrow, save,
+/// delete, or export).
+fn is_general_approval_pause(item: &NeedsYouItem) -> bool {
+    is_approval_pause(item) && !is_add_domain_pause(item) && !is_reimport_pause(item)
+}
+
+/// Whether approving `item` widens a source's or Saved identity's `domains`.
+fn widens_domains(item: &NeedsYouItem) -> bool {
+    item.details.get("widens_domains") == Some(&json!(true))
 }
 
 /// Whether `item` lists `operation` among what answers it.

@@ -325,6 +325,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 93
+title = "As a user, I want a model, an Integration or a Recipe run to wait for my approval before it imports, borrows, saves, deletes or exports a login, so that an injected agent cannot change my login (ADRs 0056, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 94
 title = "As a user, I want Engine & settings to show every effective value with its layer and lock, as `config explain` does, so that I see where each value comes from (ADR 0031; J-009; ADR 0037 / RT-22)."
 milestone = "M1 Core"

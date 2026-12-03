@@ -10628,6 +10628,21 @@
           "const": "always",
           "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
           "type": "string"
+        },
+        {
+          "const": "approve",
+          "description": "Approves a pending login import, borrow, save, delete, or export\napproval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "add_domain",
+          "description": "Approves adding an unlisted domain to a bound Session source's\n`domains`, widening it for the Session (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "approve_reimport",
+          "description": "Approves re-importing fresh cookies and storage from a Session's source\nduring login recovery (ADRs 0006, 0056).",
+          "type": "string"
         }
       ]
     },
@@ -38008,7 +38023,7 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
-      "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), or for a consent-wall pause `this_run` (accept for this run only) or `always` (accept and persist the domain to `consent.domains` in user configuration). Offered only on a person's Client.",
+      "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), `this_run` or `always` for a consent-wall pause, `approve` for a login import, borrow, save, delete or export approval pause, `add_domain` to widen a bound Session source's `domains`, or `approve_reimport` to approve a login re-import. Offered only on a person's Client.",
       "events": [
         "needs_you.changed"
       ],
@@ -55364,7 +55379,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Session waits in a Human pause for a person to finish a step, answer a consent wall, or decline; details carry `session`, `page`, `raised_by`, `since`, optional `reason`, `until`, `deadline`, and `consent_domain` when raised for a consent wall (ADRs 0031, 0048, 0092 and 0113).",
+      "description": "A Session or Client waits in a Human pause for a person to finish a step, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline; details carry `raised_by`, `since`, optional `session`, `page`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0031, 0048, 0056, 0092 and 0113).",
       "name": "human_pause",
       "product": "collie",
       "type": "needs_you_kind"

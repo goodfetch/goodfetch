@@ -12516,6 +12516,21 @@
           "const": "always",
           "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
           "type": "string"
+        },
+        {
+          "const": "approve",
+          "description": "Approves a pending login import, borrow, save, delete, or export\napproval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "add_domain",
+          "description": "Approves adding an unlisted domain to a bound Session source's\n`domains`, widening it for the Session (ADRs 0056, 0092).",
+          "type": "string"
+        },
+        {
+          "const": "approve_reimport",
+          "description": "Approves re-importing fresh cookies and storage from a Session's source\nduring login recovery (ADRs 0006, 0056).",
+          "type": "string"
         }
       ]
     },

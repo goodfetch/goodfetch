@@ -844,6 +844,14 @@ impl Pages {
             ));
         }
         let Some((consent_domain, sender)) = self.pauses.by_id(&params.pause) else {
+            if let Some(result) = self.approvals.answer_human_pause(
+                &params.pause,
+                params.answer,
+                context.person(),
+                params.note,
+            ) {
+                return result;
+            }
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!("no Human pause `{}` is waiting", params.pause),
@@ -877,6 +885,17 @@ impl Pages {
                 let allowed =
                     goodfetch_engine::allow_consent_domain_for_context(&domain, &context).await?;
                 (PauseAnswer::Done, Some(allowed.domain))
+            }
+            HumanPauseAnswerChoice::Approve
+            | HumanPauseAnswerChoice::AddDomain
+            | HumanPauseAnswerChoice::ApproveReimport => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{}` is not an approval pause and does not accept `{:?}`",
+                        params.pause, params.answer
+                    ),
+                ));
             }
         };
         let (reply, answered) = oneshot::channel();

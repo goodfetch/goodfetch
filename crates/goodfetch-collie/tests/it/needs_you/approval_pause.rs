@@ -1,0 +1,1055 @@
+//! Approval Human pauses for a Client acting for a model, an Integration, and
+//! a Recipe run through Collie's executable (issue #1079; ADRs 0006, 0056,
+//! 0092 and 0149):
+//! - Models (`Surface::Mcp`), Integrations (`Surface::HttpListener`), and
+//!   Recipe runs (`tags: ["goodfetch.recipe:…"]`) wait in a `human_pause`
+//!   listed in "Needs you" showing the `domains` asked for before importing,
+//!   borrowing, saving, deleting, or exporting a login, navigating an unlisted
+//!   domain on a bound source, or re-importing during login recovery;
+//! - Answering via `needs-you answer` in a pseudo-terminal and via
+//!   `human_pause.answer` (`approve`, `add_domain`, `approve_reimport`,
+//!   `decline`) continues or ends the action as specified, and records
+//!   `session_source_domains_widened` in the Audit log when widening domains;
+//! - No agent or non-person surface can answer the pause (`person_required`).
+//!
+//! Size: end-to-end ADR 0056 approval pause integration tests for models,
+//! Integrations, Recipe runs, re-import recovery, PTY prompts, and surface guards.
+#![expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "integration tests run a local Chrome, HTTP test site, and concurrent Daemon clients"
+)]
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "end-to-end ADR 0056 tests verify model, Integration, and Recipe approval pauses, PTY answers, and Audit records together"
+)]
+
+use std::collections::BTreeSet;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use goodfetch_engine::pinned_download::chromium_background_traffic_off;
+use goodfetch_protocol::catalog::{Product, Reach};
+use goodfetch_protocol::connection::Surface;
+use goodfetch_protocol::page::pause::HUMAN_PAUSE_ANSWER;
+use goodfetch_test_client::{DaemonClient, Hello};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, DaemonEndpoint, Process, RuntimeFile, TestEnv, browser_cache,
+    chrome_headless, cli, reported_debugging_port,
+};
+use serde_json::{Value, json};
+
+use super::{COLLIE, QUIET};
+#[cfg(unix)]
+use super::{answering, talk};
+use crate::daemon::{StopsTheDaemon, runtime_file};
+use crate::page::opened;
+
+const LOCALHOST: &str = "127.0.0.1";
+const SITE: &str = "site.test";
+const OTHER: &str = "other.test";
+const THIRD: &str = "third.test";
+const AGE_PUBLIC_KEY: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+
+struct TestSite {
+    port: u16,
+    hits: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl TestSite {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let recorded = Arc::clone(&recorded);
+                std::thread::spawn(move || serve_request(stream, &recorded));
+            }
+        });
+        Self { port, hits }
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.port)
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+}
+
+fn serve_request(mut stream: TcpStream, recorded: &Mutex<Vec<(String, String)>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut head = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let host = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then(|| value.trim())
+        })
+        .unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h).to_owned();
+    let cookie = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("cookie").then(|| value.trim())
+        })
+        .unwrap_or_default();
+    let path = text.split(' ').nth(1).unwrap_or("/").to_owned();
+    recorded.lock().unwrap().push((host.clone(), path.clone()));
+
+    if path == "/account" && !cookie.contains("session=fresh") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    if path == "/set-cookie" {
+        let body = format!("<!doctype html><html><body><h1>Cookie on {host}</h1></body></html>");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=live-{host}; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
+    let body = if path == "/login" {
+        "<!doctype html><html><body><form><input type=\"password\" name=\"pw\"></form></body></html>"
+            .to_owned()
+    } else {
+        format!("<!doctype html><html><body><h1>{host}{path}</h1></body></html>")
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+struct RunningChrome {
+    process: Process,
+    port: u16,
+    ws_path: String,
+}
+
+impl RunningChrome {
+    fn start(env: &TestEnv, cache: &Path, label: &str) -> Self {
+        let profile = env.folder().join(label);
+        let mut command = env.process_command(chrome_headless(cache));
+        command
+            .args(chromium_background_traffic_off())
+            .args([
+                "--headless",
+                "--no-first-run",
+                "--use-mock-keychain",
+                "--password-store=basic",
+                "--remote-debugging-port=0",
+                "--host-resolver-rules=MAP * 127.0.0.1",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stderr(Stdio::null());
+        let process = env.spawn(&mut command).unwrap();
+        let port = reported_debugging_port(&profile);
+        let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
+        let ws_path = file.lines().nth(1).unwrap().trim().to_owned();
+        Self {
+            process,
+            port,
+            ws_path,
+        }
+    }
+
+    fn write_active_port(&self, dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            format!("{}\n{}\n", self.port, self.ws_path),
+        )
+        .unwrap();
+    }
+
+    fn stop(self) {
+        self.process.interrupt().unwrap();
+        let _ = self.process.child().wait();
+    }
+}
+
+fn error_code(answer: &Value) -> &str {
+    answer["error"]["data"]["code"].as_str().unwrap_or("")
+}
+
+fn start_daemon<'a>(
+    env: &'a TestEnv,
+    cache: &Path,
+) -> (StopsTheDaemon<'a>, DaemonEndpoint, String) {
+    env.user_configuration(&format!(
+        "{QUIET}daemon.idle_timeout = 60000\negress.private_ranges = [\"127.0.0.0/8\"]\n"
+    ));
+    let stops = StopsTheDaemon::of(env, COLLIE);
+    let output = cli(env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(output.exit, Some(0), "{}", output.stderr);
+    let found = RuntimeFile::read(&runtime_file(env)).unwrap();
+    (stops, found.endpoint, found.token)
+}
+
+fn wait_for_pause(
+    person: &mut DaemonClient,
+    pid: &mut i64,
+    seen: &BTreeSet<String>,
+    action: &str,
+) -> Value {
+    let start = Instant::now();
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(30) {
+        *pid += 1;
+        let listed = person.call(*pid, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+        last = listed.clone();
+        if let Some(items) = listed["result"]["items"].as_array()
+            && let Some(found) = items.iter().find(|it| {
+                it["details"]["action"] == json!(action)
+                    && it["id"].as_str().is_some_and(|id| !seen.contains(id))
+            })
+        {
+            assert_eq!(found["kind"], json!("human_pause"), "{found}");
+            assert_eq!(found["actions"], json!(["human_pause.answer"]), "{found}");
+            assert!(
+                found["details"]["reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "pause must include reason: {found}"
+            );
+            assert!(
+                found["details"].get("domains").is_some(),
+                "pause must include domains: {found}"
+            );
+            return found.clone();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for human_pause ({action}); last list: {last}");
+}
+
+fn answer_rpc(
+    person: &mut DaemonClient,
+    pid: &mut i64,
+    seen: &mut BTreeSet<String>,
+    action: &str,
+    answer: &str,
+    note: Option<&str>,
+) -> Value {
+    let item = wait_for_pause(person, pid, seen, action);
+    let id = item["id"].as_str().unwrap().to_owned();
+    seen.insert(id.clone());
+    *pid += 1;
+    let mut params = json!({ "pause": id, "answer": answer });
+    if let Some(text) = note {
+        params["note"] = json!(text);
+    }
+    let reply = person.call(*pid, "human_pause.answer", &params);
+    assert_eq!(reply["result"]["accepted"], json!(true), "{reply}");
+    item
+}
+
+fn run_model_flow(endpoint: &DaemonEndpoint, token: &str, profile_path: &str, site: &TestSite) {
+    let mut client = DaemonClient::opened(
+        endpoint,
+        &Hello::needing(Product::Collie)
+            .token(token)
+            .surface(Surface::Mcp),
+    );
+    let mut id: i64 = 1;
+    let mut ask = |method: &str, params: Value| -> Value {
+        id += 1;
+        client.call(id, method, &params)
+    };
+
+    let started = ask(
+        "run.start",
+        json!({
+            "run_id": "model-1079",
+            "settings": {
+                "network": { "resolve": { SITE: [LOCALHOST], OTHER: [LOCALHOST], THIRD: [LOCALHOST] } }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    // 1. Import Saved identity -> approved via PTY `needs-you answer`.
+    let imp = ask(
+        "identity.import",
+        json!({
+            "name": "m-id",
+            "source": { "kind": "cookie_header", "header": "tok=v1", "domain": SITE }
+        }),
+    );
+    assert!(imp.get("result").is_some(), "{imp}");
+
+    // 2. Export Saved identity -> shows domains -> approved.
+    let exp = ask(
+        "identity.export",
+        json!({ "name": "m-id", "public_key": AGE_PUBLIC_KEY }),
+    );
+    assert!(exp.get("result").is_some(), "{exp}");
+
+    // 3. Delete Saved identity -> declined first, then approved.
+    let del_no = ask("identity.delete", json!({ "name": "m-id" }));
+    assert_eq!(error_code(&del_no), "human_pause_declined", "{del_no}");
+    assert_eq!(
+        del_no["error"]["data"]["note"],
+        json!("keep login"),
+        "{del_no}"
+    );
+    let del_yes = ask("identity.delete", json!({ "name": "m-id" }));
+    assert_eq!(del_yes["result"]["deleted"], json!(true), "{del_yes}");
+
+    // 4. Borrow running_browser -> approved -> navigate allowed, unlisted (add_domain), unlisted (declined).
+    let borrowed = ask(
+        "run.new_session",
+        json!({
+            "run_id": "model-1079",
+            "source": {
+                "kind": "running_browser",
+                "browser": "chrome",
+                "domains": [SITE],
+                "path": profile_path,
+            }
+        }),
+    );
+    assert!(borrowed.get("result").is_some(), "{borrowed}");
+    let borrowed_sid = borrowed["result"]["session_id"].clone();
+    let borrowed_page = opened(&ask(
+        "session.new_page",
+        json!({ "session_id": borrowed_sid }),
+    ))
+    .page_id
+    .0;
+    let nav_add = ask(
+        "page.goto",
+        json!({ "page_id": borrowed_page, "url": site.url(OTHER, "/added") }),
+    );
+    assert_eq!(
+        nav_add["result"]["response"]["status"],
+        json!(200),
+        "{nav_add}"
+    );
+    let nav_no = ask(
+        "page.goto",
+        json!({ "page_id": borrowed_page, "url": site.url(THIRD, "/blocked") }),
+    );
+    assert_eq!(error_code(&nav_no), "human_pause_declined", "{nav_no}");
+
+    // 5. Save fresh Session with live cookies on SITE, then widen with OTHER.
+    let fresh = ask("run.new_session", json!({ "run_id": "model-1079" }));
+    let fresh_sid = fresh["result"]["session_id"].clone();
+    let fresh_page = opened(&ask("session.new_page", json!({ "session_id": fresh_sid })))
+        .page_id
+        .0;
+    let set1 = ask(
+        "page.goto",
+        json!({ "page_id": fresh_page, "url": site.url(SITE, "/set-cookie") }),
+    );
+    assert_eq!(set1["result"]["response"]["status"], json!(200), "{set1}");
+    let save1 = ask(
+        "session.save_identity",
+        json!({ "session_id": fresh_sid, "name": "m-saved" }),
+    );
+    assert!(save1.get("result").is_some(), "{save1}");
+
+    let set2 = ask(
+        "page.goto",
+        json!({ "page_id": fresh_page, "url": site.url(OTHER, "/set-cookie") }),
+    );
+    assert_eq!(set2["result"]["response"]["status"], json!(200), "{set2}");
+    let save2 = ask(
+        "session.save_identity",
+        json!({ "session_id": fresh_sid, "name": "m-saved" }),
+    );
+    assert!(save2.get("result").is_some(), "{save2}");
+
+    let _ = ask("run.finish", json!({ "run_id": "model-1079" }));
+}
+
+fn run_integration_and_recipe_flows(
+    endpoint: &DaemonEndpoint,
+    token: &str,
+    profile_path: &str,
+    state_file_path: &str,
+) {
+    // --- Integration (`Surface::HttpListener`) ---
+    let mut integration = DaemonClient::opened(
+        endpoint,
+        &Hello::needing(Product::Collie)
+            .token(token)
+            .surface(Surface::HttpListener),
+    );
+    let mut id: i64 = 1;
+    let mut iask = |method: &str, params: Value| -> Value {
+        id += 1;
+        integration.call(id, method, &params)
+    };
+    assert!(
+        iask("run.start", json!({ "run_id": "integration-1079" }))
+            .get("result")
+            .is_some()
+    );
+    assert!(
+        iask(
+            "identity.import",
+            json!({
+                "name": "int-id",
+                "source": { "kind": "cookie_header", "header": "tok=i1", "domain": SITE }
+            })
+        )
+        .get("result")
+        .is_some()
+    );
+    assert!(
+        iask(
+            "identity.export",
+            json!({ "name": "int-id", "public_key": AGE_PUBLIC_KEY })
+        )
+        .get("result")
+        .is_some()
+    );
+    assert_eq!(
+        iask("identity.delete", json!({ "name": "int-id" }))["result"]["deleted"],
+        json!(true)
+    );
+    assert!(
+        iask(
+            "run.new_session",
+            json!({
+                "run_id": "integration-1079",
+                "source": {
+                    "kind": "running_browser",
+                    "browser": "chrome",
+                    "domains": [SITE],
+                    "path": profile_path,
+                }
+            })
+        )
+        .get("result")
+        .is_some()
+    );
+    let isess = iask("run.new_session", json!({ "run_id": "integration-1079" }));
+    assert!(
+        iask(
+            "session.save_identity",
+            json!({ "session_id": isess["result"]["session_id"], "name": "int-saved" })
+        )
+        .get("result")
+        .is_some()
+    );
+    let _ = iask("run.finish", json!({ "run_id": "integration-1079" }));
+
+    // --- Recipe run (`tags: ["goodfetch.recipe:nightly"]`) ---
+    let mut recipe = DaemonClient::opened(
+        endpoint,
+        &Hello::needing(Product::Collie)
+            .token(token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut rid: i64 = 1;
+    let mut rask = |method: &str, params: Value| -> Value {
+        rid += 1;
+        recipe.call(rid, method, &params)
+    };
+    assert!(
+        rask(
+            "run.start",
+            json!({ "run_id": "recipe-1079", "tags": ["goodfetch.recipe:nightly"] })
+        )
+        .get("result")
+        .is_some()
+    );
+    assert!(
+        rask(
+            "run.new_session",
+            json!({
+                "run_id": "recipe-1079",
+                "source": {
+                    "kind": "state_file",
+                    "path": state_file_path,
+                    "domains": [SITE],
+                }
+            })
+        )
+        .get("result")
+        .is_some()
+    );
+    assert!(
+        rask(
+            "run.new_session",
+            json!({
+                "run_id": "recipe-1079",
+                "source": {
+                    "kind": "running_browser",
+                    "browser": "chrome",
+                    "domains": [SITE],
+                    "path": profile_path,
+                }
+            })
+        )
+        .get("result")
+        .is_some()
+    );
+    let rsess = rask("run.new_session", json!({ "run_id": "recipe-1079" }));
+    assert!(
+        rask(
+            "session.save_identity",
+            json!({ "session_id": rsess["result"]["session_id"], "name": "recipe-saved" })
+        )
+        .get("result")
+        .is_some()
+    );
+    let _ = rask("run.finish", json!({ "run_id": "recipe-1079" }));
+}
+
+/// Models, Integrations, and Recipe runs each wait in a `human_pause` listed
+/// in "Needs you" showing the `domains` asked for before import, borrow, save,
+/// delete, export, or unlisted-domain navigation; `needs-you answer` and
+/// `human_pause.answer` approve, add a domain, or decline cleanly, and
+/// domain widening is recorded in the Audit log.
+///
+/// Covers: story:12-93, operation:human_pause.answer, operation:needs_you.list, error:human_pause_declined
+#[test]
+fn model_integration_and_recipe_approval_pauses_show_domains_and_answer_in_needs_you() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let chrome = RunningChrome::start(&env, &cache, "approval-1079-chrome");
+    let site = TestSite::start();
+
+    let watched_profile = env.folder().join("running-browser");
+    chrome.write_active_port(&watched_profile);
+    let state_file = env.folder().join("recipe-state.json");
+    std::fs::write(&state_file, r#"{"cookies":[],"origins":[]}"#).unwrap();
+
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut pid: i64 = 100;
+    let mut seen = BTreeSet::new();
+
+    // --- Part 1: Model flow (with PTY `needs-you answer` for import + add_domain) ---
+    let ep1 = endpoint.clone();
+    let tok1 = token.clone();
+    let prof1 = watched_profile.display().to_string();
+    let site_urls_port = site.port;
+    let site_for_model = TestSite {
+        port: site_urls_port,
+        hits: Arc::clone(&site.hits),
+    };
+    let model_thread = std::thread::spawn(move || {
+        run_model_flow(&ep1, &tok1, &prof1, &site_for_model);
+    });
+
+    // 1. Model import -> check domains & answer via PTY `needs-you answer` (Approve).
+    let imp_item = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    assert_eq!(imp_item["details"]["domains"], json!([SITE]), "{imp_item}");
+    let imp_id = imp_item["id"].as_str().unwrap().to_owned();
+    seen.insert(imp_id.clone());
+    #[cfg(unix)]
+    {
+        let mut pty = answering(&env, &[&imp_id, "--daemon"]);
+        talk(
+            &mut pty,
+            &[
+                ("Which answer? Its number, or Enter to end:", "1"),
+                ("[y/N]", "y"),
+            ],
+        );
+        let ended = pty.finish().unwrap();
+        assert_eq!(ended.exit, Some(0), "{}", ended.stripped());
+    }
+    #[cfg(not(unix))]
+    {
+        pid += 1;
+        let reply = person.call(
+            pid,
+            "human_pause.answer",
+            &json!({ "pause": imp_id, "answer": "approve" }),
+        );
+        assert_eq!(reply["result"]["accepted"], json!(true), "{reply}");
+    }
+
+    // 2. Model export -> shows Saved identity's domains -> approve.
+    let exp_item = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "export_identity",
+        "approve",
+        None,
+    );
+    assert_eq!(exp_item["details"]["domains"], json!([SITE]), "{exp_item}");
+
+    // 3a/3b. Model delete -> shows Saved identity's domains -> decline, then approve.
+    let del_no = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "delete_identity",
+        "decline",
+        Some("keep login"),
+    );
+    assert_eq!(del_no["details"]["domains"], json!([SITE]), "{del_no}");
+    let _ = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "delete_identity",
+        "approve",
+        None,
+    );
+
+    // 4a. Model borrow -> shows domains -> approve.
+    let borrow_item = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "borrow_login",
+        "approve",
+        None,
+    );
+    assert_eq!(
+        borrow_item["details"]["domains"],
+        json!([SITE]),
+        "{borrow_item}"
+    );
+
+    // 4b. Unlisted domain OTHER -> mismatched `approve` fails without dropping pause -> PTY `Add domain`.
+    let add_item = wait_for_pause(&mut person, &mut pid, &seen, "navigate_unlisted_domain");
+    assert_eq!(
+        add_item["details"]["target_domain"],
+        json!(OTHER),
+        "{add_item}"
+    );
+    assert_eq!(
+        add_item["details"]["widens_domains"],
+        json!(true),
+        "{add_item}"
+    );
+    let add_id = add_item["id"].as_str().unwrap().to_owned();
+    seen.insert(add_id.clone());
+    pid += 1;
+    let wrong = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": add_id, "answer": "approve" }),
+    );
+    assert!(
+        wrong.get("error").is_some(),
+        "wrong choice must fail: {wrong}"
+    );
+    #[cfg(unix)]
+    {
+        let mut pty = answering(&env, &[&add_id, "--daemon"]);
+        talk(
+            &mut pty,
+            &[("Which answer? Its number, or Enter to end:", "1")],
+        );
+        pty.expect("widens this Session source's `domains`")
+            .unwrap();
+        talk(&mut pty, &[("[y/N]", "y")]);
+        let ended = pty.finish().unwrap();
+        assert_eq!(ended.exit, Some(0), "{}", ended.stripped());
+    }
+    #[cfg(not(unix))]
+    {
+        pid += 1;
+        let reply = person.call(
+            pid,
+            "human_pause.answer",
+            &json!({ "pause": add_id, "answer": "add_domain" }),
+        );
+        assert_eq!(reply["result"]["accepted"], json!(true), "{reply}");
+    }
+
+    // 4c. Unlisted domain THIRD -> decline.
+    let _ = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "navigate_unlisted_domain",
+        "decline",
+        Some("blocked"),
+    );
+
+    // 5a. First save -> shows live SITE cookie domain -> approve.
+    let save1 = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "save_identity",
+        "approve",
+        None,
+    );
+    assert_eq!(save1["details"]["domains"], json!([SITE]), "{save1}");
+
+    // 5b. Second save over `m-saved` adding OTHER -> flags domain widening -> approve.
+    let save2 = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "save_identity",
+        "approve",
+        None,
+    );
+    assert_eq!(save2["details"]["widens_domains"], json!(true), "{save2}");
+    assert_eq!(save2["details"]["added_domains"], json!([OTHER]), "{save2}");
+
+    model_thread.join().unwrap();
+    assert!(
+        !site.hosts().iter().any(|h| h == THIRD),
+        "declined unlisted domain `{THIRD}` must receive zero requests"
+    );
+
+    // --- Part 2 & 3: Integration + Recipe flows ---
+    let ep2 = endpoint.clone();
+    let tok2 = token.clone();
+    let prof2 = watched_profile.display().to_string();
+    let sf_path = state_file.display().to_string();
+    let other_thread = std::thread::spawn(move || {
+        run_integration_and_recipe_flows(&ep2, &tok2, &prof2, &sf_path);
+    });
+
+    // Integration: import, export, delete, borrow, save (all showing domains).
+    for (action, expect_site_domain) in [
+        ("import_login", true),
+        ("export_identity", true),
+        ("delete_identity", true),
+        ("borrow_login", true),
+        ("save_identity", false),
+    ] {
+        let item = answer_rpc(&mut person, &mut pid, &mut seen, action, "approve", None);
+        assert_eq!(item["details"]["actor"], json!("http_listener"), "{item}");
+        if expect_site_domain {
+            assert_eq!(item["details"]["domains"], json!([SITE]), "{item}");
+        }
+    }
+
+    // Recipe: import, borrow, save (all showing domains).
+    for (action, expect_site_domain) in [
+        ("import_login", true),
+        ("borrow_login", true),
+        ("save_identity", false),
+    ] {
+        let item = answer_rpc(&mut person, &mut pid, &mut seen, action, "approve", None);
+        assert!(
+            item["details"]["actor"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("recipe")),
+            "expected recipe actor: {item}"
+        );
+        if expect_site_domain {
+            assert_eq!(item["details"]["domains"], json!([SITE]), "{item}");
+        }
+    }
+
+    other_thread.join().unwrap();
+
+    // Verify Audit log recorded `session_source_domains_widened` for both session and saved_identity.
+    pid += 1;
+    let audit = person.call(pid, "audit.export", &json!({}));
+    let entries = audit["result"]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == json!("session_source_domains_widened")
+                && e["details"]["scope"] == json!("session")),
+        "expected session widening audit entry: {entries:#?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == json!("session_source_domains_widened")
+                && e["details"]["scope"] == json!("saved_identity")),
+        "expected saved_identity widening audit entry: {entries:#?}"
+    );
+
+    chrome.stop();
+}
+
+/// When an imported login expires during a model's navigation, Step 2 re-import
+/// pauses in "Needs you" (`reimport_login`): declining ends the call with
+/// `human_pause_declined`, while `approve_reimport` re-imports fresh cookies
+/// and completes the navigation.
+///
+/// Covers: story:12-93, operation:human_pause.answer, operation:needs_you.list, error:human_pause_declined
+#[test]
+fn reimport_recovery_waits_for_approval_and_continues_or_declines() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = TestSite::start();
+
+    let state_file = env.folder().join("reimport-state.json");
+    let write_state = |cookie_val: &str| {
+        std::fs::write(
+            &state_file,
+            json!({
+                "cookies": [{
+                    "name": "session",
+                    "value": cookie_val,
+                    "domain": SITE,
+                    "path": "/",
+                    "expires": 2_000_000_000,
+                    "httpOnly": false,
+                    "secure": false,
+                    "sameSite": "Lax"
+                }],
+                "origins": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_state("stale");
+
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut pid: i64 = 100;
+    let mut seen = BTreeSet::new();
+
+    let ep = endpoint.clone();
+    let tok = token.clone();
+    let sf = state_file.display().to_string();
+    let sf_write = state_file.clone();
+    let account_url = site.url(SITE, "/account");
+
+    let model_thread = std::thread::spawn(move || {
+        let mut model = DaemonClient::opened(
+            &ep,
+            &Hello::needing(Product::Collie)
+                .token(&tok)
+                .surface(Surface::Mcp),
+        );
+        let mut id: i64 = 1;
+        let mut ask = |method: &str, params: Value| -> Value {
+            id += 1;
+            model.call(id, method, &params)
+        };
+        let started = ask(
+            "run.start",
+            json!({
+                "run_id": "reimport-1079",
+                "settings": {
+                    "network": { "resolve": { SITE: [LOCALHOST] } },
+                    "session": {
+                        "page_check": {
+                            "login_page": { "kind": "glob", "pattern": "**/login*" }
+                        },
+                        "recovery": {
+                            "agent": false,
+                            "human_pause": false
+                        }
+                    }
+                }
+            }),
+        );
+        assert!(started.get("result").is_some(), "{started}");
+
+        // Session 1: stale cookie -> re-import approval declined -> ends with human_pause_declined.
+        let s1 = ask(
+            "run.new_session",
+            json!({
+                "run_id": "reimport-1079",
+                "source": { "kind": "state_file", "path": sf, "domains": [SITE] }
+            }),
+        );
+        assert!(s1.get("result").is_some(), "{s1}");
+        let p1 = opened(&ask(
+            "session.new_page",
+            json!({ "session_id": s1["result"]["session_id"] }),
+        ))
+        .page_id
+        .0;
+        let declined = ask("page.goto", json!({ "page_id": p1, "url": account_url }));
+        assert_eq!(error_code(&declined), "human_pause_declined", "{declined}");
+
+        // Refresh state file on disk before Session 2 triggers re-import.
+        std::fs::write(
+            &sf_write,
+            json!({
+                "cookies": [{
+                    "name": "session",
+                    "value": "fresh",
+                    "domain": SITE,
+                    "path": "/",
+                    "expires": 2_000_000_000,
+                    "httpOnly": false,
+                    "secure": false,
+                    "sameSite": "Lax"
+                }],
+                "origins": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Session 2: reuse stale session s1's page -> approve_reimport -> succeeds with 200!
+        let recovered = ask("page.goto", json!({ "page_id": p1, "url": account_url }));
+        assert_eq!(
+            recovered["result"]["response"]["status"],
+            json!(200),
+            "approved re-import must recover login: {recovered}"
+        );
+        let _ = ask("run.finish", json!({ "run_id": "reimport-1079" }));
+    });
+
+    // 1. Initial import approval.
+    let _ = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "import_login",
+        "approve",
+        None,
+    );
+    // 2. First re-import pause -> decline.
+    let reimp1 = answer_rpc(
+        &mut person,
+        &mut pid,
+        &mut seen,
+        "reimport_login",
+        "decline",
+        Some("not now"),
+    );
+    assert_eq!(reimp1["details"]["domains"], json!([SITE]), "{reimp1}");
+    // 3. Second re-import pause -> approve via PTY `needs-you answer` (`Approve re-import`)!
+    let reimp2 = wait_for_pause(&mut person, &mut pid, &seen, "reimport_login");
+    assert_eq!(reimp2["details"]["domains"], json!([SITE]), "{reimp2}");
+    let reimp2_id = reimp2["id"].as_str().unwrap().to_owned();
+    seen.insert(reimp2_id.clone());
+    #[cfg(unix)]
+    {
+        let mut pty = answering(&env, &[&reimp2_id, "--daemon"]);
+        talk(
+            &mut pty,
+            &[
+                ("Which answer? Its number, or Enter to end:", "1"),
+                ("[y/N]", "y"),
+            ],
+        );
+        let ended = pty.finish().unwrap();
+        assert_eq!(ended.exit, Some(0), "{}", ended.stripped());
+    }
+    #[cfg(not(unix))]
+    {
+        pid += 1;
+        let reply = person.call(
+            pid,
+            "human_pause.answer",
+            &json!({ "pause": reimp2_id, "answer": "approve_reimport" }),
+        );
+        assert_eq!(reply["result"]["accepted"], json!(true), "{reply}");
+    }
+
+    model_thread.join().unwrap();
+}
+
+/// No agent or non-person surface can answer a Human pause (`person_required`),
+/// `human_pause.answer` stays off every MCP profile, and `needs-you answer --json`
+/// is refused with `person_required`.
+///
+/// Covers: story:12-93, operation:human_pause.answer, error:person_required
+#[test]
+fn no_agent_surface_can_answer_approval_pause() {
+    assert_eq!(HUMAN_PAUSE_ANSWER.reach, Reach::PersonOnly);
+    for profile in [
+        goodfetch_mcp::profiles::ProfileName::Browser,
+        goodfetch_mcp::profiles::ProfileName::Agent,
+        goodfetch_mcp::profiles::ProfileName::Run,
+        goodfetch_mcp::profiles::ProfileName::Code,
+        goodfetch_mcp::profiles::ProfileName::Full,
+    ] {
+        let tools = goodfetch_mcp::profiles::ResolvedProfile::for_product(Product::Collie, profile)
+            .list_tools();
+        assert!(
+            tools.iter().all(|t| {
+                t.name.as_ref() != HUMAN_PAUSE_ANSWER.name && !t.name.contains("human_pause")
+            }),
+            "human_pause.answer must stay off MCP profile {profile:?}"
+        );
+    }
+
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    for (surface, choice) in [
+        (Surface::Mcp, "approve"),
+        (Surface::Worker, "add_domain"),
+        (Surface::HttpListener, "approve_reimport"),
+        (Surface::SdkTypescript, "approve"),
+        (Surface::SdkPython, "add_domain"),
+        (Surface::Rust, "decline"),
+    ] {
+        let mut client = DaemonClient::opened(
+            &endpoint,
+            &Hello::needing(Product::Collie)
+                .token(&token)
+                .surface(surface),
+        );
+        let refused = client.call(
+            1,
+            "human_pause.answer",
+            &json!({ "pause": "approval-999", "answer": choice }),
+        );
+        assert_eq!(
+            error_code(&refused),
+            "person_required",
+            "surface {surface:?} with {choice} must be refused: {refused}"
+        );
+    }
+
+    let json_refused = cli(&env, COLLIE)
+        .args(["needs-you", "answer", "--json"])
+        .run()
+        .unwrap();
+    assert_ne!(json_refused.exit, Some(0));
+    let parsed: Value = serde_json::from_str(&json_refused.stdout).unwrap();
+    assert_eq!(
+        parsed["error"]["code"],
+        json!("person_required"),
+        "{parsed}"
+    );
+}

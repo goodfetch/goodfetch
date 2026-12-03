@@ -127,7 +127,8 @@ use crate::access_mode::{
 };
 use crate::approvals::{
     ApprovalAction, ApprovalWait, Approvals, SourceDomains, approval_action_for_source,
-    caller_actor_label, record_login_audit, source_requires_approval,
+    caller_actor_label, record_login_audit, record_saved_identity_domains_widened,
+    source_requires_approval, widened_identity_domains,
 };
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
@@ -2238,7 +2239,7 @@ impl Sessions {
         session_id: &SessionId,
         name: &str,
         context: &CallContext,
-    ) -> Result<(), CallError> {
+    ) -> Result<Option<(String, Vec<String>)>, CallError> {
         if open.is_profile_directory {
             return Err(CallError::new(
                 &goodfetch_protocol::page::session::SESSION_NOT_SAVABLE,
@@ -2268,20 +2269,20 @@ impl Sessions {
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.surface().acts_for_model() || is_recipe_run {
-            let domains: Vec<String> = open
-                .saved_state
-                .lock()
-                .await
-                .last
-                .domains()
-                .into_iter()
-                .collect();
-            self.approvals
+            let mut carried_preview = capture_session_carried(open).await;
+            drop_unapproved_consent_domains(open, &mut carried_preview).await;
+            let domains: Vec<String> = carried_preview.domains().into_iter().collect();
+            let existing_domains =
+                crate::saved_identity::existing_identity_domains(name, context).await;
+            let added_domains = widened_identity_domains(&existing_domains, &domains);
+            let person = self
+                .approvals
                 .wait_for_approval(ApprovalWait {
                     action: ApprovalAction::SaveIdentity {
                         session_id: session_id.clone(),
                         name: name.to_owned(),
                         domains,
+                        added_domains,
                     },
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
@@ -2289,8 +2290,9 @@ impl Sessions {
                     cancellation: context.cancellation().clone(),
                 })
                 .await?;
+            return Ok(Some((person, existing_domains)));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Saves a Session's login as a named Saved identity (`session.save_identity`,
@@ -2308,7 +2310,8 @@ impl Sessions {
         let name = crate::saved_identity::validate_name(name)?;
         let open = self.session(session_id, context).await?;
         open.life.call().await?;
-        self.check_savable_and_approve(&open, session_id, &name, context)
+        let approved_by = self
+            .check_savable_and_approve(&open, session_id, &name, context)
             .await?;
         let mut carried = capture_session_carried(&open).await;
         drop_unapproved_consent_domains(&open, &mut carried).await;
@@ -2388,6 +2391,21 @@ impl Sessions {
             }),
         )
         .await?;
+        if let Some((person, existing_domains)) = approved_by {
+            let widened = widened_identity_domains(&existing_domains, &info.domains);
+            if !widened.is_empty() {
+                record_saved_identity_domains_widened(
+                    context.engine(),
+                    Some(open.run.identity.id().clone()),
+                    &person,
+                    &name,
+                    &existing_domains,
+                    &info.domains,
+                    &widened,
+                )
+                .await;
+            }
+        }
 
         Ok(goodfetch_protocol::page::session::IdentitySaved { name })
     }
@@ -2460,11 +2478,14 @@ impl Sessions {
 
     /// Re-imports fresh cookies and storage from the Session's source and
     /// applies them into the live browser context (Recovery ladder Step 2;
-    /// ADR 0006, ticket #747). Returns `Ok(false)` when the Session has no
-    /// re-importable source.
+    /// ADR 0006, 0056, tickets #747 and #1079). Returns `Ok(false)` when the
+    /// Session has no re-importable source. For a Client acting for a model,
+    /// an Integration, or a Recipe run, waits in a `human_pause` for a
+    /// person's `approve_reimport` before re-importing.
     pub(crate) async fn reimport_source(
         &self,
         session_id: &SessionId,
+        page_id: Option<&PageId>,
         context: &CallContext,
     ) -> Result<bool, CallError> {
         let open = self.session(session_id, context).await?;
@@ -2472,11 +2493,37 @@ impl Sessions {
         let Some((source, layer)) = open.reimport_source.clone() else {
             return Ok(false);
         };
+        let acting_for_model = context.surface().acts_for_model();
+        let is_recipe_run = open.run.identity.is_recipe_run();
+        if acting_for_model || is_recipe_run {
+            let domains = match &source {
+                SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
+                SessionSource::SavedIdentity { name } => {
+                    crate::saved_identity::existing_identity_domains(name, context).await
+                }
+                other => other.domains().to_vec(),
+            };
+            self.approvals
+                .wait_for_approval(ApprovalWait {
+                    action: ApprovalAction::ReimportLogin {
+                        session_id: session_id.clone(),
+                        page_id: page_id.cloned(),
+                        source_kind: source.kind(),
+                        domains,
+                        target: format!("Session `{}`", session_id.0),
+                    },
+                    actor: caller_actor_label(context, is_recipe_run),
+                    run: Some(&open.run),
+                    engine: context.engine(),
+                    cancellation: context.cancellation().clone(),
+                })
+                .await?;
+        }
         let opened = open_validated_source(
             &open.run,
             source,
             layer,
-            context.surface().acts_for_model(),
+            acting_for_model,
             &self.launcher,
             &self.pins,
             context,

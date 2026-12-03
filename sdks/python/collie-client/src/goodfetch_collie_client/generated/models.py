@@ -2341,6 +2341,21 @@ class HumanPauseAnswerChoice(StrEnum):
     Accepts a consent-wall Human pause and adds its domain to
     `consent.domains` in user configuration (ADR 0048).
     """
+    approve = "approve"
+    """
+    Approves a pending login import, borrow, save, delete, or export
+    approval pause for a model, Integration, or Recipe run (ADRs 0056, 0092).
+    """
+    add_domain = "add_domain"
+    """
+    Approves adding an unlisted domain to a bound Session source's
+    `domains`, widening it for the Session (ADRs 0056, 0092).
+    """
+    approve_reimport = "approve_reimport"
+    """
+    Approves re-importing fresh cookies and storage from a Session's source
+    during login recovery (ADRs 0006, 0056).
+    """
 
 
 class HumanPauseAnswerParams(BaseModel):

@@ -20,9 +20,10 @@ executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-runtime", "dep:mim
 # read as Collie's SDK reads it, whose connection Foxhound's opens.
 opentelemetry = ["goodfetch-collie/opentelemetry"]
 # The values a program's own tests build (ADR 0105),
-# `goodfetch_foxhound::testing`, whose `Error::fake` is the client crate's:
-# test values alone, never a capability (ADR 0087).
-test-util = ["goodfetch-collie-client/test-util"]
+# `goodfetch_foxhound::testing`: Foxhound's `TestEngine`, `run_handler`, and
+# the client crate's `Error::fake` (`testing::FakeError`). Test values alone,
+# never a capability (ADR 0087).
+test-util = ["dep:data-encoding", "dep:tempfile", "goodfetch-collie/test-util", "goodfetch-collie-client/test-util"]
 
 [dependencies]
 # Its own commands' flags (`crawl start`, `run export`).
@@ -63,6 +64,8 @@ url = { workspace = true, optional = true }
 # A crawl's Payloads and Records, and the params of its calls.
 serde.workspace = true
 serde_json.workspace = true
+# Temporary Goodfetch home for `testing::TestEngine` (ADR 0105).
+tempfile = { workspace = true, optional = true }
 # The Crawl requests a connection's Runs share, handed to each Run's serve
 # (ADR 0112).
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }

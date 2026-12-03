@@ -41,6 +41,7 @@ mod seeds;
 mod settings;
 mod sinks;
 mod test_values;
+mod testing_kit;
 mod workers;
 
 /// What a connection opens with: the test's environment, which names its

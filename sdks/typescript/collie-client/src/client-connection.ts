@@ -565,6 +565,20 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
+   * Prepares the Response recording input for a Run's start or `crawl.run_handler`
+   * (ADR 0105): reads replay bytes on the program's machine or applies `TestEngine`'s
+   * empty replay default.
+   */
+  prepareRecording(recording: Recording | undefined): Promise<PreparedRecording> {
+    return prepareRecording(recording, this.#defaultEmptyReplay);
+  }
+
+  /** The RunHost underlying this Connection, for Product packages building ephemeral Runs. */
+  runHost(): RunHost {
+    return this.#runHost;
+  }
+
+  /**
    * Leaving the scope or `close()` stops the Run with a Checkpoint.
    * `finish()` ends it.
    *
@@ -1447,7 +1461,7 @@ function cancelledByClose(): CallCancelledError {
   });
 }
 
-interface PreparedRecording {
+export interface PreparedRecording {
   readonly recording?: Recording | undefined;
   readonly recordingBytes?: string | undefined;
 }

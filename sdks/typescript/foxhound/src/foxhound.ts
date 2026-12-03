@@ -49,6 +49,8 @@ import {
   type CrawlExtraction,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
+  type CrawlRunHandlerParams,
+  type CrawlRunHandlerResult,
   type CrawlStartParams,
   type FoxhoundOperationTypes,
   type Seed,
@@ -156,6 +158,20 @@ export interface StartCodeFreeCrawlOptions extends Omit<StartCrawlOptions, "work
 }
 
 let open: (connection: ClientConnection) => Foxhound;
+let runHandlerVia: (
+  connection: Foxhound,
+  crawl: Crawl,
+  params: CrawlRunHandlerParams,
+) => Promise<CrawlRunHandlerResult>;
+
+/** Pending ephemeral `crawl.run_handler` invocation waiting for its single `crawl_request.handle`. */
+interface PendingRunHandler {
+  readonly crawl: Crawl;
+  readonly label: string;
+  readonly url: string;
+}
+
+const RUN_HANDLER_REQUEST_ID = "run-handler-1";
 
 /**
  * A Connection to a Foxhound engine (ADR 0095): the entry point (ADR 0078).
@@ -167,6 +183,7 @@ let open: (connection: ClientConnection) => Foxhound;
 export class Foxhound implements Connection {
   static {
     open = (connection) => new Foxhound(connection);
+    runHandlerVia = (connection, crawl, params) => connection.#runHandler(crawl, params);
   }
 
   readonly #connection: ClientConnection;
@@ -176,6 +193,8 @@ export class Foxhound implements Connection {
   readonly #crawlRuns = new Map<string, CrawlRun>();
   /** The crawl starts not yet answered, whose work items may come before their answer is read. */
   readonly #starting = new Set<Promise<CrawlRun>>();
+  /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection. */
+  readonly #pendingRunHandlers: PendingRunHandler[] = [];
   /**
    * The Schedules of the engine's major: create, list and get each one
    * (spec 589). Reached without a round trip.
@@ -489,11 +508,39 @@ export class Foxhound implements Connection {
     await this.close();
   }
 
+  /** Runs one ephemeral `crawl.run_handler` attempt on this Connection (ADR 0105). */
+  async #runHandler(crawl: Crawl, params: CrawlRunHandlerParams): Promise<CrawlRunHandlerResult> {
+    const pending: PendingRunHandler = { crawl, label: params.label, url: params.url };
+    this.#pendingRunHandlers.push(pending);
+    try {
+      return await this.#operations.crawlRunHandler(params);
+    } finally {
+      const index = this.#pendingRunHandlers.indexOf(pending);
+      if (index !== -1) this.#pendingRunHandlers.splice(index, 1);
+    }
+  }
+
   /** Answers a `crawl_request.handle` request with the handler of its crawl's Run. */
   async #handle(
     request: CrawlRequestHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlRequestHandled> {
+    if (request.crawlRequest.id === RUN_HANDLER_REQUEST_ID) {
+      const pending = this.#pendingRunHandlers.find(
+        (entry) =>
+          entry.label === request.crawlRequest.label && entry.url === request.crawlRequest.url,
+      );
+      if (pending !== undefined) {
+        const ephemeral = new CrawlRun(
+          this.#connection.runHost(),
+          { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
+          pending.crawl,
+          this.#crawlHost,
+          true,
+        );
+        return handleRequest(ephemeral, request, signal);
+      }
+    }
     if (!this.#crawlRuns.has(request.runId)) {
       await Promise.allSettled(this.#starting);
     }
@@ -531,4 +578,27 @@ export async function connectOver(
   options: FoxhoundConnectOverOptions = {},
 ): Promise<Foxhound> {
   return open(await openOver(foxhound, transport, options, foxhoundExtraHandlers(options)));
+}
+
+/**
+ * Opens a Foxhound Connection for `TestEngine` with default empty-recording
+ * replay enabled (ADR 0105). Internal to this package; programs reach it
+ * through `TestEngine.start()`.
+ */
+export async function connectTestEngine(options: FoxhoundConnectOptions): Promise<Foxhound> {
+  const connection = await openEngine(foxhound, options, foxhoundExtraHandlers(options));
+  connection.enableEmptyReplayByDefault();
+  return open(connection);
+}
+
+/**
+ * Sends `crawl.run_handler` on `connection` while routing the engine's single
+ * `crawl_request.handle` call to `crawl` (ADR 0105). Internal to `test-engine.ts`.
+ */
+export function runHandlerOn(
+  connection: Foxhound,
+  crawl: Crawl,
+  params: CrawlRunHandlerParams,
+): Promise<CrawlRunHandlerResult> {
+  return runHandlerVia(connection, crawl, params);
 }

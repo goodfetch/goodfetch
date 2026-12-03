@@ -14,10 +14,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_protocol::catalog::SettingScope;
+use goodfetch_protocol::catalog::{Product, SettingScope};
 use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
-    RECORDING_INVALID, RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_START, Recording,
+    Lifecycle, RECORDING_INVALID, RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_START, Recording,
     RecordingInvalidDetails, RecordingMode, RecordingSaveAsParams, RecordingSaved, RunId,
     RunProgress, RunReport, RunStartParams, RunStarted, StartedAs, Tags,
 };
@@ -418,6 +418,67 @@ impl ClientConnection {
     {
         let core = self.core().clone();
         start_on_core(core, opener, params, detached, None, split)
+    }
+
+    /// As [`ClientConnection::start_held_with`], preparing `recording` on the
+    /// program's machine (reading replay bytes on the blocking pool or applying
+    /// `TestEngine`'s empty replay default) and streaming the recording on Run
+    /// end when recording against a Daemon (ADR 0105).
+    #[doc(hidden)]
+    pub fn start_held_with_recording<P, T, U, B, F>(
+        &self,
+        opener: &'static str,
+        recording: Option<Recording>,
+        detached: bool,
+        build_params: B,
+        split: F,
+    ) -> impl Future<Output = Result<(Run, U), Error>> + Send + 'static
+    where
+        P: Serialize + Send + 'static,
+        T: serde::de::DeserializeOwned + Send + 'static,
+        U: Send + 'static,
+        B: FnOnce(Option<Recording>, Option<String>) -> P + Send + 'static,
+        F: FnOnce(T) -> (RunStarted, U) + Send + 'static,
+    {
+        let core = self.core().clone();
+        async move {
+            let record_path = daemon_record_path(&core, recording.as_ref());
+            let (recording, recording_bytes) = prepare_recording(&core, recording).await?;
+            let params = build_params(recording, recording_bytes);
+            start_on_core(core, opener, params, detached, record_path, split).await
+        }
+    }
+
+    /// Reads a replay recording's bytes on this Connection's blocking pool
+    /// (ADR 0105), or returns an empty replay recording when `recording` is
+    /// `None` on a `TestEngine`.
+    #[doc(hidden)]
+    pub async fn prepare_recording(
+        &self,
+        recording: Option<Recording>,
+    ) -> Result<(Option<Recording>, Option<String>), Error> {
+        prepare_recording(self.core(), recording).await
+    }
+
+    /// Builds a detached [`Run`] handle for an engine-owned ephemeral Run (such
+    /// as `crawl.run_handler`, ADR 0105) so handlers can reach its pages and
+    /// attempt-scoped Run calls without sending `run.abort` when dropped.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ephemeral_run(&self, run_id: RunId) -> Run {
+        let core = self.core().clone();
+        let started = RunStarted {
+            run_id: run_id.clone(),
+            started_as: StartedAs::New,
+            lifecycle: Lifecycle::Running,
+            needs: Product::Foxhound,
+        };
+        let held = HeldRun::new(core, run_id, Lifecycle::Running, true, None);
+        Run {
+            host: Host::run(held),
+            opened: Arc::new(started),
+            sessions: Kept::default(),
+        }
     }
 }
 

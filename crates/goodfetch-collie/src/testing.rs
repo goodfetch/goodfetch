@@ -125,11 +125,12 @@ impl TestEngine {
     }
 }
 
+#[doc(hidden)]
 #[expect(
     clippy::disallowed_methods,
     reason = "the testing kit reconciles its own temporary home's Run file directly on a blocking thread with wall-clock `SystemTime::now()`, since `TestEngine` holds no test `Clock` handle and exposes no SDK or engine RPC operation (ADR 0106)"
 )]
-fn reconcile_file(
+pub fn reconcile_file(
     home: &Path,
     version: &ProductVersion,
     run_id: &RunId,
@@ -195,7 +196,9 @@ impl goodfetch_collie_client::testing::TestEngine<Collie> for TestEngine {
 /// its environment cleared but for that home, the caller's Browser cache
 /// and `engine_path_variable`, read from the test's map or else the
 /// process's, the settings `parts` hold and its project file, or none.
-fn connect_options(
+#[doc(hidden)]
+#[must_use]
+pub fn connect_options(
     parts: TestEngineParts,
     home: &Path,
     engine_path_variable: &str,

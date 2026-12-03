@@ -3323,6 +3323,251 @@ only = "TypeScript has no blocking API (ADR 0081)."
 words = ["close"]
 form = "closer"
 
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "TestEngine"
+entry = "none"
+reason = "A real Foxhound engine for a test (ADR 0105), linked in its process, in a temporary Goodfetch home with a cleared environment, `egress.offline` on and short durations, replaying an empty recording by default."
+words = ["test", "engine"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "start"
+entry = "none"
+reason = "Starts a Foxhound test engine with the options given, a test's settings over the kit's."
+words = ["start"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "connection"
+entry = "none"
+reason = "The `Foxhound` connection to the test engine, on which the code under test runs unchanged."
+words = ["connection"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`Happened` or `DidNotHappen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "run_handler"
+entry = "crawl.run_handler"
+reason = "Runs one Label's handler on a saved document or Response recording in an ephemeral Run of its own and returns how the attempt ended and everything it staged (ADR 0105)."
+words = ["run", "handler"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "close"
+entry = "none"
+reason = "Closes the connection, then removes the temporary Goodfetch home."
+words = ["close"]
+form = "closer"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HandlerInput"
+entry = "none"
+reason = "Builder of the inputs to `TestEngine::run_handler` (ADR 0105)."
+only = "Rust input builder (ADR 0099); TypeScript takes the `HandlerInput` options object and Python takes keyword arguments on `run_handler`."
+words = ["handler", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "new"
+entry = "none"
+reason = "Creates a `HandlerInput` for the given request URL."
+only = "Rust constructor (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "payload"
+entry = "none"
+reason = "Sets the request Payload for a Label that declares one."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "response"
+entry = "none"
+reason = "Sets the inline saved document response (`SavedResponse`)."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "response_file"
+entry = "none"
+reason = "Reads the saved document body from a file on the program's machine."
+only = "Rust builder method (ADR 0099); TypeScript accepts `{ path }` in `response` and Python accepts `path` on `SavedResponse`."
+words = ["response", "file"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "recording"
+entry = "none"
+reason = "Sets a Response recording replayed for further requests and for the document when no response is given."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["recording"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "tier"
+entry = "none"
+reason = "Sets the fetch tier to serve the document on."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "attempt"
+entry = "none"
+reason = "Sets the 1-based attempt number seen on `ctx.attempt()`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "depth"
+entry = "none"
+reason = "Sets the crawl depth seen on `ctx.request().depth`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "effect"
+entry = "none"
+reason = "Seeds a prior Effect journal answer by key (ADRs 0105 and 0106)."
+only = "Rust builder method (ADR 0099); TypeScript and Python pass an `effects` map."
+words = ["effect"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "settings"
+entry = "none"
+reason = "Sets Run-layer settings layered beneath Label settings."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["settings"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "AttemptResult"
+entry = "none"
+reason = "What `TestEngine::run_handler` returns: how the attempt ended and everything it staged, kept even when the attempt ended early (ADR 0105)."
+words = ["attempt", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "ended"
+entry = "none"
+reason = "How the attempt ended (`AttemptEnd`)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the attempt ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "records"
+entry = "none"
+reason = "Every Record the attempt staged into `dataset`, parsed as the Dataset's Rust type and kept even when the attempt ended early."
+words = ["records"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "enqueued"
+entry = "none"
+reason = "Every enqueue and `enqueueLinks` answer recorded during the attempt."
+words = ["enqueued"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "seeds"
+entry = "none"
+reason = "Every live seed answer recorded during the attempt."
+words = ["seeds"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "key_value_writes"
+entry = "none"
+reason = "Every Key-value store write staged during the attempt."
+words = ["key", "value", "writes"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "effects"
+entry = "none"
+reason = "Every Effect declared during the attempt."
+words = ["effects"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the attempt's Run."
+words = ["usage"]
+form = "read"
+
 [[unreached]]
 entries = ["sample.crawl"]
 reason = "The engine's sample crawl, which tests and benchmarks call; no Product member serves it."
@@ -3342,10 +3587,6 @@ reason = "Operator Sink operations (issues 1128, 1146 and 1149); CLI and SDK vie
 [[unreached]]
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
-
-[[unreached]]
-entries = ["crawl.run_handler"]
-reason = "Engine operation for testing a single handler (ADR 0105); Foxhound's Rust testing kit exposes `TestEngine::run_handler` in the follow-up commit of issue 1501."
 
 [[target]]
 crate = "goodfetch-collie-client"

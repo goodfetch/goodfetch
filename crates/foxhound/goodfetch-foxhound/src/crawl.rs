@@ -169,6 +169,15 @@ impl fmt::Debug for Crawl<'_> {
     }
 }
 
+/// Wire declarations returned for `crawl.run_handler` (ADR 0105).
+#[cfg(feature = "test-util")]
+pub(crate) type RunHandlerDeclarations = (
+    CrawlId,
+    BTreeMap<String, WireLabel>,
+    BTreeMap<String, WireDataset>,
+    Arc<[String]>,
+);
+
 impl<'a> Crawl<'a> {
     /// A crawl that declares nothing yet.
     pub fn new() -> Self {
@@ -388,7 +397,31 @@ impl<'a> Crawl<'a> {
     /// a `ctx.skip` or `ctx.retry` the handler called ends the attempt as
     /// it asked, whatever the handler then returned (ADR 0109).
     async fn attempt(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
-        let (outcome, ending) = match self.handler_of(&call, run, declared) {
+        self.attempt_on(call, &run.connection, &run.run, declared)
+            .await;
+    }
+
+    /// Runs one ephemeral `crawl.run_handler` attempt on `run` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn attempt_ephemeral(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        self.attempt_on(call, connection, run, declared).await;
+    }
+
+    /// Shared attempt executor for both `Crawl::serve` and `TestEngine::run_handler`.
+    async fn attempt_on(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        let (outcome, ending) = match self.handler_of(&call, connection, run, declared) {
             Ok((label, handler, delivered)) => {
                 let held = Arc::clone(&delivered.attempt);
                 let outcome = AssertUnwindSafe(async move { handler(delivered)?.await })
@@ -414,10 +447,11 @@ impl<'a> Crawl<'a> {
     fn handler_of(
         &self,
         call: &HandlerCall,
-        run: &CrawlRun,
+        connection: &ClientConnection,
+        run: &Run,
         declared: &Arc<[String]>,
     ) -> Result<(Arc<str>, &Handler<'a>, Delivered), Error> {
-        let delivered = delivered(call, &run.connection, &run.run, self.id, declared)
+        let delivered = delivered(call, connection, run, self.id, declared)
             .map_err(|error| params_unread(&error))?;
         let label = delivered.attempt.params.crawl_request.label.as_str();
         let Some(Declared {
@@ -429,6 +463,46 @@ impl<'a> Crawl<'a> {
             return Err(label_unknown(label, declared.to_vec()));
         };
         Ok((Arc::clone(name), handler, delivered))
+    }
+
+    /// Validates that `label_name` belongs to this crawl and has an attached
+    /// handler, and returns the wire Label/Dataset maps for `crawl.run_handler`.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn run_handler_declarations(
+        &self,
+        label_name: &str,
+        label_crawl: CrawlId,
+    ) -> Result<RunHandlerDeclarations, Error> {
+        if label_crawl != self.id {
+            return Err(self.label_unknown(label_name));
+        }
+        let Some(target) = self
+            .labels
+            .iter()
+            .find(|declared| *declared.name == *label_name)
+        else {
+            return Err(self.label_unknown(label_name));
+        };
+        if target.handler.is_none() {
+            return Err(Error::of_sdk(
+                &LABEL_UNHANDLED,
+                &format!("the crawl attaches no handler to the Label `{label_name}`"),
+                "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+                &json!({ "label": label_name }),
+            ));
+        }
+        let labels = self
+            .labels
+            .iter()
+            .map(|declared| (declared.name.to_string(), declared.wire.clone()))
+            .collect();
+        let datasets = self
+            .datasets
+            .iter()
+            .map(|dataset| (dataset.name.clone(), dataset.clone()))
+            .collect();
+        let declared: Arc<[String]> = self.declared().into();
+        Ok((self.id, labels, datasets, declared))
     }
 
     /// The `label_unhandled` of the crawl's first Label with no handler,

@@ -82,6 +82,10 @@ pub(crate) fn handler(crawls: Crawls, tiers: FetchTiers) -> Handler {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-attempt test handler orchestrator keeping validation, ephemeral Run setup, execution, and guaranteed cleanup together"
+)]
 async fn run_handler(
     params: CrawlRunHandlerParams,
     context: CallContext,
@@ -370,7 +374,8 @@ async fn run_handler(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal attempt runner keeping run_handler cleanup guaranteed in one place"
+    clippy::too_many_lines,
+    reason = "internal attempt runner keeping run_handler document serving, dispatch, and staged collection in one place"
 )]
 async fn execute_attempt(
     run: &Arc<CrawlRun>,
@@ -650,7 +655,7 @@ fn stop_to_attempt_end(stop: Stop) -> AttemptEnd {
             reason: SkipReason::RobotsTxt,
             message: Some(message),
         },
-        _ => AttemptEnd::Returned,
+        Stop::NotModified { .. } => AttemptEnd::Returned,
     }
 }
 
@@ -712,6 +717,10 @@ async fn drive_handler_and_asks(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch match handling every Crawl Ask variant during an ephemeral run_handler attempt"
+)]
 async fn handle_ask(
     run: &Arc<CrawlRun>,
     opened: &Opened,
@@ -970,8 +979,12 @@ fn classify_handler_answer(
                 };
             }
             if code == "retry_requested" {
+                let handler_message = details
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map_or(message, str::to_owned);
                 return AttemptEnd::RetryRequested {
-                    message: Some(message),
+                    message: Some(handler_message),
                 };
             }
             if code == goodfetch_protocol::page::BLOCKED.name {
@@ -982,14 +995,13 @@ fn classify_handler_answer(
                 return AttemptEnd::Blocked { cause };
             }
             if code == SITE_PREFERENCES_REFUSED.name {
-                let reason = details
-                    .get("by")
-                    .and_then(Value::as_str)
-                    .map(|by| match by {
+                let reason = details.get("by").and_then(Value::as_str).map_or(
+                    SkipReason::UseSignals,
+                    |by| match by {
                         "robots_txt" => SkipReason::RobotsTxt,
                         _ => SkipReason::UseSignals,
-                    })
-                    .unwrap_or(SkipReason::UseSignals);
+                    },
+                );
                 return AttemptEnd::Skipped {
                     reason,
                     message: Some(message),
@@ -1070,9 +1082,9 @@ fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
     }
 }
 
-fn decode_saved_response(
-    saved: &SavedResponse,
-) -> Result<(u16, Vec<(String, String)>, Bytes), CallError> {
+type DecodedSavedResponse = (u16, Vec<(String, String)>, Bytes);
+
+fn decode_saved_response(saved: &SavedResponse) -> Result<DecodedSavedResponse, CallError> {
     let body = if let Some(b64) = &saved.body_base64 {
         let decoded = BASE64.decode(b64.as_bytes()).map_err(|error| {
             CallError::protocol(
@@ -1136,19 +1148,19 @@ fn seed_synthetic_work_item(
     attempt: u32,
     lease_epoch: u64,
 ) -> rusqlite::Result<()> {
-    connection.execute(
+    let mut stmt = connection.prepare_cached(
         "INSERT INTO work_items \
          (id, position, url, method, label, depth, status, attempts, retried_from, lease_epoch, priority) \
          VALUES (?1, 1, ?2, 'GET', ?3, ?4, 'leased', ?5, 0, ?6, 0)",
-        (
-            id,
-            url,
-            label,
-            i64::from(depth),
-            i64::from(attempt),
-            i64::try_from(lease_epoch).unwrap_or(1),
-        ),
     )?;
+    stmt.execute((
+        id,
+        url,
+        label,
+        i64::from(depth),
+        i64::from(attempt),
+        i64::try_from(lease_epoch).unwrap_or(1),
+    ))?;
     Ok(())
 }
 
@@ -1170,28 +1182,28 @@ fn seed_prior_effects(
             PriorEffectAnswer::Journal { output } => {
                 let output_json =
                     serde_json::to_string(output).unwrap_or_else(|_| "null".to_owned());
-                connection.execute(
+                let mut stmt = connection.prepare_cached(
                     "INSERT INTO effect_journal \
                      (namespace, request_url, request_label, key, repeatable, state, output, performed_at) \
                      VALUES (?1, ?2, ?3, ?4, 0, 'done', ?5, ?6)",
-                    (namespace, url, label, key, output_json, &now_str),
                 )?;
+                stmt.execute((namespace, url, label, key, output_json, &now_str))?;
             }
             PriorEffectAnswer::Reconciled => {
-                connection.execute(
+                let mut stmt = connection.prepare_cached(
                     "INSERT INTO effect_journal \
                      (namespace, request_url, request_label, key, repeatable, state, reconciled_by, reconciled_at) \
                      VALUES (?1, ?2, ?3, ?4, 0, 'reconciled', 'test-engine', ?5)",
-                    (namespace, url, label, key, &now_str),
                 )?;
+                stmt.execute((namespace, url, label, key, &now_str))?;
             }
             PriorEffectAnswer::Uncertain { reason } => {
-                connection.execute(
+                let mut stmt = connection.prepare_cached(
                     "INSERT INTO effect_journal \
                      (namespace, request_url, request_label, key, repeatable, state, reason, since) \
                      VALUES (?1, ?2, ?3, ?4, 0, 'uncertain', ?5, ?6)",
-                    (namespace, url, label, key, reason, &now_str),
                 )?;
+                stmt.execute((namespace, url, label, key, reason, &now_str))?;
             }
         }
     }
@@ -1237,18 +1249,11 @@ async fn read_attempt_effects(
         .unwrap_or_default()
 }
 
+#[derive(Debug)]
 struct StaticLeaseCheck {
     request_id: String,
     lease_epoch: u64,
     run_id: goodfetch_protocol::run::RunId,
-}
-
-impl std::fmt::Debug for StaticLeaseCheck {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StaticLeaseCheck")
-            .field("request_id", &self.request_id)
-            .finish()
-    }
 }
 
 impl LeaseCheck for StaticLeaseCheck {

@@ -46,13 +46,16 @@ from goodfetch_collie_client.generated.handles import (
     Session,
 )
 from goodfetch_collie_client.generated.models import (
+    Lifecycle,
     NewSessionPageParams,
     PageAttempt,
     PageResponse,
+    Product,
     RunFinishParams,
     RunParams,
     RunStarted,
     RunStopParams,
+    StartedAs,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
@@ -98,6 +101,8 @@ from goodfetch_foxhound.generated.models import (
     CrawlRequestHandleParams,
     CrawlRequestOutcome,
     CrawlRequestOutcomes,
+    CrawlRunHandlerParams,
+    CrawlRunHandlerResult,
     CrawlRunProgress,
     CrawlRunReport,
     CrawlStartParams,
@@ -253,6 +258,7 @@ class AsyncCrawlRun(AsyncRun):
         *,
         seeds: list[Enqueued] | None = None,
         detached: bool = False,
+        hold: bool = True,
     ) -> None:
         """Takes its Connection, its start's answer, its crawl and the crawls' Runs.
 
@@ -267,7 +273,8 @@ class AsyncCrawlRun(AsyncRun):
         self._attempts: set[_Attempt] = set()
         self._workers: WorkerPool | None = None
         self._stopping = False
-        crawls.hold(self, self._handle)
+        if hold:
+            crawls.hold(self, self._handle)
 
     def seeds(self) -> list[Enqueued]:
         """Each seed's original answer in order, with no round trip (ADR 0102).
@@ -2035,6 +2042,9 @@ _threaded: weakref.WeakKeyDictionary[AsyncCrawlRun, _Threaded] = (
 """What the handlers of each Run a `CrawlRun` drives reach it through."""
 
 
+_RUN_HANDLER_REQUEST_ID = "run-handler-1"
+
+
 class CrawlRuns:
     """The crawls' Runs started on one Connection, which its handlers serve.
 
@@ -2047,9 +2057,29 @@ class CrawlRuns:
         self._connection = connection
         self._runs: dict[str, tuple[AsyncCrawlRun, _Handle]] = {}
         self._starting: set[anyio.Event] = set()
+        self._pending_run_handlers: list[
+            tuple[AsyncCrawl | Crawl, str, str, PrivateLoop | None]
+        ] = []
         self._reading: tuple[anyio.CancelScope, anyio.Event] | None = None
         """What stops the read its crawls' Runs hold, and when it stopped."""
         connection.serve("crawl_request.handle", self._served)
+
+    async def run_handler(
+        self,
+        crawl: AsyncCrawl | Crawl,
+        params: CrawlRunHandlerParams,
+        *,
+        loop: PrivateLoop | None = None,
+    ) -> CrawlRunHandlerResult:
+        """Runs one ephemeral `crawl.run_handler` attempt on this Connection."""
+        pending = (crawl, params.label, params.url, loop)
+        self._pending_run_handlers.append(pending)
+        try:
+            operations = AsyncFoxhoundOperations(self._connection)
+            return await operations.crawl_run_handler(params)
+        finally:
+            if pending in self._pending_run_handlers:
+                self._pending_run_handlers.remove(pending)
 
     async def start(
         self,
@@ -2310,6 +2340,36 @@ class CrawlRuns:
             RunNotFoundError: No crawl started on this Connection runs it.
         """
         request = result_of(CrawlRequestHandleParams, params)
+        if request.crawl_request.id == _RUN_HANDLER_REQUEST_ID:
+            for crawl, label, url, loop in self._pending_run_handlers:
+                if (
+                    label == request.crawl_request.label
+                    and url == request.crawl_request.url
+                ):
+                    started = RunStarted(
+                        run_id=request.run_id,
+                        started_as=StartedAs.new,
+                        lifecycle=Lifecycle.running,
+                        needs=Product.foxhound,
+                    )
+                    ephemeral = AsyncCrawlRun(
+                        self._connection,
+                        started,
+                        crawl,
+                        self,
+                        seeds=[],
+                        detached=True,
+                        hold=False,
+                    )
+                    # Keep a reference to the sync CrawlRun wrapper while the
+                    # handler runs so `_threaded[ephemeral]` stays alive.
+                    sync_wrapper = (
+                        CrawlRun(loop, ephemeral) if loop is not None else None
+                    )
+                    try:
+                        return await ephemeral._handle(request, attempt)  # pyright: ignore[reportPrivateUsage]
+                    finally:
+                        del sync_wrapper
         run_id = request.run_id.root
         if run_id not in self._runs:
             # Its start's answer may not be read yet.

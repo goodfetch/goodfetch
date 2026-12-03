@@ -1484,6 +1484,218 @@ form = "opener"
 [[member]]
 package = "@goodfetch/foxhound/testing"
 receiver = "(module)"
+member = "TestEngine"
+entry = "none"
+reason = "A real Foxhound engine for a test (ADR 0105), an Attached engine in a temporary Goodfetch home with a cleared environment, `egress.offline` on, short durations, empty replay by default, and `runHandler`."
+words = ["test", "engine"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "start"
+entry = "none"
+reason = "Starts a Foxhound test engine with the options given, a test's settings over the kit's."
+words = ["start"]
+form = "opener"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "connection"
+entry = "none"
+reason = "The `Foxhound` connected to the test engine, on which the code under test runs unchanged."
+words = ["connection"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`\"happened\"` or `\"did_not_happen\"`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "runHandler"
+entry = "crawl.run_handler"
+reason = "Runs one Label's handler on a saved document or Response recording in an ephemeral Run of its own and returns how the attempt ended and everything it staged (ADR 0105)."
+words = ["run", "handler"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "close"
+entry = "none"
+reason = "Closes the connection, then removes the temporary Goodfetch home."
+words = ["close"]
+form = "closer"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "TestEngine"
+member = "[Symbol.asyncDispose]"
+entry = "none"
+reason = "The scoped form of `close()` (ADR 0078)."
+words = ["close"]
+form = "closer"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "TestEngineOptions"
+entry = "none"
+reason = "The client package's `TestEngineOptions`, re-exported: what a test engine starts with (ADR 0105)."
+words = ["test", "engine", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "The client package's `ReconciliationAnswer`, re-exported: a person's answer on `TestEngine.reconcile` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "AttemptResult"
+entry = "none"
+reason = "What `TestEngine.runHandler` returns: how the attempt ended and everything it staged (ADR 0105)."
+words = ["attempt", "result"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "ended"
+entry = "none"
+reason = "How the attempt ended (`AttemptEnd`)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the attempt ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "records"
+entry = "none"
+reason = "Every Record staged into `dataset`, parsed by its schema and kept even when the attempt ended early."
+words = ["records"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "enqueued"
+entry = "none"
+reason = "Every enqueue and `enqueueLinks` answer recorded during the attempt."
+words = ["enqueued"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "seeds"
+entry = "none"
+reason = "Every live seed answer recorded during the attempt."
+words = ["seeds"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "keyValueWrites"
+entry = "none"
+reason = "Every Key-value store write staged during the attempt."
+words = ["key", "value", "writes"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "effects"
+entry = "none"
+reason = "Every Effect declared during the attempt."
+words = ["effects"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "AttemptResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the attempt's Run."
+words = ["usage"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "HandlerInput"
+entry = "none"
+reason = "Options object passed to `TestEngine.runHandler` (ADR 0105)."
+only = "TypeScript options object; Rust uses the `HandlerInput` builder and Python takes keyword arguments on `run_handler`."
+words = ["handler", "input"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "HandlerInputBase"
+entry = "none"
+reason = "Shared fields of `HandlerInput` across Labels with and without a Payload (ADR 0105)."
+only = "TypeScript base interface for the discriminated `HandlerInput<P>` type; Rust uses `HandlerInput` builder and Python uses keyword arguments."
+words = ["handler", "input", "base"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "SavedResponseInput"
+entry = "none"
+reason = "Inline or file-backed saved document passed to `TestEngine.runHandler` (ADR 0105)."
+only = "TypeScript union of `InlineSavedResponse | FileSavedResponse`; Rust uses `SavedResponse` / `response_file` and Python uses `SavedResponse`."
+words = ["saved", "response", "input"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "InlineSavedResponse"
+entry = "none"
+reason = "Inline saved document response shaped like `route.fulfill` (ADR 0105)."
+only = "TypeScript variant of `SavedResponseInput`; Rust uses `SavedResponse` and Python uses `SavedResponse`."
+words = ["inline", "saved", "response"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "FileSavedResponse"
+entry = "none"
+reason = "File-backed saved document response read from a path on the program's machine (ADR 0105)."
+only = "TypeScript variant of `SavedResponseInput`; Rust uses `HandlerInput::response_file` and Python uses `SavedResponse(path=...)`."
+words = ["file", "saved", "response"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
 member = "fakeError"
 entry = "none"
 reason = "The client package's `fakeError`, re-exported: builds a typed error instance for unit tests without an engine (ADRs 0069 and 0105)."
@@ -4458,6 +4670,36 @@ words = ["enable", "empty", "replay", "by", "default"]
 form = "read"
 
 [[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "ClientConnection"
+member = "prepareRecording"
+entry = "none"
+reason = "Reads a replay recording file or applies `TestEngine`'s empty replay default for a Product's Run start (ADR 0105)."
+only = "Internal runtime helper for Product packages."
+words = ["prepare", "recording"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "ClientConnection"
+member = "runHost"
+entry = "none"
+reason = "Returns the `RunHost` underlying the connection for Product packages building ephemeral Runs (ADR 0105)."
+only = "Internal runtime helper for Product packages."
+words = ["run", "host"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "PreparedRecording"
+entry = "none"
+reason = "Recording metadata and Base64 bytes returned by `ClientConnection.prepareRecording` (ADR 0105)."
+only = "Internal runtime type for Product packages."
+words = ["prepared", "recording"]
+form = "type"
+
+[[member]]
 package = "@goodfetch/collie-client"
 receiver = "Run"
 member = "saveRecording"
@@ -4612,7 +4854,3 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
-
-[[unreached]]
-entries = ["crawl.run_handler"]
-reason = "Engine operation for testing a single handler (ADR 0105); Foxhound's TypeScript testing kit exposes `TestEngine.runHandler` in the follow-up commit of issue 1501."

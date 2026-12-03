@@ -22,7 +22,10 @@ fn serve_on_port_zero_first_prints_its_address_version_and_seed() {
         [
             "address",
             "certificate_authority",
+            "chain",
+            "chain_accounts",
             "dns",
+            "facilitator",
             "hosts",
             "network",
             "proxies",

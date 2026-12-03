@@ -2914,6 +2914,13 @@ impl PageContext {
             return;
         }
         let headers = paused.response_headers();
+        // Streaming responses such as Server-Sent Events never finish on their
+        // own; calling `Fetch.getResponseBody` at Response stage would block
+        // `Fetch.continueResponse` forever, starving `page.wait_for_response`
+        // and letting `response.body` enforce its own `timeout.wait` instead.
+        if is_event_stream(&headers) {
+            return;
+        }
         if paused_body::declared_within_limits(paused.url(), &headers, &self.response_limits)
             .is_err()
         {
@@ -3286,6 +3293,16 @@ fn is_default_favicon(url: &str, kind: ResourceKind, document: &str) -> bool {
             && parsed.path() == "/favicon.ico"
             && parsed.query().is_none()
             && url::Url::parse(document).is_ok_and(|doc| doc.origin() == parsed.origin())
+    })
+}
+
+/// Whether `headers` carries a `text/event-stream` media type (Server-Sent Events).
+fn is_event_stream(headers: &BTreeMap<String, String>) -> bool {
+    headers.get("content-type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
     })
 }
 

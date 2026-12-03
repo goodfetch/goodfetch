@@ -314,6 +314,12 @@ pub(crate) fn resolve(
 ) -> Result<SessionEmulation, Refusal> {
     if borrowed(source) {
         let source_kind = source.map_or("borrowed", SessionSource::kind);
+        if settings.scoped(&BROWSER_HEADLESS).1 == Scope::Session {
+            return Err(Refusal::OnBorrowed {
+                key: BROWSER_HEADLESS.name,
+                source: source_kind,
+            });
+        }
         if let Some(key) = EMULATION_SETTINGS
             .iter()
             .find(|setting| settings.scoped(setting).1 == Scope::Session)

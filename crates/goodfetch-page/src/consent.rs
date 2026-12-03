@@ -286,7 +286,11 @@ async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: Consent
         let Some(event) = event else {
             break;
         };
-        react(&shared, &session, event).await;
+        tokio::select! {
+            biased;
+            () = owner.cancelled() => return,
+            () = react(&shared, &session, event) => {}
+        }
     }
     // The page's own target is gone: so is any wall it left.
     if shared.driver.is_main_session(&session) {
@@ -312,8 +316,13 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             }
             let shared = Arc::clone(shared);
             let session = session.clone();
+            let stopping = shared.identity.owner().child_token();
             shared.identity.clone().spawn(async move {
-                begin(&shared, &session, navigated.frame, navigated.loader).await;
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = begin(&shared, &session, navigated.frame, navigated.loader) => {}
+                }
             });
         }
         ConsentEvent::WithinDocument { frame } => {
@@ -321,11 +330,15 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             if let Some(context) = context {
                 let shared = Arc::clone(shared);
                 let session = session.clone();
+                let stopping = shared.identity.owner().child_token();
                 shared.identity.clone().spawn(async move {
-                    let _ = shared
-                        .driver
-                        .call_in(&session, context, RESTART, Value::Null)
-                        .await;
+                    tokio::select! {
+                        biased;
+                        () = stopping.cancelled() => {}
+                        _ = shared
+                            .driver
+                            .call_in(&session, context, RESTART, Value::Null) => {}
+                    }
                 });
             }
         }
@@ -365,8 +378,13 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
         _ => {}
     }
     let shared = Arc::clone(shared);
+    let stopping = shared.identity.owner().child_token();
     shared.identity.clone().spawn(async move {
-        answer(&shared, &frame, message).await;
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            () = answer(&shared, &frame, message) => {}
+        }
     });
 }
 

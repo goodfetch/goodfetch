@@ -589,7 +589,7 @@ async fn attempt(
                 )))
                 .await
             else {
-                return Err(deadline_error(&request, last, budget.spent()));
+                return Err(deadline_error(&request, seen, budget.spent()));
             };
             if let Some(isolated) = isolated {
                 seen = isolated;

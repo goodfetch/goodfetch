@@ -5925,7 +5925,14 @@ impl Registry {
         };
         match (live.ended_by, letting) {
             (EndedBy::Finish, Letting::Finish) => {
-                self.end_or_report(run_id, End::Finished(Vec::new())).await
+                // Preserve a safe-point stop reason already recorded on the Run
+                // (e.g., `StopReason::Limit` set just before `run.finish` raced
+                // the background safe-point watcher).
+                let end = match live.run.as_ref().and_then(|run| run.identity.stop_reason()) {
+                    Some(reason) => End::Stopped(reason),
+                    None => End::Finished(Vec::new()),
+                };
+                self.end_or_report(run_id, end).await
             }
             (EndedBy::Driver, Letting::Finish) => {
                 if live.run.is_some() {

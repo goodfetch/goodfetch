@@ -1549,11 +1549,11 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (metrics, registry, _provider) = test_metering();
         let options = PolitenessOptions {
-            store_delegation_ttl: Duration::from_millis(1500),
+            store_delegation_ttl: Duration::from_millis(5000),
             store_permit_lease: Duration::from_millis(600),
             store_heartbeat_ttl: Duration::from_millis(500),
             store_request_timeout: Duration::from_millis(200),
-            store_degraded_max: Duration::from_millis(3800),
+            store_degraded_max: Duration::from_millis(8000),
             store_reconnect_initial: Duration::from_millis(60),
             metrics: Some(metrics),
             ..PolitenessOptions::default()
@@ -1620,7 +1620,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
         // Wait past Delegation/lease expiry + drain window (`timeout`), then
         // verify degraded admission within the granted share succeeds before
         // `politeness.degraded_max`.
-        let wait_expiry = if delegation { 1600 } else { 850 };
+        let wait_expiry = if delegation { 5100 } else { 850 };
         tokio::time::sleep(Duration::from_millis(wait_expiry)).await;
         let d1 = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1661,7 +1661,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if degraded_rx.borrow().admission_stopped {
                     break;

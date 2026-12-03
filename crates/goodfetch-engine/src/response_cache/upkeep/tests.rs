@@ -783,3 +783,121 @@ async fn erase_matching_supports_full_urls_cross_component_needles_and_rejects_n
     assert!(served(&cache, &ada(), "https://1.0.0.2/ip").await);
     assert!(served(&cache, &ada(), "https://10.1.0.2/ip").await);
 }
+
+/// Normal cache eviction during `store` runs with `secure_delete = OFF`,
+/// leaving unzeroed freelist/overflow page bytes of the deleted row in
+/// `index.sqlite`. Even when a subsequent `forget_run` or `erase_matching`
+/// deletes zero live rows, it still runs `VACUUM` under `secure_delete = ON`
+/// and truncates the WAL so no residual canary bytes survive on disk.
+#[tokio::test]
+async fn zero_row_forget_run_and_erase_matching_vacuum_prior_evicted_canaries() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let forget_canary = canaries.plant(SecretKind::EndpointToken).value().to_owned();
+    let erase_canary = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let cache = cache(&env);
+    let ceiling_step = Duration::from_hours(31 * 24);
+    let past_ceiling = start() + ceiling_step;
+    let later = past_ceiling + ceiling_step;
+    // Pad the header past one SQLite page (4 KiB) so the evicted row puts an
+    // overflow page onto the SQLite freelist with unzeroed canary bytes.
+    let padding = "p".repeat(5 * 1024);
+    let header_with = |canary: &str| ResponseHead {
+        status: 200,
+        headers: vec![
+            ("cache-control".to_owned(), "max-age=3600".to_owned()),
+            ("x-canary".to_owned(), format!("{padding}{canary}")),
+        ],
+    };
+
+    // 1) Evict `run-evicted`'s entry via `max_age_ceiling` so 0 live rows
+    //    remain for it, then verify `forget_run` still vacuums residual bytes.
+    assert!(
+        cache
+            .store(
+                &ada(),
+                &get("https://cache.test/evicted-forget"),
+                &header_with(&forget_canary),
+                Bytes::from("evicted-1"),
+                Some(&run("run-evicted")),
+                start(),
+            )
+            .await
+    );
+    assert!(
+        cache
+            .store(
+                &ada(),
+                &get("https://cache.test/keeper-1"),
+                &hour(),
+                Bytes::from("keeper-1"),
+                Some(&run("run-keeper")),
+                past_ceiling,
+            )
+            .await
+    );
+    assert!(
+        canaries
+            .search(&[Output::Path(&folder(&env))])
+            .unwrap()
+            .iter()
+            .any(|hit| hit.kind == SecretKind::EndpointToken)
+    );
+
+    cache.forget_run(&run("run-evicted")).await.unwrap();
+
+    assert!(
+        canaries
+            .search(&[Output::Path(&folder(&env))])
+            .unwrap()
+            .iter()
+            .all(|hit| hit.kind != SecretKind::EndpointToken)
+    );
+
+    // 2) Repeat for `erase_matching`: evict an entry carrying `erase_canary`
+    //    so 0 live rows match the needle, then verify `erase_matching` vacuums.
+    assert!(
+        cache
+            .store(
+                &ada(),
+                &get("https://cache.test/evicted-erase"),
+                &header_with(&erase_canary),
+                Bytes::from("evicted-2"),
+                Some(&run("run-erase")),
+                past_ceiling,
+            )
+            .await
+    );
+    assert!(
+        cache
+            .store(
+                &ada(),
+                &get("https://cache.test/keeper-2"),
+                &hour(),
+                Bytes::from("keeper-2"),
+                Some(&run("run-keeper")),
+                later,
+            )
+            .await
+    );
+    assert!(
+        canaries
+            .search(&[Output::Path(&folder(&env))])
+            .unwrap()
+            .iter()
+            .any(|hit| hit.kind == SecretKind::TypedPassword)
+    );
+
+    let removed = cache
+        .erase_matching(&run("run-erase"), &[erase_canary])
+        .await
+        .unwrap();
+    assert_eq!(removed, 0);
+    assert!(
+        canaries
+            .search(&[Output::Path(&folder(&env))])
+            .unwrap()
+            .iter()
+            .all(|hit| hit.kind != SecretKind::TypedPassword)
+    );
+}

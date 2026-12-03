@@ -255,22 +255,59 @@ fn collie_client_readme_states_direct_install_rule(#[case] client_readme: &str) 
 }
 
 #[rstest]
-#[case::rust_collie("crates/goodfetch-collie/README.md")]
-#[case::rust_client("crates/goodfetch-collie-client/README.md")]
-#[case::ts_collie("sdks/typescript/collie/README.md")]
-#[case::ts_client("sdks/typescript/collie-client/README.md")]
-#[case::py_collie("sdks/python/collie/README.md")]
-#[case::py_client("sdks/python/collie-client/README.md")]
-#[case::ai_sdk("adapters/collie/ai-sdk/README.md")]
-#[case::langchain("adapters/collie/langchain/README.md")]
-#[case::mastra("adapters/collie/mastra/README.md")]
-#[case::n8n("integrations/collie/n8n/README.md")]
-#[case::activepieces("integrations/collie/activepieces/README.md")]
-fn collie_package_readme_extracts_runnable_sample(#[case] readme_rel: &str) {
-    let text = std::fs::read(repo_root().join(readme_rel))
+#[case::rust_collie(
+    "crates/goodfetch-collie/README.md",
+    "crates/goodfetch-collie/Cargo.toml"
+)]
+#[case::rust_client(
+    "crates/goodfetch-collie-client/README.md",
+    "crates/goodfetch-collie-client/Cargo.toml"
+)]
+#[case::ts_collie(
+    "sdks/typescript/collie/README.md",
+    "sdks/typescript/collie/package.json"
+)]
+#[case::ts_client(
+    "sdks/typescript/collie-client/README.md",
+    "sdks/typescript/collie-client/package.json"
+)]
+#[case::py_collie("sdks/python/collie/README.md", "sdks/python/collie/pyproject.toml")]
+#[case::py_client(
+    "sdks/python/collie-client/README.md",
+    "sdks/python/collie-client/pyproject.toml"
+)]
+#[case::ai_sdk(
+    "adapters/collie/ai-sdk/README.md",
+    "adapters/collie/ai-sdk/package.json"
+)]
+#[case::langchain(
+    "adapters/collie/langchain/README.md",
+    "adapters/collie/langchain/package.json"
+)]
+#[case::mastra(
+    "adapters/collie/mastra/README.md",
+    "adapters/collie/mastra/package.json"
+)]
+#[case::n8n(
+    "integrations/collie/n8n/README.md",
+    "integrations/collie/n8n/package.json"
+)]
+#[case::activepieces(
+    "integrations/collie/activepieces/README.md",
+    "integrations/collie/activepieces/package.json"
+)]
+fn collie_package_readme_extracts_runnable_sample(
+    #[case] readme_rel: &str,
+    #[case] manifest_rel: &str,
+) {
+    let root = repo_root();
+    let text = std::fs::read(root.join(readme_rel))
         .unwrap_or_else(|error| panic!("reading {readme_rel}: {error}"));
+    let manifest_bytes = std::fs::read(root.join(manifest_rel))
+        .unwrap_or_else(|error| panic!("reading {manifest_rel}: {error}"));
     let workspace = Workspace::from_fixture("wording");
     workspace.write(readme_rel, &text);
+    workspace.write(manifest_rel, &manifest_bytes);
 
     let extracted = workspace.xtask(&["docs-samples", "extract"]);
     assert_eq!(

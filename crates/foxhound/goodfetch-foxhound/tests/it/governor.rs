@@ -17,14 +17,16 @@ use crate::site::Site;
 /// The user configuration of a home whose engines keep `in_flight` HTTP
 /// admissions at once whatever the machine: each engine is held at
 /// pressure (`governor.pressure` at 1 %), where its governor admits only
-/// its floor, and the floor and ceiling are fixed at `in_flight`. A test
-/// that kills an engine at one of its first `in_flight` handler requests,
-/// none answered, needs them all in flight: a governor sized by a loaded
-/// machine's memory once admitted one, and the kill waited for a second
-/// request that never came.
+/// its floor, and the floor and ceiling are fixed at `in_flight`. It also
+/// raises `politeness.domain.concurrency` to `in_flight` and clears
+/// `politeness.domain.delay` from ADR 0086's 1-per-domain / 1 s defaults,
+/// so a test that holds `in_flight` unanswered handler requests on one
+/// host — such as killing an engine at one of its first `in_flight`
+/// handler requests — actually gets them all in flight instead of stalling
+/// after the first.
 pub(crate) fn in_flight_whatever_the_machine(in_flight: u32) -> String {
     format!(
-        "governor.pressure = 1\ngovernor.http.floor = {in_flight}\ngovernor.http.ceiling = {in_flight}\n"
+        "governor.pressure = 1\ngovernor.http.floor = {in_flight}\ngovernor.http.ceiling = {in_flight}\npoliteness.domain.concurrency = {in_flight}\npoliteness.domain.delay = 0\n"
     )
 }
 

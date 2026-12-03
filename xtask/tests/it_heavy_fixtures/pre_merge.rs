@@ -170,9 +170,9 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
 
 /// The calls `just pre-merge quick` makes, in their order: includes
 /// `codegen-tests` and (when `Job::Docs` is selected) docs-site build, offline
-/// links, incremental `N4` accessibility check, and changed `docs-samples`
-/// (`N5`, #4344).
-const QUICK_CALLS: [&str; 16] = [
+/// links, and changed `docs-samples` (`N5`, #4344; `docs-site-axe` stays in
+/// `docs`, `t2`, and `all`).
+const QUICK_CALLS: [&str; 15] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -187,7 +187,6 @@ const QUICK_CALLS: [&str; 16] = [
     "codegen-tests",
     "docs-site-build",
     "docs-site-links",
-    "docs-site-axe",
     "docs-samples-changed",
 ];
 

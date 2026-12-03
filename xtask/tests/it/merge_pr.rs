@@ -978,6 +978,11 @@ fn a_quick_merge_of_a_change_a_test_reads_says_what_it_did_not_run() {
     &["--observe-t2"],
     "`just pre-merge t2` (a test reads the change; T2 no-new-red ratchet mode with `--observe-t2` observation window, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for `--full`)"
 )]
+#[case::the_owners_quick_gate(
+    "full",
+    &["--quick"],
+    "`just pre-merge quick` (the owner asked for it with `--quick`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
+)]
 fn a_gate_says_which_gate_ran_and_why(
     #[case] affected: &str,
     #[case] options: &[&str],
@@ -1060,15 +1065,23 @@ fn forms(run: &Run) -> Vec<&str> {
         .collect()
 }
 
-/// `--past-cap`, `--full`, and `--observe-t2` are the gate's options, in any
-/// order, and any other is refused before the gate starts.
+/// `--past-cap`, `--full`, `--quick`, and `--observe-t2` are the gate's
+/// options, in any order, and any other or mutually exclusive combination is
+/// refused before the gate starts.
 #[rstest]
 #[case::past_cap(&["--past-cap"], Some(0), "t2")]
 #[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
 #[case::no_resume(&["--no-resume"], Some(0), "t2")]
+#[case::quick(&["--quick"], Some(0), "quick")]
+#[case::quick_after_past_cap(&["--past-cap", "--quick"], Some(0), "quick")]
+#[case::past_cap_after_quick(&["--quick", "--past-cap"], Some(0), "quick")]
 #[case::full(&["--full"], Some(0), "all")]
 #[case::full_after_past_cap(&["--past-cap", "--full"], Some(0), "all")]
 #[case::past_cap_after_full(&["--full", "--past-cap"], Some(0), "all")]
+#[case::full_and_quick(&["--full", "--quick"], Some(2), "")]
+#[case::quick_and_full(&["--quick", "--full"], Some(2), "")]
+#[case::quick_and_observe_t2(&["--quick", "--observe-t2"], Some(2), "")]
+#[case::observe_t2_and_quick(&["--observe-t2", "--quick"], Some(2), "")]
 #[case::unknown(&["--fast"], Some(2), "")]
 #[case::unknown_after_a_known_one(&["--past-cap", "--fast"], Some(2), "")]
 #[case::unknown_after_full(&["--full", "--fast"], Some(2), "")]
@@ -3416,4 +3429,129 @@ fn merge_pr_closes_quiet_share_lock_fd_8_for_spawned_children() {
         probe.try_lock().is_ok(),
         "quiet-share lock remained held after ci/merge-pr.sh exited (orphaned child leaked FD 8)"
     );
+}
+
+/// Owner `--quick` override: forces `just pre-merge quick` even when
+/// `xtask affected` returns `full`, records `"mode":"quick"` in gate timing
+/// telemetry (parsed cleanly by `xtask budgets --timings`), verifies the
+/// `quick` signed verdict, drops stale `stress-listings` with a warning, and
+/// merges with `--quick` noted in the merge commit body.
+#[test]
+fn quick_override_forces_quick_gate_on_full_affected_records_mode_verifies_and_drops_stale_listings()
+ {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings-quick.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+    std::fs::write(stand_in.join("merges-as"), &head).unwrap();
+    std::fs::write(stand_in.join("base-listings"), "").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--quick"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(forms(&run), ["quick"], "{:?}", run.calls);
+    assert!(
+        run.calls
+            .iter()
+            .any(|call| call == &format!("just _gate-verify quick {head}")),
+        "expected `_gate-verify quick {head}`: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.contains("--allow-observe-t2-waived")),
+        "--quick must not pass --allow-observe-t2-waived: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.contains("stress listings")),
+        "--quick must not invoke stress listings: {:?}",
+        run.calls
+    );
+    let expected_reason = "`just pre-merge quick` (the owner asked for it with `--quick`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)";
+    let merged = run
+        .calls
+        .iter()
+        .find(|call| call.starts_with("gh pr merge "))
+        .expect("gh pr merge call");
+    assert!(
+        merged.contains(&format!(
+            "--body Merged on the local gate: {expected_reason} passed at {head}."
+        )),
+        "{merged}"
+    );
+    assert!(
+        run.stdout
+            .contains(&format!("The gate is {expected_reason}")),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !listings(&workspace).exists(),
+        "stale stress-listings must be dropped when --quick merges an affected=full change"
+    );
+    assert!(
+        run.stdout.contains(
+            "warning: a test reads the change the quick gate merged, so no stress listings of"
+        ),
+        "expected dropped stress-listings warning:\n{}",
+        run.stdout
+    );
+
+    let raw = std::fs::read_to_string(&timings_path).expect("timings JSONL written");
+    let rec: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid JSONL record");
+    assert_eq!(rec["gate"], "quick", "{rec}");
+    assert_eq!(rec["mode"], "quick", "{rec}");
+    assert_eq!(rec["outcome"], "pass", "{rec}");
+
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings-quick.jsonl"]);
+    assert_eq!(report.code, 0, "{}{}", report.stdout, report.stderr);
+    assert!(
+        report.stdout.contains("(1 runs, 0 failed)"),
+        "{}",
+        report.stdout
+    );
+}
+
+/// Mutually exclusive combinations (`--full` + `--quick` and `--quick` +
+/// `--observe-t2`) fail immediately with exit code 2 and a clear stderr
+/// message before starting any gate process or taking locks.
+#[rstest]
+#[case::full_and_quick(&["--full", "--quick"], "--full and --quick")]
+#[case::quick_and_full(&["--quick", "--full"], "--full and --quick")]
+#[case::quick_and_observe_t2(&["--quick", "--observe-t2"], "--quick and --observe-t2")]
+#[case::observe_t2_and_quick(&["--observe-t2", "--quick"], "--quick and --observe-t2")]
+fn quick_override_rejects_mutually_exclusive_flags_with_exit_2(
+    #[case] options: &[&str],
+    #[case] expected_pair: &str,
+) {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        options,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("mutually exclusive") && run.stderr.contains(expected_pair),
+        "expected clear mutually-exclusive stderr naming `{expected_pair}`, got:\n{}",
+        run.stderr
+    );
+    assert_nothing_ran_or_held(&workspace, &run.calls);
 }

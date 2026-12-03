@@ -255,7 +255,7 @@ os_services
 if [[ -n $planning ]]; then
   [[ $form != preflight ]] || echo "Preflight: the full gate's units only the gate host runs, the counted rows and the stress run, recorded by the layer preflight in $records, so the full gate on the same tree reuses them (ADR 0135)."
   [[ $form != docs ]] || echo "The docs gate: the change is documents alone, running planned, recorded commit checks, document lints, and (when Job::Docs is selected) docs-site build, offline links, incremental N4 accessibility check, and changed docs-samples (xtask affected's gate=docs, ADR 0135)."
-  [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom and the Simulation do not run (xtask affected's gate=quick, ADR 0135)."
+  [[ $form != quick ]] || echo "The quick gate: perf, the Linux-only and visual tests, the Pre-merge suite, T2 integration suites, the stress run, smoke journeys, TLC, the MSRV build, Miri, loom and the Simulation do not run (xtask affected's gate=quick or owner --quick override, ADR 0135)."
   if [[ $form == t2 ]]; then
     if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
       echo "The T2 gate (no-new-red ratchet mode, --observe-t2 observation window; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."

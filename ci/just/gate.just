@@ -105,10 +105,13 @@ preflight:
 # `gate=docs`), `just pre-merge quick` (`T1`) when no test reads the change
 # (`gate=quick`), and `just pre-merge t2` (`T2` no-new-red ratchet mode, D2;
 # pass `--observe-t2` during the initial 3-5 merge observation window) when
-# a test reads the change (`gate=full`). Only the owner asks for the full
-# gate, `just pre-merge all`, which starts with `just quick all`'s lint and
-# runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
-# (ADR 0135's note of 2026-11-26). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
+# a test reads the change (`gate=full`). Only the owner passes `--full` for
+# the full gate (`just pre-merge all`, which starts with `just quick all`'s
+# lint and runs the Quick suite's tests in its Pre-merge suite: `just merge
+# <number> --full`, ADR 0135's note of 2026-11-26) or `--quick` for the
+# `T1` quick-gate override (`just pre-merge quick`, skipping `t2-suite`,
+# `stress`, and `smoke-journeys`; mutually exclusive with `--full` and
+# `--observe-t2`). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
 # to force fresh execution bypassing Level 1/Level 2 resume caches. It prints `N/10 merges since last green T3`
 # via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run). It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's

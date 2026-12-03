@@ -25,6 +25,7 @@ pub(crate) enum GateOutcome {
 pub(crate) enum GateExecutionMode {
     Standard,
     ObserveT2,
+    Quick,
     Full,
 }
 

@@ -866,17 +866,17 @@ impl Drop for Runs {
 /// Runs size-limit in `folder` (the head's workspace or the base's tree),
 /// with the head's installed packages, and writes its JSON report.
 fn size_limit(root: &Path, folder: &Path, report: &Path) -> Result<PathBuf> {
-    let modules = folder.join("node_modules");
-    if folder != root && !modules.exists() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("node_modules"), &modules)
-            .context("linking the head's node_modules into the base")?;
-        #[cfg(not(unix))]
-        bail!("size-limit on the base needs a Unix host to link node_modules");
+    let root_abs =
+        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+    let folder_abs =
+        std::fs::canonicalize(folder).with_context(|| format!("resolving {}", folder.display()))?;
+    let root_modules = root_abs.join("node_modules");
+    if folder_abs != root_abs {
+        link_node_modules(&root_modules, &folder_abs.join("node_modules"))?;
     }
-    let output = Command::new(root.join("node_modules/.bin/size-limit"))
+    let output = Command::new(root_modules.join(".bin/size-limit"))
         .arg("--json")
-        .current_dir(folder)
+        .current_dir(&folder_abs)
         .stderr(Stdio::inherit())
         .output()
         .context("running size-limit")?;
@@ -887,6 +887,31 @@ fn size_limit(root: &Path, folder: &Path, report: &Path) -> Result<PathBuf> {
     std::fs::write(report, &output.stdout)
         .with_context(|| format!("writing {}", report.display()))?;
     Ok(report.to_path_buf())
+}
+
+fn link_node_modules(root_modules: &Path, modules: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(modules) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(modules).ok().as_deref() == Some(root_modules) {
+                return Ok(());
+            }
+            std::fs::remove_file(modules)
+                .with_context(|| format!("removing stale symlink {}", modules.display()))?;
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspecting {}", modules.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root_modules, modules)
+            .context("linking the head's node_modules into the base")?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    bail!("size-limit on the base needs a Unix host to link node_modules")
 }
 
 /// Copies every report into the JUnit folder the job uploads.

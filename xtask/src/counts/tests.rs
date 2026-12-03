@@ -7,8 +7,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::{
-    B1, B4, BuildProfile, CALLGRIND_NAMES_VARIABLE, FAMILIES, NOT_RUN_YET, ROWS, UnderValgrind,
-    build_command, is_counter_infra_path, median_u64,
+    B1, B2, B3, B4, BENCH_FEATURE_UNIFIER_PACKAGE, BuildProfile, CALLGRIND_NAMES_VARIABLE,
+    FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, UnderValgrind, build_command,
+    is_counter_infra_path, median_u64, valgrind_bench_command,
 };
 
 /// The rows whose figure a benchmark reads outside Counted work: Callgrind's
@@ -175,6 +176,147 @@ fn b4_deep_build_uses_unified_bench_profile() {
         !cmd.get_envs()
             .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_some()),
         "B4 bench build must not set GOODFETCH_CALLGRIND_NAMES"
+    );
+}
+
+fn selected_packages(arguments: &[&OsStr]) -> Vec<String> {
+    arguments
+        .windows(2)
+        .filter(|pair| pair[0] == OsStr::new("-p") || pair[0] == OsStr::new("--package"))
+        .map(|pair| pair[1].to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Every `bench`-profile build in `xtask counts` (examples in `Bench` or
+/// `BenchCallgrindNames`, plus B3's gungraun benches) selects the same
+/// companion unifier package so Cargo resolver 3 unifies features identically
+/// across all of them and `sccache` serves the second compile (#3411).
+/// `Dev` builds do not add the unifier so they stay aligned with single-crate
+/// `cargo test -p <crate>`.
+#[test]
+fn bench_profile_builds_unify_features_with_the_same_companion_package() {
+    let folder = Path::new("target/goodfetch_callgrind_names");
+    for (family, profile, dir) in [
+        (&B1, BuildProfile::BenchCallgrindNames, Some(folder)),
+        (&B1, BuildProfile::Bench, None),
+        (&B2, BuildProfile::Bench, None),
+        (&B3, BuildProfile::Bench, None),
+        (&B4, BuildProfile::Bench, None),
+    ] {
+        let cmd = build_command(family, profile, dir, OsStr::new("cargo"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        let packages = selected_packages(&args);
+        assert!(
+            packages.iter().any(|pkg| pkg == family.package),
+            "{} bench build must select its own package: {args:?}",
+            family.name
+        );
+        assert!(
+            packages
+                .iter()
+                .any(|pkg| pkg == BENCH_FEATURE_UNIFIER_PACKAGE),
+            "{} bench build must select {BENCH_FEATURE_UNIFIER_PACKAGE}: {args:?}",
+            family.name
+        );
+    }
+
+    let dev_cmd = build_command(&B3, BuildProfile::Dev, None, OsStr::new("cargo"));
+    let dev_args: Vec<&OsStr> = dev_cmd.get_args().collect();
+    let dev_packages = selected_packages(&dev_args);
+    assert_eq!(
+        dev_packages,
+        vec![B3.package.to_owned()],
+        "dev build must select only the family's own package: {dev_args:?}"
+    );
+
+    let benchmark = B3
+        .valgrind
+        .as_ref()
+        .expect("B3 declares its gungraun benchmark");
+    let bench_cmd = valgrind_bench_command(
+        &B3,
+        benchmark,
+        "instructions",
+        Some("E1.instructions"),
+        Path::new("/tmp/gungraun"),
+        Path::new("/tmp/root"),
+        OsStr::new("cargo"),
+    );
+    let bench_args: Vec<&OsStr> = bench_cmd.get_args().collect();
+    let bench_packages = selected_packages(&bench_args);
+    assert!(
+        bench_packages.iter().any(|pkg| pkg == B3.package),
+        "valgrind bench command must select B3's package: {bench_args:?}"
+    );
+    assert!(
+        bench_packages
+            .iter()
+            .any(|pkg| pkg == BENCH_FEATURE_UNIFIER_PACKAGE),
+        "valgrind bench command must select {BENCH_FEATURE_UNIFIER_PACKAGE}: {bench_args:?}"
+    );
+    assert!(
+        bench_args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--bench"), OsStr::new("instructions")]),
+        "valgrind bench command must select the requested bench target: {bench_args:?}"
+    );
+    assert!(
+        bench_cmd
+            .get_envs()
+            .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_none()),
+        "valgrind bench command must clear {CALLGRIND_NAMES_VARIABLE}"
+    );
+    assert!(
+        bench_cmd
+            .get_envs()
+            .any(|(name, value)| name == PLANT_VARIABLE
+                && value == Some(OsStr::new("E1.instructions"))),
+        "valgrind bench command must pass {PLANT_VARIABLE} when planting"
+    );
+}
+
+/// The companion unifier package must declare none of the example or bench
+/// target names that `xtask counts` builds, so adding `-p <unifier>` unifies
+/// Cargo features without compiling or running any extra target (#3411).
+#[test]
+fn bench_feature_unifier_declares_no_conflicting_counts_targets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let packages = crate::metadata::packages(OsStr::new("cargo"), &root).unwrap();
+    let unifier = packages
+        .iter()
+        .find(|pkg| pkg.name == BENCH_FEATURE_UNIFIER_PACKAGE)
+        .unwrap_or_else(|| {
+            panic!("workspace must contain {BENCH_FEATURE_UNIFIER_PACKAGE}");
+        });
+
+    let family_examples: BTreeSet<&str> = FAMILIES.iter().map(|family| family.target).collect();
+    let valgrind_benches: BTreeSet<&str> = ROWS
+        .iter()
+        .filter_map(|row| match row.valgrind {
+            Some(UnderValgrind::Benchmark(figure)) => Some(figure.target),
+            Some(UnderValgrind::Example) | None => None,
+        })
+        .collect();
+
+    let conflicting: Vec<(&str, &[String])> = unifier
+        .targets
+        .iter()
+        .filter(|target| {
+            (target.kind.iter().any(|kind| kind == "example")
+                && family_examples.contains(target.name.as_str()))
+                || (target.kind.iter().any(|kind| kind == "bench")
+                    && valgrind_benches.contains(target.name.as_str()))
+        })
+        .map(|target| (target.name.as_str(), target.kind.as_slice()))
+        .collect();
+
+    assert!(
+        conflicting.is_empty(),
+        "{BENCH_FEATURE_UNIFIER_PACKAGE} must not declare targets matching counts examples or valgrind benches: {conflicting:?}"
     );
 }
 

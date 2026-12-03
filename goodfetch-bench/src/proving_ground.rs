@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use goodfetch_runtime::{Threads, named};
 use goodfetch_test_support::{
-    LOOPBACK_PORT_0, OBSERVATIONS_RESET_ROUTE, ROUTES, ServeLine, UNSHAPED, serve_arguments,
+    LOOPBACK_PORT_0, OBSERVATIONS_RESET_ROUTE, ROUTES, ServeLine, serve_arguments,
 };
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
@@ -29,6 +29,33 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 
 use crate::schema::MicroError;
+use crate::types::{NetworkLatencyProfile, NetworkShaperMode};
+
+/// Builds the exact `goodfetch-proving-ground serve` argument vector for `seed`,
+/// `address`, `network_profile`, and `shaper_mode`.
+///
+/// Unshaped profiles (`NetworkLatencyProfile::None`) emit `--network-profile none`
+/// without `--shaper`; shaped profiles (`rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`)
+/// append `--shaper netem` for [`NetworkShaperMode::KernelTcNetem`] or
+/// `--shaper proxy` for [`NetworkShaperMode::ProvingGroundUserSpace`].
+#[must_use]
+pub fn build_serve_command_args(
+    seed: u64,
+    address: &str,
+    network_profile: NetworkLatencyProfile,
+    shaper_mode: NetworkShaperMode,
+) -> Vec<String> {
+    let mut args = serve_arguments(seed, address, network_profile.proving_ground_arg()).to_vec();
+    if network_profile.is_shaped() {
+        let shaper = match shaper_mode {
+            NetworkShaperMode::KernelTcNetem => "netem",
+            NetworkShaperMode::None | NetworkShaperMode::ProvingGroundUserSpace => "proxy",
+        };
+        args.push("--shaper".to_owned());
+        args.push(shaper.to_owned());
+    }
+    args
+}
 
 /// Handle to either an externally managed or harness-spawned local
 /// `goodfetch-proving-ground` server.
@@ -51,7 +78,24 @@ impl ProvingGroundHandle {
     }
 
     /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
-    /// with the given deterministic `seed`.
+    /// with the given deterministic `seed` and unshaped loopback networking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the binary cannot be located, fails to start,
+    /// or fails to emit a valid JSON [`ServeLine`].
+    pub fn start(seed: u64, bin_override: Option<&Path>) -> Result<Self, MicroError> {
+        Self::start_with_network(
+            seed,
+            bin_override,
+            NetworkLatencyProfile::None,
+            NetworkShaperMode::None,
+        )
+    }
+
+    /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
+    /// with the given deterministic `seed`, [`NetworkLatencyProfile`], and
+    /// [`NetworkShaperMode`] (`tc netem` or user-space latency proxy).
     ///
     /// # Errors
     ///
@@ -61,9 +105,14 @@ impl ProvingGroundHandle {
         clippy::disallowed_methods,
         reason = "spawns the local proving-ground fixture server synchronously"
     )]
-    pub fn start(seed: u64, bin_override: Option<&Path>) -> Result<Self, MicroError> {
+    pub fn start_with_network(
+        seed: u64,
+        bin_override: Option<&Path>,
+        network_profile: NetworkLatencyProfile,
+        shaper_mode: NetworkShaperMode,
+    ) -> Result<Self, MicroError> {
         let program = resolve_proving_ground_bin(bin_override)?;
-        let args = serve_arguments(seed, LOOPBACK_PORT_0, UNSHAPED);
+        let args = build_serve_command_args(seed, LOOPBACK_PORT_0, network_profile, shaper_mode);
         let mut child = Command::new(&program)
             .args(args)
             .stdin(Stdio::null())

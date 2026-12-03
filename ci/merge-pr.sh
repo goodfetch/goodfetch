@@ -11,6 +11,9 @@
 #   - `just pre-merge all`, the full gate, which starts with `just quick
 #     all`'s lint and runs the Quick suite's tests in its Pre-merge suite,
 #     only when the owner passes `--full`, whatever the change;
+#   - `just pre-merge quick`, the `T1` quick gate (skipping `t2-suite`, `20x`
+#     stress, and smoke journeys), when the owner passes `--quick`, whatever
+#     the change (mutually exclusive with `--full` and `--observe-t2`);
 #   - otherwise `just pre-merge docs` when `xtask affected` finds the change
 #     is documents alone (`gate=docs`), `just pre-merge quick` (`T1`) when no
 #     test reads the change (`gate=quick`), and `just pre-merge t2` (`T2`
@@ -40,7 +43,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2] [--no-resume]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--quick] [--observe-t2] [--no-resume]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -51,18 +54,21 @@ fi
 number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
-# (owner-only), `--full` (owner-only), `--observe-t2` (T2 observation window
-# ramp, 3-5 merges before switching T2 to blocking default; D2), and
-# `--no-resume` (bypass Level 1 sub-block cache & Level 2 per-test journal).
+# (owner-only), `--full` (owner-only), `--quick` (owner-only T1 quick-gate
+# override), `--observe-t2` (T2 observation window ramp, 3-5 merges before
+# switching T2 to blocking default; D2), and `--no-resume` (bypass Level 1
+# sub-block cache & Level 2 per-test journal).
 options=("$@")
 cap=()
 full=""
+quick=""
 observe_t2=""
 no_resume=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
+    --quick) quick=1 ;;
     --observe-t2) observe_t2=1 ;;
     --no-resume) no_resume=1 ;;
     *)
@@ -71,6 +77,14 @@ for option in ${options[@]+"${options[@]}"}; do
       ;;
   esac
 done
+if [[ -n $full && -n $quick ]]; then
+  echo "error: --full and --quick are mutually exclusive; $usage" >&2
+  exit 2
+fi
+if [[ -n $quick && -n $observe_t2 ]]; then
+  echo "error: --quick and --observe-t2 are mutually exclusive; $usage" >&2
+  exit 2
+fi
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 
 if [[ -z $run ]]; then
@@ -140,6 +154,8 @@ recorded_target_pool_mtimes_restored=""
 gate_mode="standard"
 if [[ -n $full ]]; then
   gate_mode="full"
+elif [[ -n $quick ]]; then
+  gate_mode="quick"
 elif [[ -n $observe_t2 ]]; then
   gate_mode="observe-t2"
 fi
@@ -1127,6 +1143,9 @@ if [[ -n $full ]]; then
     echo "error: a full gate's \`just stress\` needs GOODFETCH_LAZYFS to name an executable LazyFS build, and it is ${GOODFETCH_LAZYFS:-not set}; build one with \`just lazyfs-build\` and name the executable that \`cargo run --bin xtask -- lazyfs build\` prints, or a copy of it, since a gate clears its worktree's target/lazyfs/" >&2
     exit 1
   fi
+elif [[ -n $quick ]]; then
+  gate=quick
+  ran="\`just pre-merge quick\` (the owner asked for it with \`--quick\`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
 elif [[ $affected == docs ]]; then
   gate=docs
   ran="\`just pre-merge docs\` (the change is documents alone)"

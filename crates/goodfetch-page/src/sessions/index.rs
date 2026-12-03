@@ -12,10 +12,10 @@
 //! page the index names is always found in its Session, or has just gone.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::live_view::ControlTimings;
+use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
 use goodfetch_engine::settings::{RunSettings, value_as};
 use goodfetch_protocol::live_view::{
     CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT,
@@ -92,9 +92,11 @@ impl Index {
                 settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
             ),
         };
+        let observer: Arc<dyn LiveViewControlObserver> =
+            Arc::new(SessionControlObserver(Arc::downgrade(&open)));
         self.entries().sessions.insert(session.clone(), open);
         self.watched
-            .session_opened_with(session, Some(run_id), Some(timings));
+            .session_opened_with(session, Some(run_id), Some(timings), Some(observer));
     }
 
     /// A panic of one of the Session `session`'s owner's tasks closes it:
@@ -127,6 +129,7 @@ impl Index {
     /// The Session `open`, named `session`, ends: the index no longer
     /// names it nor its pages.
     pub(super) fn ended(&self, session: &SessionId, open: &Session) {
+        open.live_view_control.release();
         let removed = {
             let mut entries = self.entries();
             entries
@@ -235,12 +238,31 @@ impl Index {
     /// no longer names it. Answers it, when it was held.
     pub(super) fn remove_page(&self, page: &PageId) -> Option<OpenPage> {
         let holder = self.holder(page)?;
+        holder.live_view_control.page_closed(page);
         let removed = holder.pages.remove(page);
         self.entries().pages.remove(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
         removed
+    }
+}
+
+/// Forwards Live view control ownership changes to a Session's
+/// [`SessionLiveViewControl`] without extending the Session's lifetime.
+struct SessionControlObserver(Weak<Session>);
+
+impl LiveViewControlObserver for SessionControlObserver {
+    fn control_taken(&self, holder: &str) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.take(holder, &session.pages);
+        }
+    }
+
+    fn control_released(&self) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.release();
+        }
     }
 }
 

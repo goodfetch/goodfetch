@@ -37,8 +37,9 @@ use super::control_lock::{
     ControlRefusal, Holder, TakeOutcome,
 };
 use super::{
-    ControlTimings, FrameSize, FrameSource, LiveViewInputDispatcher, LiveViewPauseResponder,
-    SourceFrame, VideoOutput, ViewerRole, WatchFailure, WatchedPause, WatchedSessions,
+    ControlTimings, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
+    LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, VideoOutput, ViewerRole,
+    WatchFailure, WatchedPause, WatchedSessions,
 };
 use crate::audit::{AuditLog, Origin};
 use crate::call_error::CallError;
@@ -272,11 +273,15 @@ impl LiveView {
                 Err(NotWatched::ViewerLimit)
             };
         }
-        let found = self
+        let (found, control_observer) = self
             .0
             .sessions
             .iter()
-            .find_map(|sessions| sessions.watch(session))
+            .find_map(|sessions| {
+                let entry = sessions.watch(session)?;
+                let observer = sessions.control_observer(session);
+                Some((entry, observer))
+            })
             .ok_or(NotWatched::UnknownSession)?;
         let mut sources: VecDeque<_> = found
             .sources
@@ -303,7 +308,7 @@ impl LiveView {
             feed: watches.next_number(),
             viewers: Arc::new(viewers),
             showing: shown,
-            pause_responder: found.pause_responder,
+            pause_responder: found.pause_responder.clone(),
             commands: commands_tx,
         };
         let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
@@ -326,7 +331,9 @@ impl LiveView {
             frames: 0,
             viewers: watching,
             showing,
+            pause_responder: found.pause_responder,
             input_dispatcher: found.input_dispatcher,
+            control_observer,
             timings: found.control_timings.unwrap_or(control_timings),
             control_lock: ControlLockState::Free,
             waiting_after_release: false,
@@ -416,7 +423,9 @@ struct Feed {
     frames: u64,
     viewers: watch::Receiver<Viewers>,
     showing: watch::Sender<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
     input_dispatcher: Option<Arc<dyn LiveViewInputDispatcher>>,
+    control_observer: Option<Arc<dyn LiveViewControlObserver>>,
     timings: ControlTimings,
     control_lock: ControlLockState,
     /// `true` after an idle release or holder disconnect: control stays at
@@ -440,6 +449,10 @@ impl Feed {
             let _ = self
                 .apply_lock_event(ControlLockEvent::SessionEnded, None)
                 .await;
+        } else if self.control_lock.holder().is_some()
+            && let Some(observer) = &self.control_observer
+        {
+            observer.control_released();
         }
         self.stop_capture().await;
         let Self { kept, showing, .. } = self;
@@ -564,9 +577,14 @@ impl Feed {
             }
         });
         if pause_resolved {
+            let was_free = self.control_lock.holder().is_none();
             let _ = self
                 .apply_lock_event(ControlLockEvent::PauseResolved, None)
                 .await;
+            if was_free {
+                self.waiting_after_release = false;
+                self.broadcast_control();
+            }
         }
     }
 
@@ -690,6 +708,12 @@ impl Feed {
         }
 
         let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        if holder_changed && let Some(observer) = &self.control_observer {
+            match self.control_lock.holder() {
+                Some(holder) => observer.control_taken(&holder.principal),
+                None => observer.control_released(),
+            }
+        }
         self.update_lock_timers(holder_changed, was_contested);
         if holder_changed || was_waiting != self.waiting_after_release {
             self.broadcast_control();
@@ -759,7 +783,10 @@ impl Feed {
                 self.idle_warning_at = Some(now + self.timings.idle_warning);
                 self.idle_release_at = Some(now + self.timings.idle_release);
             }
-            ControlEffect::RunPageCheckAndEndPause | ControlEffect::ResumeAutomation => {
+            ControlEffect::RunPageCheckAndEndPause => {
+                self.handle_hand_back_effect(prev_holder).await;
+            }
+            ControlEffect::ResumeAutomation => {
                 self.waiting_after_release = false;
             }
             ControlEffect::ReturnToWaiting => {
@@ -791,6 +818,32 @@ impl Feed {
                 self.record_release(&holder.principal, "hand_back", true)
                     .await;
             }
+        }
+    }
+
+    async fn handle_hand_back_effect(&mut self, prev_holder: Option<&Holder>) {
+        let person = prev_holder
+            .map(|holder| holder.principal.clone())
+            .unwrap_or_default();
+        let outcome = match &self.pause_responder {
+            Some(responder) => responder.hand_back(person).await,
+            None => HandBackOutcome::Resumed,
+        };
+        if outcome == HandBackOutcome::Resumed {
+            self.waiting_after_release = false;
+            if let Some(pause) = self.pause.as_mut() {
+                let current = pause.borrow_and_update().clone();
+                self.showing.send_if_modified(|showing| {
+                    if showing.pause == current {
+                        false
+                    } else {
+                        showing.pause = current;
+                        true
+                    }
+                });
+            }
+        } else {
+            self.waiting_after_release = true;
         }
     }
 

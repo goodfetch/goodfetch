@@ -55,12 +55,16 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   const kept = { v: rules.v, s: rules.s, r: rules.r.filter(runs) };
   // Whether the engine answers prompts, which `start` sets.
   let answering = true;
+  // Whether a person currently holds Live view control of this Session
+  // (ADR 0048): while true, the runner's clicks stop and the person's own
+  // click on a consent prompt is reported as theirs.
+  let controlHeld = false;
   const config = () => ({
     enabled: true,
-    autoAction: answering ? "optOut" : null,
+    autoAction: answering && !controlHeld ? "optOut" : null,
     disabledCmps: [],
-    enablePrehide: answering,
-    enableCosmeticRules: answering,
+    enablePrehide: answering && !controlHeld,
+    enableCosmeticRules: answering && !controlHeld,
     enableGeneratedRules: true,
     detectRetries: 20,
     isMainWorld: false,
@@ -170,6 +174,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   const labelOf = (element) =>
     element instanceof HTMLInputElement ? (element.labels?.[0] ?? element.closest("label")) : null;
   const clickNow = async (element) => {
+    if (controlHeld) return false;
     if (!(element instanceof Element) || !element.isConnected) return false;
     if (hiding.prehide !== "" || hiding.pending !== "") await unprehide();
     let target = element;
@@ -353,7 +358,9 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         case "popupFound":
           found = true;
           detected();
-          if (answering) acting = true;
+          if (controlHeld) {
+            settle();
+          } else if (answering) acting = true;
           else {
             report({ action: "left", rule: message.cmp });
             settle();
@@ -541,6 +548,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     }
   };
   const heuristicLook = async (generation) => {
+    if (controlHeld) return;
     const prompt = findPrompt();
     if (prompt === null || generation !== passes) return;
     detected();
@@ -646,6 +654,59 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     });
   };
 
+  // While a person holds Live view control, listen in capture phase for their
+  // trusted click on a consent prompt button and report it after the page's
+  // own click handlers run so the engine can diff cookies/storage (ADR 0048).
+  const onPersonClick = (event) => {
+    if (!controlHeld || !event.isTrusted) return;
+    const raw = event.composedPath?.()?.[0] ?? event.target;
+    if (!(raw instanceof Element)) return;
+    const button = raw.closest(BUTTONS) ?? raw;
+    const prompt = findPrompt();
+    const inPrompt = prompt !== null && (prompt.contains(button) || prompt.contains(raw));
+    const vendorAncestor = (selectors ?? []).some((union) => {
+      try {
+        return raw.closest(union) !== null;
+      } catch {
+        return false;
+      }
+    });
+    if (!inPrompt && !vendorAncestor) return;
+    const text = (
+      button.innerText ||
+      button.value ||
+      button.getAttribute("aria-label") ||
+      ""
+    ).trim();
+    if (text === "") return;
+    const classified = [{ element: button, text }];
+    heuristics.classifyButtons(classified);
+    let answer = null;
+    if (classified[0].regexClassification === "accept") answer = "accepted";
+    else if (classified[0].regexClassification === "reject") answer = "refused";
+    else if (/\b(?:accept|agree|allow|consent|ok|got it|continue)\b/i.test(text))
+      answer = "accepted";
+    else if (/\b(?:reject|decline|refuse|deny|necessary only|essential only)\b/i.test(text))
+      answer = "refused";
+    if (answer === null) return;
+    if (prompt !== null) answered.add(prompt);
+    const url = location.href;
+    const rule = vendorAncestor ? "vendor" : "heuristic";
+    setTimeout(() => {
+      send({ kind: "person_answer", url, answer, rule });
+    }, 0);
+  };
+  const setControlState = (next) => {
+    if (next === controlHeld) return;
+    controlHeld = next;
+    if (next) {
+      document.addEventListener("click", onPersonClick, true);
+      if (hiding.prehide !== "" || hiding.pending !== "") void unprehide();
+    } else {
+      document.removeEventListener("click", onPersonClick, true);
+    }
+  };
+
   const begin = () => {
     pass();
     if (document.documentElement !== null) watch();
@@ -654,15 +715,26 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   let running = false;
   world[KEY] = {
     // Starts the runner, reporting through the binding `name`, answering
-    // prompts unless `answers` is false.
-    start(name, answers) {
+    // prompts unless `answers` is false, and pausing clicks while `held` is
+    // true.
+    start(name, answers, held) {
       if (running) return "started";
       running = true;
       answering = answers !== false;
+      setControlState(Boolean(held));
       binding = world[name];
       for (const text of queued.splice(0)) binding(text);
       begin();
       return "started";
+    },
+    // Pauses or resumes the runner's clicks when a person takes or hands back
+    // Live view control (ADR 0048).
+    setControl(held) {
+      const next = Boolean(held);
+      if (next === controlHeld) return "unchanged";
+      setControlState(next);
+      if (!next && running && !acting) pass();
+      return next ? "paused" : "resumed";
     },
     // A route change of a single-page app: detection starts again.
     restart() {

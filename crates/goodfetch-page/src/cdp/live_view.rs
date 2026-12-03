@@ -27,9 +27,9 @@ use goodfetch_cdp::{Failure, Refusal, Subscription, SubscriptionEnd};
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::live_view::{
-    ControlTimings, Diagnosis, FrameSize, FrameSource, LiveViewInputDispatcher,
-    LiveViewPauseResponder, SourceFrame, WatchFailure, WatchedPause, WatchedSession,
-    WatchedSessions, Watching,
+    ControlTimings, Diagnosis, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
+    LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, WatchFailure, WatchedPause,
+    WatchedSession, WatchedSessions, Watching,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
@@ -295,8 +295,8 @@ fn modifier_bits(modifiers: &[LiveViewModifier]) -> Option<i64> {
     (bits != 0).then_some(bits)
 }
 
-/// Delivers a Live view viewer's pause answer for a Session to the active
-/// Human pause waiting on it (ADRs 0092 and 0113).
+/// Delivers a Live view viewer's pause answer or "Hand back" for a Session to
+/// the active Human pause waiting on it (ADRs 0031, 0092 and 0113).
 pub(crate) trait SessionPauseAnswering: Send + Sync {
     /// Answers the Human pause currently waiting on `session`.
     fn answer_session<'a>(
@@ -305,6 +305,14 @@ pub(crate) trait SessionPauseAnswering: Send + Sync {
         answer: LiveViewPauseAnswer,
         person: String,
     ) -> Watching<'a, Result<(), CallError>>;
+
+    /// Delivers "Hand back" from `person` to the Human pause currently waiting
+    /// on `session`, running its `until` check and Page check first.
+    fn hand_back_session<'a>(
+        &'a self,
+        session: &'a SessionId,
+        person: String,
+    ) -> Watching<'a, HandBackOutcome>;
 }
 
 /// Per-Session adapter turning [`SessionPauseAnswering`] into the engine's
@@ -321,6 +329,10 @@ impl LiveViewPauseResponder for SessionPauseAdapter {
         person: String,
     ) -> Watching<'_, Result<(), CallError>> {
         self.answering.answer_session(&self.session, answer, person)
+    }
+
+    fn hand_back(&self, person: String) -> Watching<'_, HandBackOutcome> {
+        self.answering.hand_back_session(&self.session, person)
     }
 }
 
@@ -369,6 +381,8 @@ struct Tabs {
     run_id: Option<RunId>,
     /// Its Session/Run-resolved Live view control lock timings, if known.
     control_timings: Option<ControlTimings>,
+    /// Observes Live view control ownership changes for this Session.
+    control_observer: Option<Arc<dyn LiveViewControlObserver>>,
 }
 
 impl WatchedTabs {
@@ -381,16 +395,17 @@ impl WatchedTabs {
     /// The Session `session` opened, with no tab yet.
     #[cfg(test)]
     pub(crate) fn session_opened(&self, session: &SessionId) {
-        self.session_opened_with(session, None, None);
+        self.session_opened_with(session, None, None, None);
     }
 
-    /// The Session `session` opened, with its Run ID and resolved control-lock
-    /// timings.
+    /// The Session `session` opened, with its Run ID, resolved control-lock
+    /// timings, and control-ownership observer.
     pub(crate) fn session_opened_with(
         &self,
         session: &SessionId,
         run_id: Option<RunId>,
         control_timings: Option<ControlTimings>,
+        control_observer: Option<Arc<dyn LiveViewControlObserver>>,
     ) {
         lock(&self.sessions)
             .entry(session.clone())
@@ -400,6 +415,7 @@ impl WatchedTabs {
                 pages: BTreeMap::new(),
                 run_id,
                 control_timings,
+                control_observer,
             });
     }
 
@@ -497,6 +513,12 @@ impl WatchedSessions for WatchedTabs {
             control_timings,
             run_id,
         })
+    }
+
+    fn control_observer(&self, session: &SessionId) -> Option<Arc<dyn LiveViewControlObserver>> {
+        lock(&self.sessions)
+            .get(session)
+            .and_then(|entry| entry.control_observer.clone())
     }
 }
 

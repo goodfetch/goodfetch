@@ -1061,11 +1061,17 @@ impl Pool {
             reason = "active hold count on one page, never paired with any lock (ADR 0060)"
         )]
         let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[expect(
+            clippy::disallowed_types,
+            reason = "active person-control hold count on one page, never paired with any lock (ADR 0060)"
+        )]
+        let person_holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
         InBrowser {
             pool: self.clone(),
             number,
             seat,
             holds,
+            person_holds,
         }
     }
 
@@ -1301,6 +1307,11 @@ pub(crate) struct InBrowser {
         reason = "per-page active hold count, never locked or held across `.await` (ADR 0060)"
     )]
     holds: Arc<std::sync::atomic::AtomicU32>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active person-control hold count, read in memory by the governor with zero reads per sample (ADRs 0040, 0060, 0140)"
+    )]
+    person_holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl InBrowser {
@@ -1314,6 +1325,13 @@ impl InBrowser {
     /// a Spare page).
     pub(crate) fn is_held(&self) -> bool {
         self.holds.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Whether a person currently controls this page in the Live view
+    /// (`PageHold::Person`, ADR 0040): the Resource governor never ends a
+    /// person-controlled page under memory pressure or per-page memory cap.
+    pub(crate) fn is_held_by_person(&self) -> bool {
+        self.person_holds.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     /// Whether the page's browser is being recycled or closed (no longer
@@ -1359,11 +1377,16 @@ impl InBrowser {
             pooled.report();
         }
         self.holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if by == PageHold::Person {
+            self.person_holds
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         Hold {
             pool: self.pool.clone(),
             number: self.number,
             by,
             page_holds: Arc::clone(&self.holds),
+            person_holds: Arc::clone(&self.person_holds),
         }
     }
 }
@@ -1403,12 +1426,21 @@ pub(crate) struct Hold {
         reason = "per-page active hold count decremented on drop, never locked (ADR 0060)"
     )]
     page_holds: Arc<std::sync::atomic::AtomicU32>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active person-control hold count decremented on drop, never locked (ADR 0060)"
+    )]
+    person_holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         self.page_holds
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.by == PageHold::Person {
+            self.person_holds
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
             return;
         };

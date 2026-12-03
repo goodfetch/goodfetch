@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::ladder::{self, Candidate, Weight};
 
@@ -44,7 +44,13 @@ pub struct BrowserUse {
 
 /// Every browser that joined, which clones share.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Browsers(Arc<Mutex<Table>>);
+pub(crate) struct Browsers {
+    table: Arc<Mutex<Table>>,
+    /// Notified whenever a browser transitions away from `PageHold::Person` so
+    /// deferred memory/storage stops act promptly once a person hands back or
+    /// leaves (ADRs 0040, 0122), with zero per-sample work.
+    person_released: Arc<Notify>,
+}
 
 #[derive(Debug, Default)]
 struct Table {
@@ -75,11 +81,19 @@ pub struct GovernedBrowser {
 
 impl Browsers {
     pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
-        Self(Arc::new(Mutex::owned(Table::default(), owner)))
+        Self {
+            table: Arc::new(Mutex::owned(Table::default(), owner)),
+            person_released: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Signaled whenever a browser leaves `PageHold::Person`.
+    pub(crate) fn person_hold_released(&self) -> Arc<Notify> {
+        Arc::clone(&self.person_released)
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.lock()
+        self.table.lock()
     }
 
     /// The browser running as `process` joins for the Run `run`.
@@ -169,8 +183,18 @@ impl Browsers {
 impl GovernedBrowser {
     /// Reports how many pages it holds open and whether one is held.
     pub fn report(&self, usage: BrowserUse) {
-        if let Some(entry) = self.browsers.table().list.get_mut(&self.id) {
-            entry.usage = usage;
+        let released = {
+            let mut table = self.browsers.table();
+            if let Some(entry) = table.list.get_mut(&self.id) {
+                let was_person = entry.usage.held == PageHold::Person;
+                entry.usage = usage;
+                was_person && usage.held != PageHold::Person
+            } else {
+                false
+            }
+        };
+        if released {
+            self.browsers.person_released.notify_waiters();
         }
     }
 
@@ -201,8 +225,17 @@ impl GovernedBrowser {
 
 impl Drop for GovernedBrowser {
     fn drop(&mut self) {
-        if let Some(mut table) = self.browsers.0.lock_on_drop() {
-            table.list.remove(&self.id);
+        let released = {
+            let Some(mut table) = self.browsers.table.lock_on_drop() else {
+                return;
+            };
+            table
+                .list
+                .remove(&self.id)
+                .is_some_and(|entry| entry.usage.held == PageHold::Person)
+        };
+        if released {
+            self.browsers.person_released.notify_waiters();
         }
     }
 }

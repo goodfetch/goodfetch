@@ -596,6 +596,7 @@ impl Pages {
                 raised_by,
                 consent_domain,
                 withheld,
+                self.blocks.as_ref(),
             )),
         ))
         .await;
@@ -819,6 +820,10 @@ impl Pages {
                 accepted: false,
                 reason: Some("the pause's `until` condition does not hold yet".to_owned()),
             },
+            Ok(AnswerReply::PageCheckFailed) => PagePauseAnswered {
+                accepted: false,
+                reason: Some("the Session's Page check does not pass yet".to_owned()),
+            },
             Err(_) => PagePauseAnswered {
                 accepted: false,
                 reason: Some("the Human pause ended before accepting the answer".to_owned()),
@@ -857,47 +862,9 @@ impl Pages {
                 format!("no Human pause `{}` is waiting", params.pause),
             ));
         };
-        let (pause_answer, persisted_domain) = match params.answer {
-            HumanPauseAnswerChoice::Done => (PauseAnswer::Done, None),
-            HumanPauseAnswerChoice::Decline => (PauseAnswer::Decline, None),
-            HumanPauseAnswerChoice::ThisRun => {
-                if consent_domain.is_none() {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!(
-                            "Human pause `{}` is not a consent-wall pause and does not accept `this_run`",
-                            params.pause
-                        ),
-                    ));
-                }
-                (PauseAnswer::Done, None)
-            }
-            HumanPauseAnswerChoice::Always => {
-                let Some(domain) = consent_domain else {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!(
-                            "Human pause `{}` is not a consent-wall pause and does not accept `always`",
-                            params.pause
-                        ),
-                    ));
-                };
-                let allowed =
-                    goodfetch_engine::allow_consent_domain_for_context(&domain, &context).await?;
-                (PauseAnswer::Done, Some(allowed.domain))
-            }
-            HumanPauseAnswerChoice::Approve
-            | HumanPauseAnswerChoice::AddDomain
-            | HumanPauseAnswerChoice::ApproveReimport => {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!(
-                        "Human pause `{}` is not an approval pause and does not accept `{:?}`",
-                        params.pause, params.answer
-                    ),
-                ));
-            }
-        };
+        let (pause_answer, persisted_domain) =
+            resolve_human_pause_choice(&params.pause, params.answer, consent_domain, &context)
+                .await?;
         let (reply, answered) = oneshot::channel();
         let request = AnswerRequest {
             answer: pause_answer,
@@ -920,6 +887,13 @@ impl Pages {
             Ok(AnswerReply::ConditionUnmet { until }) => {
                 Err(condition_unmet(&params.pause, &until))
             }
+            Ok(AnswerReply::PageCheckFailed) => Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Human pause `{}` cannot end yet: the Session's Page check does not pass",
+                    params.pause
+                ),
+            )),
             Err(_) => Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!(
@@ -949,6 +923,52 @@ impl Pages {
     }
 }
 
+/// Maps a `human_pause.answer` choice to a `PauseAnswer` and persists
+/// `consent.domains` when `always` is selected for a consent-wall pause.
+async fn resolve_human_pause_choice(
+    pause: &str,
+    choice: HumanPauseAnswerChoice,
+    consent_domain: Option<String>,
+    context: &CallContext,
+) -> Result<(PauseAnswer, Option<String>), CallError> {
+    match choice {
+        HumanPauseAnswerChoice::Done => Ok((PauseAnswer::Done, None)),
+        HumanPauseAnswerChoice::Decline => Ok((PauseAnswer::Decline, None)),
+        HumanPauseAnswerChoice::ThisRun => {
+            if consent_domain.is_none() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{pause}` is not a consent-wall pause and does not accept `this_run`"
+                    ),
+                ));
+            }
+            Ok((PauseAnswer::Done, None))
+        }
+        HumanPauseAnswerChoice::Always => {
+            let Some(domain) = consent_domain else {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{pause}` is not a consent-wall pause and does not accept `always`"
+                    ),
+                ));
+            };
+            let allowed =
+                goodfetch_engine::allow_consent_domain_for_context(&domain, context).await?;
+            Ok((PauseAnswer::Done, Some(allowed.domain)))
+        }
+        HumanPauseAnswerChoice::Approve
+        | HumanPauseAnswerChoice::AddDomain
+        | HumanPauseAnswerChoice::ApproveReimport => Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "Human pause `{pause}` is not an approval pause and does not accept `{choice:?}`"
+            ),
+        )),
+    }
+}
+
 /// Holds the page's browser, lease, and progress entry while waiting for
 /// `until`, a person's answer, or `deadline`.
 #[expect(
@@ -968,6 +988,7 @@ async fn wait_for_resolution(
     raised_by: PauseOrigin,
     consent_domain: Option<String>,
     withheld: Arc<Mutex<u64>>,
+    blocks: &dyn crate::blocks::BlockClassifier,
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
     let _lease_hold = page.lease().map(|lease| lease.pause_wait());
@@ -1040,8 +1061,16 @@ async fn wait_for_resolution(
                 return Ok(PauseOutcome::Condition { waited });
             }
             Some(req) = answers.recv() => {
-                if let Some(outcome) =
-                    handle_answer_request(page, form, compiled_until, pause_started, req).await
+                if let Some(outcome) = handle_answer_request(
+                    page,
+                    page_id,
+                    form,
+                    compiled_until,
+                    pause_started,
+                    blocks,
+                    req,
+                )
+                .await
                 {
                     return Ok(outcome);
                 }
@@ -1118,12 +1147,15 @@ fn dispatch_pause_waiting_notification(
 }
 
 /// Handles one person's answer to an active Human pause, returning `Some`
-/// when the answer resolves the pause or `None` when `until` still fails.
+/// when the answer resolves the pause or `None` when `until` or the Session's
+/// Page check still fails.
 async fn handle_answer_request(
     page: &OpenPage,
+    page_id: &PageId,
     form: Form,
     compiled_until: Option<&CompiledUntil>,
     pause_started: tokio::time::Instant,
+    blocks: &dyn crate::blocks::BlockClassifier,
     req: registry::AnswerRequest,
 ) -> Option<PauseOutcome> {
     match req.answer {
@@ -1141,22 +1173,52 @@ async fn handle_answer_request(
                 Some(until) => until.holds_now(page, form).await,
                 None => true,
             };
-            if holds {
-                let _ = req.reply.send(AnswerReply::Accepted);
-                let waited = millis(page.clock.now() - pause_started);
-                return Some(PauseOutcome::Person {
-                    answer: req.answer,
-                    person: req.person,
-                    waited,
-                });
+            if !holds {
+                let until = compiled_until
+                    .map(CompiledUntil::description)
+                    .unwrap_or_default();
+                let _ = req.reply.send(AnswerReply::ConditionUnmet { until });
+                return None;
             }
-            let until = compiled_until
-                .map(CompiledUntil::description)
-                .unwrap_or_default();
-            let _ = req.reply.send(AnswerReply::ConditionUnmet { until });
-            None
+            if req.answer == PauseAnswer::HandBack
+                && !page_check_passes_now(page, page_id, blocks).await
+            {
+                let _ = req.reply.send(AnswerReply::PageCheckFailed);
+                return None;
+            }
+            let _ = req.reply.send(AnswerReply::Accepted);
+            let waited = millis(page.clock.now() - pause_started);
+            Some(PauseOutcome::Person {
+                answer: req.answer,
+                person: req.person,
+                waited,
+            })
         }
     }
+}
+
+/// Checks whether `page`'s current document passes its Session's declared
+/// `session.page_check` (ADRs 0031 and 0092).
+async fn page_check_passes_now(
+    page: &OpenPage,
+    page_id: &PageId,
+    blocks: &dyn crate::blocks::BlockClassifier,
+) -> bool {
+    let Ok(url) = crate::page_reads::document_url(&CdpPage::of(&page.driver)).await else {
+        return true;
+    };
+    let response = goodfetch_protocol::page::PageResponse {
+        url: url.clone(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        encoding: None,
+        from_service_worker: false,
+        request_id: format!("hand-back-{}", page_id.0),
+    };
+    let judging =
+        super::arrival::judging_unsent(page, page_id, &url, Some(PAGE_PAUSE.name), blocks);
+    crate::recovery::declared_page_check_passes(&judging, &response).await
 }
 
 /// Resolves the deadline for `page.pause` from the call's `timeout` argument,

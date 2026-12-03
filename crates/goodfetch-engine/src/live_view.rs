@@ -100,6 +100,13 @@ pub trait WatchedSessions: Send + Sync {
     /// The open Session `session`, as a Live view watches it; `None` when
     /// it is none of these.
     fn watch(&self, session: &SessionId) -> Option<WatchedSession>;
+
+    /// Observes Live view control-lock ownership changes on `session` so the
+    /// page crate can hold `PageHold::Person` and pause/resume the Consent
+    /// prompt runner without polling (ADRs 0040, 0048, 0122).
+    fn control_observer(&self, _session: &SessionId) -> Option<Arc<dyn LiveViewControlObserver>> {
+        None
+    }
 }
 
 /// One waiting Human pause on a watched Session, published to Live view
@@ -122,8 +129,21 @@ pub struct WatchedPause {
     pub deadline: Option<SystemTime>,
 }
 
-/// Delivers a Live view viewer's pause answer (`done` or `decline`) to the
-/// Human pause waiting on a Session (ADRs 0092 and 0113).
+/// Outcome of delivering "Hand back" to a Session's waiting Human pause
+/// (ADRs 0031 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandBackOutcome {
+    /// The pause ended (its `until` condition and Page check passed), or no
+    /// Human pause was waiting on the Session.
+    Resumed,
+    /// A Human pause is still waiting because its `until` condition or Page
+    /// check did not pass; control returns to *waiting*.
+    StillWaiting,
+}
+
+/// Delivers a Live view viewer's pause answer (`done` or `decline`) or
+/// "Hand back" to the Human pause waiting on a Session (ADRs 0031, 0092 and
+/// 0113).
 pub trait LiveViewPauseResponder: Send + Sync {
     /// Delivers `answer` from `person` to the Session's waiting Human pause.
     ///
@@ -136,6 +156,25 @@ pub trait LiveViewPauseResponder: Send + Sync {
         answer: LiveViewPauseAnswer,
         person: String,
     ) -> Watching<'_, Result<(), CallError>>;
+
+    /// Delivers "Hand back" from `person` to any waiting Human pause on the
+    /// Session, running its `until` check and Page check before ending the
+    /// pause (ADRs 0031 and 0092).
+    fn hand_back(&self, _person: String) -> Watching<'_, HandBackOutcome> {
+        Box::pin(async { HandBackOutcome::Resumed })
+    }
+}
+
+/// Observes Live view control-lock ownership changes on a Session so the page
+/// crate can hold `PageHold::Person` on its pages (ADRs 0040, 0122) and stop
+/// or resume the Consent prompt runner (ADR 0048) without polling.
+pub trait LiveViewControlObserver: Send + Sync {
+    /// Called when a person takes control (or control passes to a new holder).
+    fn control_taken(&self, holder: &str);
+
+    /// Called when control leaves every person (hand back, idle release,
+    /// holder disconnect, pause resolved, or Session end).
+    fn control_released(&self);
 }
 
 /// Dispatches a holder's Live view input event (`Pointer`, `Wheel`, `Key`,

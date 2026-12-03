@@ -100,6 +100,16 @@ impl Frames {
             })
     }
 
+    /// Every live `(session, guard-world context)` currently tracked on this
+    /// page, so an event such as Live view control takeover notifies every
+    /// frame without polling (ADR 0048).
+    pub(super) fn all_contexts(&self) -> Vec<(TargetSession, ExecutionContextId)> {
+        self.contexts
+            .iter()
+            .map(|((session, _), context)| (session.clone(), *context))
+            .collect()
+    }
+
     /// The iframe target `session` detached.
     pub(super) fn forget_session(&mut self, session: &TargetSession) {
         self.mains.remove(session);

@@ -277,6 +277,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 51
+title = "As a person in control, I want the program to resume only after handing back and a passing Page check, or when the pause is resolved, so that it never acts under my hands (ADRs 0031, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 52
 title = "As a person in control, I want to be warned after 2 minutes without input and to lose control after 3, back to *waiting*, never to automation, so that an abandoned takeover frees the page safely (ADR 0031)."
 milestone = "M3 Browser automation"
@@ -301,8 +309,24 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 55
+title = "As a person in control, I want the Consent prompt runner's clicks to stop and my answer recorded as mine for that Session only, so that the engine never fights me (ADR 0048)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 56
 title = "As an operator, I want taking control, handing back, the start and end of input, and each pause a person's answer or a closed page ended recorded in the Audit log, never keystrokes, so that who acted is known without what they typed (ADRs 0031, 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 57
+title = "As a person, I want the governor never to end a page I control and my run to stop last, so that a takeover is never cut from under me (ADRs 0040, 0122)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

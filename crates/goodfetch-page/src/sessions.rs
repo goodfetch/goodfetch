@@ -434,6 +434,95 @@ struct Session {
     /// serialized per Session so concurrent navigations cannot overwrite newer
     /// state with older state.
     saved_state: Arc<Mutex<SavedState>>,
+    /// Live view control ownership for this Session: notifies each page's
+    /// Consent prompt runner (ADR 0048) and holds `PageHold::Person` on the
+    /// Session's open pages while a person holds control (ADRs 0040, 0122).
+    live_view_control: Arc<SessionLiveViewControl>,
+}
+
+/// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0122).
+struct SessionLiveViewControl {
+    holder: tokio::sync::watch::Sender<Option<String>>,
+    holds: crate::sync::Mutex<BTreeMap<PageId, crate::pool::Hold>>,
+}
+
+impl Default for SessionLiveViewControl {
+    fn default() -> Self {
+        let (holder, _) = tokio::sync::watch::channel(None);
+        Self {
+            holder,
+            holds: crate::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl SessionLiveViewControl {
+    /// Subscribes to Live view control holder changes (`Some(person)` while a
+    /// person holds control, `None` otherwise).
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.holder.subscribe()
+    }
+
+    /// Marks `holder` as holding control of the Session and acquires
+    /// `PageHold::Person` on every currently open page in `pages` that is not
+    /// already held.
+    fn take(&self, holder: &str, pages: &HeldPages) {
+        self.holder.send_replace(Some(holder.to_owned()));
+        let open = pages.all();
+        let mut new_holds = Vec::new();
+        for (page_id, page) in open {
+            let already_held = self.holds.lock().contains_key(&page_id);
+            if !already_held {
+                new_holds.push((page_id, page.hold(PageHold::Person)));
+            }
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.holds.lock();
+            if self.holder.borrow().is_some() {
+                for (page_id, hold) in new_holds {
+                    if let Some(prev) = guard.insert(page_id, hold) {
+                        dropped.push(prev);
+                    }
+                }
+            } else {
+                dropped.extend(new_holds.into_iter().map(|(_, hold)| hold));
+            }
+        }
+        drop(dropped);
+    }
+
+    /// Acquires `PageHold::Person` for a newly opened page when a person
+    /// already holds control of this Session.
+    pub(super) fn hold_if_controlled(&self, page_id: &PageId, page: &OpenPage) {
+        if self.holder.borrow().is_none() {
+            return;
+        }
+        let hold = page.hold(PageHold::Person);
+        let redundant = {
+            let mut guard = self.holds.lock();
+            if self.holder.borrow().is_some() {
+                guard.insert(page_id.clone(), hold)
+            } else {
+                Some(hold)
+            }
+        };
+        drop(redundant);
+    }
+
+    /// Drops any `PageHold::Person` for a page that just closed.
+    pub(super) fn page_closed(&self, page_id: &PageId) {
+        let removed = self.holds.lock().remove(page_id);
+        drop(removed);
+    }
+
+    /// Clears control ownership and drops all `PageHold::Person` holds for
+    /// this Session outside the lock.
+    pub(super) fn release(&self) {
+        self.holder.send_replace(None);
+        let drained = std::mem::take(&mut *self.holds.lock());
+        drop(drained);
+    }
 }
 
 /// The `localStorage` accumulated across origins a Session has visited and
@@ -1463,6 +1552,7 @@ impl Sessions {
                 )),
                 reimport_source: resolved_source.reimport_source.clone(),
                 saved_state,
+                live_view_control: Arc::default(),
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
                 open.pages.mark_login_held();
@@ -1857,6 +1947,7 @@ impl Sessions {
             )),
             reimport_source: resolved.reimport_source.clone(),
             saved_state,
+            live_view_control: Arc::default(),
         });
         {
             let mut state = self.state.lock().await;
@@ -2145,6 +2236,7 @@ impl Sessions {
                 )),
                 reimport_source: None,
                 saved_state: Arc::default(),
+                live_view_control: Arc::default(),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
             open.pages.mark_login_held();
@@ -4486,6 +4578,7 @@ async fn reopened_session(
         )),
         reimport_source,
         saved_state,
+        live_view_control: Arc::default(),
     })
 }
 

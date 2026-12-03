@@ -444,6 +444,7 @@ impl Sessions {
             self.page_owners.close(std::slice::from_ref(&page));
             return Err(self.closed_session(&session));
         }
+        open.live_view_control.hold_if_controlled(&page, &opened);
         if !self.index.kept(&page, (&session, &open)) {
             return Err(self.closed_session(&session));
         }
@@ -580,10 +581,12 @@ impl Sessions {
                 (driver, pointer),
                 consent::RunPowers {
                     identity: starting.clone(),
+                    session_id: super::session_id(open.run.identity.id(), open.position),
                     trace: run.trace.clone(),
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    control_holder: open.live_view_control.subscribe(),
                 },
                 &sheets,
                 &taken_in.walls,

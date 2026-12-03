@@ -1442,3 +1442,165 @@ fn a_full_disk_at_a_run_state_batch_stops_from_last_batch_and_resumed_report_say
         (vec![1, 2, 3, 4], "ok".to_owned())
     );
 }
+
+fn person_hold_ops(
+    browser: Arc<crate::sync::Mutex<Option<crate::governor::GovernedBrowser>>>,
+) -> Contribution {
+    use crate::governor::{BrowserUse, PageHold};
+    use goodfetch_protocol::governor::WorkKind;
+
+    const HOLD_OP: Operation = Operation {
+        name: "test.person_hold",
+        description: "Test operation toggling PageHold::Person and probing admission.",
+        ..NOTE
+    };
+
+    #[derive(serde::Deserialize)]
+    struct HoldParams {
+        run_id: RunId,
+        action: String,
+    }
+
+    Contribution::new("test-person-hold").with_handler(Handler::new(
+        &HOLD_OP,
+        move |params: HoldParams, context: CallContext| {
+            let browser = Arc::clone(&browser);
+            async move {
+                let run = context.runs().live(params.run_id).await.unwrap();
+                let share = run.governor.share();
+                match params.action.as_str() {
+                    "take" => {
+                        let governed = share.browser(42_424);
+                        governed.report(BrowserUse {
+                            open_pages: 1,
+                            held: PageHold::Person,
+                        });
+                        *browser.lock() = Some(governed);
+                        Ok::<Value, CallError>(json!({ "ok": true }))
+                    }
+                    "release" => {
+                        if let Some(governed) = browser.lock().as_ref() {
+                            governed.report(BrowserUse {
+                                open_pages: 1,
+                                held: PageHold::None,
+                            });
+                        }
+                        Ok::<Value, CallError>(json!({ "ok": true }))
+                    }
+                    "try_admit" => {
+                        let admitted = share.try_admit(WorkKind::BrowserPage).is_some();
+                        let stopping = run.identity.is_stopping();
+                        Ok::<Value, CallError>(json!({
+                            "admitted": admitted,
+                            "stopping": stopping,
+                        }))
+                    }
+                    other => panic!("unexpected action `{other}`"),
+                }
+            }
+        },
+    ))
+}
+
+/// On a filesystem at `critical`, a Run holding a page under a person's Live
+/// view control (`PageHold::Person`) is not ended while held, admits nothing
+/// new, and stops with `resource: "storage"` as soon as the person hands back
+/// or leaves (ADR 0122).
+///
+/// Covers: story:12-57, row:RT-03, setting:storage.critical_free
+#[test]
+fn a_person_held_run_on_a_critical_filesystem_admits_nothing_new_and_stops_on_release() {
+    let env = TestEnv::new();
+    configure(&env, LEVELS);
+    let view = DiskView::default();
+    let disk = view.mount(env.home(), 100 * MB, 50 * MB);
+    let filled = view.clone();
+    let browser: Arc<crate::sync::Mutex<Option<crate::governor::GovernedBrowser>>> = Arc::default();
+    let contribution = person_hold_ops(Arc::clone(&browser));
+
+    let (while_held_status, admitted_while_critical, stopped_after_release) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)).with_governor(view.system()),
+        &env,
+        |mut client| async move {
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "held-storage" }),
+            )
+            .await;
+            call(
+                &mut client,
+                2,
+                "test.person_hold",
+                json!({ "run_id": "held-storage", "action": "take" }),
+            )
+            .await;
+            filled.set_free(disk, MB / 2);
+            samples().await;
+            let while_held_status = call(&mut client, 3, "run.list", json!({})).await;
+            let admitted_while_critical = call(
+                &mut client,
+                4,
+                "test.person_hold",
+                json!({ "run_id": "held-storage", "action": "try_admit" }),
+            )
+            .await;
+            call(
+                &mut client,
+                5,
+                "test.person_hold",
+                json!({ "run_id": "held-storage", "action": "release" }),
+            )
+            .await;
+            let stopped_after_release = call(
+                &mut client,
+                6,
+                "run.finish",
+                json!({ "run_id": "held-storage" }),
+            )
+            .await;
+            (
+                while_held_status,
+                admitted_while_critical,
+                stopped_after_release,
+            )
+        },
+    );
+
+    drop(browser.lock().take());
+    let folder = run_folder(&env, "held-storage").display().to_string();
+    let held_row = while_held_status["result"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == json!("held-storage"))
+        .unwrap_or_else(|| panic!("missing held-storage in run.list: {while_held_status}"));
+    assert_eq!(
+        held_row["lifecycle"],
+        json!("running"),
+        "{while_held_status}"
+    );
+    assert_eq!(
+        (
+            &admitted_while_critical["result"]["admitted"],
+            &admitted_while_critical["result"]["stopping"],
+        ),
+        (&json!(false), &json!(false)),
+        "{admitted_while_critical}"
+    );
+    assert_eq!(
+        (
+            &stopped_after_release["result"]["lifecycle"],
+            &stopped_after_release["result"]["completeness"],
+            &stopped_after_release["result"]["stop_reason"],
+        ),
+        (
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({ "kind": "resources", "resource": "storage", "folder": folder }),
+        ),
+        "{stopped_after_release}"
+    );
+}

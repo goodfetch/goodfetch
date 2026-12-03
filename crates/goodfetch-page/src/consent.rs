@@ -62,7 +62,7 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallError, RunIndex};
 use goodfetch_protocol::audit::{Actor, CONSENT_WALL_ACCEPTED};
-use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -71,7 +71,9 @@ use tokio::sync::{OnceCell, watch};
 use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
-use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
+use self::messages::{
+    ANSWER, Action, BINDING, Message, Outcome, PersonConsentAnswer, RESTART, SET_CONTROL, START,
+};
 use crate::cdp::driver::{GUARD_WORLD, PageDriver};
 use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
@@ -113,10 +115,14 @@ pub(crate) struct Consent {
 /// is recorded for "Needs you".
 pub(crate) struct RunPowers {
     pub(crate) identity: RunIdentity,
+    pub(crate) session_id: SessionId,
     pub(crate) trace: RunTrace,
     pub(crate) run_index: RunIndex,
     pub(crate) audit: AuditLog,
     pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// Live view control holder for this Session (`Some(person)` while a
+    /// person holds control, `None` otherwise; ADR 0048).
+    pub(crate) control_holder: watch::Receiver<Option<String>>,
 }
 
 /// Captures the page's current cookies and main-frame `localStorage` so a
@@ -182,11 +188,14 @@ impl Consent {
             pointer,
             clock: run.identity.clock(),
             identity: run.identity,
+            session_id: run.session_id,
             trace: run.trace,
             run_index: run.run_index,
             audit: run.audit,
             accepted_consent: run.accepted_consent,
             pending_accept_snapshot: Mutex::new(None),
+            control_snapshot: Mutex::new(None),
+            control_holder: run.control_holder,
             runner: Arc::clone(runner),
             frames: Mutex::owned(
                 Frames::new(session.clone(), driver.main_frame().clone()),
@@ -238,6 +247,8 @@ struct Shared {
     pointer: PointerAsks,
     /// Its Run, whose tasks its own are and whose work it counts.
     identity: RunIdentity,
+    /// Its Session ID, attached to person consent answers (ADR 0048).
+    session_id: SessionId,
     /// Its Run's Run trace.
     trace: RunTrace,
     /// Where a wall's domain is recorded for "Needs you".
@@ -251,6 +262,13 @@ struct Shared {
     /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
     /// arrives (#2380).
     pending_accept_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
+    /// Cookies and `localStorage` snapshot captured when a person takes Live
+    /// view control, diffed if they accept a consent prompt during control so
+    /// those items stay scoped to this Session (ADR 0048).
+    control_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
+    /// Current Live view control holder for this Session (`Some(person)` while
+    /// held, `None` otherwise; ADR 0048).
+    control_holder: watch::Receiver<Option<String>>,
     clock: Clock,
     runner: Arc<Runner>,
     frames: Mutex<Frames>,
@@ -278,19 +296,64 @@ async fn prepare(shared: &Shared, cdp: &CdpPage) -> Result<(), CallError> {
 /// the connection never waits on this page.
 async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: ConsentEvents) {
     let owner = shared.identity.owner().clone();
+    let is_main = shared.driver.is_main_session(&session);
+    let mut control_holder = is_main.then(|| shared.control_holder.clone());
     loop {
-        let event = tokio::select! {
+        let control_changed = async {
+            match control_holder.as_mut() {
+                Some(rx) => rx.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
             () = owner.cancelled() => return,
-            event = events.next() => event,
-        };
-        let Some(event) = event else {
-            break;
-        };
-        react(&shared, &session, event).await;
+            changed = control_changed => {
+                if changed.is_err() {
+                    control_holder = None;
+                    continue;
+                }
+                let held = control_holder
+                    .as_mut()
+                    .is_some_and(|rx| rx.borrow_and_update().is_some());
+                let shared = Arc::clone(&shared);
+                shared.identity.clone().spawn(async move {
+                    apply_control_change(&shared, held).await;
+                });
+            }
+            event = events.next() => {
+                let Some(event) = event else {
+                    break;
+                };
+                react(&shared, &session, event).await;
+            }
+        }
     }
     // The page's own target is gone: so is any wall it left.
-    if shared.driver.is_main_session(&session) {
+    if is_main {
         shared.walls.new_document();
+    }
+}
+
+/// Applies a Live view control takeover (`held == true`) or release
+/// (`held == false`) to every frame of this page without polling (ADR 0048).
+async fn apply_control_change(shared: &Shared, held: bool) {
+    if held {
+        let before = snapshot_consent_state(&shared.driver).await;
+        *shared.control_snapshot.lock().await = before;
+    } else {
+        *shared.control_snapshot.lock().await = None;
+    }
+    let contexts = shared.frames.lock().await.all_contexts();
+    for (target_session, context) in contexts {
+        let _ = shared
+            .driver
+            .call_in(
+                &target_session,
+                context,
+                SET_CONTROL,
+                json!({ "held": held }),
+            )
+            .await;
     }
 }
 
@@ -415,7 +478,12 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: 
     {
         return;
     }
-    let options = json!({ "binding": BINDING, "answering": shared.answering });
+    let control_held = shared.control_holder.borrow().is_some();
+    let options = json!({
+        "binding": BINDING,
+        "answering": shared.answering,
+        "control_held": control_held,
+    });
     // The runner's start detects in the document from its first script on,
     // apart from the read that judges it once its navigation ended (ADR
     // 0140, open question 3).
@@ -471,6 +539,10 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
         Message::Outcome(outcome) => {
             tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
             recorded(shared, frame, &outcome).await;
+            return;
+        }
+        Message::PersonAnswer { url, answer, rule } => {
+            record_person_consent_answer(shared, &url, answer, &rule).await;
             return;
         }
         Message::Detected | Message::Settled => return,
@@ -675,9 +747,96 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
     }
 }
 
+/// Records a person's own consent answer made while holding Live view control
+/// in Provenance and the Audit log, scoped strictly to this Session without
+/// widening `consent.domains` (ADR 0048).
+async fn record_person_consent_answer(
+    shared: &Shared,
+    url: &str,
+    answer: PersonConsentAnswer,
+    rule: &str,
+) {
+    // The person answered the prompt directly: clear any pending consent wall
+    // on this document so automation does not raise `consent_required`.
+    let _ = shared.walls.take();
+    let _ = shared.walls.take_ask();
+    let person = shared.control_holder.borrow().clone();
+    let domain = domain_key(url);
+    let answer_str = match answer {
+        PersonConsentAnswer::Accepted => "accepted_by_person",
+        PersonConsentAnswer::Refused => "refused_by_person",
+    };
+    if answer == PersonConsentAnswer::Accepted
+        && let Some(domain_name) = domain.as_deref()
+    {
+        let before = shared.control_snapshot.lock().await.clone();
+        if let Some(before) = before
+            && let Some(after) = snapshot_consent_state(&shared.driver).await
+        {
+            let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
+            shared
+                .accepted_consent
+                .lock()
+                .await
+                .record(domain_name, diff);
+        }
+    }
+    let mut entry = json!({
+        "action": "consent",
+        "page_id": shared.page_id.borrow().clone(),
+        "session_id": shared.session_id,
+        "url": url,
+        "answer": answer_str,
+        "rule": rule,
+        "scope": "session",
+    });
+    if let Some(domain_name) = &domain {
+        entry["domain"] = json!(domain_name);
+    }
+    if let Some(who) = &person {
+        entry["person"] = json!(who);
+    }
+    shared
+        .identity
+        .metrics()
+        .counted_work()
+        .count(Row::NavigationProvenanceEntries);
+    provenance(&shared.trace, entry).await;
+
+    let origin = Origin {
+        actor: person.map_or(Actor::Engine, |name| Actor::Person { name }),
+        surface: None,
+        layer: None,
+        run_id: Some(shared.identity.id().clone()),
+    };
+    let now = Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+    if let Err(error) = shared
+        .audit
+        .record(
+            &origin,
+            &CONSENT_WALL_ACCEPTED,
+            json!({
+                "domain": domain,
+                "session_id": shared.session_id,
+                "url": url,
+                "answer": answer_str,
+                "scope": "session",
+            }),
+            now,
+        )
+        .await
+    {
+        tracing::warn!(%error, "could not record person's consent answer in Audit log");
+    }
+}
+
 /// Clicks the element `handle` of `frame`'s guard world through the guard,
-/// within [`CLICK_WINDOW`]; whether it landed on it.
+/// within [`CLICK_WINDOW`]; whether it landed on it. Never clicks while a
+/// person holds Live view control of the Session (ADR 0048).
 async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
+    if shared.control_holder.borrow().is_some() {
+        return false;
+    }
     let driver = &shared.driver;
     let element = Element {
         session: &frame.session,
@@ -687,6 +846,9 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
     };
     let end = shared.clock.now() + CLICK_WINDOW;
     loop {
+        if shared.control_holder.borrow().is_some() {
+            return false;
+        }
         let remaining = end.saturating_duration_since(shared.clock.now());
         if remaining.is_zero() {
             return false;
@@ -694,6 +856,9 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
         let Some(pointer) = shared.pointer.lent().await else {
             return false;
         };
+        if shared.control_holder.borrow().is_some() {
+            return false;
+        }
         let slice = remaining.min(SLICE);
         // A frame that goes away with its document may never answer: the
         // pointer is not held past the check's own slice and some grace.

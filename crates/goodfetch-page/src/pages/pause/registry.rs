@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::live_view::{WatchedPause, Watching};
+use goodfetch_engine::live_view::{HandBackOutcome, WatchedPause, Watching};
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::LiveViewPauseAnswer;
@@ -39,6 +39,8 @@ pub(super) enum AnswerReply {
     Accepted,
     /// `done` / `hand_back` arrived while `until` does not hold yet.
     ConditionUnmet { until: String },
+    /// `hand_back` arrived while the Session's declared Page check still fails.
+    PageCheckFailed,
 }
 
 /// One person's answer sent to a waiting Human pause.
@@ -352,10 +354,44 @@ impl SessionPauseAnswering for ActivePauses {
                 Ok(AnswerReply::ConditionUnmet { until }) => {
                     Err(condition_unmet(&pause_id, &until))
                 }
+                Ok(AnswerReply::PageCheckFailed) => Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{pause_id}` cannot end yet: the Session's Page check does not pass"
+                    ),
+                )),
                 Err(_) => Err(CallError::protocol(
                     ProtocolFailure::InvalidParams,
                     format!("Human pause `{pause_id}` ended before accepting the answer"),
                 )),
+            }
+        })
+    }
+
+    fn hand_back_session<'a>(
+        &'a self,
+        session: &'a SessionId,
+        person: String,
+    ) -> Watching<'a, HandBackOutcome> {
+        Box::pin(async move {
+            let Some((_, sender)) = self.by_session(session) else {
+                return HandBackOutcome::Resumed;
+            };
+            let (reply, answered) = oneshot::channel();
+            let request = AnswerRequest {
+                answer: PauseAnswer::HandBack,
+                person,
+                note: None,
+                reply,
+            };
+            if sender.send(request).await.is_err() {
+                return HandBackOutcome::Resumed;
+            }
+            match answered.await {
+                Ok(AnswerReply::Accepted) | Err(_) => HandBackOutcome::Resumed,
+                Ok(AnswerReply::ConditionUnmet { .. } | AnswerReply::PageCheckFailed) => {
+                    HandBackOutcome::StillWaiting
+                }
             }
         })
     }

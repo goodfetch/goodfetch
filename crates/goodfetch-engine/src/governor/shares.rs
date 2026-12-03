@@ -70,6 +70,10 @@ struct Member {
     turns: [Arc<Notify>; 3],
     /// Woken when what this Run owes rises.
     owed: Arc<Notify>,
+    /// True while a critical filesystem defers stopping this Run because a
+    /// person holds one of its pages in the Live view: the Run admits nothing
+    /// new until space returns or it stops on release (ADR 0122).
+    admissions_blocked: bool,
 }
 
 impl Member {
@@ -81,7 +85,7 @@ impl Member {
     }
 
     fn below_cap(&self, index: usize, target: u32) -> bool {
-        self.in_use[index] + self.reserved[index] < self.cap(target)
+        !self.admissions_blocked && self.in_use[index] + self.reserved[index] < self.cap(target)
     }
 
     fn owed_browser_pages(&self) -> u32 {
@@ -197,6 +201,7 @@ impl Shares {
                 notified_owed: 0,
                 turns: [(); 3].map(|()| Arc::new(Notify::new())),
                 owed: Arc::new(Notify::new()),
+                admissions_blocked: false,
             },
         );
         RunShare {
@@ -279,6 +284,17 @@ impl State {
         let Some(member) = self.runs.get_mut(&run) else {
             return false;
         };
+        if member.admissions_blocked {
+            let released = member.reserved[index];
+            member.reserved[index] = 0;
+            let kind = &mut self.kinds[index];
+            kind.reserved -= released;
+            kind.waiting.insert(run);
+            if released > 0 {
+                self.distribute(index);
+            }
+            return false;
+        }
         let kind = &mut self.kinds[index];
         if member.reserved[index] > 0 {
             member.reserved[index] -= 1;
@@ -379,6 +395,34 @@ impl State {
         if index == BROWSER_PAGE {
             self.recompute_owed();
         }
+    }
+
+    /// Blocks or unblocks new admissions for `run` (ADR 0122: while a
+    /// critical filesystem defers stopping a Run whose page a person holds in
+    /// the Live view, the Run admits nothing new).
+    fn set_admissions_blocked(&mut self, run: u64, blocked: bool) {
+        let Some(member) = self.runs.get_mut(&run) else {
+            return;
+        };
+        if member.admissions_blocked == blocked {
+            return;
+        }
+        member.admissions_blocked = blocked;
+        if blocked {
+            let reserved = member.reserved;
+            member.reserved = [0; 3];
+            for (index, count) in reserved.into_iter().enumerate() {
+                if count > 0 {
+                    self.kinds[index].reserved -= count;
+                    self.distribute(index);
+                }
+            }
+        } else {
+            for index in 0..self.kinds.len() {
+                self.distribute(index);
+            }
+        }
+        self.recompute_owed();
     }
 
     /// `run` left: what was set aside for it goes to the others; each
@@ -506,6 +550,13 @@ impl RunShare {
                 kind,
                 spare: AtomicBool::new(false),
             })
+    }
+
+    /// Blocks or unblocks new admissions of every kind for this Run (ADR 0122).
+    pub fn set_admissions_blocked(&self, blocked: bool) {
+        self.shares
+            .state()
+            .set_admissions_blocked(self.run, blocked);
     }
 
     /// The Run has nothing of `kind` to admit now: it waits for no turn,

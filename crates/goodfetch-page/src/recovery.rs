@@ -494,6 +494,57 @@ pub(crate) async fn judge_with_read(
     verdict
 }
 
+/// Checks whether the current document of `judging`'s page passes its declared
+/// `session.page_check` (ADRs 0031 and 0092): returns `true` when no declared
+/// Page check is active or when `login_page` does not match and `expected_page`
+/// matches; returns `false` when the Page check fails or cannot be read.
+pub(crate) async fn declared_page_check_passes(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+) -> bool {
+    let Some(declared) = &judging.checking.declared else {
+        return true;
+    };
+    let CompiledPageCheck::Active {
+        login_page,
+        expected_page,
+        ..
+    } = &declared.check
+    else {
+        return true;
+    };
+    let Ok(detected) = detect(
+        judging,
+        response,
+        DetectionPlan {
+            markers: &[],
+            check_consent: false,
+            read_encoding: false,
+        },
+    )
+    .await
+    else {
+        return false;
+    };
+    let matches = |matcher: &CompiledMatch| -> Option<bool> {
+        match matcher {
+            CompiledMatch::Url(pattern) => Some(pattern.matches(&response.url)),
+            CompiledMatch::Document { index, .. } => detected.read.found.get(*index).copied()?,
+        }
+    };
+    if let Some(login) = login_page.as_ref()
+        && matches(login) != Some(false)
+    {
+        return false;
+    }
+    if let Some(expected) = expected_page.as_ref()
+        && matches(expected) != Some(true)
+    {
+        return false;
+    }
+    true
+}
+
 /// The verdict of the Session's own precompiled Page check (zero glob or
 /// regex compilations per navigation, ADR 0140's C4).
 async fn by_page_check(

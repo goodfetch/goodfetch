@@ -10,8 +10,13 @@ pub(crate) const BINDING: &str = "__goodfetch_consent__";
 
 /// Starts the runner in its world, reporting through the binding its
 /// argument's `binding` names, answering prompts unless its `answering` is
-/// false; `absent` when the document's world never ran the bundle.
-pub(crate) const START: &str = "function start({ binding, answering }) { const runner = globalThis[Symbol.for(\"goodfetch.consent\")]; return runner === undefined ? \"absent\" : runner.start(binding, answering); }";
+/// false and pausing clicks while `control_held` is true; `absent` when the
+/// document's world never ran the bundle.
+pub(crate) const START: &str = "function start({ binding, answering, control_held }) { const runner = globalThis[Symbol.for(\"goodfetch.consent\")]; return runner === undefined ? \"absent\" : runner.start(binding, answering, control_held); }";
+
+/// Pauses or resumes the runner's clicks when a person takes or hands back
+/// Live view control (ADR 0048).
+pub(crate) const SET_CONTROL: &str = "function setControl({ held }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.setControl(held) ?? \"absent\"; }";
 
 /// Gives the runner the engine's answer to one of its requests.
 pub(crate) const ANSWER: &str = "function answer({ id, value }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.answer(id, value) ?? false; }";
@@ -60,11 +65,32 @@ pub(crate) enum Message {
     },
     /// What the runner did with a prompt.
     Outcome(Outcome),
+    /// A person in control of the Live view clicked a consent prompt button
+    /// themselves (ADR 0048): recorded as theirs for that Session only.
+    PersonAnswer {
+        /// The document's URL.
+        url: String,
+        /// Whether the person accepted or refused the prompt.
+        answer: PersonConsentAnswer,
+        /// The detector that recognised the prompt (`vendor` or `heuristic`).
+        rule: String,
+    },
     /// The document's first detection pass found a prompt: a vendor's, a
     /// pre-hide rule's or one the heuristics know.
     Detected,
     /// The document's first detection pass and wall test ended.
     Settled,
+}
+
+/// Whether a person holding Live view control accepted or refused a consent
+/// prompt (ADR 0048).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PersonConsentAnswer {
+    /// The person accepted the prompt.
+    Accepted,
+    /// The person refused the prompt.
+    Refused,
 }
 
 /// What makes a prompt with no refusal a consent wall (ADR 0048).

@@ -26,6 +26,7 @@ use crate::usage::{install_limit, install_requests, refusal};
 
 mod approval_pause;
 mod human_pause;
+mod taking_control;
 mod walls;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");

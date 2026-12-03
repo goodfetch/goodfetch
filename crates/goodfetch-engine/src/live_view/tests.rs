@@ -1442,6 +1442,203 @@ fn control_lock_channel_lifecycle_roles_timers_input_and_audit() {
     });
 }
 
+struct RecordingObserver(Arc<Mutex<Vec<String>>>);
+
+impl super::LiveViewControlObserver for RecordingObserver {
+    fn control_taken(&self, holder: &str) {
+        self.0.lock().unwrap().push(format!("taken:{holder}"));
+    }
+
+    fn control_released(&self) {
+        self.0.lock().unwrap().push("released".to_owned());
+    }
+}
+
+struct HandBackResponder {
+    allow_resume: Arc<Mutex<bool>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl super::LiveViewPauseResponder for HandBackResponder {
+    fn answer(
+        &self,
+        _answer: goodfetch_protocol::live_view::LiveViewPauseAnswer,
+        _person: String,
+    ) -> Watching<'_, Result<(), crate::call_error::CallError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn hand_back(&self, person: String) -> Watching<'_, super::HandBackOutcome> {
+        self.calls.lock().unwrap().push(person);
+        let ok = *self.allow_resume.lock().unwrap();
+        if ok {
+            self.pause.send_replace(None);
+            Box::pin(async { super::HandBackOutcome::Resumed })
+        } else {
+            Box::pin(async { super::HandBackOutcome::StillWaiting })
+        }
+    }
+}
+
+struct ObservedSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    responder: Arc<dyn super::LiveViewPauseResponder>,
+    observer: Arc<dyn super::LiveViewControlObserver>,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for ObservedSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.subscribe(),
+            pause_responder: Some(Arc::clone(&self.responder)),
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
+        })
+    }
+
+    fn control_observer(&self, id: &SessionId) -> Option<Arc<dyn super::LiveViewControlObserver>> {
+        (*id == session()).then(|| Arc::clone(&self.observer))
+    }
+}
+
+/// Hand back on a paused Session runs the pause responder's `hand_back` check
+/// (returning control to `waiting` when unmet and resuming automation once it
+/// passes), while resolving the pause externally releases the lock with
+/// `pause_resolved` and notifies the control observer at every ownership change
+/// (ADRs 0031, 0048, 0092).
+///
+/// Covers: story:12-51
+#[test]
+fn hand_back_and_pause_resolution_drive_control_observer_and_resume() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs, _) = watch::channel(vec![page("p1")]);
+        let initial_pause = super::WatchedPause {
+            id: "pause-1".to_owned(),
+            page: page("p1"),
+            reason: Some("Log in".to_owned()),
+            until: Some("url: **/dashboard".to_owned()),
+            raised_by: goodfetch_protocol::run::PauseOrigin::Program,
+            since: SystemTime::UNIX_EPOCH,
+            deadline: None,
+        };
+        let (pause_tx, _) = watch::channel(Some(initial_pause.clone()));
+        let allow_resume = Arc::new(Mutex::new(false));
+        let hand_back_calls = Arc::new(Mutex::new(Vec::new()));
+        let observer_log = Arc::new(Mutex::new(Vec::new()));
+
+        let responder: Arc<dyn super::LiveViewPauseResponder> = Arc::new(HandBackResponder {
+            allow_resume: Arc::clone(&allow_resume),
+            pause: pause_tx.clone(),
+            calls: Arc::clone(&hand_back_calls),
+        });
+        let observer: Arc<dyn super::LiveViewControlObserver> =
+            Arc::new(RecordingObserver(Arc::clone(&observer_log)));
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs,
+            pause: pause_tx.clone(),
+            responder,
+            observer,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::new(Arc::from([sessions]), &owner, clock);
+
+        let (socket, mut viewer) = socket();
+        let serve = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Operator),
+            socket,
+            std::future::pending(),
+        );
+
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut viewer, "pause").await["pause"], "pause-1");
+
+            // Take control -> observer sees taken:alice.
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+
+            // Hand back while until/Page check fails -> control returns to waiting, observer sees released.
+            viewer.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "waiting");
+
+            // Take control again, allow resume, hand back -> control returns to automation.
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+            *allow_resume.lock().unwrap() = true;
+            viewer.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control").await["holder"],
+                "automation"
+            );
+
+            // A second pause resolves via `until` while control is held -> released(pause_resolved) + observer released.
+            pause_tx.send_replace(Some(initial_pause));
+            assert_eq!(hear_kind(&mut viewer, "pause").await["pause"], "pause-1");
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+            pause_tx.send_replace(None);
+            assert_eq!(
+                hear_kind(&mut viewer, "released").await["reason"],
+                "pause_resolved"
+            );
+            assert_eq!(
+                hear_kind(&mut viewer, "control").await["holder"],
+                "automation"
+            );
+
+            drop(viewer);
+        };
+
+        let (served, ()) = tokio::join!(serve, drive);
+        assert_eq!(served, Ok(()));
+        live_view.stop().await;
+
+        assert_eq!(*hand_back_calls.lock().unwrap(), vec!["alice", "alice"]);
+        assert_eq!(
+            *observer_log.lock().unwrap(),
+            vec![
+                "taken:alice",
+                "released",
+                "taken:alice",
+                "released",
+                "taken:alice",
+                "released",
+            ]
+        );
+    });
+}
+
 mod live_view_viewer_message {
     goodfetch_test_support::fuzz_replay!(
         super::super::fuzz_viewer_message,

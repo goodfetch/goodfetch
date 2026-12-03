@@ -55,7 +55,10 @@ pub use scopes::{
     InheritedUnapplied, beneath_connection, beneath_connection_for_run, check_client_bounds,
     check_scope,
 };
-pub use values::{Values, check_session_source};
+pub use values::{
+    SessionSourcePolicy, Values, WidenedSourceDomains, check_session_source,
+    check_session_source_policy, widened_source_domains,
+};
 
 use crate::tasks::TaskOwner;
 

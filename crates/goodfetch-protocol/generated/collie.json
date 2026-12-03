@@ -20923,7 +20923,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+          "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
           "properties": {
             "domains": {
               "arrived_in": "0.1",
@@ -20962,13 +20962,23 @@
             },
             "path": {
               "arrived_in": "0.1",
-              "description": "The file.",
-              "type": "string"
+              "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "upload": {
+              "arrived_in": "0.1",
+              "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "kind",
-            "path"
+            "kind"
           ],
           "type": "object"
         },
@@ -38119,6 +38129,38 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "operator_policy_alone",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`.",
+      "fixed_for_run": false,
+      "name": "session.allowed_sources",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "items": {
+          "enum": [
+            "saved_identity",
+            "state_file",
+            "cookie_header",
+            "profile_directory",
+            "installed_browser",
+            "running_browser",
+            "cdp_url"
+          ]
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "not_by_recipe_or_model",
       "clearable": false,
       "default": [],
@@ -38583,7 +38625,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
             "properties": {
               "domains": {
                 "arrived_in": "0.1",
@@ -38644,13 +38686,23 @@
               },
               "path": {
                 "arrived_in": "0.1",
-                "description": "The file.",
-                "type": "string"
+                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "upload": {
+                "arrived_in": "0.1",
+                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "kind",
-              "path"
+              "kind"
             ],
             "type": "object"
           },
@@ -41026,6 +41078,13 @@
       "arrived_in": "0.1",
       "description": "A Session was imported from an encrypted bundle.",
       "name": "session_imported",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person widened a Session source's allowed `domains` in configuration or on a live Session (ADRs 0056 and 0092).",
+      "name": "session_source_domains_widened",
       "product": "collie",
       "type": "audit_kind"
     },

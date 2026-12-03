@@ -2193,6 +2193,7 @@ pub const ENTRIES: Entries = Entries {
         cdp_session::CDP_SESSION_ATTACHED,
         session::LOGIN_IMPORTED,
         session::LOGIN_BORROWED,
+        session::SESSION_SOURCE_DOMAINS_WIDENED,
         pause::APPROVAL_REQUESTED,
         pause::HUMAN_PAUSE,
     ],

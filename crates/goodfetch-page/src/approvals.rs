@@ -39,7 +39,9 @@ use goodfetch_protocol::page::pause::{
     APPROVAL_REQUESTED_KIND, ApprovalAnswered, HUMAN_PAUSE_DECLINED, HumanPauseDeclinedDetails,
     NEEDS_YOU_ANSWER_APPROVAL, PagePauseAnswered, PauseAnswer,
 };
-use goodfetch_protocol::page::session::{DOMAIN_NOT_ALLOWED, DomainNotAllowedDetails};
+use goodfetch_protocol::page::session::{
+    DOMAIN_NOT_ALLOWED, DomainNotAllowedDetails, SESSION_SOURCE_DOMAINS_WIDENED,
+};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin, RunId};
 use goodfetch_protocol::settings::session_source::SessionSource;
@@ -80,7 +82,9 @@ impl SourceDomains {
         };
         let mut allowed = BTreeSet::new();
         for domain in domains {
-            if let Some(normalized) = normalize_domain(domain) {
+            if domain == "*" {
+                allowed.insert("*".to_owned());
+            } else if let Some(normalized) = normalize_domain(domain) {
                 allowed.insert(normalized);
             }
         }
@@ -128,7 +132,7 @@ impl SourceDomains {
             None => return Ok(()),
         };
         let allowed = self.allowed.lock();
-        if allowed.contains(&domain) {
+        if allowed.contains("*") || allowed.contains(&domain) {
             Ok(())
         } else {
             Err(domain)
@@ -147,16 +151,19 @@ impl SourceDomains {
             return Err(trimmed.to_owned());
         };
         let allowed = self.allowed.lock();
-        if allowed.contains(&normalized) {
+        if allowed.contains("*") || allowed.contains(&normalized) {
             Ok(())
         } else {
             Err(normalized)
         }
     }
 
-    /// Adds a person-approved registrable domain to this live Session's bounds.
+    /// Adds a person-approved registrable domain (or `*`) to this live
+    /// Session's bounds.
     pub(crate) fn allow_domain(&self, domain: &str) {
-        if let Some(normalized) = normalize_domain(domain) {
+        if domain == "*" {
+            self.allowed.lock().insert("*".to_owned());
+        } else if let Some(normalized) = normalize_domain(domain) {
             self.allowed.lock().insert(normalized);
         }
     }
@@ -738,6 +745,50 @@ async fn record_approval_audit(
     }
 }
 
+/// Details for recording a live Session's widened `session.source` domains in
+/// the Audit log (ADR 0056).
+pub(crate) struct SourceDomainsWidenedAudit<'a> {
+    pub(crate) run_id: Option<RunId>,
+    pub(crate) person: &'a str,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) source_kind: &'static str,
+    pub(crate) before: &'a [String],
+    pub(crate) after: &'a [String],
+    pub(crate) added: &'a [String],
+}
+
+/// Records `session_source_domains_widened` in the Audit log when a person
+/// approves widening a live Session source's allowed domains (ADRs 0056, 0092).
+pub(crate) async fn record_source_domains_widened(
+    engine: &EngineContext,
+    audit: SourceDomainsWidenedAudit<'_>,
+) {
+    let origin = Origin {
+        actor: Actor::Person {
+            name: audit.person.to_owned(),
+        },
+        surface: None,
+        layer: None,
+        run_id: audit.run_id,
+    };
+    let now = engine.clock().timestamp();
+    let details = json!({
+        "scope": "session",
+        "session_id": audit.session_id.0,
+        "source": audit.source_kind,
+        "before": audit.before,
+        "after": audit.after,
+        "added": audit.added,
+    });
+    if let Err(error) = engine
+        .audit()
+        .record(&origin, &SESSION_SOURCE_DOMAINS_WIDENED, details, now)
+        .await
+    {
+        tracing::warn!(%error, "could not record session_source_domains_widened in Audit log");
+    }
+}
+
 /// Records one Audit log entry for a login import or borrow with the caller's
 /// actor (ADRs 0056 and 0140).
 pub(crate) async fn record_login_audit(
@@ -825,5 +876,45 @@ pub(crate) fn approval_action_for_source(source: &SessionSource, run_id: &RunId)
             domains,
             target,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    use super::SourceDomains;
+
+    /// `*` in `session.source.domains` allows any domain only when written
+    /// explicitly (ADR 0056).
+    /// Covers: story:12-91, setting:session.source
+    #[test]
+    fn source_domains_star_allows_all_only_when_explicitly_written() {
+        let narrow = SourceDomains::for_navigation(
+            &SessionSource::RunningBrowser {
+                browser: BrowserName::Chrome,
+                domains: vec!["example.com".to_owned()],
+                path: None,
+            },
+            false,
+        )
+        .expect("bound source");
+        assert!(narrow.check_url("https://app.example.com/home").is_ok());
+        assert_eq!(
+            narrow.check_url("https://other.test/page"),
+            Err("other.test".to_owned())
+        );
+
+        let star = SourceDomains::for_navigation(
+            &SessionSource::RunningBrowser {
+                browser: BrowserName::Chrome,
+                domains: vec!["*".to_owned()],
+                path: None,
+            },
+            false,
+        )
+        .expect("star source");
+        assert!(star.check_url("https://other.test/page").is_ok());
+        assert!(star.check_domain(".other.test").is_ok());
     }
 }

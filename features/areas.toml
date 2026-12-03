@@ -1134,6 +1134,12 @@ number = 5
 kind = "setting"
 prefix = "session.source"
 
+# Area 12's Session source rules (#1075, spec #1937, ADR 0056).
+[[area]]
+number = 12
+kind = "setting"
+prefix = "session.allowed_sources"
+
 # A crawl's Session pool (#920, ADR 0088): its keys are area 6's.
 [[area]]
 number = 6

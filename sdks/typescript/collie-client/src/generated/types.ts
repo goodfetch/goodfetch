@@ -1358,9 +1358,15 @@ export type SessionSource =
       key?: string | null;
       kind: "state_file";
       /**
-       * The file.
+       * The file's path on a single-user engine's machine. Mutually
+       * exclusive with `upload`; refused on a Daemon with accounts.
        */
-      path: string;
+      path?: string | null;
+      /**
+       * The state file's uploaded contents, required on a Daemon with
+       * accounts instead of `path`. Mutually exclusive with `path`.
+       */
+      upload?: string | null;
     }
   | {
       /**

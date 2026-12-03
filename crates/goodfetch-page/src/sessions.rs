@@ -70,7 +70,7 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::settings_error;
+use goodfetch_engine::run::{session_source_policy, settings_error};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
@@ -78,7 +78,8 @@ use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
-    RunSettings, SettingsError, Values, check_session_source, setting, value_as,
+    RunSettings, SessionSourcePolicy, SettingsError, Values, check_session_source_policy, setting,
+    value_as,
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CALLER, CallContext, CallError, RunIndex, RunOfCall};
@@ -4441,19 +4442,37 @@ async fn reopened_session(
     })
 }
 
-/// Checks a Session's own source against the `session.source` rules (ADR 0056)
-/// while passing the Run's already-checked source through unchanged.
+/// Checks a Session's own source against ADR 0056's `session.source` rules
+/// (including Daemon-with-accounts, Operator policy `session.allowed_sources`,
+/// and Browser host rules) while also rechecking any inherited Run source.
 fn checked_new_source(
     run: &Arc<BrowserRun>,
     params: &mut NewSessionParams,
     context: &CallContext,
 ) -> Result<Option<NamedSource>, CallError> {
     let own = params.source.take();
-    let own_source = own.is_some();
     let named = named_source(run, own, context);
-    if own_source && let Some(named) = &named {
-        check_session_source(&named.source, Some(named.layer))
-            .map_err(|error| settings_error(&error, context))?;
+    if let Some(named) = &named {
+        let acting_for_model_or_recipe = named.acting_for_model || run.identity.is_recipe_run();
+        if let Some(settings) = run.identity.settings() {
+            let policy = session_source_policy(
+                settings.resolved(),
+                context,
+                acting_for_model_or_recipe,
+                false,
+            );
+            check_session_source_policy(&named.source, named.layer, &policy)
+                .map_err(|error| settings_error(&error, context))?;
+        } else {
+            let policy = SessionSourcePolicy {
+                daemon_with_accounts: context.has_accounts(),
+                allowed_sources: None,
+                browser_host_served: false,
+                require_cdp_url_domains: acting_for_model_or_recipe,
+            };
+            check_session_source_policy(&named.source, named.layer, &policy)
+                .map_err(|error| settings_error(&error, context))?;
+        }
     }
     Ok(named)
 }
@@ -4964,16 +4983,9 @@ async fn open_validated_source(
         SessionSource::RunningBrowser { browser, path, .. } => {
             open_running_browser(run, browser, path, layer, acting_for_model).await
         }
-        SessionSource::StateFile {
-            path,
-            format,
-            key,
-            domains,
-        } => {
-            let carried =
-                import_state_file(run, (path, format, key, domains), layer, context).await?;
-            Ok(OpenedSource::Carried(carried))
-        }
+        source @ SessionSource::StateFile { .. } => Ok(OpenedSource::Carried(
+            import_state_file(run, source, layer, context).await?,
+        )),
         SessionSource::CookieHeader { header, domain } => {
             let imported =
                 crate::state_import::parse_cookie_header(&header, &domain).map_err(|error| {
@@ -5135,16 +5147,42 @@ fn read_state_file_blocking(path: &str) -> Result<Vec<u8>, String> {
     )
 }
 
+async fn load_state_file_bytes(
+    run: &Arc<BrowserRun>,
+    path: Option<String>,
+    upload: Option<String>,
+) -> Result<Vec<u8>, CallError> {
+    match (path, upload) {
+        (Some(path), None) => run
+            .identity
+            .owner()
+            .blocking(move || read_state_file_blocking(&path))
+            .await
+            .map_err(|message| CallError::protocol(ProtocolFailure::InvalidParams, message)),
+        (None, Some(body)) => {
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "uploaded `state_file` exceeds maximum size of {} bytes",
+                        crate::state_import::MAX_STATE_FILE_BYTES
+                    ),
+                ));
+            }
+            Ok(body.into_bytes())
+        }
+        _ => Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`state_file` requires either `path` or `upload`, not both",
+        )),
+    }
+}
+
 /// Reads and imports a `state_file` Session source into [`Carried`] without
 /// keeping any copy of the source file on disk (ADR 0056; ticket #735).
 async fn import_state_file(
     run: &Arc<BrowserRun>,
-    (path, format, key, domains): (
-        String,
-        Option<goodfetch_protocol::settings::session_source::StateFileFormat>,
-        Option<String>,
-        Option<Vec<String>>,
-    ),
+    source: SessionSource,
     layer: SettingsLayer,
     context: &CallContext,
 ) -> Result<Carried, CallError> {
@@ -5155,12 +5193,17 @@ async fn import_state_file(
     use goodfetch_protocol::secret_reference::SecretReference;
     use goodfetch_protocol::settings::session_source::StateFileFormat;
 
-    let bytes = run
-        .identity
-        .owner()
-        .blocking(move || read_state_file_blocking(&path))
-        .await
-        .map_err(|message| CallError::protocol(ProtocolFailure::InvalidParams, message))?;
+    let SessionSource::StateFile {
+        path,
+        upload,
+        format,
+        key,
+        domains,
+    } = source
+    else {
+        unreachable!("invariant: import_state_file called only on SessionSource::StateFile");
+    };
+    let bytes = load_state_file_bytes(run, path, upload).await?;
 
     let detected = format.unwrap_or_else(|| crate::state_import::detect_format(&bytes));
     let imported = match detected {

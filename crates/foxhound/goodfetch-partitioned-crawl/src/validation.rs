@@ -160,7 +160,7 @@ pub fn check_session_source_for_partitions(
         SessionSource::ProfileDirectory { .. }
         | SessionSource::InstalledBrowser { .. }
         | SessionSource::RunningBrowser { .. }
-        | SessionSource::StateFile { .. } => Err(CallError::new(
+        | SessionSource::StateFile { path: Some(_), .. } => Err(CallError::new(
             &SESSION_BOUND_TO_MACHINE,
             format!(
                 "Session source `{}` is bound to one machine and cannot be used with more than 1 Partition.",
@@ -182,17 +182,23 @@ pub fn check_session_source_for_partitions(
             "A Borrowed browser (`cdp_url`) serves one Run at a time and cannot be shared across multiple Partitions.",
             &(),
         )),
-        SessionSource::CookieHeader { .. } if !check.has_proxy => Err(CallError::new(
-            &SESSION_BOUND_TO_MACHINE,
-            format!(
-                "A run-only `{}` import on direct egress is bound to one machine and cannot be used across multiple Partitions; configure a proxy or use `partitions = 1`.",
-                source.kind()
-            ),
-            &SessionBoundToMachineDetails {
-                run_id: fallback_id(),
-            },
-        )),
-        SessionSource::CookieHeader { .. } | SessionSource::SavedIdentity { .. } => Ok(()),
+        SessionSource::StateFile { .. } | SessionSource::CookieHeader { .. }
+            if !check.has_proxy =>
+        {
+            Err(CallError::new(
+                &SESSION_BOUND_TO_MACHINE,
+                format!(
+                    "A run-only `{}` import on direct egress is bound to one machine and cannot be used across multiple Partitions; configure a proxy or use `partitions = 1`.",
+                    source.kind()
+                ),
+                &SessionBoundToMachineDetails {
+                    run_id: fallback_id(),
+                },
+            ))
+        }
+        SessionSource::StateFile { .. }
+        | SessionSource::CookieHeader { .. }
+        | SessionSource::SavedIdentity { .. } => Ok(()),
     }
 }
 
@@ -322,7 +328,8 @@ mod tests {
                 exclusive: None,
             },
             SessionSource::StateFile {
-                path: "state.json".to_owned(),
+                path: Some("state.json".to_owned()),
+                upload: None,
                 format: None,
                 key: None,
                 domains: None,
@@ -393,7 +400,8 @@ mod tests {
             &PartitionedStartCheck {
                 partitions: multi,
                 session_source: Some(SessionSource::StateFile {
-                    path: "state.json".to_owned(),
+                    path: Some("state.json".to_owned()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,

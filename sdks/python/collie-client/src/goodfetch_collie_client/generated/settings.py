@@ -1408,8 +1408,8 @@ class SessionSourceSavedIdentity(TypedDict):
 
 
 class SessionSourceStateFile(TypedDict):
-    """A file of cookies and storage, read on the program's machine and
-    sent over the connection.
+    """A file of cookies and storage, read on the program's machine or
+    uploaded over the connection.
     """
 
     domains: NotRequired[list[str] | None]
@@ -1425,8 +1425,15 @@ class SessionSourceStateFile(TypedDict):
 
     kind: Literal["state_file"]
 
-    path: str
-    """The file."""
+    path: NotRequired[str | None]
+    """The file's path on a single-user engine's machine. Mutually
+    exclusive with `upload`; refused on a Daemon with accounts.
+    """
+
+    upload: NotRequired[str | None]
+    """The state file's uploaded contents, required on a Daemon with
+    accounts instead of `path`. Mutually exclusive with `path`.
+    """
 
 
 class SessionSourceCookieHeader(TypedDict):

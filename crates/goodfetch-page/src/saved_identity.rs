@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use data_encoding::HEXLOWER;
 use goodfetch_engine::audit::Origin;
-use goodfetch_engine::run::settings_error;
+use goodfetch_engine::run::{session_source_policy, settings_error};
 use goodfetch_engine::run_key::KeyError;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::saved_identities::{
@@ -21,7 +21,7 @@ use goodfetch_engine::saved_identities::{
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
 use goodfetch_engine::session_transfer::{Recipient, TransferError, export, import};
-use goodfetch_engine::settings::check_session_source;
+use goodfetch_engine::settings::{SessionSourcePolicy, check_session_source_policy};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::audit::Actor;
@@ -585,7 +585,19 @@ pub(crate) async fn import_identity(
 ) -> Result<SavedIdentityInfo, CallError> {
     let name = validate_name(&params.name)?;
     let requested_mode = validate_import_mode(params.access_mode.as_deref())?;
-    check_session_source(&params.source, Some(SettingsLayer::Run))
+    let snapshot = context.engine().settings().snapshot().await;
+    let policy = match snapshot.resolved() {
+        Ok(resolved) => {
+            session_source_policy(resolved, context, context.surface().acts_for_model(), true)
+        }
+        Err(_) => SessionSourcePolicy {
+            daemon_with_accounts: context.has_accounts(),
+            allowed_sources: None,
+            browser_host_served: false,
+            require_cdp_url_domains: true,
+        },
+    };
+    check_session_source_policy(&params.source, SettingsLayer::Run, &policy)
         .map_err(|error| settings_error(&error, context))?;
     let source_kind = params.source.kind().to_owned();
     let domains: Vec<String> = match &params.source {
@@ -797,11 +809,20 @@ async fn read_import_source(
     match source {
         SessionSource::StateFile {
             path,
+            upload,
             format,
             key,
             domains,
         } => {
-            read_state_file_source(&path, format, key.as_deref(), domains.as_deref(), context).await
+            read_state_file_source(
+                path.as_deref(),
+                upload.as_deref(),
+                format,
+                key.as_deref(),
+                domains.as_deref(),
+                context,
+            )
+            .await
         }
         SessionSource::CookieHeader { header, domain } => {
             let state = crate::state_import::parse_cookie_header(&header, &domain)
@@ -877,13 +898,34 @@ async fn read_import_source(
 }
 
 async fn read_state_file_source(
-    path: &str,
+    path: Option<&str>,
+    upload: Option<&str>,
     format: Option<StateFileFormat>,
     key: Option<&str>,
     domains: Option<&[String]>,
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
-    let bytes = read_file_capped(path, context).await?;
+    let bytes = match (path, upload) {
+        (Some(path), None) => read_file_capped(path, context).await?,
+        (None, Some(body)) => {
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "uploaded `state_file` exceeds maximum size of {} bytes",
+                        crate::state_import::MAX_STATE_FILE_BYTES
+                    ),
+                ));
+            }
+            body.as_bytes().to_vec()
+        }
+        _ => {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "`state_file` requires either `path` or `upload`, not both",
+            ));
+        }
+    };
     let detected = format.unwrap_or_else(|| crate::state_import::detect_format(&bytes));
     let mut bundle_identity = None;
     let state = match detected {
@@ -1119,18 +1161,42 @@ pub(crate) async fn export_storage_state(
         )
     })?;
 
-    audit(
-        context,
-        None,
-        &SAVED_IDENTITY_EXPORTED,
-        json!({
-            "name": name,
-            "format": "storage_state",
-            "cookie_count": cookie_count,
-            "origin_count": origin_count,
-        }),
-    )
-    .await?;
+    let origin = Origin {
+        actor: Actor::Person {
+            name: context.person(),
+        },
+        surface: Some(context.surface()),
+        layer: None,
+        run_id: None,
+    };
+    let now = context.engine().clock().timestamp();
+    context
+        .engine()
+        .audit()
+        .record(
+            &origin,
+            &SAVED_IDENTITY_EXPORTED,
+            json!({
+                "name": name,
+                "format": "storage_state",
+                "clear_text": true,
+                "domains": loaded.info.domains,
+                "cookie_count": cookie_count,
+                "origin_count": origin_count,
+            }),
+            now,
+        )
+        .await
+        .map(drop)
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "could not record `{}` in the Audit log: {error}",
+                    SAVED_IDENTITY_EXPORTED.name
+                ),
+            )
+        })?;
 
     Ok(IdentityStorageStateExported {
         name,

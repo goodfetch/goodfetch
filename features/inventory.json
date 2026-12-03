@@ -15081,6 +15081,17 @@
       ]
     },
     {
+      "id": "setting:session.allowed_sources",
+      "kind": "setting",
+      "area": 12,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:session.http_credentials",
       "kind": "setting",
       "area": 5,
@@ -23111,6 +23122,28 @@
       "area": 12,
       "milestone": "M1 Core",
       "status": "retired",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-91",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-92",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
       "products": [
         "collie",
         "foxhound"

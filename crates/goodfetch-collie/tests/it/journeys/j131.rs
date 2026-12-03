@@ -210,7 +210,8 @@ fn sdk_rust() {
                     .import(IdentityImportParams {
                         name: REIMPORTED_NAME.to_owned(),
                         source: SessionSource::StateFile {
-                            path: bundle_path.display().to_string(),
+                            path: Some(bundle_path.display().to_string()),
+                            upload: None,
                             format: Some(StateFileFormat::SessionExport),
                             key: Some(PASSPHRASE_REF.to_owned()),
                             domains: None,

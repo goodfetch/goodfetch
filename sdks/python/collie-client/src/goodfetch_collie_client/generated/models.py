@@ -12734,8 +12734,8 @@ class SessionRouteParams(BaseModel):
 
 class SessionSource2(BaseModel):
     """
-    A file of cookies and storage, read on the program's machine and
-    sent over the connection.
+    A file of cookies and storage, read on the program's machine or
+    uploaded over the connection.
     """
 
     model_config = ConfigDict(
@@ -12751,8 +12751,16 @@ class SessionSource2(BaseModel):
     age identity or its passphrase, never the value itself.
     """
     kind: Literal["state_file"]
-    path: str
-    """The file."""
+    path: str | None = None
+    """
+    The file's path on a single-user engine's machine. Mutually
+    exclusive with `upload`; refused on a Daemon with accounts.
+    """
+    upload: str | None = None
+    """
+    The state file's uploaded contents, required on a Daemon with
+    accounts instead of `path`. Mutually exclusive with `path`.
+    """
 
 
 class SessionSource(

@@ -34263,7 +34263,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+          "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
           "properties": {
             "domains": {
               "arrived_in": "0.1",
@@ -34302,13 +34302,23 @@
             },
             "path": {
               "arrived_in": "0.1",
-              "description": "The file.",
-              "type": "string"
+              "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "upload": {
+              "arrived_in": "0.1",
+              "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "kind",
-            "path"
+            "kind"
           ],
           "type": "object"
         },
@@ -41534,7 +41544,7 @@
                             },
                             {
                               "additionalProperties": false,
-                              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                               "properties": {
                                 "domains": {
                                   "arrived_in": "0.1",
@@ -41595,13 +41605,23 @@
                                 },
                                 "path": {
                                   "arrived_in": "0.1",
-                                  "description": "The file.",
-                                  "type": "string"
+                                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "upload": {
+                                  "arrived_in": "0.1",
+                                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
-                                "kind",
-                                "path"
+                                "kind"
                               ],
                               "type": "object"
                             },
@@ -47258,6 +47278,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -47673,7 +47715,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -47734,13 +47776,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },
@@ -54612,6 +54664,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -55027,7 +55101,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -55088,13 +55162,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },
@@ -56831,7 +56915,7 @@
                             },
                             {
                               "additionalProperties": false,
-                              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                               "properties": {
                                 "domains": {
                                   "arrived_in": "0.1",
@@ -56892,13 +56976,23 @@
                                 },
                                 "path": {
                                   "arrived_in": "0.1",
-                                  "description": "The file.",
-                                  "type": "string"
+                                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "upload": {
+                                  "arrived_in": "0.1",
+                                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
-                                "kind",
-                                "path"
+                                "kind"
                               ],
                               "type": "object"
                             },
@@ -62562,6 +62656,28 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "allowed_sources": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "enum": [
+                            "saved_identity",
+                            "state_file",
+                            "cookie_header",
+                            "profile_directory",
+                            "installed_browser",
+                            "running_browser",
+                            "cdp_url"
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`."
+                  },
                   "http_credentials": {
                     "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
                     "items": {
@@ -62977,7 +63093,7 @@
                           },
                           {
                             "additionalProperties": false,
-                            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
                             "properties": {
                               "domains": {
                                 "arrived_in": "0.1",
@@ -63038,13 +63154,23 @@
                               },
                               "path": {
                                 "arrived_in": "0.1",
-                                "description": "The file.",
-                                "type": "string"
+                                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "upload": {
+                                "arrived_in": "0.1",
+                                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
-                              "kind",
-                              "path"
+                              "kind"
                             ],
                             "type": "object"
                           },

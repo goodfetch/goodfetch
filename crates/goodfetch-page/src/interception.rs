@@ -524,6 +524,10 @@ pub(crate) struct SessionInterception {
     /// service and shared workers so pooled Sessions reused across crawl
     /// attempts never hold a prior attempt's ended lease.
     worker_value: crate::cdp::driver::RequestValue,
+    /// Whether this Session suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (headless, non-stealth,
+    /// engine-launched Foxhound pool Sessions; #2100).
+    suppress_favicon: bool,
 }
 
 impl SessionInterception {
@@ -559,6 +563,7 @@ impl SessionInterception {
             worker_value: crate::cdp::driver::RequestValue::new(
                 crate::page_value::PageValue::empty(),
             ),
+            suppress_favicon: false,
         }
     }
 
@@ -594,6 +599,15 @@ impl SessionInterception {
     pub(crate) fn with_replay_script(self, replay_script: Option<String>) -> Self {
         Self {
             replay_script: replay_script.map(Arc::from),
+            ..self
+        }
+    }
+
+    /// The same, suppressing Chromium's implicit `/favicon.ico` subresource
+    /// probes on this Session's pages when `suppress_favicon` is true (#2100).
+    pub(crate) fn with_suppress_favicon(self, suppress_favicon: bool) -> Self {
+        Self {
+            suppress_favicon,
             ..self
         }
     }
@@ -760,6 +774,9 @@ pub(super) struct PageState {
     /// `children_of` and `ensure_fetch` hand off atomically without dropping
     /// any concurrent child frame (#1895).
     deferred_frames: Mutex<DeferredFrames>,
+    /// Whether this page suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (#2100); always false for workers.
+    pub(super) suppress_favicon: bool,
 }
 
 /// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
@@ -877,6 +894,7 @@ fn worker_page_state(
             },
             owner,
         ),
+        suppress_favicon: false,
     })
 }
 
@@ -1987,6 +2005,7 @@ impl Interception {
                 },
                 owner,
             ),
+            suppress_favicon: session.suppress_favicon,
         });
         (state, session.lookups.clone())
     }

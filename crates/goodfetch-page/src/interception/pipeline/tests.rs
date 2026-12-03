@@ -166,6 +166,17 @@ fn page_context(
     page_id: watch::Receiver<PageId>,
     caching: Option<Arc<Caching>>,
 ) -> PageContext {
+    page_context_with_favicon(live, driver, events, page_id, caching, false)
+}
+
+fn page_context_with_favicon(
+    live: &LiveRun,
+    driver: &PageDriver,
+    events: &PageEvents,
+    page_id: watch::Receiver<PageId>,
+    caching: Option<Arc<Caching>>,
+    suppress_favicon: bool,
+) -> PageContext {
     let session = Arc::new(SessionInterception::new(
         goodfetch_protocol::page::SessionId("session-1".to_owned()),
         None,
@@ -228,6 +239,7 @@ fn page_context(
             fetch_enabled: true,
             frames: Vec::new(),
         }),
+        suppress_favicon,
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -1252,6 +1264,7 @@ fn clean_non_fetch_state(
             fetch_enabled: false,
             frames: deferred_frames,
         }),
+        suppress_favicon: false,
     })
 }
 
@@ -1526,5 +1539,349 @@ fn spawned_answer_stops_when_page_owner_is_cancelled() {
 
         drop((answering, live));
         engine.await;
+    });
+}
+
+fn paused_subresource_params(
+    request_id: &str,
+    network_id: &str,
+    url: &str,
+    resource_type: &str,
+) -> Value {
+    json!({
+        "requestId": request_id,
+        "request": {
+            "url": url,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "Low",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+        "frameId": replay::FRAME,
+        "resourceType": resource_type,
+        "networkId": network_id,
+    })
+}
+
+#[test]
+fn default_favicon_classifier_matches_only_root_http_favicon_subresources() {
+    use goodfetch_clean_up_rules::matching::ResourceKind;
+    assert!(super::is_default_favicon(
+        "https://example.test/favicon.ico",
+        ResourceKind::Other
+    ));
+    assert!(super::is_default_favicon(
+        "http://example.test:8080/favicon.ico",
+        ResourceKind::Image
+    ));
+    assert!(!super::is_default_favicon(
+        "https://example.test/assets/favicon.ico",
+        ResourceKind::Other
+    ));
+    assert!(!super::is_default_favicon(
+        "https://example.test/favicon.ico?v=2",
+        ResourceKind::Other
+    ));
+    assert!(!super::is_default_favicon(
+        "https://example.test/favicon.ico",
+        ResourceKind::Xhr
+    ));
+    assert!(!super::is_default_favicon(
+        "https://example.test/favicon.ico",
+        ResourceKind::Document
+    ));
+    assert!(!super::is_default_favicon(
+        "file:///favicon.ico",
+        ResourceKind::Other
+    ));
+}
+
+async fn assert_favicon_suppressed(
+    cdp: &CdpPage,
+    played: &mut Played,
+    ctx: &PageContext,
+    (req_id, net_id, rtype): (&str, &str, &str),
+) {
+    let paused = send_paused(
+        cdp,
+        played,
+        paused_subresource_params(req_id, net_id, "https://site.test/favicon.ico", rtype),
+    )
+    .await;
+    let intercept_fut = ctx.intercept(paused);
+    let cdp_fut = async {
+        let cmd = played.command().await;
+        assert_eq!(cmd["method"], "Fetch.failRequest");
+        assert_eq!(cmd["params"]["requestId"], req_id);
+        assert_eq!(cmd["params"]["errorReason"], "BlockedByClient");
+        assert!(played.send(&[answer(&cmd, json!({}))]).await);
+    };
+    tokio::join!(intercept_fut, cdp_fut);
+}
+
+async fn assert_continued(
+    cdp: &CdpPage,
+    played: &mut Played,
+    ctx: &PageContext,
+    (req_id, net_id, url, rtype): (&str, &str, &str, &str),
+) {
+    let paused = send_paused(
+        cdp,
+        played,
+        paused_subresource_params(req_id, net_id, url, rtype),
+    )
+    .await;
+    let intercept_fut = ctx.intercept(paused);
+    let cdp_fut = ack_command(played, "Fetch.continueRequest");
+    tokio::join!(intercept_fut, cdp_fut);
+}
+
+fn subresource_held(paused: PausedRequest) -> Held {
+    Held {
+        paused,
+        overrides: Overrides::default(),
+        navigation: false,
+        own_fetch: false,
+    }
+}
+
+/// A headless non-stealth pool page (`suppress_favicon = true`) suppresses
+/// Chromium's implicit `/favicon.ico` subresource probes with
+/// `Fetch.failRequest { errorReason: "BlockedByClient" }` and records zero
+/// filter-list blocks or refusals, while letting non-default URLs, XHR fetches,
+/// main-frame navigations, and non-suppressing pages pass through (#2100).
+#[test]
+fn suppress_favicon_fails_default_favicon_without_refusal_and_passes_other_requests() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-favicon".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let suppressed_ctx =
+            page_context_with_favicon(&live, &driver, &events, cell.subscribe(), None, true);
+        let normal_ctx =
+            page_context_with_favicon(&live, &driver, &events, cell.subscribe(), None, false);
+
+        let run_case = async {
+            // 1. Default `/favicon.ico` (Other & Image) on a suppressing page -> BlockedByClient.
+            for case in [
+                ("req-fav-other", "net-fav-other", "Other"),
+                ("req-fav-img", "net-fav-img", "Image"),
+            ] {
+                assert_favicon_suppressed(&cdp, &mut played, &suppressed_ctx, case).await;
+            }
+            assert_eq!(
+                suppressed_ctx
+                    .state
+                    .lists_blocked
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+
+            // 2. Non-default paths, queries, explicit Fetch XHR, and main-frame navigation continue.
+            for case in [
+                (
+                    "req-subpath",
+                    "net-subpath",
+                    "https://site.test/assets/favicon.ico",
+                    "Image",
+                ),
+                (
+                    "req-query",
+                    "net-query",
+                    "https://site.test/favicon.ico?v=2",
+                    "Other",
+                ),
+                (
+                    "req-xhr",
+                    "net-xhr",
+                    "https://site.test/favicon.ico",
+                    "Fetch",
+                ),
+                (
+                    "req-doc",
+                    "net-doc",
+                    "https://site.test/favicon.ico",
+                    "Document",
+                ),
+            ] {
+                assert_continued(&cdp, &mut played, &suppressed_ctx, case).await;
+            }
+
+            // 3. Non-suppressing page (headful / stealth / Borrowed / interactive) continues `/favicon.ico`.
+            assert_continued(
+                &cdp,
+                &mut played,
+                &normal_ctx,
+                (
+                    "req-normal",
+                    "net-normal",
+                    "https://site.test/favicon.ico",
+                    "Other",
+                ),
+            )
+            .await;
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((
+            suppressed_ctx,
+            normal_ctx,
+            cdp,
+            events,
+            driver,
+            played,
+            live,
+        ));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Even when `suppress_favicon = true`, user `route.fulfill` wins over default
+/// `/favicon.ico` suppression (#2100).
+#[test]
+fn suppress_favicon_lets_user_route_fulfill_win() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-favicon-fulfill".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let suppressed_ctx =
+            page_context_with_favicon(&live, &driver, &events, cell.subscribe(), None, true);
+
+        let run_case = async {
+            let route_id = RouteId("route-fav".to_owned());
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_subresource_params(
+                    "req-routed-fulfill",
+                    "net-routed-fulfill",
+                    "https://site.test/favicon.ico",
+                    "Other",
+                ),
+            )
+            .await;
+            let mut held = subresource_held(paused);
+            let mut stage = Stage::Unanswered;
+            let fulfill = Answer::Fulfill(crate::interception::answers::Fulfillment {
+                status: 200,
+                headers: std::collections::BTreeMap::new(),
+                body: String::new(),
+            });
+            let ((reply, _), ()) = tokio::join!(
+                suppressed_ctx.act(&mut held, &route_id, &mut stage, fulfill),
+                ack_command(&mut played, "Fetch.fulfillRequest"),
+            );
+            assert!(reply.is_ok(), "user route.fulfill must win: {reply:?}");
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((suppressed_ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Even when `suppress_favicon = true`, user `route.fetch` wins over default
+/// `/favicon.ico` suppression (#2100).
+#[test]
+fn suppress_favicon_lets_user_route_fetch_win() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-favicon-fetch".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let suppressed_ctx =
+            page_context_with_favicon(&live, &driver, &events, cell.subscribe(), None, true);
+
+        let run_case = async {
+            let route_id = RouteId("route-fav".to_owned());
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_subresource_params(
+                    "req-routed-fetch",
+                    "net-routed-fetch",
+                    "https://site.test/favicon.ico",
+                    "Other",
+                ),
+            )
+            .await;
+            let mut held = subresource_held(paused);
+            let mut stage = Stage::Unanswered;
+            let cdp_fut = async {
+                ack_command(&mut played, "Fetch.continueRequest").await;
+                let resp = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_response_params(
+                        "req-routed-fetch",
+                        "net-routed-fetch",
+                        replay::FRAME,
+                        "https://site.test/favicon.ico",
+                        200,
+                        &[("Content-Type", "image/x-icon")],
+                    ),
+                )
+                .await;
+                let waiting = lock(&suppressed_ctx.responses)
+                    .remove(resp.id())
+                    .expect("route.fetch must register response waiter");
+                let _ = waiting.response.send(resp);
+                let take = played.command().await;
+                assert_eq!(take["method"], "Fetch.takeResponseBodyAsStream");
+                assert!(
+                    played
+                        .send(&[answer(&take, json!({ "stream": "s1" }))])
+                        .await
+                );
+                let read = played.command().await;
+                assert_eq!(read["method"], "IO.read");
+                assert!(
+                    played
+                        .send(&[answer(&read, json!({ "data": "", "eof": true }))])
+                        .await
+                );
+                ack_command(&mut played, "IO.close").await;
+            };
+            let ((reply, _), ()) = tokio::join!(
+                suppressed_ctx.act(
+                    &mut held,
+                    &route_id,
+                    &mut stage,
+                    Answer::Fetch(Overrides::default()),
+                ),
+                cdp_fut,
+            );
+            assert!(reply.is_ok(), "user route.fetch must win: {reply:?}");
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((suppressed_ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
     });
 }

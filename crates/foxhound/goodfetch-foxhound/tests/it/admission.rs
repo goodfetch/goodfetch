@@ -141,8 +141,14 @@ fn urls(urls: &[&str]) -> BTreeSet<String> {
 ///
 /// Covers: story:3-47, story:3-48, story:3-49, story:3-50, operation:crawl.start, setting:crawl.domain_order
 #[rstest]
-#[case::by_default(json!({ "crawl": { "handler": { "concurrency": 3 } } }))]
-#[case::round_robin(json!({ "crawl": { "handler": { "concurrency": 3 }, "domain_order": "round_robin" } }))]
+#[case::by_default(json!({
+    "crawl": { "handler": { "concurrency": 3 } },
+    "politeness": { "domain": { "concurrency": 3, "delay": 0 } },
+}))]
+#[case::round_robin(json!({
+    "crawl": { "handler": { "concurrency": 3 }, "domain_order": "round_robin" },
+    "politeness": { "domain": { "concurrency": 3, "delay": 0 } },
+}))]
 fn each_turn_leases_one_request_per_domain_key_under_the_global_cap(#[case] settings: Value) {
     let env = TestEnv::new();
     let site = Site::start(&env);

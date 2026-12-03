@@ -485,6 +485,13 @@ fn collect_job_sources<'a>(
     for path in workspace.job_input_paths(job) {
         snapshot.collect_under(&path, &mut blobs);
     }
+    if job == crate::affected::Job::Docs {
+        blobs.retain(|(path, _)| {
+            !crate::affected::UNPUBLISHED_DOCS_FOLDERS
+                .iter()
+                .any(|folder| path.starts_with(folder))
+        });
+    }
     blobs
 }
 

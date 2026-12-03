@@ -609,6 +609,12 @@ impl ProcessStepExecutor {
                 let _ = std::fs::remove_dir_all(target.join("docs-samples-counts"));
                 let _ = std::fs::remove_file(target.join("nextest/t2/junit.xml"));
                 for xml in sorted_xml_files(&target.join("junit")) {
+                    if matches!(
+                        xml.file_name().and_then(|name| name.to_str()),
+                        Some("playwright-docs-axe.xml" | "playwright-docs-links.xml")
+                    ) {
+                        continue;
+                    }
                     let _ = std::fs::remove_file(xml);
                 }
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));

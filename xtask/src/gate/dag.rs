@@ -281,6 +281,14 @@ pub(crate) fn step_demand(
             }
         }
         Kind::Step => {
+            if matches!(Step::from_name(name), Some(Step::DocsSiteAxe)) {
+                let grants = derive_runner_grants(total_cpu, total_memory_gib);
+                return ResourceDemand {
+                    cpu_tokens: grants.docs_axe_concurrency.max(2).min(total_cpu),
+                    memory_gib_tokens: (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                    exclusive: None,
+                };
+            }
             let heavy = matches!(
                 Step::from_name(name),
                 Some(
@@ -340,10 +348,19 @@ pub(crate) fn build_dag(
         let mut depends_on = Vec::new();
         match entry.kind {
             Kind::Step => {
-                if let Some(prev) = last_host_by_stage.get(&entry.stage) {
-                    depends_on.push(prev.clone());
+                if entry.name == Step::DocsSiteAxe.name() {
+                    if entries
+                        .iter()
+                        .any(|other| other.name == Step::DocsSiteBuild.name())
+                    {
+                        depends_on.push(Step::DocsSiteBuild.name().to_owned());
+                    }
+                } else {
+                    if let Some(prev) = last_host_by_stage.get(&entry.stage) {
+                        depends_on.push(prev.clone());
+                    }
+                    last_host_by_stage.insert(entry.stage, entry.name.clone());
                 }
-                last_host_by_stage.insert(entry.stage, entry.name.clone());
             }
             Kind::Beside => {}
             Kind::After => {
@@ -2893,5 +2910,113 @@ smoke-journeys.action=run\n";
         assert_eq!(py_nodes[0].depends_on, Vec::<String>::new());
         assert_eq!(py_nodes[1].depends_on, vec!["pytest"]);
         assert_eq!(py_nodes[1].skip_if_failed, Vec::<String>::new());
+    }
+
+    #[test]
+    fn docs_site_axe_schedules_concurrently_with_t2_suite_after_docs_site_build() {
+        struct ConcurrentAxeAndT2Executor {
+            barrier: Arc<std::sync::Barrier>,
+            overlapped: std::sync::atomic::AtomicBool,
+            active_pair: std::sync::atomic::AtomicUsize,
+        }
+
+        impl StepExecutor for ConcurrentAxeAndT2Executor {
+            fn execute(
+                &self,
+                request: &StepExecutionRequest,
+            ) -> Result<RawExecutionResult, FatalGateError> {
+                if request.node.name == "docs-site-axe" || request.node.name == "t2-suite" {
+                    let prev = self.active_pair.fetch_add(1, Ordering::SeqCst);
+                    if prev >= 1 {
+                        self.overlapped.store(true, Ordering::SeqCst);
+                    }
+                    self.barrier.wait();
+                    self.active_pair.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(RawExecutionResult {
+                    raw_exit_status: 0,
+                    effective_status: 0,
+                    record_status: RecordStatus::Pass,
+                    elapsed_secs: 0,
+                    failure_class: FailureClass::None,
+                    log_path: None,
+                    junit_path: None,
+                    halt_kind: HaltKind::None,
+                    breaker_reason: None,
+                    record_evidence: Vec::new(),
+                    ran_test_step: true,
+                    interrupted: false,
+                })
+            }
+        }
+
+        let rendered = crate::gate::steps::render(crate::gate::steps::Form::T2);
+        let entries = parse_listing(&rendered).expect("parse T2 listing");
+        let nodes = build_dag(&entries, 24, 64);
+
+        let axe = nodes
+            .iter()
+            .find(|n| n.name == "docs-site-axe")
+            .expect("docs-site-axe node");
+        let t2 = nodes
+            .iter()
+            .find(|n| n.name == "t2-suite")
+            .expect("t2-suite node");
+
+        assert_eq!(
+            axe.depends_on,
+            vec!["docs-site-build".to_owned()],
+            "docs-site-axe should depend only on docs-site-build"
+        );
+        assert!(
+            axe.demand.exclusive.is_none(),
+            "docs-site-axe should not hold SharedCargoTarget"
+        );
+        assert!(
+            !t2.depends_on.iter().any(|dep| dep == "docs-site-axe"),
+            "t2-suite must not wait on docs-site-axe: {:?}",
+            t2.depends_on
+        );
+        assert!(
+            axe.demand.cpu_tokens + t2.demand.cpu_tokens <= 24
+                && axe.demand.memory_gib_tokens + t2.demand.memory_gib_tokens <= 64,
+            "docs-site-axe ({:?}) and t2-suite ({:?}) must fit concurrently in budget",
+            axe.demand,
+            t2.demand
+        );
+
+        // Prove actual concurrent execution in `schedule_dag` using a rendezvous barrier.
+        let subset: Vec<ListedStep> = entries
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.name.as_str(),
+                    "docs-site-build" | "docs-site-links" | "docs-site-axe" | "t2-suite"
+                )
+            })
+            .collect();
+        let sub_nodes = build_dag(&subset, 24, 64);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let exec_impl = Arc::new(ConcurrentAxeAndT2Executor {
+            barrier,
+            overlapped: std::sync::atomic::AtomicBool::new(false),
+            active_pair: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&sub_nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.overlapped.load(Ordering::SeqCst),
+            "docs-site-axe and t2-suite must execute concurrently"
+        );
     }
 }

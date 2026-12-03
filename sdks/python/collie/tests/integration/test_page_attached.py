@@ -22,7 +22,10 @@ from goodfetch_collie import (
     ClosedError,
     ResponseNotJSONError,
     ResponseTruncatedError,
+    SelectorInvalidError,
     SettingInvalidError,
+    TargetNotUniqueError,
+    TargetUnsupportedError,
     TooManyRedirectsError,
 )
 from goodfetch_collie_client.generated.models import (
@@ -518,15 +521,24 @@ async def test_page_request_follows_its_max_redirects_and_refuses_a_count_above_
     "operation:locator.fill",
     "operation:locator.click",
     "operation:locator.count",
+    "operation:locator.is_visible",
+    "operation:locator.is_hidden",
+    "error:target_not_unique",
+    "error:target_unsupported",
+    "error:selector_invalid",
 )
+@pytest.mark.client_case(id="locators-on-proving-ground-pages", mode="attached")
 @three_ways
-async def test_dependent_fields_quotes_form_is_filled_without_sleep_and_verified(
+async def test_locators_on_proving_ground_pages(
     way: Way,
     env: Mapping[str, str],
     proving_ground: ProvingGround,
+    client_case: ClientCaseRecord,
 ) -> None:
-    """Dependent-fields `quotes/1` form filled without sleep and verified by oracle."""
+    """Semantic locators, instant queries, and locator errors across Proving ground."""
     search = await start_url(proving_ground, "quotes/1")
+    action34 = await start_url(proving_ground, "actionability/34")
+    action35 = await start_url(proving_ground, "actionability/35")
     collie = await open_collie(way, env)
     run = await collie.start()
     page = await run.new_page()
@@ -558,10 +570,8 @@ async def test_dependent_fields_quotes_form_is_filled_without_sleep_and_verified
     await way.api(heading, heading).wait_for()
 
     quotes = locator_on(way, page, "ul.quotes li.quote")
-    count = await quotes.count()
-    items = await quotes.all()
-    assert count >= 1
-    assert len(items) == count
+    quote_count = await quotes.count()
+    quote_items = await quotes.all()
 
     evaluated = await quotes.evaluate_all(
         "(els) => els.map((el) => ({ "
@@ -573,6 +583,36 @@ async def test_dependent_fields_quotes_form_is_filled_without_sleep_and_verified
     )
     assert isinstance(evaluated, list)
     records = cast("list[dict[str, object]]", evaluated)
+
+    # actionability/34: instant queries and immediate target_not_unique
+    await page.goto(action34)
+    items_raw = page.locator("#items li")
+    items = way.api(items_raw, items_raw)
+    items_count = await items.count()
+    items_all = await items.all()
+    first = way.api(items_raw.first, items_raw.first)
+    last = way.api(items_raw.last, items_raw.last)
+    first_visible = await first.is_visible()
+    first_hidden = await first.is_hidden()
+    last_visible = await last.is_visible()
+    last_hidden = await last.is_hidden()
+    absent = locator_on(way, page, "#does-not-exist")
+    absent_visible = await absent.is_visible()
+    absent_count = await absent.count()
+    items_not_unique = await failure(items.is_visible())
+
+    # actionability/35: semantic target_not_unique, target_unsupported, selector_invalid
+    await page.goto(action35)
+    save_buttons = page.get_by_role("button", name="save")
+    role_not_unique = await failure(way.api(save_buttons, save_buttons).is_visible())
+    unsupported = await failure(locator_on(way, page, "#text-wrap").fill("hi"))
+    invalid_text_engine = await failure(
+        locator_on(way, page, "text=Save Draft").click()
+    )
+    invalid_has_text = await failure(
+        locator_on(way, page, "button:has-text('Save')").click()
+    )
+
     await run.finish()
     await collie.close()
 
@@ -580,4 +620,67 @@ async def test_dependent_fields_quotes_form_is_filled_without_sleep_and_verified
         proving_ground.judge,
         {"task": "quotes/1", "status": "success", "records": records},
     )
-    assert answer.outcome == "verified", answer
+
+    with client_case.check(
+        "quotes/1 dependent-fields form is filled without sleep and verified by oracle"
+    ):
+        assert quote_count >= 1
+        assert len(quote_items) == quote_count
+        assert answer.outcome == "verified", answer
+    with client_case.check(
+        "instant count, all, is_visible and is_hidden answer on actionability/34"
+    ):
+        assert items_count == 4
+        assert len(items_all) == 4
+        assert (first_visible, first_hidden, last_visible, last_hidden) == (
+            True,
+            False,
+            False,
+            True,
+        )
+        assert (absent_visible, absent_count) == (False, 0)
+    with client_case.check(
+        "target_not_unique carries matches in Python spelling with elapsed 0"
+    ):
+        assert isinstance(items_not_unique, TargetNotUniqueError), items_not_unique
+        assert items_not_unique.typed_details is not None
+        assert items_not_unique.typed_details.elapsed == 0
+        assert items_not_unique.limit is None
+        assert len(items_not_unique.typed_details.matches) == 4
+        assert (
+            items_not_unique.typed_details.matches[0].locator
+            == 'page.locator("#items li").nth(0)'
+        )
+
+        assert isinstance(role_not_unique, TargetNotUniqueError), role_not_unique
+        assert role_not_unique.typed_details is not None
+        assert role_not_unique.typed_details.elapsed == 0
+        assert len(role_not_unique.typed_details.matches) == 3
+        assert (
+            role_not_unique.typed_details.matches[0].locator
+            == 'page.get_by_role("button", name="save").nth(0)'
+        )
+    with client_case.check(
+        "target_unsupported names action, accepts and found on actionability/35"
+    ):
+        assert isinstance(unsupported, TargetUnsupportedError), unsupported
+        assert unsupported.typed_details is not None
+        assert unsupported.typed_details.action == "locator.fill"
+        assert unsupported.typed_details.accepts
+        assert unsupported.typed_details.found.startswith("<div")
+    with client_case.check(
+        "selector_invalid rejects text= and :has-text() naming the locator method"
+    ):
+        assert isinstance(invalid_text_engine, SelectorInvalidError), (
+            invalid_text_engine
+        )
+        assert invalid_text_engine.typed_details is not None
+        assert invalid_text_engine.typed_details.selector == "text=Save Draft"
+        assert invalid_text_engine.fix is not None
+        assert "getByText" in invalid_text_engine.fix
+
+        assert isinstance(invalid_has_text, SelectorInvalidError), invalid_has_text
+        assert invalid_has_text.typed_details is not None
+        assert invalid_has_text.typed_details.selector == "button:has-text('Save')"
+        assert invalid_has_text.fix is not None
+        assert "hasText" in invalid_has_text.fix

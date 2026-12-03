@@ -6,7 +6,13 @@
 // `Response`, whose body reads, decodes and fails as ADRs 0085, 0118 and 0119
 // say; Rust's `tests/it/sdk/page.rs` and Python's `test_page_attached.py` are
 // their twins.
-import { BlockedError, Collie } from "@goodfetch/collie";
+import {
+  BlockedError,
+  Collie,
+  SelectorInvalidError,
+  TargetNotUniqueError,
+  TargetUnsupportedError,
+} from "@goodfetch/collie";
 import {
   failure,
   goodfetchFailure,
@@ -159,9 +165,10 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
   );
 
   test(
-    "fills and reads the dependent-fields quotes/1 form without a sleep and passes the oracle",
+    "exercises semantic locators, instant queries, and locator errors across Proving ground pages",
     {
       tags: [
+        "client_case/locators-on-proving-ground-pages",
         "attached",
         "story:11-78",
         "story:11-79",
@@ -170,10 +177,17 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
         "operation:locator.fill",
         "operation:locator.click",
         "operation:locator.count",
+        "operation:locator.is_visible",
+        "operation:locator.is_hidden",
+        "error:target_not_unique",
+        "error:target_unsupported",
+        "error:selector_invalid",
       ],
     },
-    async ({ env, provingGround }) => {
+    async ({ env, provingGround, clientCase }) => {
       const search = await taskStartUrl(provingGround, "quotes/1");
+      const action34 = await taskStartUrl(provingGround, "actionability/34");
+      const action35 = await taskStartUrl(provingGround, "actionability/35");
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
@@ -201,10 +215,8 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
       await page.getByRole("heading", { name: /Quotes by Cleo Marsh/ }).waitFor();
 
       const quotes = page.locator("ul.quotes li.quote");
-      const count = await quotes.count();
-      const items = await quotes.all();
-      expect(count).toBeGreaterThanOrEqual(1);
-      expect(items).toHaveLength(count);
+      const quoteCount = await quotes.count();
+      const quoteItems = await quotes.all();
 
       const evaluated: unknown = await quotes.evaluateAll(
         "(els) => els.map((el) => ({ id: el.dataset.id, text: el.querySelector('.text')?.textContent ?? '', author: el.querySelector('.author')?.textContent ?? '', tag: el.querySelector('.tag')?.textContent ?? '' }))",
@@ -218,13 +230,112 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
         }
         return Object.fromEntries(Object.entries(entry));
       });
+
+      // actionability/34: instant queries and immediate target_not_unique
+      await page.goto(action34);
+      const items = page.locator("#items li");
+      const itemsCount = await items.count();
+      const itemsAll = await items.all();
+      const firstVisible = await items.first().isVisible();
+      const firstHidden = await items.first().isHidden();
+      const lastVisible = await items.last().isVisible();
+      const lastHidden = await items.last().isHidden();
+      const absent = page.locator("#does-not-exist");
+      const absentVisible = await absent.isVisible();
+      const absentCount = await absent.count();
+      const itemsNotUnique = await failure(items.isVisible());
+
+      // actionability/35: semantic target_not_unique, target_unsupported, selector_invalid
+      await page.goto(action35);
+      const roleNotUnique = await failure(page.getByRole("button", { name: "save" }).isVisible());
+      const unsupported = await failure(page.locator("#text-wrap").fill("hi"));
+      const invalidTextEngine = await failure(page.locator("text=Save Draft").click());
+      const invalidHasText = await failure(page.locator("button:has-text('Save')").click());
+
       await run.finish();
 
       const answer = await judgeTask(provingGround, {
         task: "quotes/1",
         records,
       });
-      expect(answer.outcome).toBe("verified");
+
+      await clientCase.check(
+        "quotes/1 dependent-fields form is filled without sleep and verified by the oracle",
+        () => {
+          expect(quoteCount).toBeGreaterThanOrEqual(1);
+          expect(quoteItems).toHaveLength(quoteCount);
+          expect(answer.outcome).toBe("verified");
+        },
+      );
+      await clientCase.check(
+        "instant count, all, isVisible and isHidden answer immediately on actionability/34",
+        () => {
+          expect(itemsCount).toBe(4);
+          expect(itemsAll).toHaveLength(4);
+          expect([firstVisible, firstHidden, lastVisible, lastHidden]).toEqual([
+            true,
+            false,
+            false,
+            true,
+          ]);
+          expect([absentVisible, absentCount]).toEqual([false, 0]);
+        },
+      );
+      await clientCase.check(
+        "target_not_unique carries matches in TypeScript spelling with elapsed 0",
+        () => {
+          expect(itemsNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(itemsNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(itemsNotUnique.typedDetails?.elapsed).toBe(0);
+          expect(itemsNotUnique.limit).toBeUndefined();
+          expect(itemsNotUnique.typedDetails?.matches).toHaveLength(4);
+          expect(itemsNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.locator('#items li').nth(0)",
+          );
+
+          expect(roleNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(roleNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(roleNotUnique.typedDetails?.elapsed).toBe(0);
+          expect(roleNotUnique.typedDetails?.matches).toHaveLength(3);
+          expect(roleNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.getByRole('button', { name: 'save' }).nth(0)",
+          );
+        },
+      );
+      await clientCase.check(
+        "target_unsupported names action, accepts and found on actionability/35",
+        () => {
+          expect(unsupported).toBeInstanceOf(TargetUnsupportedError);
+          if (!(unsupported instanceof TargetUnsupportedError)) {
+            throw new Error("expected TargetUnsupportedError");
+          }
+          expect(unsupported.typedDetails?.action).toBe("locator.fill");
+          expect(unsupported.typedDetails?.accepts.length).toBeGreaterThan(0);
+          expect(unsupported.typedDetails?.found).toMatch(/^<div/);
+        },
+      );
+      await clientCase.check(
+        "selector_invalid rejects text= and :has-text() naming the locator method",
+        () => {
+          expect(invalidTextEngine).toBeInstanceOf(SelectorInvalidError);
+          if (!(invalidTextEngine instanceof SelectorInvalidError)) {
+            throw new Error("expected SelectorInvalidError");
+          }
+          expect(invalidTextEngine.typedDetails?.selector).toBe("text=Save Draft");
+          expect(invalidTextEngine.fix).toContain("getByText");
+
+          expect(invalidHasText).toBeInstanceOf(SelectorInvalidError);
+          if (!(invalidHasText instanceof SelectorInvalidError)) {
+            throw new Error("expected SelectorInvalidError");
+          }
+          expect(invalidHasText.typedDetails?.selector).toBe("button:has-text('Save')");
+          expect(invalidHasText.fix).toContain("hasText");
+        },
+      );
     },
   );
 });

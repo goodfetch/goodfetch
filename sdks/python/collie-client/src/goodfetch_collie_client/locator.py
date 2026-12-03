@@ -41,7 +41,11 @@ def _text_match(value: TextMatch) -> models.LocatorText:
         flags += "m"
     if value.flags & re.DOTALL:
         flags += "s"
-    regex = models.LocatorRegex(pattern=value.pattern, flags=flags or None)
+    regex = (
+        models.LocatorRegex(pattern=value.pattern, flags=flags)
+        if flags
+        else models.LocatorRegex(pattern=value.pattern)
+    )
     return models.LocatorText(regex)
 
 
@@ -99,11 +103,14 @@ def _test_id_by(test_id: TextMatch) -> models.LocatorBy:
 
 
 def _query_of(locator: models.Locator) -> models.LocatorQuery:
-    return models.LocatorQuery(
-        selector=locator.selector or None,
-        by=locator.by,
-        steps=list(locator.steps) if locator.steps else None,
-    )
+    payload: dict[str, object] = {}
+    if locator.selector:
+        payload["selector"] = locator.selector
+    if locator.by is not None:
+        payload["by"] = locator.by
+    if locator.steps:
+        payload["steps"] = list(locator.steps)
+    return models.LocatorQuery.model_validate(payload)
 
 
 def _wire_locator(locator: AsyncHandle | Handle) -> models.Locator:
@@ -116,10 +123,16 @@ def _wire_locator(locator: AsyncHandle | Handle) -> models.Locator:
 
 def _append_step(current: models.Locator, step: models.LocatorStep) -> models.Locator:
     steps = [*current.steps, step] if current.steps else [step]
+    if current.by is not None:
+        return models.Locator(
+            page_id=current.page_id,
+            selector=current.selector,
+            by=current.by,
+            steps=steps,
+        )
     return models.Locator(
         page_id=current.page_id,
         selector=current.selector,
-        by=current.by,
         steps=steps,
     )
 

@@ -270,6 +270,10 @@ impl ResponseCache {
         run_id: &RunId,
         session_id: &SessionId,
     ) -> Result<(), ResponseCacheError> {
+        if let Some(transport) = self.remote_transport() {
+            super::remote::remote_forget_session(transport.as_ref(), run_id, session_id).await;
+            return Ok(());
+        }
         match self.clear(Clearing::of_session(run_id, session_id)).await {
             Ok(_) => Ok(()),
             Err(error @ ResponseCacheError::Format { .. }) => {

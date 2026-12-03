@@ -75,6 +75,22 @@ impl WallAllowance {
         }
     }
 
+    pub(super) fn domain_lists(&self) -> (&[String], &[String], &[String]) {
+        (&self.wall.0, &self.refetch.0, &self.denied.0)
+    }
+
+    pub(super) fn from_domain_lists(
+        wall: Vec<String>,
+        refetch: Vec<String>,
+        denied: Vec<String>,
+    ) -> Self {
+        Self {
+            wall: DomainList(wall),
+            refetch: DomainList(refetch),
+            denied: DomainList(denied),
+        }
+    }
+
     /// Whether this Run may be served a cached entry fetched under a Wall
     /// allowance for `domain` (and, when `refetch` is true, by a Wall refetch).
     /// A denied domain is never served, even under `*`.

@@ -59,6 +59,7 @@ mod caching;
 mod canonical;
 pub mod freshness;
 mod partition;
+pub mod remote;
 mod scope;
 pub mod source;
 mod upkeep;
@@ -349,6 +350,10 @@ pub struct ResponseCache {
     /// The governor's samples of the filesystem holding the cache; none
     /// when nothing samples it, which then stores at every level.
     storage: Option<Arc<Watched>>,
+    /// Set while a Browser host connection proxies cache calls to the driving engine.
+    has_remote: Arc<AtomicBool>,
+    /// Active remote cache transport when running inside a Browser host.
+    remote: Arc<Mutex<Option<Arc<dyn remote::RemoteCacheTransport>>>>,
 }
 
 /// The cache's folder, which the governor samples while it is held, and
@@ -459,7 +464,29 @@ impl ResponseCache {
             owner,
             bounds: Bounds::default(),
             storage: None,
+            has_remote: Arc::new(AtomicBool::new(false)),
+            remote: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attaches a Browser host reverse transport so cache reads and writes
+    /// persist in the driving engine's Response cache (ADRs 0022 and 0046).
+    pub(crate) fn attach_remote(&self, transport: Arc<dyn remote::RemoteCacheTransport>) {
+        *self.remote.lock() = Some(transport);
+        self.has_remote.store(true, Ordering::Release);
+    }
+
+    /// Detaches the Browser host reverse transport when its connection ends.
+    pub(crate) fn detach_remote(&self) {
+        self.has_remote.store(false, Ordering::Release);
+        *self.remote.lock() = None;
+    }
+
+    pub(super) fn remote_transport(&self) -> Option<Arc<dyn remote::RemoteCacheTransport>> {
+        if !self.has_remote.load(Ordering::Acquire) {
+            return None;
+        }
+        self.remote.lock().clone()
     }
 
     /// This cache under `bounds`, a Run's.
@@ -492,6 +519,9 @@ impl ResponseCache {
     /// intercepted requests and responses never start an actor on `C5.spawns`
     /// (ADR 0140). Does nothing while running without the cache.
     pub(crate) fn warm(&self) {
+        if self.has_remote.load(Ordering::Acquire) {
+            return;
+        }
         if !self.running_without() {
             self.store.start();
         }
@@ -518,6 +548,9 @@ impl ResponseCache {
     /// without it, nor while the governor's last sample found its
     /// filesystem at `low` or `critical`.
     pub fn storing(&self) -> bool {
+        if self.has_remote.load(Ordering::Acquire) {
+            return true;
+        }
         !self.running_without()
             && self.storage.as_ref().is_none_or(|watched| {
                 watched
@@ -551,6 +584,17 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Lookup {
+        if let Some(transport) = self.remote_transport() {
+            return remote::remote_lookup(
+                transport.as_ref(),
+                partition,
+                request,
+                allowance,
+                refetch,
+                now,
+            )
+            .await;
+        }
         if refetch
             || self.running_without()
             || self.erasure_sync_pending()
@@ -600,6 +644,9 @@ impl ResponseCache {
         head: &ResponseHead,
         now: SystemTime,
     ) -> Option<Hit> {
+        if let Some(transport) = self.remote_transport() {
+            return remote::remote_revalidate(transport.as_ref(), &stale, request, head, now).await;
+        }
         if self.running_without() || self.erasure_sync_pending() {
             return None;
         }
@@ -657,6 +704,20 @@ impl ResponseCache {
         run_id: Option<&RunId>,
         now: SystemTime,
     ) -> bool {
+        if let Some(transport) = self.remote_transport() {
+            return remote::remote_store(
+                transport.as_ref(),
+                remote::CACHE_STORE_METHOD,
+                partition,
+                request,
+                head,
+                &body,
+                scope,
+                run_id,
+                now,
+            )
+            .await;
+        }
         let Some(variant) = freshness::storable(request, head) else {
             return false;
         };
@@ -703,6 +764,17 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Option<Hit> {
+        if let Some(transport) = self.remote_transport() {
+            return remote::remote_replay(
+                transport.as_ref(),
+                partition,
+                request,
+                allowance,
+                refetch,
+                now,
+            )
+            .await;
+        }
         if refetch || self.running_without() || self.erasure_sync_pending() {
             return None;
         }
@@ -783,6 +855,20 @@ impl ResponseCache {
         run_id: Option<&RunId>,
         now: SystemTime,
     ) -> bool {
+        if let Some(transport) = self.remote_transport() {
+            return remote::remote_store(
+                transport.as_ref(),
+                remote::CACHE_STORE_REPLAYED_METHOD,
+                partition,
+                request,
+                head,
+                &body,
+                scope,
+                run_id,
+                now,
+            )
+            .await;
+        }
         let Some(variant) = freshness::variant(request, head) else {
             return false;
         };

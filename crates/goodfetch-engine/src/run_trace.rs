@@ -110,27 +110,36 @@ impl TraceMirror {
         *self.0.lock() = None;
     }
 
-    async fn send(&self, file: &'static str, line: &[u8]) {
+    pub(crate) async fn send_notification(&self, method: &'static str, payload: &impl Serialize) {
         let sender = self.0.lock().clone();
         if let Some(sender) = sender {
-            let payload = serde_json::json!({
-                "file": file,
-                "line": String::from_utf8_lossy(line),
-            });
-            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+            let bytes = wire::notification_line(method, payload);
             let _ = sender.send(wire::Line::from(bytes)).await;
         }
     }
 
-    fn try_send(&self, file: &'static str, line: &[u8]) {
+    pub(crate) fn try_send_notification(&self, method: &'static str, payload: &impl Serialize) {
         if let Some(sender) = self.0.lock().as_ref() {
-            let payload = serde_json::json!({
-                "file": file,
-                "line": String::from_utf8_lossy(line),
-            });
-            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+            let bytes = wire::notification_line(method, payload);
             let _ = sender.try_send(wire::Line::from(bytes));
         }
+    }
+
+    async fn send(&self, file: &'static str, line: &[u8]) {
+        let payload = serde_json::json!({
+            "file": file,
+            "line": String::from_utf8_lossy(line),
+        });
+        self.send_notification(RUN_TRACE_NOTIFICATION, &payload)
+            .await;
+    }
+
+    fn try_send(&self, file: &'static str, line: &[u8]) {
+        let payload = serde_json::json!({
+            "file": file,
+            "line": String::from_utf8_lossy(line),
+        });
+        self.try_send_notification(RUN_TRACE_NOTIFICATION, &payload);
     }
 }
 

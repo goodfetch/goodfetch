@@ -193,6 +193,18 @@ expression: "serde_json::to_string_pretty(&output).unwrap()"
     },
     {
       "applied": true,
+      "key": "timeout.plugin",
+      "layer": "default",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "user_settable": true,
+      "value": 30000,
+      "weakens": false
+    },
+    {
+      "applied": true,
       "key": "timeout.run",
       "layer": "run",
       "origin": "flag",

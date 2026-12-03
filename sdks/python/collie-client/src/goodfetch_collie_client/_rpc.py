@@ -748,15 +748,20 @@ class Channel:
             sends with `notify_cancelled`; a queued one is never sent, nor
             one whose `$/cancel` was, and those owed come first.
         """
-        cancelled = list(self._cancels_owed)
+        cancelled: list[int] = []
+        for message_id, waiter in self._cancels_owed.items():
+            if not waiter.cancel_sent and not waiter.answered:
+                waiter.cancel_sent = True
+                cancelled.append(message_id)
         self._cancels_owed.clear()
-        cancelled += [
-            message_id
-            for message_id, waiter in self._waiting.items()
-            if not self._unqueue(message_id)
-            and not waiter.cancel_sent
-            and message_id not in cancelled
-        ]
+        for message_id, waiter in self._waiting.items():
+            if (
+                not self._unqueue(message_id)
+                and not waiter.cancel_sent
+                and not waiter.answered
+            ):
+                waiter.cancel_sent = True
+                cancelled.append(message_id)
         for waiter in self._waiting.values():
             waiter.settle(_Raised(error))
         self._waiting.clear()
@@ -1275,6 +1280,8 @@ class Channel:
         owed = list(self._cancels_owed.items())
         self._cancels_owed.clear()
         for message_id, waiter in owed:
+            if waiter.cancel_sent:
+                continue
             waiter.cancel_sent = True
             if not waiter.answered:
                 await self._transmit_locked(

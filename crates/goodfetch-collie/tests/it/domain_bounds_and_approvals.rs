@@ -374,7 +374,10 @@ fn bound_sources_refuse_unlisted_domains_validate_registrable_domains_and_audit_
             json!({
                 "kind": "profile_directory",
                 "path": in_place_profile.display().to_string(),
-                "browser": "chrome",
+                // Use `"chromium"` so `profile_directory` launches the pinned
+                // Chrome for Testing binary from `cache` instead of requiring a
+                // system `/opt/google/chrome/chrome` install.
+                "browser": "chromium",
                 "domains": [SITE],
             }),
         ),

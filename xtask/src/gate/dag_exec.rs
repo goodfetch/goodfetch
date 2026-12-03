@@ -13,7 +13,7 @@
     reason = "xtask is a host CLI tool outside the engine loom/sync policy (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -33,11 +33,19 @@ use super::dag::{
 };
 use super::host;
 use super::nextest_plan;
-use super::plan::StepScopeKind;
+use super::plan::{Layer, StepScopeKind};
 use super::steps::{Form, Kind, Stage};
+use super::subblock_cache::SubblockCachePolicy;
+use super::subblock_exec::{
+    ReusedTimestamps, SessionParams, SideDestinations, SubblockSession, non_rust_kind,
+    parse_smoke_selection_by_runner, parse_stress_selection_by_group, subblock_suite_for,
+};
+use super::subblock_key::{StressTier, SubblockKind};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
 use crate::budgets::timings::{format_step_cgroup, resolve_cgroup_dir, sample_cgroup_snapshot};
+use crate::environment::Environment;
 use crate::output;
+use crate::runners::Runner;
 
 /// CLI arguments for `xtask gate run`.
 #[derive(clap::Args)]
@@ -60,6 +68,9 @@ pub(crate) struct RunArguments {
     pub(crate) fail_fast: bool,
     #[arg(long)]
     pub(crate) observe_t2: bool,
+    /// Bypass Level 1 sub-block cache and Level 2 per-test journal (`--no-resume` / `GOODFETCH_GATE_NO_RESUME=1`).
+    #[arg(long)]
+    pub(crate) no_resume: bool,
     #[arg(long)]
     pub(crate) only: Option<String>,
     #[arg(long, default_value_t = 8)]
@@ -200,6 +211,7 @@ struct ProcessStepExecutor {
     host_tag: Option<String>,
     fail_fast: bool,
     observe_t2: bool,
+    cache_env: crate::environment::GateCacheEnv,
     t2_chunk_size: usize,
     budget_cores: usize,
     budget_memory_gib: u64,
@@ -215,6 +227,7 @@ struct ProcessStepExecutor {
     docs_site_build_reused: bool,
     vitest_t2_tags_filter: Option<String>,
     head_oid: Option<String>,
+    subblock: Arc<Mutex<Option<SubblockSession>>>,
 }
 
 struct ComputeLeaseGuard {
@@ -310,14 +323,34 @@ impl ProcessStepExecutor {
     }
 
     fn allocate_evidence_dir(&self, step: &str, chunk: Option<&str>) -> String {
+        let rel = self.next_evidence_dir_rel(step, chunk);
+        let _ = std::fs::create_dir_all(self.root.join(&rel));
+        rel
+    }
+
+    fn next_evidence_dir_rel(&self, step: &str, chunk: Option<&str>) -> String {
         let seq = self.evidence_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let slug = match chunk {
             Some(c) if !c.is_empty() => format!("{step}-{c}"),
             _ => step.to_owned(),
         };
-        let rel = format!("target/gate-evidence/{seq:03}-{slug}");
-        let _ = std::fs::create_dir_all(self.root.join(&rel));
-        rel
+        format!("target/gate-evidence/{seq:03}-{slug}")
+    }
+
+    fn layer_enum(&self) -> Layer {
+        Layer::from_name(&self.layer).unwrap_or(Layer::Merge)
+    }
+
+    fn build_xtask_command(&self, args: &[String]) -> Command {
+        let bin = self
+            .xtask_bin
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("xtask"));
+        let mut cmd = Command::new(bin);
+        cmd.args(args).current_dir(&self.root);
+        host::strip_launcher_internal_vars(&mut cmd);
+        cmd
     }
 
     fn require_evidence_manifest(&self, step: &str, ev_dir: &str) -> bool {
@@ -1436,22 +1469,31 @@ impl ProcessStepExecutor {
         self.prepare_nextest_metadata(step_name, metadata_dir)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal post-chunk doctest and unreferenced-snapshot check runner"
+    )]
     fn run_post_chunk_rust_checks(
         &self,
         step_name: &str,
         rust_crates: &[String],
+        doctest_crates: &[String],
+        run_doctests: bool,
+        run_unreferenced: bool,
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
     ) -> Result<(), FatalGateError> {
         let target = self.root.join("target");
-        if !state.halt_kind.is_halted()
+        if run_doctests
+            && !state.halt_kind.is_halted()
             && state.overall == 0
-            && !rust_crates.is_empty()
+            && !doctest_crates.is_empty()
             && !self.interrupted()
         {
             let doc_log = target.join(format!("t2-logs/{step_name}-doctests.log"));
             let mut doc_args = vec!["_test-doctests".to_owned()];
-            doc_args.extend(rust_crates.iter().cloned());
+            doc_args.extend(doctest_crates.iter().cloned());
             let tools_str = paths.tools_manifest.display().to_string();
             let counts_str = paths.docs_counts_dir.display().to_string();
             let doc_env = [
@@ -1474,9 +1516,14 @@ impl ProcessStepExecutor {
                 if state.raw_overall == 0 {
                     state.raw_overall = doc_status;
                 }
+            } else {
+                l1_state
+                    .ran_rustdoc_crates
+                    .extend(doctest_crates.iter().cloned());
             }
         }
-        if step_name == "pre-merge"
+        if run_unreferenced
+            && step_name == "pre-merge"
             && !state.halt_kind.is_halted()
             && state.overall == 0
             && !rust_crates.is_empty()
@@ -1569,13 +1616,11 @@ impl ProcessStepExecutor {
         let target = self.root.join("target");
         let owned_paths = prepare_chunked_dirs(&target, step_name);
         let paths = owned_paths.as_paths();
-        let chunked_rust =
-            self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size;
-        let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
-            &[("GOODFETCH_TEST_KEEP_GOING", "1")]
-        } else {
-            &[]
-        };
+        let l1_active = self.has_subblock_session();
+        let layer_enum = self.layer_enum();
+        let subblock_suite = subblock_suite_for(step_name, self.form, layer_enum);
+        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let mut l1_state = SuiteL1State::default();
 
         let start = Instant::now();
         let started_epoch = jiff::Timestamp::now().as_second();
@@ -1589,6 +1634,31 @@ impl ProcessStepExecutor {
             None,
             &format!("Gate step {step_name}: started at {}", Self::utc_now()),
         );
+
+        let (missing_rust_crates, missing_doctest_crates) = if l1_active && !rust_crates.is_empty()
+        {
+            self.partition_suite_rust_subblocks(
+                step_name,
+                subblock_suite,
+                nextest_profile,
+                rust_crates,
+                &paths,
+                &mut l1_state,
+            )?
+        } else {
+            (rust_crates.to_vec(), rust_crates.to_vec())
+        };
+        let all_rust_reused = !rust_crates.is_empty() && missing_rust_crates.is_empty();
+        let chunked_rust =
+            self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size;
+        let capture_insta_refs =
+            step_name == "pre-merge" && (chunked_rust || (l1_active && !rust_crates.is_empty()));
+        let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
+            &[("GOODFETCH_TEST_KEEP_GOING", "1")]
+        } else {
+            &[]
+        };
+
         if !chunked_rust
             && let Some(early) =
                 self.ensure_docs_samples_extracted(step_name, &target, start, started_epoch)?
@@ -1597,13 +1667,19 @@ impl ProcessStepExecutor {
         }
 
         let mut state = ChunkedSuiteState::default();
-        if let Some(interrupted_status) = self.prepare_suite_rust_setup(
+        if let Some(interrupted_status) = self.execute_suite_rust_phase(
             request,
             step_name,
+            suite_name,
+            junit_rel,
             rust_crates,
-            chunked_rust,
+            &missing_rust_crates,
+            missing_doctest_crates,
+            (all_rust_reused, chunked_rust, capture_insta_refs),
+            extra_env,
             &paths,
             &mut state,
+            &mut l1_state,
         )? {
             return Ok(interrupted_result(
                 interrupted_status,
@@ -1613,24 +1689,69 @@ impl ProcessStepExecutor {
             ));
         }
 
-        if !state.halt_kind.is_halted() && !self.interrupted() {
-            self.run_rust_chunks(
-                request,
-                suite_name,
-                junit_rel,
-                rust_crates,
-                chunked_rust,
-                extra_env,
-                &paths,
-                &mut state,
-            )?;
-        }
-        if chunked_rust {
-            self.run_post_chunk_rust_checks(step_name, rust_crates, &paths, &mut state)?;
-        }
+        let raw_non_rust_scope = self.non_rust_scope_for_suite(request, step_name);
+        let non_rust_waived = self.execute_suite_non_rust_phase(
+            step_name,
+            suite_name,
+            subblock_suite,
+            nextest_profile,
+            &raw_non_rust_scope,
+            rust_crates,
+            (l1_active, chunked_rust && !all_rust_reused),
+            extra_env,
+            request.node.demand,
+            &paths,
+            &mut state,
+            &mut l1_state,
+        )?;
 
-        let non_rust_scope = self.non_rust_scope_for_suite(request, step_name);
-        let mut non_rust_waived = false;
+        self.finalize_chunked_suite(
+            request,
+            step_name,
+            subblock_suite,
+            nextest_profile,
+            &paths,
+            state,
+            &l1_state,
+            non_rust_waived,
+            start,
+            started_epoch,
+            cg_dir.as_deref(),
+            cg_before,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal non-Rust phase helper partitioning L1 hits and running the non-Rust DAG"
+    )]
+    fn execute_suite_non_rust_phase(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        subblock_suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        raw_scope: &NonRustScope,
+        rust_crates: &[String],
+        (l1_active, tools_already_built): (bool, bool),
+        extra_env: &[(&str, &str)],
+        parent_demand: ResourceDemand,
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<bool, FatalGateError> {
+        let non_rust_scope = if l1_active {
+            self.partition_non_rust_scope(
+                step_name,
+                subblock_suite,
+                nextest_profile,
+                raw_scope,
+                paths,
+                l1_state,
+            )?
+        } else {
+            raw_scope.clone()
+        };
         if !state.halt_kind.is_halted()
             && (!state.suite_compile_failed || !self.fail_fast)
             && !self.interrupted()
@@ -1642,24 +1763,100 @@ impl ProcessStepExecutor {
                 &non_rust_scope,
                 extra_env,
                 state.doctests_failed,
-                request.node.demand,
-                chunked_rust,
-                &paths,
+                parent_demand,
+                tools_already_built,
+                paths,
+                Arc::clone(&l1_state.ran_non_rust),
             )?;
-            non_rust_waived = state.merge_non_rust(nr, self.is_dirty_halted());
+            return Ok(state.merge_non_rust(nr, self.is_dirty_halted()));
+        }
+        Ok(false)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Rust phase helper orchestrating setup, chunks, doctests, and unreferenced snapshots"
+    )]
+    fn execute_suite_rust_phase(
+        &self,
+        request: &StepExecutionRequest,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        rust_crates: &[String],
+        missing_rust_crates: &[String],
+        missing_doctest_crates: Vec<String>,
+        (all_rust_reused, chunked_rust, capture_insta_refs): (bool, bool, bool),
+        extra_env: &[(&str, &str)],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<Option<i32>, FatalGateError> {
+        if !all_rust_reused {
+            if let Some(code) = self.prepare_suite_rust_setup(
+                request,
+                step_name,
+                missing_rust_crates,
+                chunked_rust,
+                paths,
+                state,
+            )? {
+                return Ok(Some(code));
+            }
+        } else if step_name == "pre-merge"
+            && !paths.quarantine_file.is_file()
+            && let Ok(out) = self
+                .build_just_command(&["_quarantine-exclude".to_owned()], &[])
+                .output()
+            && out.status.success()
+        {
+            let _ = std::fs::write(paths.quarantine_file, &out.stdout);
         }
 
-        self.finalize_chunked_suite(
-            request,
-            step_name,
-            &paths,
-            state,
-            non_rust_waived,
-            start,
-            started_epoch,
-            cg_dir.as_deref(),
-            cg_before,
-        )
+        if !all_rust_reused && !state.halt_kind.is_halted() && !self.interrupted() {
+            self.run_rust_chunks(
+                request,
+                suite_name,
+                junit_rel,
+                missing_rust_crates,
+                chunked_rust,
+                capture_insta_refs,
+                extra_env,
+                paths,
+                state,
+                l1_state,
+            )?;
+        }
+
+        let standalone_doctests: Vec<String> = if chunked_rust {
+            missing_doctest_crates
+        } else {
+            let ran_set: BTreeSet<&str> = missing_rust_crates.iter().map(String::as_str).collect();
+            if state.overall == 0 && !missing_rust_crates.is_empty() {
+                l1_state
+                    .ran_rustdoc_crates
+                    .extend(missing_rust_crates.iter().cloned());
+            }
+            missing_doctest_crates
+                .into_iter()
+                .filter(|k| !ran_set.contains(k.as_str()))
+                .collect()
+        };
+        let run_doctests =
+            !standalone_doctests.is_empty() && (chunked_rust || !rust_crates.is_empty());
+        if run_doctests || capture_insta_refs {
+            self.run_post_chunk_rust_checks(
+                step_name,
+                rust_crates,
+                &standalone_doctests,
+                run_doctests,
+                capture_insta_refs,
+                paths,
+                state,
+                l1_state,
+            )?;
+        }
+        Ok(None)
     }
 
     fn emit_step_end_and_timing(
@@ -1697,14 +1894,17 @@ impl ProcessStepExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal chunked suite finalizer recording timing, inventory, dedup, and evidence"
+        reason = "internal chunked suite finalizer recording timing, inventory, L1 cache, dedup, and evidence"
     )]
     fn finalize_chunked_suite(
         &self,
         request: &StepExecutionRequest,
         step_name: &str,
+        subblock_suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
         paths: &ChunkedPaths<'_>,
         mut state: ChunkedSuiteState,
+        l1_state: &SuiteL1State,
         non_rust_waived: bool,
         start: Instant,
         started_epoch: i64,
@@ -1745,6 +1945,22 @@ impl ProcessStepExecutor {
             }
         }
 
+        if !state.halt_kind.is_halted()
+            && !state.suite_compile_failed
+            && !suite_audit_failed
+            && !inv_failed
+            && !self.interrupted()
+        {
+            self.record_suite_l1_subblocks(
+                step_name,
+                subblock_suite,
+                nextest_profile,
+                paths,
+                &state,
+                l1_state,
+            );
+        }
+
         let timing_exit = if state.raw_overall != 0 {
             state.raw_overall
         } else {
@@ -1762,6 +1978,33 @@ impl ProcessStepExecutor {
             return Ok(interrupted_result(timing_exit, elapsed, None, true));
         }
 
+        Ok(self.build_chunked_final_result(
+            step_name,
+            paths,
+            state,
+            l1_state,
+            &ev_dirs_snapshot,
+            (non_rust_waived, suite_audit_failed, inv_failed),
+            timing_exit,
+            elapsed,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper assembling the final RawExecutionResult for a chunked suite"
+    )]
+    fn build_chunked_final_result(
+        &self,
+        step_name: &str,
+        paths: &ChunkedPaths<'_>,
+        state: ChunkedSuiteState,
+        l1_state: &SuiteL1State,
+        ev_dirs_snapshot: &[String],
+        (non_rust_waived, suite_audit_failed, inv_failed): (bool, bool, bool),
+        timing_exit: i32,
+        elapsed: u64,
+    ) -> RawExecutionResult {
         let halted = state.halt_kind.is_halted();
         let record_status = if state.overall != 0 || halted || inv_failed {
             RecordStatus::Fail
@@ -1777,7 +2020,7 @@ impl ProcessStepExecutor {
                 non_rust_waived,
                 halted,
                 inv_failed,
-                &ev_dirs_snapshot,
+                ev_dirs_snapshot,
             );
         }
         let faults = SuiteFaults {
@@ -1785,16 +2028,19 @@ impl ProcessStepExecutor {
             compile_failed: state.suite_compile_failed,
             inventory_failed: inv_failed,
         };
-        let evidence = chunked_record_evidence(
+        let mut evidence = chunked_record_evidence(
             &self.root,
             paths.t2_junit_dir,
             record_status,
             state.suite_nextest_status,
             faults,
             halted,
-            &ev_dirs_snapshot,
+            ev_dirs_snapshot,
         );
-        Ok(RawExecutionResult {
+        if !l1_state.reused_ts.is_empty() {
+            evidence.extend(l1_state.reused_ts.to_record_args());
+        }
+        RawExecutionResult {
             raw_exit_status: timing_exit,
             effective_status,
             record_status,
@@ -1807,7 +2053,7 @@ impl ProcessStepExecutor {
             record_evidence: evidence,
             ran_test_step: true,
             interrupted: false,
-        })
+        }
     }
 
     fn run_chunked_features_audit(
@@ -1837,7 +2083,7 @@ impl ProcessStepExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal suite chunk runner receiving resolved step context and shared evidence dirs"
+        reason = "internal suite chunk runner receiving resolved step context, L1 state, and shared evidence dirs"
     )]
     fn run_rust_chunks(
         &self,
@@ -1846,9 +2092,11 @@ impl ProcessStepExecutor {
         junit_rel: &str,
         rust_crates: &[String],
         chunked_rust: bool,
+        capture_insta_refs: bool,
         extra_env: &[(&str, &str)],
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
     ) -> Result<(), FatalGateError> {
         let step_name = request.node.name.as_str();
         let batches: Vec<Vec<String>> = if !rust_crates.is_empty() {
@@ -1880,9 +2128,11 @@ impl ProcessStepExecutor {
                 idx + 1,
                 chunk,
                 chunked_rust,
+                capture_insta_refs,
                 extra_env,
                 paths,
                 state,
+                l1_state,
             )?;
         }
         Ok(())
@@ -1890,7 +2140,7 @@ impl ProcessStepExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal single Rust chunk executor updating shared chunked suite state"
+        reason = "internal single Rust chunk executor updating shared chunked suite and L1 state"
     )]
     fn run_one_rust_chunk(
         &self,
@@ -1900,9 +2150,11 @@ impl ProcessStepExecutor {
         chunk_num: usize,
         chunk: &[String],
         chunked_rust: bool,
+        capture_insta_refs: bool,
         extra_env: &[(&str, &str)],
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
     ) -> Result<(), FatalGateError> {
         let target = self.root.join("target");
         let chunk_label = format!("chunk-{chunk_num}");
@@ -1919,6 +2171,7 @@ impl ProcessStepExecutor {
             &chunk_label,
             &chunk_ev_dir,
             chunked_rust,
+            capture_insta_refs,
             self.head_oid.as_deref(),
             extra_env,
             paths,
@@ -1972,6 +2225,22 @@ impl ProcessStepExecutor {
             state.halt_kind = HaltKind::DirtyWorktree;
             state.breaker_reason = self.is_dirty_halted();
             return Ok(());
+        }
+        if !chunk_compile_error && !chunk_manifest_missing {
+            let chunk_crates: Vec<String> = chunk
+                .iter()
+                .filter(|arg| !arg.starts_with('-'))
+                .cloned()
+                .collect();
+            if !chunk_crates.is_empty() {
+                let refs_file = capture_insta_refs
+                    .then(|| paths.t2_refs_dir.join(format!("{chunk_label}.txt")));
+                l1_state.ran_nextest_chunks.push(RanNextestChunk {
+                    crates: chunk_crates,
+                    ev_dir: chunk_ev_dir.clone(),
+                    refs_file,
+                });
+            }
         }
         self.record_chunk_outcome(
             step_name,
@@ -2066,7 +2335,7 @@ impl ProcessStepExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal split non-Rust DAG runner receiving parent budget demand and shared paths"
+        reason = "internal split non-Rust DAG runner receiving parent budget demand, L1 tracker, and shared paths"
     )]
     fn run_non_rust_dag(
         &self,
@@ -2078,6 +2347,7 @@ impl ProcessStepExecutor {
         parent_demand: ResourceDemand,
         tools_already_built: bool,
         paths: &ChunkedPaths<'_>,
+        ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
     ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
         for xml in sorted_xml_files(&target.join("junit")) {
@@ -2119,6 +2389,8 @@ impl ProcessStepExecutor {
             step_name: step_name.to_owned(),
             extra_env: build_non_rust_extra_env(&self.root, extra_env, paths),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
+            scope: scope.clone(),
+            ran_non_rust,
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
         let summary = schedule_dag_with_pool(
@@ -2314,11 +2586,16 @@ fn append_prebuilt_nextest_env(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal chunk environment builder takes step, chunk, evidence, flags, head, extra env, and shared paths"
+)]
 fn build_rust_chunk_env(
     step_name: &str,
     chunk_label: &str,
     chunk_ev_dir: &str,
     chunked_rust: bool,
+    capture_insta_refs: bool,
     expected_head: Option<&str>,
     extra_env: &[(&str, &str)],
     paths: &ChunkedPaths<'_>,
@@ -2368,16 +2645,22 @@ fn build_rust_chunk_env(
             "GOODFETCH_TEST_DEFER_UNREFERENCED".to_owned(),
             "1".to_owned(),
         ));
-        if step_name != "t2-suite" {
+    }
+    if capture_insta_refs {
+        if !chunked_rust {
             env_owned.push((
-                "INSTA_SNAPSHOT_REFERENCES_FILE".to_owned(),
-                paths
-                    .t2_refs_dir
-                    .join(format!("{chunk_label}.txt"))
-                    .display()
-                    .to_string(),
+                "GOODFETCH_TEST_DEFER_UNREFERENCED".to_owned(),
+                "1".to_owned(),
             ));
         }
+        env_owned.push((
+            "INSTA_SNAPSHOT_REFERENCES_FILE".to_owned(),
+            paths
+                .t2_refs_dir
+                .join(format!("{chunk_label}.txt"))
+                .display()
+                .to_string(),
+        ));
     }
     let required_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
     append_prebuilt_nextest_env(
@@ -2512,11 +2795,59 @@ struct NonRustOutcome {
     breaker_reason: Option<String>,
 }
 
+struct RanNextestChunk {
+    crates: Vec<String>,
+    ev_dir: String,
+    refs_file: Option<PathBuf>,
+}
+
+struct RanNonRustUnit {
+    runner: Runner,
+    packages: Option<Vec<String>>,
+    ev_dir: String,
+}
+
+#[derive(Default)]
+struct SuiteL1State {
+    reused_ts: ReusedTimestamps,
+    ran_nextest_chunks: Vec<RanNextestChunk>,
+    ran_rustdoc_crates: Vec<String>,
+    ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
+}
+
+#[derive(Default)]
+struct QuickPartition {
+    step_evidence_dirs: Vec<String>,
+    reused_ts: ReusedTimestamps,
+    missing_members: Vec<String>,
+    missing_rust: Vec<String>,
+    missing_vitest: Vec<String>,
+    missing_pytest: Vec<String>,
+    reused_any: bool,
+}
+
+#[derive(Default)]
+struct SmokePartition {
+    step_evidence_dirs: Vec<String>,
+    reused_ts: ReusedTimestamps,
+    missing_selection: BTreeMap<Runner, (Vec<String>, BTreeSet<String>)>,
+    reused_any: bool,
+}
+
+#[derive(Default)]
+struct StressPartition {
+    reused_ts: ReusedTimestamps,
+    missing_groups: BTreeMap<(Runner, String), Vec<(u32, String)>>,
+    reused_any: bool,
+}
+
 struct NonRustSubExecutor {
     parent: ProcessStepExecutor,
     step_name: String,
     extra_env: Vec<(String, String)>,
     step_evidence_dirs: Arc<Mutex<Vec<String>>>,
+    scope: NonRustScope,
+    ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
 }
 
 impl NonRustSubExecutor {
@@ -2592,6 +2923,33 @@ impl NonRustSubExecutor {
             (HaltKind::None, None)
         };
         let effective_status = effective_exit(record_status, status);
+        if raw_status == 0
+            && !manifest_missing
+            && !dirty_tree
+            && let Some(dir) = ev_dir
+            && let Some(runner) = Runner::from_name(unit)
+        {
+            let packages = match &self.scope {
+                NonRustScope::ShuffledAll => None,
+                NonRustScope::Members {
+                    vitest,
+                    playwright,
+                    pytest,
+                } => match runner {
+                    Runner::Vitest => Some(vitest.clone()),
+                    Runner::Playwright => Some(playwright.clone()),
+                    Runner::Pytest => Some(pytest.clone()),
+                    Runner::Nextest => None,
+                },
+            };
+            if let Ok(mut guard) = self.ran_non_rust.lock() {
+                guard.push(RanNonRustUnit {
+                    runner,
+                    packages,
+                    ev_dir: dir.to_owned(),
+                });
+            }
+        }
 
         Ok(RawExecutionResult {
             raw_exit_status: raw_status,
@@ -2842,7 +3200,7 @@ impl ProcessStepExecutor {
             "--write-missing-pages".to_owned(),
             missing_rel.to_owned(),
         ];
-        if std::env::var_os("GOODFETCH_GATE_FULL").is_some_and(|v| !v.is_empty()) {
+        if self.cache_env.full || self.cache_env.no_resume {
             lookup_args.push("--full".to_owned());
         }
         if self.observe_t2 {
@@ -3109,6 +3467,1108 @@ impl ProcessStepExecutor {
         }
     }
 
+    fn has_subblock_session(&self) -> bool {
+        self.subblock.lock().is_ok_and(|g| g.is_some())
+    }
+
+    fn emit_l1_reuse(&self, step_name: &str, entry: &super::subblock_cache::SubblockEntry) {
+        let key_short = &entry.content_key.as_str()[..12];
+        let origin_short = &entry.origin[..entry.origin.len().min(10)];
+        self.emit_line(
+            None,
+            &format!(
+                "Gate step {step_name}: reused L1 sub-block {} ({key_short}) from {origin_short}",
+                entry.subblock_id
+            ),
+        );
+    }
+
+    fn partition_suite_rust_subblocks(
+        &self,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        rust_crates: &[String],
+        paths: &ChunkedPaths<'_>,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<(Vec<String>, Vec<String>), FatalGateError> {
+        let now = SubblockSession::current_unix_secs();
+        let test_records_dest = self.root.join("target/test-records");
+        let mut missing_nextest = Vec::new();
+        let mut missing_doctests = Vec::new();
+        let guard = self.subblock.lock().map_err(|_| FatalGateError {
+            exit_code: 1,
+            message: "sub-block session lock poisoned".to_owned(),
+        })?;
+        let Some(session) = guard.as_ref() else {
+            return Ok((rust_crates.to_vec(), rust_crates.to_vec()));
+        };
+
+        for krate in rust_crates {
+            let nextest_spec = session.spec_for(
+                step_name,
+                SubblockKind::Nextest {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            let slug = format!("reused-nextest-{}", krate.replace('/', "_"));
+            let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
+            let ev_abs = self.root.join(&ev_rel);
+            let refs_dest = (step_name == "pre-merge").then(|| {
+                paths
+                    .t2_refs_dir
+                    .join(format!("reused-{}.txt", krate.replace('/', "_")))
+            });
+            let sides = SideDestinations {
+                insta_refs_dest: refs_dest.as_deref(),
+                test_records_dest: (step_name == "pre-merge")
+                    .then_some(test_records_dest.as_path()),
+                docs_samples_counts_dest: Some(paths.docs_counts_dir),
+                docs_samples_run_id: Some(paths.docs_run_id),
+            };
+            match session.lookup_and_materialize(&nextest_spec, &ev_abs, &sides, now) {
+                Ok(Some(mat)) => {
+                    if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+                        dirs.push(ev_rel);
+                    }
+                    let xml_src = ev_abs.join("nextest.xml");
+                    if xml_src.is_file() {
+                        let _ = std::fs::copy(
+                            &xml_src,
+                            paths
+                                .t2_junit_dir
+                                .join(format!("reused-{}.xml", krate.replace('/', "_"))),
+                        );
+                    }
+                    l1_state
+                        .reused_ts
+                        .record_member(krate.clone(), mat.entry.at);
+                    self.emit_l1_reuse(step_name, &mat.entry);
+                }
+                Ok(None) => missing_nextest.push(krate.clone()),
+                Err(err) => {
+                    return Err(FatalGateError {
+                        exit_code: 1,
+                        message: format!(
+                            "Level 1 sub-block cache lookup failed for nextest:{krate}: {err:#}"
+                        ),
+                    });
+                }
+            }
+
+            let rustdoc_spec = session.spec_for(
+                step_name,
+                SubblockKind::Rustdoc {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            let doc_slug = format!("reused-rustdoc-{}", krate.replace('/', "_"));
+            let doc_ev_abs = self
+                .root
+                .join(self.next_evidence_dir_rel(step_name, Some(&doc_slug)));
+            let doc_sides = SideDestinations {
+                docs_samples_counts_dest: Some(paths.docs_counts_dir),
+                docs_samples_run_id: Some(paths.docs_run_id),
+                ..SideDestinations::default()
+            };
+            match session.lookup_and_materialize(&rustdoc_spec, &doc_ev_abs, &doc_sides, now) {
+                Ok(Some(mat)) => {
+                    l1_state
+                        .reused_ts
+                        .record_member(krate.clone(), mat.entry.at);
+                    self.emit_l1_reuse(step_name, &mat.entry);
+                }
+                Ok(None) => missing_doctests.push(krate.clone()),
+                Err(err) => {
+                    return Err(FatalGateError {
+                        exit_code: 1,
+                        message: format!(
+                            "Level 1 sub-block cache lookup failed for rustdoc:{krate}: {err:#}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok((missing_nextest, missing_doctests))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 non-Rust lookup helper"
+    )]
+    fn try_reuse_non_rust_subblock(
+        &self,
+        session: &SubblockSession,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        runner: Runner,
+        pkg: Option<&str>,
+        paths: &ChunkedPaths<'_>,
+        reused_ts: &mut ReusedTimestamps,
+        now: u64,
+    ) -> Result<bool, FatalGateError> {
+        let sides = SideDestinations {
+            docs_samples_counts_dest: Some(paths.docs_counts_dir),
+            docs_samples_run_id: Some(paths.docs_run_id),
+            ..SideDestinations::default()
+        };
+        let spec = session.spec_for(
+            step_name,
+            non_rust_kind(runner, pkg.map(str::to_owned)),
+            suite,
+            Some(nextest_profile),
+        );
+        let pkg_slug = pkg.unwrap_or("unowned").replace(['/', ':'], "_");
+        let slug = format!("reused-{}-{pkg_slug}", runner.name());
+        let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
+        let ev_abs = self.root.join(&ev_rel);
+        match session.lookup_and_materialize(&spec, &ev_abs, &sides, now) {
+            Ok(Some(mat)) => {
+                if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+                    dirs.push(ev_rel);
+                }
+                match pkg {
+                    Some(p) => reused_ts.record_member(p.to_owned(), mat.entry.at),
+                    None => {
+                        reused_ts.record_member(crate::affected::UNOWNED.to_owned(), mat.entry.at);
+                    }
+                }
+                self.emit_l1_reuse(step_name, &mat.entry);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => Err(FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "Level 1 sub-block lookup failed for {}: {err:#}",
+                    runner.name()
+                ),
+            }),
+        }
+    }
+
+    fn partition_non_rust_scope(
+        &self,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        scope: &NonRustScope,
+        paths: &ChunkedPaths<'_>,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<NonRustScope, FatalGateError> {
+        let now = SubblockSession::current_unix_secs();
+        let guard = self.subblock.lock().map_err(|_| FatalGateError {
+            exit_code: 1,
+            message: "sub-block session lock poisoned".to_owned(),
+        })?;
+        let Some(session) = guard.as_ref() else {
+            return Ok(scope.clone());
+        };
+        match scope {
+            NonRustScope::Members {
+                vitest,
+                playwright,
+                pytest,
+            } => {
+                let mut filter_runner =
+                    |runner: Runner, members: &[String]| -> Result<Vec<String>, FatalGateError> {
+                        let mut missing = Vec::new();
+                        for member in members {
+                            let pkg = (member != "::unowned").then_some(member.as_str());
+                            if !self.try_reuse_non_rust_subblock(
+                                session,
+                                step_name,
+                                suite,
+                                nextest_profile,
+                                runner,
+                                pkg,
+                                paths,
+                                &mut l1_state.reused_ts,
+                                now,
+                            )? {
+                                missing.push(member.clone());
+                            }
+                        }
+                        Ok(missing)
+                    };
+                Ok(NonRustScope::Members {
+                    vitest: filter_runner(Runner::Vitest, vitest)?,
+                    playwright: filter_runner(Runner::Playwright, playwright)?,
+                    pytest: filter_runner(Runner::Pytest, pytest)?,
+                })
+            }
+            NonRustScope::ShuffledAll => self.partition_shuffled_all_non_rust(
+                session,
+                step_name,
+                suite,
+                nextest_profile,
+                paths,
+                &mut l1_state.reused_ts,
+                now,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 ShuffledAll non-Rust partitioner"
+    )]
+    fn partition_shuffled_all_non_rust(
+        &self,
+        session: &SubblockSession,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        paths: &ChunkedPaths<'_>,
+        reused_ts: &mut ReusedTimestamps,
+        now: u64,
+    ) -> Result<NonRustScope, FatalGateError> {
+        let mut missing_by_runner: BTreeMap<Runner, Option<Vec<String>>> = BTreeMap::new();
+        let mut any_runner_narrowed = false;
+        for runner in [Runner::Vitest, Runner::Playwright, Runner::Pytest] {
+            if !self.try_reuse_non_rust_subblock(
+                session,
+                step_name,
+                suite,
+                nextest_profile,
+                runner,
+                None,
+                paths,
+                reused_ts,
+                now,
+            )? {
+                missing_by_runner.insert(runner, None);
+                continue;
+            }
+            let mut missing_pkgs = Vec::new();
+            for pkg in session.ecosystem_packages(runner) {
+                if !self.try_reuse_non_rust_subblock(
+                    session,
+                    step_name,
+                    suite,
+                    nextest_profile,
+                    runner,
+                    Some(pkg.as_str()),
+                    paths,
+                    reused_ts,
+                    now,
+                )? {
+                    missing_pkgs.push(pkg);
+                }
+            }
+            any_runner_narrowed = true;
+            missing_by_runner.insert(runner, Some(missing_pkgs));
+        }
+        if !any_runner_narrowed {
+            return Ok(NonRustScope::ShuffledAll);
+        }
+        let to_vec = |r: Runner| -> Vec<String> {
+            match missing_by_runner.get(&r) {
+                Some(Some(v)) => v.clone(),
+                _ => session.ecosystem_packages(r),
+            }
+        };
+        Ok(NonRustScope::Members {
+            vitest: to_vec(Runner::Vitest),
+            playwright: to_vec(Runner::Playwright),
+            pytest: to_vec(Runner::Pytest),
+        })
+    }
+
+    fn record_suite_l1_subblocks(
+        &self,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        paths: &ChunkedPaths<'_>,
+        state: &ChunkedSuiteState,
+        l1_state: &SuiteL1State,
+    ) {
+        let Ok(mut guard) = self.subblock.lock() else {
+            return;
+        };
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        if !l1_state.ran_nextest_chunks.is_empty() {
+            session.refresh_rust_inputs();
+        }
+        let now = SubblockSession::current_unix_secs();
+        let test_records_dir = self.root.join("target/test-records");
+        let records_opt = (step_name == "pre-merge" && test_records_dir.is_dir())
+            .then_some(test_records_dir.as_path());
+        for chunk in &l1_state.ran_nextest_chunks {
+            if let Err(err) = session.record_passing_nextest_chunk(
+                step_name,
+                suite,
+                nextest_profile,
+                &chunk.crates,
+                &self.root.join(&chunk.ev_dir),
+                chunk.refs_file.as_deref(),
+                records_opt,
+                now,
+            ) {
+                output::error(&format!(
+                    "warning: failed recording Level 1 nextest sub-blocks for {step_name}: {err:#}"
+                ));
+            }
+        }
+        if !state.doctests_failed
+            && state.overall == 0
+            && !l1_state.ran_rustdoc_crates.is_empty()
+            && let Err(err) = session.record_passing_rustdoc_crates(
+                step_name,
+                suite,
+                nextest_profile,
+                &l1_state.ran_rustdoc_crates,
+                paths.docs_counts_dir,
+                now,
+            )
+        {
+            output::error(&format!(
+                "warning: failed recording Level 1 rustdoc sub-blocks for {step_name}: {err:#}"
+            ));
+        }
+        let non_rust_units = l1_state
+            .ran_non_rust
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .map(|u| (u.runner, u.packages.clone(), u.ev_dir.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (runner, packages, ev_dir) in non_rust_units {
+            if let Err(err) = session.record_passing_non_rust(
+                step_name,
+                suite,
+                nextest_profile,
+                runner,
+                packages.as_deref(),
+                &self.root.join(&ev_dir),
+                paths.docs_counts_dir,
+                now,
+            ) {
+                output::error(&format!(
+                    "warning: failed recording Level 1 {} sub-blocks for {step_name}: {err:#}",
+                    runner.name()
+                ));
+            }
+        }
+    }
+
+    fn partition_quick_subblocks(
+        &self,
+        planned_members: &[String],
+        suite: super::subblock_key::SubblockSuite,
+    ) -> Result<Option<QuickPartition>, FatalGateError> {
+        let now = SubblockSession::current_unix_secs();
+        let guard = self.subblock.lock().map_err(|_| FatalGateError {
+            exit_code: 1,
+            message: "sub-block session lock poisoned".to_owned(),
+        })?;
+        let Some(session) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let mut part = QuickPartition::default();
+        let sides = SideDestinations::default();
+        for member in planned_members {
+            if member == "-" {
+                continue;
+            }
+            let kind = if self.is_rust_crate(member) {
+                SubblockKind::Nextest {
+                    krate: member.clone(),
+                }
+            } else if member.starts_with("pytest:")
+                || self.root.join(member).join("pyproject.toml").is_file()
+            {
+                SubblockKind::Pytest {
+                    package: Some(member.clone()),
+                }
+            } else {
+                SubblockKind::Vitest {
+                    package: Some(member.clone()),
+                }
+            };
+            let spec = session.spec_for("quick", kind.clone(), suite, Some("quick"));
+            let slug = format!("reused-{}", member.replace(['/', ':'], "_"));
+            let ev_rel = self.next_evidence_dir_rel("quick", Some(&slug));
+            let ev_abs = self.root.join(&ev_rel);
+            match session.lookup_and_materialize(&spec, &ev_abs, &sides, now) {
+                Ok(Some(mat)) => {
+                    part.step_evidence_dirs.push(ev_rel);
+                    part.reused_ts.record_member(member.clone(), mat.entry.at);
+                    part.reused_any = true;
+                    self.emit_l1_reuse("quick", &mat.entry);
+                }
+                Ok(None) => {
+                    part.missing_members.push(member.clone());
+                    match kind {
+                        SubblockKind::Nextest { krate } => part.missing_rust.push(krate),
+                        SubblockKind::Vitest { package: Some(p) } => part.missing_vitest.push(p),
+                        SubblockKind::Pytest { package: Some(p) } => part.missing_pytest.push(p),
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    return Err(FatalGateError {
+                        exit_code: 1,
+                        message: format!(
+                            "Level 1 sub-block lookup failed for quick/{member}: {err:#}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(Some(part))
+    }
+
+    fn execute_quick_with_l1(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let planned_members: &[String] = if request.action == StepAction::Part {
+            &request.members
+        } else {
+            &request.all_plan_members
+        };
+        if planned_members.is_empty() {
+            return self.execute_standard_step(request);
+        }
+        self.clear_evidence("quick");
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let suite = subblock_suite_for("quick", self.form, self.layer_enum());
+        let Some(mut part) = self.partition_quick_subblocks(planned_members, suite)? else {
+            return self.execute_standard_step(request);
+        };
+        if part.missing_members.is_empty() && part.reused_any {
+            return self.finalize_standard_step_with_evidence(
+                request,
+                "quick",
+                None,
+                &part.step_evidence_dirs,
+                &part.reused_ts,
+                None,
+                0,
+                0,
+                started_epoch,
+                true,
+            );
+        }
+
+        let ev_dir = self.allocate_evidence_dir("quick", None);
+        part.step_evidence_dirs.push(ev_dir.clone());
+        let args = if part.reused_any {
+            let mut a = vec![
+                "test".to_owned(),
+                "quick".to_owned(),
+                "--shuffled-all".to_owned(),
+            ];
+            a.extend(part.missing_members.iter().cloned());
+            a
+        } else {
+            standard_step_args(request, &self.records)
+        };
+        let extra_env = [
+            ("GOODFETCH_EVIDENCE_DIR", ev_dir.as_str()),
+            ("GOODFETCH_EVIDENCE_STEP", "quick"),
+        ];
+        let (raw_status, elapsed) = self.run_timed("quick", None, &args, &extra_env, None)?;
+        if self.interrupted() {
+            return Ok(interrupted_result(raw_status, elapsed, None, true));
+        }
+        let result = self.finalize_standard_step_with_evidence(
+            request,
+            "quick",
+            Some(&ev_dir),
+            &part.step_evidence_dirs,
+            &part.reused_ts,
+            None,
+            raw_status,
+            elapsed,
+            started_epoch,
+            true,
+        )?;
+        if result.record_status == RecordStatus::Pass
+            && raw_status == 0
+            && !result.halt_kind.is_halted()
+            && let Ok(mut guard) = self.subblock.lock()
+            && let Some(session) = guard.as_mut()
+        {
+            if !part.missing_rust.is_empty() {
+                session.refresh_rust_inputs();
+                let _ = session.record_passing_nextest_chunk(
+                    "quick",
+                    suite,
+                    "quick",
+                    &part.missing_rust,
+                    &self.root.join(&ev_dir),
+                    None,
+                    None,
+                    SubblockSession::current_unix_secs(),
+                );
+            }
+            let docs_dir = self.root.join("target/docs-samples-counts");
+            for (runner, pkgs) in [
+                (Runner::Vitest, &part.missing_vitest),
+                (Runner::Pytest, &part.missing_pytest),
+            ] {
+                if !pkgs.is_empty() {
+                    let _ = session.record_passing_non_rust(
+                        "quick",
+                        suite,
+                        "quick",
+                        runner,
+                        Some(pkgs),
+                        &self.root.join(&ev_dir),
+                        &docs_dir,
+                        SubblockSession::current_unix_secs(),
+                    );
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn partition_smoke_subblocks(
+        &self,
+        selection_text: &str,
+        suite: super::subblock_key::SubblockSuite,
+    ) -> Result<Option<SmokePartition>, FatalGateError> {
+        let now = SubblockSession::current_unix_secs();
+        let guard = self.subblock.lock().map_err(|_| FatalGateError {
+            exit_code: 1,
+            message: "sub-block session lock poisoned".to_owned(),
+        })?;
+        let Some(session) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let grouped = parse_smoke_selection_by_runner(selection_text, session.workspace());
+        if grouped.is_empty() {
+            return Ok(None);
+        }
+        let mut part = SmokePartition::default();
+        let sides = SideDestinations::default();
+        for (runner, (lines, owners)) in grouped {
+            let spec = session.spec_for(
+                "smoke-journeys",
+                SubblockKind::Smoke {
+                    runner,
+                    selection_lines: lines.clone(),
+                    owning_members: owners.clone(),
+                },
+                suite,
+                Some("ci"),
+            );
+            let slug = format!("reused-smoke-{}", runner.name());
+            let ev_rel = self.next_evidence_dir_rel("smoke-journeys", Some(&slug));
+            let ev_abs = self.root.join(&ev_rel);
+            match session.lookup_and_materialize(&spec, &ev_abs, &sides, now) {
+                Ok(Some(mat)) => {
+                    let _ = std::fs::write(
+                        ev_abs.join("selection.tsv"),
+                        format!("{}\n", lines.join("\n")),
+                    );
+                    part.step_evidence_dirs.push(ev_rel);
+                    part.reused_ts.record_step(mat.entry.at);
+                    part.reused_any = true;
+                    self.emit_l1_reuse("smoke-journeys", &mat.entry);
+                }
+                Ok(None) => {
+                    part.missing_selection.insert(runner, (lines, owners));
+                }
+                Err(err) => {
+                    return Err(FatalGateError {
+                        exit_code: 1,
+                        message: format!(
+                            "Level 1 sub-block lookup failed for smoke:{}: {err:#}",
+                            runner.name()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(Some(part))
+    }
+
+    fn select_smoke_journeys(&self) -> Option<String> {
+        let mut select_args = vec![
+            "journeys".to_owned(),
+            "select".to_owned(),
+            "--smoke".to_owned(),
+        ];
+        if self.form == Form::T2
+            && let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone())
+        {
+            select_args.push("--t2-evidence".to_owned());
+            select_args.push(smoke_ev);
+        }
+        let sel_out = self.build_xtask_command(&select_args).output().ok()?;
+        let selection_text = String::from_utf8_lossy(&sel_out.stdout).into_owned();
+        (sel_out.status.success() && !selection_text.trim().is_empty()).then_some(selection_text)
+    }
+
+    fn execute_smoke_journeys_with_l1(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let Some(selection_text) = self.select_smoke_journeys() else {
+            return self.execute_standard_step(request);
+        };
+
+        self.clear_evidence("smoke-journeys");
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let suite = subblock_suite_for("smoke-journeys", self.form, self.layer_enum());
+        let Some(mut part) = self.partition_smoke_subblocks(&selection_text, suite)? else {
+            return self.execute_standard_step(request);
+        };
+        if part.missing_selection.is_empty() && part.reused_any {
+            return self.finalize_standard_step_with_evidence(
+                request,
+                "smoke-journeys",
+                None,
+                &part.step_evidence_dirs,
+                &part.reused_ts,
+                None,
+                0,
+                0,
+                started_epoch,
+                true,
+            );
+        }
+
+        let ev_dir = self.allocate_evidence_dir("smoke-journeys", None);
+        part.step_evidence_dirs.push(ev_dir.clone());
+        let mut extra_env_owned: Vec<(String, String)> = vec![
+            ("GOODFETCH_EVIDENCE_DIR".to_owned(), ev_dir.clone()),
+            (
+                "GOODFETCH_EVIDENCE_STEP".to_owned(),
+                "smoke-journeys".to_owned(),
+            ),
+        ];
+        if self.form == Form::T2 {
+            extra_env_owned.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
+        }
+        let args = if part.reused_any {
+            let missing_lines: Vec<String> = part
+                .missing_selection
+                .values()
+                .flat_map(|(lines, _)| lines.iter().cloned())
+                .collect();
+            let sel_path = self.root.join(&ev_dir).join("selection.tsv");
+            let _ = std::fs::write(&sel_path, format!("{}\n", missing_lines.join("\n")));
+            extra_env_owned.push((
+                "GOODFETCH_TEST_SELECTION".to_owned(),
+                sel_path.display().to_string(),
+            ));
+            extra_env_owned.push(("GOODFETCH_JOURNEYS_PARALLEL".to_owned(), "1".to_owned()));
+            vec!["test".to_owned(), "pre-merge".to_owned()]
+        } else {
+            if self.form == Form::T2
+                && let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone())
+            {
+                extra_env_owned.push(("GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(), smoke_ev));
+            }
+            standard_step_args(request, &self.records)
+        };
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let log_path = self.root.join("target/t2-logs/smoke-journeys.log");
+        let log_opt = self.fail_fast.then_some(log_path.as_path());
+        let (raw_status, elapsed) =
+            self.run_timed("smoke-journeys", None, &args, &extra_env, log_opt)?;
+        if self.interrupted() {
+            return Ok(interrupted_result(raw_status, elapsed, log_opt, true));
+        }
+        let result = self.finalize_standard_step_with_evidence(
+            request,
+            "smoke-journeys",
+            Some(&ev_dir),
+            &part.step_evidence_dirs,
+            &part.reused_ts,
+            log_opt,
+            raw_status,
+            elapsed,
+            started_epoch,
+            true,
+        )?;
+        if result.record_status == RecordStatus::Pass
+            && raw_status == 0
+            && !result.halt_kind.is_halted()
+            && let Ok(mut guard) = self.subblock.lock()
+            && let Some(session) = guard.as_mut()
+        {
+            if part.missing_selection.contains_key(&Runner::Nextest) {
+                session.refresh_rust_inputs();
+            }
+            let _ = session.record_passing_smoke(
+                suite,
+                &self.root.join(&ev_dir),
+                &part.missing_selection,
+                SubblockSession::current_unix_secs(),
+            );
+        }
+        Ok(result)
+    }
+
+    fn select_stress_tests(
+        &self,
+        request: &StepExecutionRequest,
+        tier: StressTier,
+    ) -> Option<String> {
+        let base_out = Command::new("git")
+            .args(["merge-base", "origin/main", "HEAD"])
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+        let base = String::from_utf8_lossy(&base_out.stdout).trim().to_owned();
+        if !base_out.status.success() || base.is_empty() {
+            return None;
+        }
+        let mut select_args = vec![
+            "stress".to_owned(),
+            "select".to_owned(),
+            "--base".to_owned(),
+            base,
+            "--tier".to_owned(),
+            tier.as_str().to_owned(),
+            "--cargo-profile".to_owned(),
+            "test".to_owned(),
+        ];
+        if request.action == StepAction::Part {
+            for member in &request.members {
+                select_args.push("--within".to_owned());
+                select_args.push(member.clone());
+            }
+            if !request.previous.is_empty() && request.previous != "none" {
+                select_args.push("--since".to_owned());
+                select_args.push(request.previous.clone());
+            }
+            let earned_rel = request
+                .earned_file
+                .clone()
+                .unwrap_or_else(|| format!("{}.earned", request.planned_head));
+            let earned_path = format!("{}/{earned_rel}", self.records);
+            if Path::new(&earned_path).is_file() {
+                select_args.push("--earned".to_owned());
+                select_args.push(earned_path);
+            }
+        }
+        let mut select_cmd = self.build_xtask_command(&select_args);
+        select_cmd.env("GOODFETCH_TEST_SUITE", "pre-merge");
+        let tools_manifest = self.root.join("target/test-tools.json");
+        if tools_manifest.is_file() {
+            select_cmd.env("GOODFETCH_TEST_TOOLS", &tools_manifest);
+        }
+        let sel_out = select_cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&sel_out.stdout).into_owned();
+        (sel_out.status.success() && !text.trim().is_empty()).then_some(text)
+    }
+
+    fn partition_stress_subblocks(
+        &self,
+        selection_text: &str,
+        suite: super::subblock_key::SubblockSuite,
+        tier: StressTier,
+    ) -> Result<Option<StressPartition>, FatalGateError> {
+        let now = SubblockSession::current_unix_secs();
+        let guard = self.subblock.lock().map_err(|_| FatalGateError {
+            exit_code: 1,
+            message: "sub-block session lock poisoned".to_owned(),
+        })?;
+        let Some(session) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let groups = parse_stress_selection_by_group(selection_text, session.workspace());
+        if groups.is_empty() {
+            return Ok(None);
+        }
+        let mut part = StressPartition::default();
+        let sides = SideDestinations::default();
+        for ((runner, member), selected_tests) in groups {
+            let spec = session.spec_for(
+                "stress",
+                SubblockKind::Stress {
+                    tier,
+                    runner,
+                    member: member.clone(),
+                    selected_tests: selected_tests.clone(),
+                },
+                suite,
+                Some("ci"),
+            );
+            let slug = format!(
+                "reused-stress-{}-{}",
+                runner.name(),
+                member.replace(['/', ':'], "_")
+            );
+            let ev_abs = self
+                .root
+                .join(self.next_evidence_dir_rel("stress", Some(&slug)));
+            match session.lookup_and_materialize(&spec, &ev_abs, &sides, now) {
+                Ok(Some(mat)) => {
+                    part.reused_ts.record_member(member.clone(), mat.entry.at);
+                    part.reused_any = true;
+                    self.emit_l1_reuse("stress", &mat.entry);
+                }
+                Ok(None) => {
+                    part.missing_groups.insert((runner, member), selected_tests);
+                }
+                Err(err) => {
+                    return Err(FatalGateError {
+                        exit_code: 1,
+                        message: format!(
+                            "Level 1 sub-block lookup failed for stress:{}:{}:{member}: {err:#}",
+                            tier.as_str(),
+                            runner.name()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(Some(part))
+    }
+
+    fn build_stress_run_args(
+        &self,
+        request: &StepExecutionRequest,
+        part: &StressPartition,
+    ) -> Vec<String> {
+        if !part.reused_any {
+            return standard_step_args(request, &self.records);
+        }
+        let earned_rel = request
+            .earned_file
+            .clone()
+            .unwrap_or_else(|| format!("{}.earned", request.planned_head));
+        let earned = format!("{}/{earned_rel}", self.records);
+        let since = if request.action == StepAction::Part {
+            request.previous.clone()
+        } else {
+            String::new()
+        };
+        let mut a = vec![
+            "stress".to_owned(),
+            String::new(),
+            since,
+            if request.action == StepAction::Part {
+                earned
+            } else {
+                String::new()
+            },
+            String::new(),
+        ];
+        let missing_members: BTreeSet<String> =
+            part.missing_groups.keys().map(|(_, m)| m.clone()).collect();
+        a.extend(missing_members);
+        a
+    }
+
+    fn execute_stress_with_l1(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let tier =
+            if std::env::var("GOODFETCH_STRESS_TIER").is_ok_and(|v| v.eq_ignore_ascii_case("t3")) {
+                StressTier::T3
+            } else {
+                StressTier::T2
+            };
+        let Some(selection_text) = self.select_stress_tests(request, tier) else {
+            return self.execute_standard_step(request);
+        };
+        self.clear_evidence("stress");
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let suite = subblock_suite_for("stress", self.form, self.layer_enum());
+        let Some(part) = self.partition_stress_subblocks(&selection_text, suite, tier)? else {
+            return self.execute_standard_step(request);
+        };
+
+        if part.missing_groups.is_empty() && part.reused_any {
+            let target = self.root.join("target");
+            let _ = std::fs::create_dir_all(&target);
+            let _ = std::fs::write(target.join("stress-selection.tsv"), &selection_text);
+            return Ok(RawExecutionResult {
+                raw_exit_status: 0,
+                effective_status: 0,
+                record_status: RecordStatus::Pass,
+                elapsed_secs: 0,
+                failure_class: FailureClass::None,
+                log_path: None,
+                junit_path: None,
+                halt_kind: HaltKind::None,
+                breaker_reason: None,
+                record_evidence: part.reused_ts.to_record_args(),
+                ran_test_step: true,
+                interrupted: false,
+            });
+        }
+
+        let args = self.build_stress_run_args(request, &part);
+        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
+        append_prebuilt_nextest_env(
+            &self.root.join("target/t2-metadata"),
+            self.head_oid.as_deref(),
+            Some("ci"),
+            &mut extra_env_owned,
+        );
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let log_path = self.root.join("target/t2-logs/stress.log");
+        let log_opt = self.fail_fast.then_some(log_path.as_path());
+        let (raw_status, elapsed) = self.run_timed("stress", None, &args, &extra_env, log_opt)?;
+        if self.interrupted() {
+            return Ok(interrupted_result(raw_status, elapsed, log_opt, true));
+        }
+        let result = self.finalize_standard_step_with_evidence(
+            request,
+            "stress",
+            None,
+            &[],
+            &part.reused_ts,
+            log_opt,
+            raw_status,
+            elapsed,
+            started_epoch,
+            true,
+        )?;
+        if result.record_status == RecordStatus::Pass
+            && raw_status == 0
+            && !result.halt_kind.is_halted()
+            && let Ok(mut guard) = self.subblock.lock()
+            && let Some(session) = guard.as_mut()
+        {
+            if part
+                .missing_groups
+                .keys()
+                .any(|(r, _)| *r == Runner::Nextest)
+            {
+                session.refresh_rust_inputs();
+            }
+            let _ = session.record_passing_stress_groups(
+                suite,
+                tier,
+                &part.missing_groups,
+                &self.root.join("target/junit"),
+                SubblockSession::current_unix_secs(),
+            );
+        }
+        Ok(result)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finalizer for standard and L1-backed gate step outcomes"
+    )]
+    fn finalize_standard_step_with_evidence(
+        &self,
+        request: &StepExecutionRequest,
+        step: &str,
+        fresh_ev_dir: Option<&str>,
+        step_evidence_dirs: &[String],
+        reused_ts: &ReusedTimestamps,
+        log_opt: Option<&Path>,
+        raw_status: i32,
+        elapsed: u64,
+        started_epoch: i64,
+        ran_test: bool,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let mut status = raw_status;
+        let manifest_missing =
+            fresh_ev_dir.is_some_and(|dir| !self.require_evidence_manifest(step, dir));
+        if manifest_missing && status == 0 {
+            status = 1;
+        }
+        let dirty_tree = !self.check_worktree_clean(step);
+        if dirty_tree && status == 0 {
+            status = 1;
+        }
+        let inv_failed = !step_evidence_dirs.is_empty()
+            && !manifest_missing
+            && !dirty_tree
+            && !self.inventory_check(
+                step,
+                request.plan_members_raw.as_deref(),
+                step_evidence_dirs,
+            );
+        if inv_failed && status == 0 {
+            status = 1;
+        }
+
+        let mut record_status = if status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        if self.form == Form::T2
+            && request.node.stage == Stage::T2Integration
+            && step == "smoke-journeys"
+            && !manifest_missing
+            && !dirty_tree
+        {
+            let explicit = if step_evidence_dirs.len() == 1 {
+                Some(self.root.join(&step_evidence_dirs[0]))
+            } else {
+                fresh_ev_dir.map(|d| self.root.join(d))
+            };
+            let outcome =
+                self.evaluate_t2_ratchet(step, status, explicit.as_deref(), inv_failed)?;
+            record_status = ratchet_to_record_status(outcome);
+        }
+
+        let (halt_kind, breaker_reason) = if dirty_tree {
+            (
+                HaltKind::DirtyWorktree,
+                self.is_dirty_halted()
+                    .or_else(|| Some(format!("worktree dirtied by {step}"))),
+            )
+        } else if record_status != RecordStatus::Pass
+            && request.node.stage == Stage::T2Integration
+            && self.fail_fast
+            && let Some(reason) =
+                self.check_t2_circuit_breaker(step, raw_status, log_opt, None, step_evidence_dirs)
+        {
+            record_status = RecordStatus::Fail;
+            (HaltKind::CircuitBreaker, Some(reason))
+        } else {
+            (HaltKind::None, None)
+        };
+        let effective_status = effective_exit(record_status, status);
+        let mut evidence = if record_status != RecordStatus::Pass && step == "stress" {
+            stress_record_evidence(&self.root, started_epoch)
+        } else {
+            Vec::new()
+        };
+        if !reused_ts.is_empty() {
+            evidence.extend(reused_ts.to_record_args());
+        }
+
+        Ok(RawExecutionResult {
+            raw_exit_status: raw_status,
+            effective_status,
+            record_status,
+            elapsed_secs: elapsed,
+            failure_class: classify_failure(effective_status, record_status, halt_kind.is_halted()),
+            log_path: log_opt.map(Path::to_path_buf),
+            junit_path: None,
+            halt_kind,
+            breaker_reason,
+            record_evidence: evidence,
+            ran_test_step: ran_test,
+            interrupted: false,
+        })
+    }
+
     fn execute_standard_step(
         &self,
         request: &StepExecutionRequest,
@@ -3210,6 +4670,14 @@ impl StepExecutor for ProcessStepExecutor {
         if step == "docs-site-axe" && node.kind == Kind::Step {
             return self.execute_docs_site_axe(request);
         }
+        if node.kind == Kind::Step && self.has_subblock_session() {
+            match step {
+                "quick" => return self.execute_quick_with_l1(request),
+                "smoke-journeys" => return self.execute_smoke_journeys_with_l1(request),
+                "stress" => return self.execute_stress_with_l1(request),
+                _ => {}
+            }
+        }
         self.execute_standard_step(request)
     }
 
@@ -3228,7 +4696,7 @@ impl StepExecutor for ProcessStepExecutor {
             args.push("--host-tag".to_owned());
             args.push(tag.clone());
         }
-        if result.record_status != RecordStatus::Pass || node.name == "docs-site-axe" {
+        if !result.record_evidence.is_empty() {
             args.extend(result.record_evidence.iter().cloned());
         }
         let status = self
@@ -3798,9 +5266,116 @@ fn resolve_vitest_t2_tags_filter(root: &Path) -> Option<String> {
     selection.vitest_t2_tags_filter().filter(|f| !f.is_empty())
 }
 
+fn open_subblock_session(
+    arguments: &RunArguments,
+    environment: &Environment,
+    abs_root: &Path,
+    run_mode: RunMode,
+    plan_header: &PlanHeader,
+    vitest_t2_tags_filter: Option<&str>,
+) -> Result<(crate::environment::GateCacheEnv, Option<SubblockSession>)> {
+    let cache_env = crate::environment::GateCacheEnv {
+        no_resume: arguments.no_resume || environment.gate_cache.no_resume,
+        full: environment.gate_cache.full,
+    };
+    if !run_mode.is_planned() {
+        return Ok((cache_env, None));
+    }
+    let layer_enum = Layer::from_name(&arguments.layer).unwrap_or(Layer::Merge);
+    let policy = SubblockCachePolicy::from_flags(
+        layer_enum,
+        (cache_env.full, cache_env.no_resume),
+        (arguments.observe_t2, false),
+    );
+    let records_path = if arguments.records.is_empty() {
+        PathBuf::new()
+    } else {
+        environment.path(Path::new(&arguments.records))
+    };
+    let session = SubblockSession::try_open(&SessionParams {
+        root: abs_root,
+        cargo: &environment.cargo,
+        records: &records_path,
+        head: &plan_header.planned_head,
+        host_tag: plan_header.host_tag.as_deref(),
+        layer: layer_enum,
+        policy,
+        explicit_order_seed: environment.order_seed.as_deref(),
+        vitest_t2_tags_filter,
+    })?;
+    Ok((cache_env, session))
+}
+
+fn resolve_abs_root(root: &Path) -> PathBuf {
+    if root.is_absolute() {
+        root.to_path_buf()
+    } else if root == Path::new(".") {
+        std::env::current_dir().unwrap_or_else(|_| root.to_path_buf())
+    } else {
+        std::env::current_dir().map_or_else(|_| root.to_path_buf(), |cwd| cwd.join(root))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal constructor assembling ProcessStepExecutor from resolved run inputs"
+)]
+fn build_process_executor(
+    arguments: &RunArguments,
+    environment: &Environment,
+    abs_root: PathBuf,
+    run_mode: RunMode,
+    plan_header: &PlanHeader,
+    shared_pool: Arc<Mutex<TokenPool>>,
+    docs_site_build_reused: bool,
+    vitest_t2_tags_filter: Option<String>,
+) -> Result<Arc<ProcessStepExecutor>> {
+    let head_oid = crate::git::text(&abs_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let (cache_env, subblock_session) = open_subblock_session(
+        arguments,
+        environment,
+        &abs_root,
+        run_mode,
+        plan_header,
+        vitest_t2_tags_filter.as_deref(),
+    )?;
+    Ok(Arc::new(ProcessStepExecutor {
+        root: abs_root,
+        form: arguments.form,
+        run_mode,
+        layer: arguments.layer.clone(),
+        records: arguments.records.clone(),
+        planned_head: plan_header.planned_head.clone(),
+        host_tag: plan_header.host_tag.clone(),
+        fail_fast: arguments.fail_fast,
+        observe_t2: arguments.observe_t2,
+        cache_env,
+        t2_chunk_size: arguments.t2_chunk_size,
+        budget_cores: arguments.budget_cores,
+        budget_memory_gib: arguments.budget_memory_gib,
+        timing_file: arguments.timing_file.clone(),
+        min_free_gb: arguments.min_free_gb,
+        xtask_bin: arguments.xtask_bin.clone(),
+        active_groups: Arc::new(ActiveProcessGroups::new()),
+        output_lock: Arc::new(Mutex::new(())),
+        shared_pool,
+        evidence_seq: Arc::new(AtomicUsize::new(0)),
+        dirty_worktree_halted: Arc::new(Mutex::new(None)),
+        t2_smoke_evidence: Arc::new(Mutex::new(None)),
+        docs_site_build_reused,
+        vitest_t2_tags_filter,
+        head_oid,
+        subblock: Arc::new(Mutex::new(subblock_session)),
+    }))
+}
+
 /// CLI entry point for `xtask gate run`: executes a planned or unplanned gate
 /// form through the resource-token step DAG scheduler.
-pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
+pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result<ExitCode> {
+    let root = environment.root.as_path();
     signals::install();
 
     let listing_text = std::fs::read_to_string(&arguments.listing_file).with_context(|| {
@@ -3852,44 +5427,26 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         plan_header,
     };
     let shared_pool = config.new_pool();
-    let abs_root = if root.is_absolute() {
-        root.to_path_buf()
-    } else if root == Path::new(".") {
-        std::env::current_dir().unwrap_or_else(|_| root.to_path_buf())
-    } else {
-        std::env::current_dir().map_or_else(|_| root.to_path_buf(), |cwd| cwd.join(root))
-    };
+    let abs_root = resolve_abs_root(root);
     let _ = std::fs::remove_dir_all(abs_root.join("target/t2-metadata"));
-    let head_oid = crate::git::text(&abs_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let executor = Arc::new(ProcessStepExecutor {
-        root: abs_root,
-        form: arguments.form,
+    let executor = match build_process_executor(
+        arguments,
+        environment,
+        abs_root,
         run_mode,
-        layer: arguments.layer.clone(),
-        records: arguments.records.clone(),
-        planned_head: config.plan_header.planned_head.clone(),
-        host_tag: config.plan_header.host_tag.clone(),
-        fail_fast: arguments.fail_fast,
-        observe_t2: arguments.observe_t2,
-        t2_chunk_size: arguments.t2_chunk_size,
-        budget_cores: arguments.budget_cores,
-        budget_memory_gib: arguments.budget_memory_gib,
-        timing_file: arguments.timing_file.clone(),
-        min_free_gb: arguments.min_free_gb,
-        xtask_bin: arguments.xtask_bin.clone(),
-        active_groups: Arc::new(ActiveProcessGroups::new()),
-        output_lock: Arc::new(Mutex::new(())),
-        shared_pool: Arc::clone(&shared_pool),
-        evidence_seq: Arc::new(AtomicUsize::new(0)),
-        dirty_worktree_halted: Arc::new(Mutex::new(None)),
-        t2_smoke_evidence: Arc::new(Mutex::new(None)),
+        &config.plan_header,
+        Arc::clone(&shared_pool),
         docs_site_build_reused,
         vitest_t2_tags_filter,
-        head_oid,
-    });
+    ) {
+        Ok(executor) => executor,
+        Err(err) => {
+            output::error(&format!(
+                "error: failed initializing Level 1 sub-block cache: {err:#}"
+            ));
+            return Ok(ExitCode::from(1));
+        }
+    };
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;
     let summary = match schedule_dag_with_pool(&nodes, &config, &dyn_exec, shared_pool) {

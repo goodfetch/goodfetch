@@ -2,7 +2,9 @@
 //! compaction (`xtask gate cache-gc`, spec `#4371` / `#4373`).
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -198,5 +200,707 @@ fn cache_gc_handles_missing_records_dir_and_preserves_tampered_ledger_without_re
     assert_eq!(
         std::fs::read_to_string(records.join("subblocks.tsv")).unwrap(),
         tampered
+    );
+}
+
+const L1_CARGO_LOCK: &[u8] = br#"version = 4
+
+[[package]]
+name = "crate-a"
+version = "0.1.0"
+
+[[package]]
+name = "crate-b"
+version = "0.1.0"
+
+[[package]]
+name = "crate-c"
+version = "0.1.0"
+"#;
+
+struct L1Fixture {
+    workspace: Workspace,
+    base_head: String,
+    head1: String,
+    _ext: tempfile::TempDir,
+    records: PathBuf,
+    key: PathBuf,
+    calls_log: PathBuf,
+    inventory_log: PathBuf,
+    stand_in_bin: PathBuf,
+}
+
+fn setup_l1_workspace() -> L1Fixture {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"2\"\nmembers = [\"crates/crate-a\", \"crates/crate-b\", \"crates/crate-c\"]\n",
+    );
+    for name in ["crate-a", "crate-b", "crate-c"] {
+        workspace.write(
+            &format!("crates/{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+                .as_bytes(),
+        );
+        workspace.write(
+            &format!("crates/{name}/src/lib.rs"),
+            b"pub fn ok() -> bool { true }\n",
+        );
+    }
+    workspace.write("Cargo.lock", L1_CARGO_LOCK);
+    workspace.write(
+        ".gitignore",
+        b"/target\n/stand-in\n/runner-temp\n/records\n/gate-records\n/gate.key\n",
+    );
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "--message", "base"]);
+    workspace.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let base_head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Commit 1 on branch-1 so a sibling branch-2 from `base_head` is NOT a
+    // descendant of `head1` (forcing `gate plan` to schedule all 3 crates, so
+    // any reuse proves Level 1 sub-block caching rather than step-level reuse).
+    workspace.git(&["checkout", "--quiet", "-b", "branch-1"]);
+    workspace.write(
+        "crates/crate-a/src/lib.rs",
+        b"pub fn ok() -> bool { 1 == 1 }\n",
+    );
+    workspace.git(&["add", "crates/crate-a/src/lib.rs"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "--message", "commit 1"]);
+    let head1 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let ext = tempfile::TempDir::new().unwrap();
+    let records = ext.path().join("gate-records");
+    let key = ext.path().join("gate.key");
+    let calls_log = ext.path().join("calls.log");
+    let inventory_log = ext.path().join("inventory.log");
+    let stand_in_bin = ext.path().join("bin");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&stand_in_bin).unwrap();
+    write_l1_stand_in_just(&stand_in_bin, &calls_log, &inventory_log, &records, &key);
+
+    // Provide complete Cargo dep-info so subblock_key produces unpinned cross-commit keys.
+    write_l1_dep_info(&workspace);
+
+    L1Fixture {
+        workspace,
+        base_head,
+        head1,
+        _ext: ext,
+        records,
+        key,
+        calls_log,
+        inventory_log,
+        stand_in_bin,
+    }
+}
+
+fn write_l1_stand_in_just(
+    stand_in_bin: &Path,
+    calls_log: &Path,
+    inventory_log: &Path,
+    records: &Path,
+    key: &Path,
+) {
+    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let just_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+while [[ ${{1:-}} == *=* ]]; do shift; done
+echo "$*" >> "{calls}"
+cmd="${{1:-}}"
+case "$cmd" in
+  _gate-steps)
+    exec "{xtask}" gate steps --form "$2"
+    ;;
+  _gate-plan)
+    exec "{xtask}" gate plan --records "{records}" --key "{key}" --now "${{TEST_GATE_NOW:-1700000000}}" --form "$2" --layer "$3" --head-repository "" --runner-image "" --environment ""
+    ;;
+  _gate-record)
+    by="$2"; head="$3"; step="$4"; status="$5"; shift 5
+    exec "{xtask}" gate record --records "{records}" --key "{key}" --by "$by" --head "$head" --now "${{TEST_GATE_NOW:-1700000000}}" --step "$step" --status "$status" "$@"
+    ;;
+  _gate-close)
+    head="$2"; shift 2
+    exec "{xtask}" gate close --records "{records}" --key "{key}" --head "$head" "$@"
+    ;;
+  _gate-validate-evidence)
+    exec "{xtask}" gate validate-evidence --dir "$2"
+    ;;
+  _gate-docs-axe)
+    shift
+    exec "{xtask}" gate docs-axe "$@"
+    ;;
+  docs-site-build)
+    mkdir -p target/docs-site/build
+    printf '<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>\n' >target/docs-site/build/sitemap.xml
+    printf '<html><body>ok</body></html>\n' >target/docs-site/build/index.html
+    exit 0
+    ;;
+  docs-site-axe)
+    mkdir -p target/junit
+    {{
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">'
+      for theme in light dark; do
+        for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+          printf '<testcase classname="website/tests/pages.spec.ts" name="in the %s theme › every page of next passes axe (shard %s/16)" time="0.1"><system-out>goodfetch-docs-axe-pass\t%s\t/</system-out></testcase>' "$theme" "$shard" "$theme"
+        done
+      done
+      printf '</testsuite></testsuites>\n'
+    }} >target/junit/playwright-docs-axe.xml
+    exit 0
+    ;;
+  _gate-inventory)
+    echo "$*" >> "{inv_log}"
+    exit 0
+    ;;
+  _gate-evaluate-ratchet)
+    exit 0
+    ;;
+  _gate-circuit-breaker)
+    exit 0
+    ;;
+  _gate-ingest-results | _skips-report | _os-services | _test-tools | _docs-samples-extract | _docs-samples-check | _test-nextest-prepare | _test-doctests)
+    exit 0
+    ;;
+  _quarantine-exclude)
+    echo '{{}}'
+    exit 0
+    ;;
+  _test-unreferenced-snapshots)
+    # Verify every requested crate has a reference file (reused or fresh) in references_dir.
+    refs_dir="$3"
+    shift 3
+    all_refs=$(cat "$refs_dir"/*.txt 2>/dev/null || true)
+    for krate in "$@"; do
+      if ! grep -q "crates/$krate/snapshots/ok.snap" <<< "$all_refs"; then
+        echo "missing snapshot ref for $krate in $refs_dir (saw: $all_refs)" >&2
+        exit 1
+      fi
+    done
+    exit 0
+    ;;
+  features-audit)
+    # Verify every crate's exercise record is present in target/test-records/.
+    for krate in crate-a crate-b crate-c; do
+      if [[ ! -f "target/test-records/$krate.jsonl" ]]; then
+        echo "missing test-record for $krate in target/test-records/" >&2
+        exit 1
+      fi
+    done
+    exit 0
+    ;;
+  test)
+    suite="$2"
+    shift 2
+    runner="nextest"
+    crates=()
+    for arg in "$@"; do
+      case "$arg" in
+        --vitest-only) runner="vitest" ;;
+        --playwright-only) runner="playwright" ;;
+        --pytest-only) runner="pytest" ;;
+        --shuffled-all | --rust-only) ;;
+        *) crates+=("$arg") ;;
+      esac
+    done
+    ev_dir="${{GOODFETCH_EVIDENCE_DIR:-}}"
+    if [[ -n "$ev_dir" ]]; then
+      mkdir -p "$ev_dir"
+      if [[ "$runner" == "nextest" ]]; then
+        xml_path="$ev_dir/nextest.xml"
+        {{
+          echo '<?xml version="1.0" encoding="UTF-8"?>'
+          echo "<testsuites tests=\"${{#crates[@]}}\" failures=\"0\" errors=\"0\" time=\"0.010\">"
+          for krate in "${{crates[@]}}"; do
+            echo "  <testsuite name=\"$krate::unit\" tests=\"1\" failures=\"0\" errors=\"0\" time=\"0.005\">"
+            echo "    <testcase name=\"ok\" classname=\"$krate::unit\" time=\"0.005\"/>"
+            echo "  </testsuite>"
+          done
+          echo '</testsuites>'
+        }} > "$xml_path"
+        if [[ -n "${{INSTA_SNAPSHOT_REFERENCES_FILE:-}}" ]]; then
+          mkdir -p "$(dirname "$INSTA_SNAPSHOT_REFERENCES_FILE")"
+          for krate in "${{crates[@]}}"; do
+            echo "$PWD/crates/$krate/snapshots/ok.snap" >> "$INSTA_SNAPSHOT_REFERENCES_FILE"
+          done
+        fi
+        if [[ "$suite" == "pre-merge" ]]; then
+          mkdir -p target/test-records
+          for krate in "${{crates[@]}}"; do
+            printf '{{"test":"%s::unit ok"}}\n' "$krate" > "target/test-records/$krate.jsonl"
+          done
+        fi
+      else
+        xml_path="$ev_dir/$runner.xml"
+        echo '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="0" failures="0" errors="0"></testsuites>' > "$xml_path"
+      fi
+      printf '{{"schema_version":1,"invocation_id":"inv","step":"%s","chunk":"%s","exit_status":0,"runners":[{{"runner":"%s","exit_status":0,"junit_paths":["%s.xml"]}}],"non_test_failures":[]}}\n' \
+        "${{GOODFETCH_EVIDENCE_STEP:-$suite}}" "${{GOODFETCH_EVIDENCE_CHUNK:-main}}" "$runner" "$runner" \
+        > "$ev_dir/manifest.json"
+    fi
+    exit 0
+    ;;
+  journeys)
+    ev_dir="${{GOODFETCH_EVIDENCE_DIR:-}}"
+    if [[ -n "$ev_dir" ]]; then
+      mkdir -p "$ev_dir"
+      echo '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::smoke" tests="1" failures="0" errors="0"><testcase name="smoke_ok" classname="crate-a::smoke" time="0.001"/></testsuite></testsuites>' > "$ev_dir/nextest.xml"
+      printf '{{"schema_version":1,"invocation_id":"smoke","step":"smoke-journeys","chunk":null,"exit_status":0,"runners":[{{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}}],"non_test_failures":[]}}\n' > "$ev_dir/manifest.json"
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        calls = calls_log.display(),
+        inv_log = inventory_log.display(),
+        xtask = xtask,
+        records = records.display(),
+        key = key.display(),
+    );
+    let just_path = stand_in_bin.join("just");
+    std::fs::write(&just_path, just_script).unwrap();
+    std::fs::set_permissions(&just_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_l1_dep_info(workspace: &Workspace) {
+    for (crate_name, dep_stem) in [
+        ("crate-a", "crate_a"),
+        ("crate-b", "crate_b"),
+        ("crate-c", "crate_c"),
+    ] {
+        let src = workspace
+            .path()
+            .join(format!("crates/{crate_name}/src/lib.rs"));
+        workspace.write(
+            &format!("target/debug/deps/lib{dep_stem}-0000000000000001.d"),
+            format!(
+                "target/debug/deps/lib{dep_stem}-0000000000000001.rlib: {}\n",
+                src.display()
+            )
+            .as_bytes(),
+        );
+        workspace.write(
+            &format!("target/debug/deps/{dep_stem}-0000000000000001.d"),
+            format!(
+                "target/debug/deps/{dep_stem}-0000000000000001: {}\n",
+                src.display()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+fn run_pre_merge_script(
+    fx: &L1Fixture,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String, Vec<String>, Vec<String>) {
+    let _ = std::fs::remove_file(&fx.calls_log);
+    let _ = std::fs::remove_file(&fx.inventory_log);
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script = repo_root.join("ci/pre-merge.sh");
+    let path_env = format!(
+        "{}:{}",
+        fx.stand_in_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = fx.workspace.command("bash");
+    cmd.arg(&script)
+        .arg("--xtask")
+        .arg(env!("CARGO_BIN_EXE_xtask"))
+        .args(args)
+        .env("PATH", path_env)
+        .env("CARGO", env!("CARGO"))
+        .env("GOODFETCH_GATE_CGROUP", "off")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_T2_CHUNK_SIZE", "2")
+        .env("GOODFETCH_GATE_CORES", "12")
+        .env("GOODFETCH_GATE_MEMORY_HIGH_GB", "45")
+        .env("GOODFETCH_GATE_RECORDS", &fx.records)
+        .env("GOODFETCH_GATE_KEY", &fx.key);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let code = out.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let calls = std::fs::read_to_string(&fx.calls_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let inv = std::fs::read_to_string(&fx.inventory_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (code, stdout, stderr, calls, inv)
+}
+
+fn checkout_sibling_modifying_crate_a(fx: &L1Fixture, branch: &str, body: &[u8]) -> String {
+    fx.workspace
+        .git(&["checkout", "--quiet", "-b", branch, &fx.base_head]);
+    fx.workspace.write("crates/crate-a/src/lib.rs", body);
+    fx.workspace.git(&["add", "crates/crate-a/src/lib.rs"]);
+    fx.workspace.git(&[
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--message",
+        "modify crate-a on sibling branch",
+    ]);
+    write_l1_dep_info(&fx.workspace);
+    fx.workspace.git(&["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+#[test]
+fn cross_commit_l1_reuse_in_t2_suite_reuses_untouched_crates_invalidates_edited_crate_and_clamps_record_at()
+ {
+    let fx = setup_l1_workspace();
+
+    // Run 1 on branch-1 (`head1`) populates signed `<records>/subblocks.tsv`.
+    let (code1, out1, err1, calls1, _) =
+        run_pre_merge_script(&fx, &["t2"], &[("TEST_GATE_NOW", "1700000000")]);
+    assert_eq!(code1, 0, "run 1 failed:\nstdout:\n{out1}\nstderr:\n{err1}");
+    assert!(
+        calls1
+            .iter()
+            .any(|c| c.starts_with("test t2") && c.contains("crate-b")),
+        "expected cold run 1 to execute crate-b: {calls1:?}"
+    );
+    let ledger1 = std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap();
+    for expected in [
+        "nextest:crate-a",
+        "nextest:crate-b",
+        "nextest:crate-c",
+        "rustdoc:crate-a",
+        "rustdoc:crate-b",
+        "rustdoc:crate-c",
+    ] {
+        assert!(
+            ledger1.contains(expected),
+            "expected run 1 to persist L1 entry {expected} in subblocks.tsv:\n{ledger1}"
+        );
+    }
+
+    // Sibling branch-2 edits ONLY `crate-a` and is NOT a descendant of `head1`,
+    // so `gate plan` schedules all 3 crates; L1 must reuse `crate-b` & `crate-c`.
+    let head2 =
+        checkout_sibling_modifying_crate_a(&fx, "branch-2", b"pub fn ok() -> bool { 2 == 2 }\n");
+    let far_future_now = "2500000000";
+    let (code2, out2, err2, calls2, inv2) =
+        run_pre_merge_script(&fx, &["t2"], &[("TEST_GATE_NOW", far_future_now)]);
+    assert_eq!(code2, 0, "run 2 failed:\nstdout:\n{out2}\nstderr:\n{err2}");
+
+    let test_t2_rust_calls: Vec<&String> = calls2
+        .iter()
+        .filter(|c| c.starts_with("test t2 ") && !c.contains("-only"))
+        .collect();
+    assert!(
+        test_t2_rust_calls.iter().any(|c| c.contains("crate-a")),
+        "expected modified crate-a to run fresh on head2: {test_t2_rust_calls:?}"
+    );
+    assert!(
+        !test_t2_rust_calls
+            .iter()
+            .any(|c| c.contains("crate-b") || c.contains("crate-c")),
+        "expected untouched crate-b & crate-c to be reused from L1 (never executed): {test_t2_rust_calls:?}"
+    );
+    assert!(
+        out2.contains("reused L1 sub-block nextest:crate-b")
+            && out2.contains("reused L1 sub-block nextest:crate-c"),
+        "expected L1 reuse diagnostics in stdout:\n{out2}"
+    );
+
+    // Inventory MUST run over the union (materialized reused dirs + fresh crate-a dir).
+    let t2_inv = inv2
+        .iter()
+        .find(|line| line.contains("--step t2-suite"))
+        .expect("expected _gate-inventory call for t2-suite");
+    assert!(
+        t2_inv.contains("reused-nextest-crate-b")
+            && t2_inv.contains("reused-nextest-crate-c")
+            && t2_inv.contains("t2-suite-chunk-1"),
+        "expected inventory to cover union of reused + fresh evidence dirs: {t2_inv}"
+    );
+
+    // Recorded unit timestamps for reused crates must be clamped below `far_future_now`.
+    let record_file = std::fs::read_dir(&fx.records)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(&head2)
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"))
+            })
+        })
+        .expect("expected signed gate record for head2");
+    let record_text = std::fs::read_to_string(&record_file).unwrap();
+    let at_of = |unit: &str| -> u64 {
+        record_text
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let cols: Vec<&str> = line.split('\t').collect();
+                (cols.first().copied() == Some(unit))
+                    .then(|| cols.get(4).and_then(|s| s.parse::<u64>().ok()))
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing recorded unit {unit} in:\n{record_text}"))
+    };
+    let at_a = at_of("t2-suite:crate-a");
+    let at_b = at_of("t2-suite:crate-b");
+    let at_c = at_of("t2-suite:crate-c");
+    assert_eq!(at_a, 2_500_000_000, "fresh crate-a should record at now");
+    assert!(
+        at_b < 2_500_000_000 && at_c < 2_500_000_000,
+        "reused crate-b ({at_b}) and crate-c ({at_c}) must be clamped to reused subblock timestamp"
+    );
+    let _ = &fx.head1;
+}
+
+#[test]
+fn pre_merge_l1_reuse_unions_cached_and_fresh_insta_refs_and_test_records() {
+    let fx = setup_l1_workspace();
+
+    // Run 1 (`pre-merge` via Form::All) writes per-crate insta-refs.txt + test-records/.
+    let (code1, out1, err1, _, _) =
+        run_pre_merge_script(&fx, &["all"], &[("TEST_GATE_NOW", "1700000000")]);
+    assert_eq!(
+        code1, 0,
+        "pre-merge run 1 failed:\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+
+    // Clear target/test-records so run 2 proves cached records are restored from L1.
+    let _ = std::fs::remove_dir_all(fx.workspace.path().join("target/test-records"));
+    let _head2 = checkout_sibling_modifying_crate_a(
+        &fx,
+        "branch-pre-merge",
+        b"pub fn ok() -> bool { 3 == 3 }\n",
+    );
+
+    // Run 2 reuses crate-b & crate-c; our stand-in `_test-unreferenced-snapshots`
+    // and `features-audit` fail unless all 3 crates' refs & exercise records exist.
+    let (code2, out2, err2, calls2, _) =
+        run_pre_merge_script(&fx, &["all"], &[("TEST_GATE_NOW", "1700000060")]);
+    assert_eq!(
+        code2, 0,
+        "pre-merge run 2 failed:\nstdout:\n{out2}\nstderr:\n{err2}"
+    );
+
+    let rust_calls: Vec<&String> = calls2
+        .iter()
+        .filter(|c| c.starts_with("test pre-merge ") && !c.contains("-only"))
+        .collect();
+    assert!(
+        rust_calls.iter().any(|c| c.contains("crate-a")),
+        "expected crate-a to run fresh: {rust_calls:?}"
+    );
+    assert!(
+        !rust_calls
+            .iter()
+            .any(|c| c.contains("crate-b") || c.contains("crate-c")),
+        "expected crate-b & crate-c to be reused in pre-merge: {rust_calls:?}"
+    );
+    assert!(
+        calls2.iter().any(|c| {
+            c.starts_with("_test-unreferenced-snapshots")
+                && c.contains("crate-a")
+                && c.contains("crate-b")
+                && c.contains("crate-c")
+        }),
+        "expected _test-unreferenced-snapshots to check union of all 3 crates: {calls2:?}"
+    );
+    assert!(
+        fx.workspace
+            .path()
+            .join("target/test-records/crate-b.jsonl")
+            .is_file()
+            && fx
+                .workspace
+                .path()
+                .join("target/test-records/crate-c.jsonl")
+                .is_file(),
+        "expected L1 materialize to restore crate-b & crate-c exercise records into target/test-records/"
+    );
+}
+
+struct BypassCase<'a> {
+    label: &'a str,
+    call_prefix: &'a str,
+    args: &'a [&'a str],
+    extra_env: &'a [(&'a str, &'a str)],
+}
+
+#[test]
+fn l1_bypass_under_no_resume_full_observe_t2_and_release_layer() {
+    let fx = setup_l1_workspace();
+
+    // Populate L1 cache on head1 for both `t2-suite` and `pre-merge`.
+    let (code1, out1, err1, _, _) =
+        run_pre_merge_script(&fx, &["t2"], &[("TEST_GATE_NOW", "1700000000")]);
+    assert_eq!(
+        code1, 0,
+        "seed t2 run failed:\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+    let (code1_all, out1_all, err1_all, _, _) =
+        run_pre_merge_script(&fx, &["all"], &[("TEST_GATE_NOW", "1700000030")]);
+    assert_eq!(
+        code1_all, 0,
+        "seed pre-merge run failed:\nstdout:\n{out1_all}\nstderr:\n{err1_all}"
+    );
+    let ledger_before = std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap();
+
+    let cases = [
+        BypassCase {
+            label: "cli --no-resume",
+            call_prefix: "test t2 ",
+            args: &["--no-resume", "t2"],
+            extra_env: &[],
+        },
+        BypassCase {
+            label: "env GOODFETCH_GATE_NO_RESUME=1",
+            call_prefix: "test t2 ",
+            args: &["t2"],
+            extra_env: &[("GOODFETCH_GATE_NO_RESUME", "1")],
+        },
+        BypassCase {
+            label: "env GOODFETCH_GATE_FULL=1",
+            call_prefix: "test t2 ",
+            args: &["t2"],
+            extra_env: &[("GOODFETCH_GATE_FULL", "1")],
+        },
+        BypassCase {
+            label: "env GOODFETCH_OBSERVE_T2=1",
+            call_prefix: "test t2 ",
+            args: &["t2"],
+            extra_env: &[("GOODFETCH_OBSERVE_T2", "1")],
+        },
+        BypassCase {
+            label: "layer release",
+            call_prefix: "test pre-merge ",
+            args: &["all"],
+            extra_env: &[("GOODFETCH_GATE_LAYER", "release")],
+        },
+    ];
+
+    for (idx, case) in cases.iter().enumerate() {
+        let BypassCase {
+            label,
+            call_prefix,
+            args,
+            extra_env,
+        } = *case;
+        let branch_name = format!("branch-bypass-{idx}");
+        let body = format!("pub fn ok() -> bool {{ {} == {} }}\n", idx + 10, idx + 10);
+        let _head = checkout_sibling_modifying_crate_a(&fx, &branch_name, body.as_bytes());
+        let mut env_vec = vec![("TEST_GATE_NOW", "1700000120")];
+        env_vec.extend_from_slice(extra_env);
+        let (code, out, err, calls, _) = run_pre_merge_script(&fx, args, &env_vec);
+        assert_eq!(code, 0, "{label} failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(
+            !out.contains("reused L1 sub-block"),
+            "{label} must bypass L1 reuse completely:\n{out}"
+        );
+        let rust_calls: String = calls
+            .iter()
+            .filter(|c| c.starts_with(call_prefix) && !c.contains("-only"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        for krate in ["crate-a", "crate-b", "crate-c"] {
+            assert!(
+                rust_calls.contains(krate),
+                "{label} must execute {krate} fresh (no L1 skip):\n{rust_calls}"
+            );
+        }
+        let ledger_after = std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap();
+        assert_eq!(
+            ledger_after, ledger_before,
+            "{label} must never write new entries to subblocks.tsv"
+        );
+    }
+}
+
+#[test]
+fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal_plan() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let vars_script = repo_root.join("ci/gate-variables.sh");
+
+    let without = Command::new("bash")
+        .arg(&vars_script)
+        .env_remove("GOODFETCH_GATE_NO_RESUME")
+        .output()
+        .unwrap();
+    assert!(without.status.success());
+    let with = Command::new("bash")
+        .arg(&vars_script)
+        .env("GOODFETCH_GATE_NO_RESUME", "1")
+        .output()
+        .unwrap();
+    assert!(with.status.success());
+    assert_eq!(
+        without.stdout, with.stdout,
+        "GOODFETCH_GATE_NO_RESUME must be excluded by ci/gate-variables.sh"
+    );
+
+    // Verify `xtask gate journal plan` honors `GOODFETCH_GATE_NO_RESUME=1` via Environment.
+    let workspace = Workspace::from_fixture("empty");
+    let records = workspace.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let key_path = workspace.path().join("gate.key");
+    std::fs::write(&key_path, format!("{KEY_HEX}\n")).unwrap();
+    let expected_file = workspace.path().join("expected.txt");
+    std::fs::write(&expected_file, "crate_a::unit ok\n").unwrap();
+    let content_key = "a".repeat(64);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(workspace.path())
+        .env("GOODFETCH_GATE_NO_RESUME", "1")
+        .args([
+            "gate",
+            "journal",
+            "plan",
+            "--records",
+            records.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--head",
+            ORIGIN,
+            "--host",
+            HOST,
+            "--step",
+            "t2-suite",
+            "--subblock",
+            "nextest:crate-a",
+            "--runner",
+            "nextest",
+            "--content-key",
+            &content_key,
+            "--expected-file",
+            expected_file.to_str().unwrap(),
+            "--package",
+            "crate-a",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "journal plan failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("--no-resume bypassed Level 2 journal"),
+        "expected GOODFETCH_GATE_NO_RESUME=1 to bypass Level 2 journal:\n{stdout}"
     );
 }

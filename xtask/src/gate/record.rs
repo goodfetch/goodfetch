@@ -156,6 +156,32 @@ pub(crate) struct Arguments {
     /// ledger slot instead of relying on `<head>.active` (`E3`).
     #[arg(long)]
     host_tag: Option<String>,
+    /// Unix timestamps of Level 1 reused sub-blocks backing this step (`#4374`):
+    /// clamps every passing unit's recorded `at` to `min(reused_at..., now)` so
+    /// chained reuse can never outlive 24h `MAX_AGE`.
+    #[arg(long = "reused-subblock-at")]
+    reused_subblock_at: Vec<u64>,
+    /// Per-member Level 1 reused sub-block timestamp (`<member>=<unix_secs>`,
+    /// repeatable; `#4374`): clamps that member's recorded passing `at` to
+    /// `min(reused_at..., now)`.
+    #[arg(long = "member-reused-at", value_parser = parse_member_reused_at)]
+    member_reused_at: Vec<(String, u64)>,
+}
+
+fn parse_member_reused_at(raw: &str) -> Result<(String, u64)> {
+    let Some((member, ts_raw)) = raw.rsplit_once('=') else {
+        bail!("invalid --member-reused-at {raw:?}: expected `<member>=<unix_secs>`");
+    };
+    let member = member.trim();
+    anyhow::ensure!(
+        !member.is_empty(),
+        "invalid --member-reused-at {raw:?}: member name must not be empty"
+    );
+    let ts: u64 = ts_raw
+        .trim()
+        .parse()
+        .with_context(|| format!("parsing timestamp in --member-reused-at {raw:?}"))?;
+    Ok((member.to_owned(), ts))
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -184,6 +210,8 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         waived,
         pages_file,
         host_tag,
+        reused_subblock_at,
+        member_reused_at,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
@@ -197,46 +225,27 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
     );
     let resolved_pages_file = pages_file.map(|path| environment.path(&path));
     // The step's crates are read only for a result they can change.
-    let evidence = if matches!(status, Status::Fail | Status::Waived)
-        && step.per_member()
-        && (!resolved_junit.is_empty() || selection.is_some())
-    {
-        let members = WorkspaceMembers::read(&environment.cargo, root)?;
-        let crates = members
-            .all()
-            .filter(|(_, kind)| *kind == affected::Kind::Crate)
-            .map(|(name, _)| name)
-            .collect();
-        // The Pre-merge suite judges unreferenced insta snapshots,
-        // which cargo-insta does only once every test passed.
-        let unjudged = if step == Step::PreMerge {
-            snapshot_holders(root, &members)?
-        } else {
-            BTreeSet::new()
-        };
-        Some(Evidence {
-            junit: resolved_junit.clone(),
-            stress: selection
-                .zip(red_commands)
-                .map(|(selection, red_commands)| StressEvidence {
-                    selection: environment.path(&selection),
-                    red_commands: environment.path(&red_commands),
-                }),
-            started,
-            crates,
-            unjudged,
-            halted,
-            allow_empty_nextest_failures: status == Status::Waived && has_non_rust_junit_failure,
-        })
-    } else {
-        None
-    };
+    let evidence = build_failure_evidence(
+        environment,
+        step,
+        status,
+        &resolved_junit,
+        selection,
+        red_commands,
+        started,
+        halted,
+        has_non_rust_junit_failure,
+    )?;
     let reused = reused_origin.map(|origin| ReusedDocsAxe {
         origin,
         tree: reused_tree.expect("invariant: clap requires --reused-tree with --reused-origin"),
         at: reused_at.expect("invariant: clap requires --reused-at with --reused-origin"),
         by: reused_by.expect("invariant: clap requires --reused-by with --reused-origin"),
     });
+    let mut member_reused_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for (member, ts) in member_reused_at {
+        member_reused_map.entry(member).or_default().push(ts);
+    }
     record_run(
         root,
         &environment.path(&records),
@@ -260,8 +269,63 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
                 observe_t2,
                 waived,
             },
+            reused_subblock_at,
+            member_reused_at: member_reused_map,
         },
     )
+}
+
+/// Builds per-member failure/waiver attribution evidence when a per-member
+/// step did not pass cleanly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling attribution evidence CLI arguments for record::run"
+)]
+fn build_failure_evidence(
+    environment: &Environment,
+    step: Step,
+    status: Status,
+    resolved_junit: &[PathBuf],
+    selection: Option<PathBuf>,
+    red_commands: Option<PathBuf>,
+    started: Option<u64>,
+    halted: bool,
+    has_non_rust_junit_failure: bool,
+) -> Result<Option<Evidence>> {
+    if !matches!(status, Status::Fail | Status::Waived)
+        || !step.per_member()
+        || (resolved_junit.is_empty() && selection.is_none())
+    {
+        return Ok(None);
+    }
+    let root = environment.root.as_path();
+    let members = WorkspaceMembers::read(&environment.cargo, root)?;
+    let crates = members
+        .all()
+        .filter(|(_, kind)| *kind == affected::Kind::Crate)
+        .map(|(name, _)| name)
+        .collect();
+    // The Pre-merge suite judges unreferenced insta snapshots,
+    // which cargo-insta does only once every test passed.
+    let unjudged = if step == Step::PreMerge {
+        snapshot_holders(root, &members)?
+    } else {
+        BTreeSet::new()
+    };
+    Ok(Some(Evidence {
+        junit: resolved_junit.to_vec(),
+        stress: selection
+            .zip(red_commands)
+            .map(|(selection, red_commands)| StressEvidence {
+                selection: environment.path(&selection),
+                red_commands: environment.path(&red_commands),
+            }),
+        started,
+        crates,
+        unjudged,
+        halted,
+        allow_empty_nextest_failures: status == Status::Waived && has_non_rust_junit_failure,
+    }))
 }
 
 /// Metadata for a reused content-keyed `docs-site-axe` pass.
@@ -399,6 +463,10 @@ struct Recorded {
     evidence: Option<Evidence>,
     /// Content-keyed recording parameters for `Step::DocsSiteAxe`.
     docs_axe: DocsAxeEvidence,
+    /// Step-wide Level 1 reused sub-block timestamps for `clamp_reused_at`.
+    reused_subblock_at: Vec<u64>,
+    /// Per-member Level 1 reused sub-block timestamps for `clamp_reused_at`.
+    member_reused_at: BTreeMap<String, Vec<u64>>,
 }
 
 /// The crates whose folders hold a committed insta snapshot (`.snap`).
@@ -473,6 +541,7 @@ fn build_unit_outcome(
     (head, tree, now, by): (&str, &str, u64, Layer),
     earned: &BTreeMap<String, super::plan::EarnedPasses>,
     scoped: Option<&(String, u64)>,
+    reused_subblocks: (&[u64], &BTreeMap<String, Vec<u64>>),
     member: Option<&str>,
     unit_status: Status,
 ) -> Outcome {
@@ -483,12 +552,30 @@ fn build_unit_outcome(
     // A scoped pass inherits its backing ancestor's timestamp (clamped to
     // `now`) so chained scoped runs can never launder past `MAX_AGE`.
     let scoped_pass = scoped.filter(|_| member.is_none() && unit_status.is_pass());
-    let at = if let Some(passes) = counted {
+    let base_at = if let Some(passes) = counted {
         passes.at
     } else if let Some((_, ancestor_at)) = scoped_pass {
         (*ancestor_at).min(now)
     } else {
         now
+    };
+    let at = if unit_status.is_pass() {
+        let (step_reused, member_reused) = reused_subblocks;
+        let mut reused_ats: Vec<u64> = step_reused.to_vec();
+        if let Some(m) = member {
+            if let Some(exact) = member_reused.get(m) {
+                reused_ats.extend_from_slice(exact);
+            }
+            let bare = affected::strip_runner_prefix(m);
+            if bare != m
+                && let Some(stripped) = member_reused.get(bare)
+            {
+                reused_ats.extend_from_slice(stripped);
+            }
+        }
+        super::subblock_cache::clamp_reused_at(reused_ats, base_at)
+    } else {
+        base_at
     };
     Outcome {
         status: unit_status,
@@ -518,6 +605,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         unhalted_non_test_failure,
         evidence,
         docs_axe,
+        reused_subblock_at,
+        member_reused_at,
     } = recorded;
     let id = runs::resolve_key(records, head, host_tag.as_deref())?;
     let plan_file = runs::plan_file_for(records, &id);
@@ -562,6 +651,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             (head, &tree, *now, *by),
             &earned,
             scoped.as_ref(),
+            (reused_subblock_at.as_slice(), member_reused_at),
             member,
             unit_status,
         )

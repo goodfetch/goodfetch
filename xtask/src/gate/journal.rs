@@ -3200,7 +3200,8 @@ fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<Exit
         }
     }
 
-    let (journal_opt, invalidation_reason) = if arguments.no_resume {
+    let no_resume = arguments.no_resume || environment.gate_cache.no_resume;
+    let (journal_opt, invalidation_reason) = if no_resume {
         (
             None,
             Some("--no-resume bypassed Level 2 journal".to_owned()),

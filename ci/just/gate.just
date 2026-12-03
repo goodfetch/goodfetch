@@ -108,8 +108,9 @@ preflight:
 # a test reads the change (`gate=full`). Only the owner asks for the full
 # gate, `just pre-merge all`, which starts with `just quick all`'s lint and
 # runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
-# (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
-# `main` since the backstop's last green run (ci/merge-cap.sh) unless the
+# (ADR 0135's note of 2026-11-26). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
+# to force fresh execution bypassing Level 1/Level 2 resume caches. It refuses
+# once 10 merges have landed on `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS

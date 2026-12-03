@@ -43,6 +43,14 @@ pub(crate) struct TrackedBuildEnv {
     pub(crate) tmpdir: Option<String>,
 }
 
+/// Gate resume and cache bypass flags read once from the process environment
+/// (`GOODFETCH_GATE_NO_RESUME`, `GOODFETCH_GATE_FULL`; ADR 0059, `#4374`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GateCacheEnv {
+    pub(crate) no_resume: bool,
+    pub(crate) full: bool,
+}
+
 /// Target-pool configuration variables read from the process environment once
 /// by `main` (ADR 0059; spec #4360).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,6 +133,8 @@ pub(crate) struct Environment {
     pub(crate) xtask_bin: Option<PathBuf>,
     /// `GOODFETCH_GATE_CORES`, when set and valid: gate core budget override.
     pub(crate) gate_cores: Option<usize>,
+    /// Gate cache & resume bypass flags (`GOODFETCH_GATE_NO_RESUME`, `GOODFETCH_GATE_FULL`).
+    pub(crate) gate_cache: GateCacheEnv,
     /// Non-secret tracked gate build environment variables (`ci/gate-build-env.sh`).
     pub(crate) tracked_build_env: TrackedBuildEnv,
     /// Target-pool configuration variables (`GOODFETCH_GATE_TARGET_*`, `GOODFETCH_GATE_MIN_FREE_GB`).
@@ -198,6 +208,10 @@ impl Environment {
                 .and_then(|value| value.into_string().ok())
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|cores| *cores > 0),
+            gate_cache: GateCacheEnv {
+                no_resume: is_truthy_flag(variable("GOODFETCH_GATE_NO_RESUME").as_deref()),
+                full: variable("GOODFETCH_GATE_FULL").is_some_and(|value| !value.is_empty()),
+            },
             tracked_build_env: TrackedBuildEnv {
                 cargo_incremental: variable("CARGO_INCREMENTAL")
                     .and_then(|value| value.into_string().ok()),
@@ -256,4 +270,17 @@ impl Environment {
 /// Whether `name` is a Goodfetch variable.
 fn is_goodfetch(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with("GOODFETCH_")
+}
+
+/// Whether an optional flag environment variable is set to a truthy value
+/// (non-empty and not `"0"`, `"false"`, or `"no"`).
+fn is_truthy_flag(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+    })
 }

@@ -182,6 +182,9 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
          if [ -n \"$GOODFETCH_GATE_HOSTED_RECORDS\" ]; then\n\
            echo \"hosted records of $GOODFETCH_GATE_REPOSITORY:$(cd \"$GOODFETCH_GATE_HOSTED_RECORDS\" && find . -type f | sort | tr '\\n' ' ')\" >>\"{calls}\"\n\
          fi\n\
+         if [ -n \"${{GOODFETCH_GATE_NO_RESUME:-}}\" ] && [ -f \"{record_no_resume}\" ]; then\n\
+           echo \"no-resume $GOODFETCH_GATE_NO_RESUME\" >>\"{calls}\"\n\
+         fi\n\
          if [ \"$1\" = pre-merge ]; then\n\
            alone=\"\"\n\
            if mkdir \"{running}\" 2>/dev/null; then alone=1; else echo \"$*\" >>\"{together}\"; fi\n\
@@ -252,6 +255,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         orphan_fd8 = folder.join("orphan-fd8").display(),
         orphan_pid = folder.join("orphan-pid").display(),
         fd8_state = folder.join("fd8-state").display(),
+        record_no_resume = folder.join("record-no-resume").display(),
     )
 }
 
@@ -529,7 +533,46 @@ fn after_a_green_gate_the_target_is_swept_under_the_gates_lock() {
     );
     assert!(call(&run, "just pre-merge quick") < sweep);
     assert!(call(&run, "gh pr merge") < sweep);
+    let cache_gc = call(
+        &run,
+        "cargo run --quiet --locked --bin xtask -- gate cache-gc",
+    );
+    assert!(
+        run.calls[cache_gc].contains("--max-age-hours 48 --max-gib 2"),
+        "expected cache-gc with 48h/2GiB bounds: {}",
+        run.calls[cache_gc]
+    );
+    assert!(sweep < cache_gc);
     assert!(!gate_lock(&workspace).exists());
+}
+
+#[test]
+fn merge_pr_no_resume_forwards_env_and_runs_cache_gc_on_exit() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("record-no-resume"), "").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--no-resume"],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.calls.iter().any(|c| c == "no-resume 1"),
+        "expected --no-resume to export GOODFETCH_GATE_NO_RESUME=1 to just pre-merge: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.contains("gate cache-gc --records")
+                && c.contains("--max-age-hours 48 --max-gib 2")),
+        "expected on_exit cache-gc invocation: {:?}",
+        run.calls
+    );
 }
 
 #[test]
@@ -1026,6 +1069,7 @@ fn forms(run: &Run) -> Vec<&str> {
 #[rstest]
 #[case::past_cap(&["--past-cap"], Some(0), "t2")]
 #[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
+#[case::no_resume(&["--no-resume"], Some(0), "t2")]
 #[case::full(&["--full"], Some(0), "all")]
 #[case::full_after_past_cap(&["--past-cap", "--full"], Some(0), "all")]
 #[case::past_cap_after_full(&["--full", "--past-cap"], Some(0), "all")]

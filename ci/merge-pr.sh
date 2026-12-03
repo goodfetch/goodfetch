@@ -41,7 +41,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2] [--no-resume]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -52,17 +52,20 @@ fi
 number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
-# (owner-only), `--full` (owner-only), and `--observe-t2` (T2 observation
-# window ramp, 3-5 merges before switching T2 to blocking default; D2).
+# (owner-only), `--full` (owner-only), `--observe-t2` (T2 observation window
+# ramp, 3-5 merges before switching T2 to blocking default; D2), and
+# `--no-resume` (bypass Level 1 sub-block cache & Level 2 per-test journal).
 options=("$@")
 cap=()
 full=""
 observe_t2=""
+no_resume=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
     --observe-t2) observe_t2=1 ;;
+    --no-resume) no_resume=1 ;;
     *)
       echo "error: $usage" >&2
       exit 2
@@ -514,6 +517,16 @@ on_exit() {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
     }
+    local cache_gc_records=""
+    if [[ -x $worktree/ci/gate-records.sh ]]; then
+      cache_gc_records=$(cd "$worktree" && ci/gate-records.sh) || cache_gc_records=""
+    else
+      cache_gc_records="$common/goodfetch-gate-runs"
+    fi
+    if [[ -n $cache_gc_records ]]; then
+      run_gate_xtask gate cache-gc --records "$cache_gc_records" --max-age-hours 48 --max-gib 2 >/dev/null ||
+        echo "warning: the gate's sub-block cache was not garbage-collected" >&2
+    fi
     if [[ -n $merged_pr && -n ${gate_target_slot_key:-} ]]; then
       if on_merge_out=$(gate_target_pool_run on-merge --worktree "$worktree" --key "$gate_target_slot_key"); then
         while IFS='=' read -r on_merge_k on_merge_v; do
@@ -1166,6 +1179,9 @@ set -m
 
   pre_merge_just_args=()
   [[ -z $gate_xtask_bin ]] || pre_merge_just_args+=(xtask_bin="$gate_xtask_bin")
+  if [[ -n $no_resume ]]; then
+    export GOODFETCH_GATE_NO_RESUME=1
+  fi
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
       GOODFETCH_OBSERVE_T2=1 just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"

@@ -1,0 +1,1414 @@
+//! Level 1 sub-block runtime orchestration for `xtask gate run` (`#4374`,
+//! MR3, ADR 0135): partitions sub-blocks into `reused` vs `missing`,
+//! materializes verified artifacts & side-fragments into `step_evidence_dirs`,
+//! splits batched JUnit XMLs by crate/package, enforces `SubblockCachePolicy`
+//! and ADR 0064 `FAIL -> PASS` promotion blocks, and records passing sub-blocks
+//! into the signed `<records>/subblocks.tsv` store.
+//!
+//! Size: single cohesive concern — runtime L1 sub-block cache session,
+//! partitioning/materialization, JUnit splitting/staging, and timestamp
+//! clamping argument emission for `dag_exec`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::{Reader, Writer};
+
+use super::evidence::{self, RustInputs};
+use super::journal;
+use super::plan::Layer;
+use super::runs::{self, Key};
+use super::steps::Form;
+use super::subblock_cache::{
+    LookupOutcome, MaterializeTarget, MaterializedSubblock, RecordInput, RustdocStatus,
+    SideFragments, SubblockCachePolicy, SubblockStore, filter_insta_refs_for_crate,
+};
+use super::subblock_key::{
+    ContentKey, GitTreeIndex, PrecomputedKeyData, StressTier, SubblockId, SubblockKeyContext,
+    SubblockKind, SubblockSpec, SubblockSuite, compute_subblock_key_detailed,
+};
+use crate::affected::{self, WorkspaceMembers, strip_runner_prefix};
+use crate::git;
+use crate::junit::{
+    self, Ending,
+    manifest::{EvidenceManifest, MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, RunnerEvidence},
+};
+use crate::runners::Runner;
+
+/// Parameters for opening a [`SubblockSession`] at the start of a gate run.
+pub(super) struct SessionParams<'a> {
+    pub(super) root: &'a Path,
+    pub(super) cargo: &'a OsString,
+    pub(super) records: &'a Path,
+    pub(super) head: &'a str,
+    pub(super) host_tag: Option<&'a str>,
+    pub(super) layer: Layer,
+    pub(super) policy: SubblockCachePolicy,
+    pub(super) explicit_order_seed: Option<&'a str>,
+    pub(super) vitest_t2_tags_filter: Option<&'a str>,
+}
+
+/// Optional side-fragment destinations for [`SubblockSession::lookup_and_materialize`].
+#[derive(Default)]
+pub(super) struct SideDestinations<'a> {
+    pub(super) insta_refs_dest: Option<&'a Path>,
+    pub(super) test_records_dest: Option<&'a Path>,
+    pub(super) docs_samples_counts_dest: Option<&'a Path>,
+    pub(super) docs_samples_run_id: Option<&'a str>,
+}
+
+/// Accumulated Level 1 reused sub-block timestamps for a step, formatted into
+/// `xtask gate record` `--reused-subblock-at` / `--member-reused-at` arguments
+/// so chained reuse can never outlive `MAX_AGE` (Blueprint §1.3).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReusedTimestamps {
+    pub(super) step_ats: Vec<u64>,
+    pub(super) member_ats: BTreeMap<String, Vec<u64>>,
+}
+
+impl ReusedTimestamps {
+    pub(super) fn record_step(&mut self, at: u64) {
+        self.step_ats.push(at);
+    }
+
+    pub(super) fn record_member(&mut self, member: impl Into<String>, at: u64) {
+        self.member_ats.entry(member.into()).or_default().push(at);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.step_ats.is_empty() && self.member_ats.is_empty()
+    }
+
+    /// Renders `--reused-subblock-at` / `--member-reused-at` CLI arguments for
+    /// `xtask gate record`, collapsing duplicate entries per member to their min.
+    pub(super) fn to_record_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(&min_step) = self.step_ats.iter().min() {
+            args.push("--reused-subblock-at".to_owned());
+            args.push(min_step.to_string());
+        }
+        for (member, ats) in &self.member_ats {
+            if let Some(&min_at) = ats.iter().min() {
+                args.push("--member-reused-at".to_owned());
+                args.push(format!("{member}={min_at}"));
+            }
+        }
+        args
+    }
+}
+
+/// Verified Level 1 sub-block runtime session shared across gate steps.
+pub(super) struct SubblockSession {
+    root: PathBuf,
+    cargo: OsString,
+    records: PathBuf,
+    head: String,
+    tree: String,
+    host: String,
+    layer: Layer,
+    policy: SubblockCachePolicy,
+    key: Key,
+    store: SubblockStore,
+    workspace: WorkspaceMembers,
+    tree_index: GitTreeIndex,
+    tests_read_elsewhere: BTreeSet<String>,
+    rust_inputs: Option<RustInputs>,
+    precomputed: PrecomputedKeyData,
+    order_seed: String,
+    vitest_t2_tags_filter: Option<String>,
+}
+
+impl SubblockSession {
+    /// Opens an L1 sub-block cache session when policy allows and a signed
+    /// planned gate run record exists.
+    ///
+    /// Returns `Ok(None)` when L1 is bypassed (`--full`, `--no-resume`,
+    /// `Layer::Release`, `--observe-t2`) or when running inside a synthetic
+    /// stand-in fixture without a real signed gate plan record or Cargo
+    /// workspace. Fails closed with `Err` if an existing signed record or
+    /// `subblocks.tsv` ledger is tampered.
+    pub(super) fn try_open(params: &SessionParams<'_>) -> Result<Option<Self>> {
+        if params.policy.bypass_reason().is_some() {
+            return Ok(None);
+        }
+        if params.head.is_empty() || params.head == "none" || params.records.as_os_str().is_empty()
+        {
+            return Ok(None);
+        }
+        if !params.root.join("Cargo.toml").is_file() {
+            return Ok(None);
+        }
+        let Ok(key_path) = Key::default_path() else {
+            return Ok(None);
+        };
+        if !key_path.is_file() {
+            return Ok(None);
+        }
+        let key = Key::load(&key_path)?;
+        let Ok(record_id) = runs::resolve_key(params.records, params.head, params.host_tag) else {
+            return Ok(None);
+        };
+        let record_file = runs::file_for(params.records, &record_id);
+        if !record_file.is_file() {
+            return Ok(None);
+        }
+        // Fail closed if the run's signed ledger or existing subblocks.tsv is tampered.
+        let gate_run = runs::read_keyed(params.records, &record_id, &key)?;
+        let store = SubblockStore::new(params.records.to_path_buf());
+        if store.ledger_path().is_file() {
+            let _ = store.read_ledger(&key)?;
+        }
+
+        let Ok(tree) = git::line(params.root, &["rev-parse", "--verify", "HEAD^{tree}"]) else {
+            return Ok(None);
+        };
+        let tree = tree.trim().to_owned();
+        if tree.is_empty() {
+            return Ok(None);
+        }
+        let Ok(workspace) = WorkspaceMembers::read(params.cargo, params.root) else {
+            return Ok(None);
+        };
+        let tree_index = GitTreeIndex::from_git(params.root, &tree)?;
+        let tests_read_elsewhere =
+            SubblockKeyContext::discover_tests_read_elsewhere(params.root, &workspace, &tree_index)
+                .unwrap_or_default();
+        let target_dir = resolve_target_dir(params.root);
+        let rust_inputs =
+            evidence::rust_inputs(params.root, params.cargo, &target_dir, &workspace).ok();
+        let precomputed =
+            PrecomputedKeyData::build(params.root, &workspace, &tree_index, rust_inputs.as_ref())?;
+        let order_seed = resolve_order_seed(params.explicit_order_seed, &tree);
+
+        Ok(Some(Self {
+            root: params.root.to_path_buf(),
+            cargo: params.cargo.clone(),
+            records: params.records.to_path_buf(),
+            head: params.head.to_owned(),
+            tree,
+            host: gate_run.host,
+            layer: params.layer,
+            policy: params.policy,
+            key,
+            store,
+            workspace,
+            tree_index,
+            tests_read_elsewhere,
+            rust_inputs,
+            precomputed,
+            order_seed,
+            vitest_t2_tags_filter: params.vitest_t2_tags_filter.map(str::to_owned),
+        }))
+    }
+
+    /// Reloads Cargo dep-info (`RustInputs`) and precomputed lookup tables
+    /// after fresh Rust builds complete so newly recorded sub-blocks compute
+    /// unpinned cross-commit `content_key`s.
+    pub(super) fn refresh_rust_inputs(&mut self) {
+        let target_dir = resolve_target_dir(&self.root);
+        let refreshed =
+            evidence::rust_inputs(&self.root, &self.cargo, &target_dir, &self.workspace).ok();
+        if let Ok(pre) = PrecomputedKeyData::build(
+            &self.root,
+            &self.workspace,
+            &self.tree_index,
+            refreshed.as_ref(),
+        ) {
+            self.rust_inputs = refreshed;
+            self.precomputed = pre;
+        }
+    }
+
+    pub(super) fn workspace(&self) -> &WorkspaceMembers {
+        &self.workspace
+    }
+
+    pub(super) fn current_unix_secs() -> u64 {
+        u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0)
+    }
+
+    fn key_context(&self) -> SubblockKeyContext<'_> {
+        SubblockKeyContext {
+            root: &self.root,
+            workspace: &self.workspace,
+            head: &self.head,
+            tree: &self.tree,
+            tree_index: &self.tree_index,
+            host_fingerprint: &self.host,
+            rust_inputs: self.rust_inputs.as_ref(),
+            tests_read_elsewhere: &self.tests_read_elsewhere,
+            order_seed: Some(self.order_seed.as_str()),
+            skipped_txt_digest: None,
+            docs_samples_manifest_digest: None,
+            docs_site_build_digest: None,
+            precomputed: Some(&self.precomputed),
+        }
+    }
+
+    /// Builds a canonical [`SubblockSpec`] for a step and logical sub-block kind.
+    pub(super) fn spec_for(
+        &self,
+        step: &str,
+        kind: SubblockKind,
+        suite: SubblockSuite,
+        nextest_profile: Option<&str>,
+    ) -> SubblockSpec {
+        let docs_samples_expected_products = matches!(kind, SubblockKind::Rustdoc { .. })
+            .then(|| {
+                std::env::var("GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        let is_website_playwright = matches!(
+            &kind,
+            SubblockKind::Playwright { package: Some(pkg) }
+                if strip_runner_prefix(pkg) == "website"
+        );
+        SubblockSpec {
+            step: step.to_owned(),
+            kind,
+            suite,
+            layer: self.layer,
+            nextest_profile: nextest_profile.map(str::to_owned),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: (step == "t2-suite" || suite == SubblockSuite::T2)
+                .then(|| self.vitest_t2_tags_filter.clone())
+                .flatten(),
+            docs_samples_expected_products,
+            docs_axe_separate: is_website_playwright.then(|| "1".to_owned()),
+            docs_links_separate: is_website_playwright.then(|| "1".to_owned()),
+        }
+    }
+
+    /// Looks up `spec` in `SubblockStore` and, on a verified hit, materializes
+    /// its evidence and optional side-fragments into `dest_ev_dir`.
+    pub(super) fn lookup_and_materialize(
+        &self,
+        spec: &SubblockSpec,
+        dest_ev_dir: &Path,
+        sides: &SideDestinations<'_>,
+        now: u64,
+    ) -> Result<Option<MaterializedSubblock>> {
+        let computed = compute_subblock_key_detailed(&self.key_context(), spec)?;
+        match self.store.lookup(
+            &self.key,
+            &spec.step,
+            &computed.subblock_id,
+            &computed.content_key,
+            &self.host,
+            now,
+            self.policy,
+        )? {
+            LookupOutcome::Hit(entry) => {
+                let target = MaterializeTarget {
+                    evidence_dir: dest_ev_dir,
+                    insta_refs_dest: sides.insta_refs_dest,
+                    test_records_dest: sides.test_records_dest,
+                    docs_samples_counts_dest: sides.docs_samples_counts_dest,
+                    docs_samples_run_id: sides.docs_samples_run_id,
+                };
+                if let Ok(materialized) = self.store.materialize(&entry, &self.host, now, &target) {
+                    Ok(Some(materialized))
+                } else {
+                    let _ = std::fs::remove_dir_all(dest_ev_dir);
+                    Ok(None)
+                }
+            }
+            LookupOutcome::Miss(_) => Ok(None),
+        }
+    }
+
+    /// Returns whether `<records>/resume-audit.tsv` records any `FAIL -> PASS`
+    /// transition for `(head, step, subblock_id, content_key)` (ADR 0064),
+    /// which forbids promoting that sub-block to the cross-commit L1 cache.
+    fn blocked_by_fail_to_pass(
+        &self,
+        step: &str,
+        subblock_id: &SubblockId,
+        content_key: &ContentKey,
+    ) -> Result<bool> {
+        let audit_entries = journal::read_resume_audit(&self.records, &self.key)?;
+        Ok(audit_entries.iter().any(|entry| {
+            entry.head == self.head
+                && entry.step == step
+                && entry.subblock_id == subblock_id.as_str()
+                && entry.content_key == content_key.as_str()
+        }))
+    }
+
+    /// Records a verified passing sub-block into `SubblockStore` unless policy
+    /// or an ADR 0064 `FAIL -> PASS` audit entry blocks promotion.
+    pub(super) fn record_passing_subblock(
+        &self,
+        spec: &SubblockSpec,
+        evidence_dir: Option<&Path>,
+        side_fragments: &SideFragments,
+        now: u64,
+    ) -> Result<bool> {
+        if self.policy.bypass_reason().is_some() {
+            return Ok(false);
+        }
+        let computed = compute_subblock_key_detailed(&self.key_context(), spec)?;
+        if self.blocked_by_fail_to_pass(&spec.step, &computed.subblock_id, &computed.content_key)? {
+            return Ok(false);
+        }
+        self.store.record(
+            &self.key,
+            &RecordInput {
+                step: &spec.step,
+                subblock_id: &computed.subblock_id,
+                content_key: &computed.content_key,
+                host: &self.host,
+                origin: &self.head,
+                tree: &self.tree,
+                at: now,
+                by: self.layer,
+                policy: self.policy,
+                evidence_dir,
+                side_fragments,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Splits a chunk's `nextest.xml` by crate via [`junit::split_nextest_by_crate`]
+    /// and records every cleanly passing crate (along with filtered `insta-refs.txt`
+    /// and per-crate `test-records/` for `pre-merge`) into `SubblockStore`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "splitting and recording a nextest chunk takes step coordinates, crate list, evidence/side paths, and clock"
+    )]
+    pub(super) fn record_passing_nextest_chunk(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        chunk_crates: &[String],
+        chunk_ev_dir: &Path,
+        chunk_refs_file: Option<&Path>,
+        test_records_dir: Option<&Path>,
+        now: u64,
+    ) -> Result<usize> {
+        if self.policy.bypass_reason().is_some() || chunk_crates.is_empty() {
+            return Ok(0);
+        }
+        let manifest = crate::junit::manifest::read_manifest(chunk_ev_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            return Ok(0);
+        }
+        let nextest_paths =
+            crate::junit::manifest::resolved_nextest_junit_paths(chunk_ev_dir, &manifest)?;
+        let mut combined_by_crate: BTreeMap<String, String> = BTreeMap::new();
+        for xml_path in &nextest_paths {
+            let text = std::fs::read_to_string(xml_path)
+                .with_context(|| format!("reading {}", xml_path.display()))?;
+            let split = junit::split_nextest_by_crate(&text)
+                .with_context(|| format!("splitting {} by crate", xml_path.display()))?;
+            for (krate, xml) in split {
+                combined_by_crate.insert(krate, xml);
+            }
+        }
+        let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
+        let records_by_crate = test_records_dir
+            .filter(|dir| dir.is_dir())
+            .map(partition_test_records_by_crate)
+            .unwrap_or_default();
+
+        let mut recorded = 0_usize;
+        for krate in chunk_crates {
+            let xml = if let Some(xml) = combined_by_crate.get(krate) {
+                let cases = junit::test_cases("nextest", xml)?;
+                if cases.iter().any(|c| c.ending == Ending::Failed) {
+                    continue;
+                }
+                xml.clone()
+            } else {
+                // Only cache zero-test crates when the entire chunk exited 0.
+                if manifest.exit_status != 0 {
+                    continue;
+                }
+                empty_junit_xml()
+            };
+            let stage = tempfile::tempdir().context("creating nextest sub-block stage dir")?;
+            let ev_stage = stage.path().join("evidence");
+            stage_single_runner_evidence(
+                &ev_stage,
+                step,
+                &format!("nextest-{krate}"),
+                "nextest",
+                &xml,
+            )?;
+            let mut sides = SideFragments::default();
+            if let Some(ref refs_raw) = refs_text
+                && let Some(crate_dir) = self.workspace.folder(krate)
+            {
+                let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
+                let refs_stage = stage.path().join("insta-refs.txt");
+                std::fs::write(&refs_stage, filtered)?;
+                sides.insta_refs = Some(refs_stage);
+            }
+            if let Some(files) = records_by_crate.get(krate)
+                && !files.is_empty()
+            {
+                let rec_stage = stage.path().join("test-records");
+                std::fs::create_dir_all(&rec_stage)?;
+                for src in files {
+                    if let Some(name) = src.file_name() {
+                        std::fs::copy(src, rec_stage.join(name))?;
+                    }
+                }
+                sides.test_records_dir = Some(rec_stage);
+            }
+            let spec = self.spec_for(
+                step,
+                SubblockKind::Nextest {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            if self.record_passing_subblock(&spec, Some(&ev_stage), &sides, now)? {
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Records passing `rustdoc:<crate>` sub-blocks (including re-stampable
+    /// `rustdoc-{collie,foxhound}.json` docs-samples count side-fragments).
+    pub(super) fn record_passing_rustdoc_crates(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        crates: &[String],
+        docs_counts_dir: &Path,
+        now: u64,
+    ) -> Result<usize> {
+        if self.policy.bypass_reason().is_some() || crates.is_empty() {
+            return Ok(0);
+        }
+        let mut recorded = 0_usize;
+        for krate in crates {
+            let stage = tempfile::tempdir().context("creating rustdoc sub-block stage dir")?;
+            let mut sides = SideFragments::default();
+            let mut docs_count = None;
+            let count_file = if krate == crate::products::COLLIE.package {
+                Some("rustdoc-collie.json")
+            } else if krate == crate::products::FOXHOUND.package {
+                Some("rustdoc-foxhound.json")
+            } else {
+                None
+            };
+            if let Some(file_name) = count_file {
+                let src = docs_counts_dir.join(file_name);
+                if src.is_file() {
+                    let counts_stage = stage.path().join("docs-samples-counts");
+                    std::fs::create_dir_all(&counts_stage)?;
+                    std::fs::copy(&src, counts_stage.join(file_name))?;
+                    docs_count = read_docs_samples_count(&src);
+                    sides.docs_samples_counts_dir = Some(counts_stage);
+                }
+            }
+            sides.rustdoc_status = Some(RustdocStatus {
+                krate: krate.clone(),
+                exit_status: 0,
+                docs_samples_count: docs_count,
+            });
+            let spec = self.spec_for(
+                step,
+                SubblockKind::Rustdoc {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            if self.record_passing_subblock(&spec, None, &sides, now)? {
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Records passing non-Rust (`vitest`, `playwright`, `pytest`) evidence
+    /// either directly for a single package or split per workspace package +
+    /// `::unowned` when multiple packages ran together.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recording non-Rust sub-blocks takes step coordinates, runner, planned packages, evidence/docs paths, and clock"
+    )]
+    pub(super) fn record_passing_non_rust(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        runner: Runner,
+        packages: Option<&[String]>,
+        ev_dir: &Path,
+        docs_counts_dir: &Path,
+        now: u64,
+    ) -> Result<usize> {
+        if self.policy.bypass_reason().is_some() {
+            return Ok(0);
+        }
+        let manifest = crate::junit::manifest::read_manifest(ev_dir)?;
+        if manifest.exit_status != 0 || !manifest.non_test_failures.is_empty() {
+            return Ok(0);
+        }
+        let runner_name = runner.name();
+        let Some(runner_ev) = manifest.runners.iter().find(|r| r.runner == runner_name) else {
+            return Ok(0);
+        };
+        if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+            return Ok(0);
+        }
+
+        // Single explicit package: cache `ev_dir` directly under that package.
+        if let Some([single]) = packages {
+            let pkg_opt = if single == "::unowned" {
+                None
+            } else {
+                Some(strip_runner_prefix(single).to_owned())
+            };
+            let stage = tempfile::tempdir().context("creating non-rust sub-block stage dir")?;
+            let mut sides = SideFragments::default();
+            if let Some(counts_stage) = stage_non_rust_docs_counts(
+                stage.path(),
+                runner,
+                pkg_opt.as_deref(),
+                docs_counts_dir,
+            )? {
+                sides.docs_samples_counts_dir = Some(counts_stage);
+            }
+            let kind = non_rust_kind(runner, pkg_opt);
+            let spec = self.spec_for(step, kind, suite, Some(nextest_profile));
+            let ok = self.record_passing_subblock(&spec, Some(ev_dir), &sides, now)?;
+            return Ok(usize::from(ok));
+        }
+
+        // Multiple packages or ShuffledAll: split `<runner>.xml` by owning package.
+        let xml_path = ev_dir.join(&runner_ev.junit_paths[0]);
+        let xml_text = std::fs::read_to_string(&xml_path)
+            .with_context(|| format!("reading {}", xml_path.display()))?;
+        let split = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)?;
+        let mut target_pkgs: BTreeSet<Option<String>> = split.keys().cloned().collect();
+        if let Some(explicit) = packages {
+            for pkg in explicit {
+                if pkg == "::unowned" {
+                    target_pkgs.insert(None);
+                } else {
+                    target_pkgs.insert(Some(strip_runner_prefix(pkg).to_owned()));
+                }
+            }
+        } else {
+            for pkg in self.ecosystem_packages(runner) {
+                target_pkgs.insert(Some(pkg));
+            }
+            target_pkgs.insert(None);
+        }
+
+        let mut recorded = 0_usize;
+        for pkg_opt in target_pkgs {
+            let xml = split.get(&pkg_opt).cloned().unwrap_or_else(empty_junit_xml);
+            let cases = junit::test_cases(runner_name, &xml)?;
+            if cases.iter().any(|c| c.ending == Ending::Failed) {
+                continue;
+            }
+            let stage = tempfile::tempdir().context("creating split non-rust stage dir")?;
+            let ev_stage = stage.path().join("evidence");
+            let label = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
+            stage_single_runner_evidence(
+                &ev_stage,
+                step,
+                &format!("{runner_name}-{label}"),
+                runner_name,
+                &xml,
+            )?;
+            let mut sides = SideFragments::default();
+            if let Some(counts_stage) = stage_non_rust_docs_counts(
+                stage.path(),
+                runner,
+                pkg_opt.as_deref(),
+                docs_counts_dir,
+            )? {
+                sides.docs_samples_counts_dir = Some(counts_stage);
+            }
+            let kind = non_rust_kind(runner, pkg_opt);
+            let spec = self.spec_for(step, kind, suite, Some(nextest_profile));
+            if self.record_passing_subblock(&spec, Some(&ev_stage), &sides, now)? {
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Records passing `smoke:<runner>` sub-blocks from a `smoke-journeys`
+    /// evidence directory.
+    pub(super) fn record_passing_smoke(
+        &self,
+        suite: SubblockSuite,
+        ev_dir: &Path,
+        selection_by_runner: &BTreeMap<Runner, (Vec<String>, BTreeSet<String>)>,
+        now: u64,
+    ) -> Result<usize> {
+        if self.policy.bypass_reason().is_some() {
+            return Ok(0);
+        }
+        let manifest = crate::junit::manifest::read_manifest(ev_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            return Ok(0);
+        }
+        let mut recorded = 0_usize;
+        for runner_ev in &manifest.runners {
+            if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+                continue;
+            }
+            let Some(runner) = Runner::from_name(&runner_ev.runner) else {
+                continue;
+            };
+            let Some((selection_lines, owning_members)) = selection_by_runner.get(&runner) else {
+                continue;
+            };
+            let xml_path = ev_dir.join(&runner_ev.junit_paths[0]);
+            let xml_text = std::fs::read_to_string(&xml_path)
+                .with_context(|| format!("reading {}", xml_path.display()))?;
+            let cases = junit::test_cases(runner.name(), &xml_text)?;
+            if cases.iter().any(|c| c.ending == Ending::Failed) {
+                continue;
+            }
+            let stage = tempfile::tempdir().context("creating smoke sub-block stage dir")?;
+            let ev_stage = stage.path().join("evidence");
+            stage_single_runner_evidence(
+                &ev_stage,
+                "smoke-journeys",
+                &format!("smoke-{}", runner.name()),
+                runner.name(),
+                &xml_text,
+            )?;
+            let spec = self.spec_for(
+                "smoke-journeys",
+                SubblockKind::Smoke {
+                    runner,
+                    selection_lines: selection_lines.clone(),
+                    owning_members: owning_members.clone(),
+                },
+                suite,
+                Some("ci"),
+            );
+            if self.record_passing_subblock(
+                &spec,
+                Some(&ev_stage),
+                &SideFragments::default(),
+                now,
+            )? {
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Records passing `stress:<tier>:<runner>:<member>` sub-blocks from a
+    /// passing `just stress` run's `target/junit/repeat-*` XML reports.
+    pub(super) fn record_passing_stress_groups(
+        &self,
+        suite: SubblockSuite,
+        tier: StressTier,
+        groups: &BTreeMap<(Runner, String), Vec<(u32, String)>>,
+        target_junit_dir: &Path,
+        now: u64,
+    ) -> Result<usize> {
+        if self.policy.bypass_reason().is_some() || groups.is_empty() {
+            return Ok(0);
+        }
+        let repeat_xmls = collect_repeat_junit_xmls(target_junit_dir);
+        let mut recorded = 0_usize;
+        for ((runner, member), selected_tests) in groups {
+            let runner_name = runner.name();
+            let mut pass_counts: BTreeMap<String, u32> = BTreeMap::new();
+            let mut any_failed = false;
+            for (xml_runner, path) in &repeat_xmls {
+                if *xml_runner != *runner {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let Ok(cases) = junit::test_cases(runner_name, &text) else {
+                    continue;
+                };
+                for case in cases {
+                    let test_id = junit::strip_nextest_stress_suffix(&case.test);
+                    if selected_tests.iter().any(|(_, id)| id == test_id) {
+                        if case.ending == Ending::Failed {
+                            any_failed = true;
+                        } else if case.ending == Ending::Passed {
+                            *pass_counts.entry(test_id.to_owned()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            if any_failed {
+                continue;
+            }
+            let all_met = selected_tests
+                .iter()
+                .all(|(required, id)| pass_counts.get(id).copied().unwrap_or(0) >= *required);
+            if !all_met {
+                continue;
+            }
+            let stage = tempfile::tempdir().context("creating stress sub-block stage dir")?;
+            let ev_stage = stage.path().join("evidence");
+            let summary_xml = render_stress_summary_xml(selected_tests);
+            let slug_member = strip_runner_prefix(member).replace('/', "_");
+            stage_single_runner_evidence(
+                &ev_stage,
+                "stress",
+                &format!("stress-{}-{}-{slug_member}", tier.as_str(), runner_name),
+                runner_name,
+                &summary_xml,
+            )?;
+            let spec = self.spec_for(
+                "stress",
+                SubblockKind::Stress {
+                    tier,
+                    runner: *runner,
+                    member: member.clone(),
+                    selected_tests: selected_tests.clone(),
+                },
+                suite,
+                Some("ci"),
+            );
+            if self.record_passing_subblock(
+                &spec,
+                Some(&ev_stage),
+                &SideFragments::default(),
+                now,
+            )? {
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Lists all workspace packages belonging to `runner`'s ecosystem.
+    pub(super) fn ecosystem_packages(&self, runner: Runner) -> Vec<String> {
+        let target_kind = match runner {
+            Runner::Nextest => affected::Kind::Crate,
+            Runner::Vitest | Runner::Playwright => affected::Kind::TypeScript,
+            Runner::Pytest => affected::Kind::Python,
+        };
+        let mut pkgs: Vec<String> = self
+            .workspace
+            .all()
+            .filter(|(_, kind)| *kind == target_kind)
+            .map(|(name, _)| strip_runner_prefix(&name).to_owned())
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        pkgs
+    }
+}
+
+/// Maps a gate step + form to its canonical [`SubblockSuite`].
+pub(super) fn subblock_suite_for(step: &str, form: Form, layer: Layer) -> SubblockSuite {
+    if matches!(layer, Layer::Release) {
+        return SubblockSuite::Release;
+    }
+    match step {
+        "quick" => SubblockSuite::Quick,
+        "t2-suite" => SubblockSuite::T2,
+        "pre-merge" => SubblockSuite::PreMerge,
+        _ => match form {
+            Form::Quick => SubblockSuite::Quick,
+            Form::T2 => SubblockSuite::T2,
+            Form::All | Form::Batch | Form::Changed | Form::Docs | Form::Preflight => {
+                SubblockSuite::PreMerge
+            }
+        },
+    }
+}
+
+/// Builds the canonical [`SubblockKind`] for a non-Rust runner + optional package.
+pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> SubblockKind {
+    match runner {
+        Runner::Vitest => SubblockKind::Vitest { package },
+        Runner::Playwright => SubblockKind::Playwright { package },
+        Runner::Pytest => SubblockKind::Pytest { package },
+        Runner::Nextest => SubblockKind::Nextest {
+            krate: package.unwrap_or_default(),
+        },
+    }
+}
+
+/// Parses `selection.tsv` lines (`<runner>\t<argument>`) grouped by [`Runner`]
+/// together with each runner's owning workspace members.
+pub(super) fn parse_smoke_selection_by_runner(
+    selection_text: &str,
+    workspace: &WorkspaceMembers,
+) -> BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> {
+    let mut grouped: BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
+    for raw in selection_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((runner_raw, arg)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let Some(runner) = Runner::from_name(runner_raw.trim()) else {
+            continue;
+        };
+        let entry = grouped.entry(runner).or_default();
+        entry.0.push(trimmed.to_owned());
+        if let Some(owner) = infer_member_from_selection_arg(runner, arg.trim(), workspace) {
+            entry.1.insert(owner);
+        }
+    }
+    grouped
+}
+
+/// Parses `xtask stress select` output (`<count>\t<runner>\t<test_id>`) grouped
+/// by `(runner, member)` for Level 1 `stress:<tier>:<runner>:<member>` caching.
+pub(super) fn parse_stress_selection_by_group(
+    selection_text: &str,
+    workspace: &WorkspaceMembers,
+) -> BTreeMap<(Runner, String), Vec<(u32, String)>> {
+    let mut grouped: BTreeMap<(Runner, String), Vec<(u32, String)>> = BTreeMap::new();
+    for raw in selection_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '\t');
+        let (Some(count_raw), Some(runner_raw), Some(test_id)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(count) = count_raw.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some(runner) = Runner::from_name(runner_raw.trim()) else {
+            continue;
+        };
+        let test_id = test_id.trim();
+        let member = infer_member_from_test_id(runner, test_id, workspace);
+        grouped
+            .entry((runner, member))
+            .or_default()
+            .push((count, test_id.to_owned()));
+    }
+    grouped
+}
+
+fn infer_member_from_selection_arg(
+    runner: Runner,
+    arg: &str,
+    workspace: &WorkspaceMembers,
+) -> Option<String> {
+    match runner {
+        Runner::Nextest => {
+            // Nextest filterset or `binary::test` prefix, e.g. `package(goodfetch-foxhound)` or `goodfetch-foxhound::it`.
+            if let Some(start) = arg.find("package(")
+                && let Some(end) = arg[start + 8..].find(')')
+            {
+                let inner = arg[start + 8..start + 8 + end].trim_start_matches('=');
+                if workspace.folder(inner).is_some() {
+                    return Some(inner.to_owned());
+                }
+            }
+            if let Some(start) = arg.find("binary_id(")
+                && let Some(end) = arg[start + 10..].find(')')
+            {
+                let bin = arg[start + 10..start + 10 + end].trim_start_matches('=');
+                let krate = bin.split("::").next().unwrap_or(bin);
+                if workspace.folder(krate).is_some() {
+                    return Some(krate.to_owned());
+                }
+            }
+            let first = arg.split("::").next().unwrap_or(arg);
+            workspace.folder(first).map(|_| first.to_owned())
+        }
+        Runner::Vitest | Runner::Playwright | Runner::Pytest => {
+            let path = arg.split("::").next().unwrap_or(arg);
+            workspace
+                .owner(path)
+                .map(|m| strip_runner_prefix(&m).to_owned())
+        }
+    }
+}
+
+fn infer_member_from_test_id(
+    runner: Runner,
+    test_id: &str,
+    workspace: &WorkspaceMembers,
+) -> String {
+    match runner {
+        Runner::Nextest => {
+            let binary = test_id.split_whitespace().next().unwrap_or(test_id);
+            binary.split("::").next().unwrap_or(binary).to_owned()
+        }
+        Runner::Vitest | Runner::Playwright | Runner::Pytest => {
+            let path = test_id
+                .split("::")
+                .next()
+                .unwrap_or(test_id)
+                .split(" > ")
+                .next()
+                .unwrap_or(test_id)
+                .trim();
+            workspace.owner(path).map_or_else(
+                || "unowned".to_owned(),
+                |m| strip_runner_prefix(&m).to_owned(),
+            )
+        }
+    }
+}
+
+/// Splits a non-Rust (`vitest`, `playwright`, `pytest`) JUnit XML document by
+/// owning workspace package (`Some(pkg)` vs `None` for unowned tests),
+/// verifying round-trip test-case count parity.
+pub(super) fn split_non_rust_junit_by_package(
+    runner: Runner,
+    xml_text: &str,
+    workspace: &WorkspaceMembers,
+) -> Result<BTreeMap<Option<String>, String>> {
+    let input_cases = junit::test_cases(runner.name(), xml_text)?;
+    let mut by_pkg: BTreeMap<Option<String>, NonRustSplitAcc> = BTreeMap::new();
+    let mut reader = Reader::from_str(xml_text);
+    let mut active_suite: Option<(Option<String>, usize)> = None;
+
+    loop {
+        let event = reader
+            .read_event()
+            .context("parsing non-Rust JUnit XML for package split")?;
+        match &event {
+            Event::Eof => break,
+            Event::Start(element) => {
+                if active_suite.is_none() && element.name().as_ref() == b"testsuite" {
+                    let pkg = suite_package_owner(element, workspace);
+                    let acc = by_pkg.entry(pkg.clone()).or_default();
+                    acc.record_suite_attrs(element);
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(Event::Start(element.to_owned()))
+                        .context("writing split non-Rust <testsuite>")?;
+                    active_suite = Some((pkg, 1));
+                } else if let Some((ref pkg, ref mut depth)) = active_suite {
+                    *depth += 1;
+                    let acc = by_pkg
+                        .get_mut(pkg)
+                        .expect("invariant: active suite package exists");
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(Event::Start(element.to_owned()))
+                        .context("writing split non-Rust element")?;
+                }
+            }
+            Event::Empty(element) => {
+                if active_suite.is_none() && element.name().as_ref() == b"testsuite" {
+                    let pkg = suite_package_owner(element, workspace);
+                    let acc = by_pkg.entry(pkg).or_default();
+                    acc.record_suite_attrs(element);
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(Event::Empty(element.to_owned()))
+                        .context("writing empty non-Rust <testsuite>")?;
+                } else if let Some((ref pkg, _)) = active_suite {
+                    let acc = by_pkg
+                        .get_mut(pkg)
+                        .expect("invariant: active suite package exists");
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(Event::Empty(element.to_owned()))
+                        .context("writing split non-Rust empty element")?;
+                }
+            }
+            Event::End(element) => {
+                if let Some((pkg, depth)) = active_suite.as_mut() {
+                    let acc = by_pkg
+                        .get_mut(pkg)
+                        .expect("invariant: active suite package exists");
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(Event::End(element.to_owned()))
+                        .context("writing split non-Rust end element")?;
+                    *depth -= 1;
+                    if *depth == 0 {
+                        acc.suites_xml.push(b'\n');
+                        active_suite = None;
+                    }
+                }
+            }
+            other => {
+                if let Some((ref pkg, _)) = active_suite {
+                    let acc = by_pkg
+                        .get_mut(pkg)
+                        .expect("invariant: active suite package exists");
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(other.borrow())
+                        .context("writing split non-Rust content event")?;
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    let mut split_total = 0_usize;
+    for (pkg, acc) in by_pkg {
+        let xml = wrap_testsuites_xml(acc.tests, acc.failures, acc.errors, &acc.suites_xml)?;
+        let cases = junit::test_cases(runner.name(), &xml)?;
+        split_total += cases.len();
+        out.insert(pkg, xml);
+    }
+    ensure!(
+        split_total == input_cases.len(),
+        "split {} JUnit XML lost/duplicated test cases: input={}, split={split_total}",
+        runner.name(),
+        input_cases.len()
+    );
+    Ok(out)
+}
+
+#[derive(Default)]
+struct NonRustSplitAcc {
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    suites_xml: Vec<u8>,
+}
+
+impl NonRustSplitAcc {
+    fn record_suite_attrs(&mut self, element: &BytesStart<'_>) {
+        for attr in element.attributes().flatten() {
+            let key = attr.key.as_ref();
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok();
+            let Some(val) = val else {
+                continue;
+            };
+            match key {
+                b"tests" => self.tests += val.parse::<usize>().unwrap_or(0),
+                b"failures" => self.failures += val.parse::<usize>().unwrap_or(0),
+                b"errors" => self.errors += val.parse::<usize>().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn suite_package_owner(element: &BytesStart<'_>, workspace: &WorkspaceMembers) -> Option<String> {
+    for attr_name in [b"file".as_slice(), b"name".as_slice()] {
+        for attr in element.attributes().flatten() {
+            if attr.key.as_ref() == attr_name
+                && let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            {
+                let norm = val.replace('\\', "/");
+                if let Some(owner) = workspace.owner(&norm) {
+                    return Some(strip_runner_prefix(&owner).to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wrap_testsuites_xml(
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    inner: &[u8],
+) -> Result<String> {
+    let mut out = Vec::with_capacity(inner.len() + 128);
+    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let mut root = BytesStart::new("testsuites");
+    let t = tests.to_string();
+    let f = failures.to_string();
+    let e = errors.to_string();
+    root.push_attribute(("tests", t.as_str()));
+    root.push_attribute(("failures", f.as_str()));
+    root.push_attribute(("errors", e.as_str()));
+    Writer::new(&mut out)
+        .write_event(Event::Start(root))
+        .context("writing <testsuites> start")?;
+    if !inner.is_empty() {
+        out.push(b'\n');
+        out.extend_from_slice(inner);
+    }
+    Writer::new(&mut out)
+        .write_event(Event::End(BytesEnd::new("testsuites")))
+        .context("writing <testsuites> end")?;
+    out.push(b'\n');
+    String::from_utf8(out).context("encoding split non-Rust JUnit XML")
+}
+
+/// Stages a verified green single-runner `manifest.json` + `<runner>.xml`
+/// directory ready for [`SubblockStore::record`].
+pub(super) fn stage_single_runner_evidence(
+    dest_dir: &Path,
+    step: &str,
+    chunk: &str,
+    runner: &str,
+    xml_text: &str,
+) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("creating {}", dest_dir.display()))?;
+    let xml_name = format!("{runner}.xml");
+    std::fs::write(dest_dir.join(&xml_name), xml_text)
+        .with_context(|| format!("writing {}", dest_dir.join(&xml_name).display()))?;
+    let manifest = EvidenceManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        invocation_id: format!("l1-{step}-{chunk}"),
+        step: step.to_owned(),
+        chunk: Some(chunk.to_owned()),
+        exit_status: 0,
+        runners: vec![RunnerEvidence {
+            runner: runner.to_owned(),
+            exit_status: 0,
+            junit_paths: vec![xml_name],
+        }],
+        non_test_failures: Vec::new(),
+    };
+    let json = serde_json::to_string_pretty(&manifest).context("serializing manifest.json")?;
+    std::fs::write(dest_dir.join(MANIFEST_FILE), format!("{json}\n"))
+        .with_context(|| format!("writing {}", dest_dir.join(MANIFEST_FILE).display()))?;
+    Ok(())
+}
+
+fn empty_junit_xml() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"0\" failures=\"0\" errors=\"0\" time=\"0.000\"></testsuites>\n".to_owned()
+}
+
+fn render_stress_summary_xml(selected_tests: &[(u32, String)]) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let total: usize = selected_tests
+        .iter()
+        .map(|(count, _)| usize::try_from(*count).unwrap_or(1))
+        .sum();
+    let _ = writeln!(
+        xml,
+        "<testsuites tests=\"{total}\" failures=\"0\" errors=\"0\">"
+    );
+    let _ = writeln!(
+        xml,
+        "  <testsuite name=\"stress\" tests=\"{total}\" failures=\"0\" errors=\"0\">"
+    );
+    for (count, test_id) in selected_tests {
+        let escaped = escape_xml_attr(test_id);
+        for iter in 1..=*count {
+            let _ = writeln!(
+                xml,
+                "    <testcase classname=\"stress\" name=\"{escaped} (iter {iter})\" time=\"0.001\"/>"
+            );
+        }
+    }
+    xml.push_str("  </testsuite>\n</testsuites>\n");
+    xml
+}
+
+fn escape_xml_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn partition_test_records_by_crate(dir: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut out: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(first_line) = raw.lines().next() else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(first_line)
+            && let Some(test) = val.get("test").and_then(|v| v.as_str())
+        {
+            let binary = test.split_whitespace().next().unwrap_or(test);
+            let krate = binary.split("::").next().unwrap_or(binary);
+            if !krate.is_empty() {
+                out.entry(krate.to_owned()).or_default().push(path);
+            }
+        }
+    }
+    out
+}
+
+fn stage_non_rust_docs_counts(
+    stage_root: &Path,
+    runner: Runner,
+    package: Option<&str>,
+    docs_counts_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(pkg) = package else {
+        return Ok(None);
+    };
+    let file_name = match (runner, pkg) {
+        (Runner::Vitest, "sdks/typescript/collie") => "vitest-collie.json",
+        (Runner::Vitest, "sdks/typescript/foxhound") => "vitest-foxhound.json",
+        (Runner::Pytest, "sdks/python/collie") => "pytest-collie.json",
+        (Runner::Pytest, "sdks/python/foxhound") => "pytest-foxhound.json",
+        _ => return Ok(None),
+    };
+    let src = docs_counts_dir.join(file_name);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let dest = stage_root.join("docs-samples-counts");
+    std::fs::create_dir_all(&dest)?;
+    std::fs::copy(&src, dest.join(file_name))?;
+    Ok(Some(dest))
+}
+
+fn read_docs_samples_count(path: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn collect_repeat_junit_xmls(target_junit_dir: &Path) -> Vec<(Runner, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(target_junit_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir()
+            || !dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("repeat-"))
+        {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            {
+                continue;
+            }
+            let runner = if name.starts_with("nextest") {
+                Runner::Nextest
+            } else if name.starts_with("vitest") {
+                Runner::Vitest
+            } else if name.starts_with("playwright") {
+                Runner::Playwright
+            } else if name.starts_with("pytest") {
+                Runner::Pytest
+            } else {
+                continue;
+            };
+            out.push((runner, path));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+fn resolve_target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| root.join("target"), PathBuf::from)
+}
+
+/// Computes `GOODFETCH_ORDER_SEED` matching `ci/order-seed.sh` exactly:
+/// explicit env value if set, else the first 16 hex chars of `HEAD^{tree}`
+/// formatted as an unsigned 64-bit decimal integer.
+pub(super) fn resolve_order_seed(explicit: Option<&str>, tree: &str) -> String {
+    if let Some(seed) = explicit.filter(|s| !s.trim().is_empty()) {
+        return seed.trim().to_owned();
+    }
+    let prefix = tree.get(..16).unwrap_or(tree);
+    let parsed = u64::from_str_radix(prefix, 16).unwrap_or(0);
+    parsed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_order_seed_matches_explicit_override_or_unsigned_tree_prefix() {
+        assert_eq!(
+            resolve_order_seed(Some("4242"), "ffffffffffffffff000000000000000000000000"),
+            "4242"
+        );
+        assert_eq!(
+            resolve_order_seed(None, "0000000000000010abcdef1234567890abcdef12"),
+            "16"
+        );
+        assert_eq!(
+            resolve_order_seed(Some("  "), "ffffffffffffffff000000000000000000000000"),
+            u64::MAX.to_string()
+        );
+    }
+
+    #[test]
+    fn reused_timestamps_collapses_step_and_per_member_to_minimum() {
+        let mut ts = ReusedTimestamps::default();
+        assert!(ts.is_empty());
+        ts.record_step(1_700_000_500);
+        ts.record_step(1_700_000_100);
+        ts.record_member("crate-a", 1_700_000_900);
+        ts.record_member("crate-a", 1_700_000_200);
+        ts.record_member("crate-b", 1_700_000_300);
+
+        let args = ts.to_record_args();
+        assert_eq!(
+            args,
+            vec![
+                "--reused-subblock-at",
+                "1700000100",
+                "--member-reused-at",
+                "crate-a=1700000200",
+                "--member-reused-at",
+                "crate-b=1700000300",
+            ]
+        );
+    }
+
+    #[test]
+    fn partition_test_records_by_crate_extracts_crate_from_first_json_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rec-1.jsonl"),
+            "{\"test\":\"goodfetch-engine::it net::ok\"}\n{\"line\":1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("rec-2.jsonl"),
+            "{\"test\":\"goodfetch-collie cli::help\"}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("bad.jsonl"), "not-json\n").unwrap();
+
+        let partitioned = partition_test_records_by_crate(dir.path());
+        assert_eq!(partitioned["goodfetch-engine"].len(), 1);
+        assert_eq!(partitioned["goodfetch-collie"].len(), 1);
+        assert_eq!(partitioned.len(), 2);
+    }
+}

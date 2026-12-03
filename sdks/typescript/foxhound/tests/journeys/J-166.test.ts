@@ -1,8 +1,7 @@
 // J-166, "Crawl two kinds of page into a typed, keyed Dataset and read why each
 // failed or was skipped", on the `sdk-typescript` surface (golden scenario 05;
 // ADRs 0063, 0075, 0082, 0093, 0102, 0103, 0116, 0117, 0120; spec #582, ticket #1041).
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -150,13 +149,14 @@ test(
       const price = nonEmptyString(values.price);
       if (id === undefined || name === undefined || price === undefined) {
         context.skip("missing required product field");
+      } else {
+        await context.push(products, {
+          id,
+          name,
+          price,
+          category: context.request.payload.category,
+        });
       }
-      await context.push(products, {
-        id,
-        name,
-        price,
-        category: context.request.payload.category,
-      });
     });
 
     crawl.handle(backoffLabel, () => {});
@@ -177,7 +177,6 @@ test(
     let unwritableError: unknown;
     let partialFiles: string[] = [];
     let nothingDone: Awaited<ReturnType<CrawlRun["finish"]>>["nothingDone"];
-    let outDir: string | undefined;
 
     try {
       await run.step(
@@ -225,7 +224,7 @@ test(
         "Export the Dataset to a valid file and attempt to save it to an unwritable path",
         async () => {
           if (crawlRun === undefined) throw new Error("crawl not started");
-          outDir = await mkdtemp(join(tmpdir(), "goodfetch-j166-"));
+          const outDir = join(run.testEnv.folder, "j166-export");
           const jsonPath = join(outDir, "products.json");
           const dirTarget = join(outDir, "unwritable-dir");
           await mkdir(dirTarget, { recursive: true });
@@ -278,7 +277,7 @@ test(
         () => {
           const outcome404 = outcomes.find((o) => o.request.url === url404);
           const err404 = outcome404?.kind === "failed" ? outcome404.error : undefined;
-          expect([outcome404?.attempts, err404?.code, err404?.details.status]).toEqual([
+          expect([outcome404?.attempts, err404?.code, err404?.details?.status]).toEqual([
             1,
             "response_not_ok",
             404,
@@ -286,7 +285,7 @@ test(
 
           const outcome500 = outcomes.find((o) => o.request.url === url500);
           const err500 = outcome500?.kind === "failed" ? outcome500.error : undefined;
-          expect([outcome500?.attempts, err500?.code, err500?.details.status]).toEqual([
+          expect([outcome500?.attempts, err500?.code, err500?.details?.status]).toEqual([
             2,
             "response_unavailable",
             500,
@@ -335,9 +334,6 @@ test(
         });
       });
     } finally {
-      if (outDir !== undefined) {
-        await rm(outDir, { recursive: true, force: true });
-      }
       if (foxhound !== undefined) {
         await foxhound.close();
       }

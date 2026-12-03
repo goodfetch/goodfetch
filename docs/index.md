@@ -18,6 +18,7 @@ Goodfetch Foxhound crawls sites politely by default, resumes from Checkpoints, a
 - [Install](install.md)
 - [Runs](runs.md)
 - [Operations](operations.md)
+- [Live view](live-view.md)
 - [Testing](testing.md)
 - [n8n](integrations/n8n.md)
 - [Activepieces](integrations/activepieces.md)

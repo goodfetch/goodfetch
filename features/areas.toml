@@ -2239,6 +2239,28 @@ number = 12
 kind = "error"
 prefix = "permission_denied"
 
+# Area 12's Live view grants (#1014, spec #1937): short-lived single-use grants
+# tied to origins, max TTL setting, and invalid-grant refusal code.
+[[area]]
+number = 12
+kind = "setting"
+prefix = "live_view.grant."
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.grant_live_view"
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.revoke_live_view"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "live_view_grant_invalid"
+
 # The Error code a Client raises when its Connection drops (#817).
 [[area]]
 number = 12

@@ -15338,6 +15338,16 @@
           "const": "daemon_stopping",
           "description": "The Daemon is stopping.",
           "type": "string"
+        },
+        {
+          "const": "grant_expired",
+          "description": "The channel's Live view grant expired.",
+          "type": "string"
+        },
+        {
+          "const": "grant_revoked",
+          "description": "The channel's Live view grant was revoked.",
+          "type": "string"
         }
       ]
     },
@@ -15877,6 +15887,116 @@
       "required": [
         "name",
         "data"
+      ],
+      "type": "object"
+    },
+    "LiveViewGrant": {
+      "description": "A short-lived, single-use Live view grant returned by\n`session.grant_live_view` (ADRs 0031 and 0149; issue 1014).",
+      "properties": {
+        "expires_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the grant expires and closes any open channel it authorized."
+        },
+        "id": {
+          "$ref": "#/$defs/LiveViewGrantId",
+          "arrived_in": "0.1",
+          "description": "The grant's identifier, passed to `session.revoke_live_view`."
+        },
+        "token": {
+          "arrived_in": "0.1",
+          "description": "The single-use secret token sent in the channel's `open` message.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The WebSocket address of the Live view channel (never carrying a token).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "token",
+        "url",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "LiveViewGrantId": {
+      "description": "A Live view grant's identifier (ADR 0031; issue 1014).",
+      "type": "string"
+    },
+    "LiveViewGrantInvalidDetails": {
+      "description": "What `live_view_grant_invalid` details.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/LiveViewGrantRefusalReason",
+          "arrived_in": "0.1",
+          "description": "Why the grant was refused (`origin`, `used`, `revoked` or `expired`)."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "LiveViewGrantMode": {
+      "description": "What a Live view grant allows its holder to do (ADR 0031; issue 1014).",
+      "oneOf": [
+        {
+          "const": "view",
+          "description": "Watch frames only; the engine drops every input event and refuses control.",
+          "type": "string"
+        },
+        {
+          "const": "control",
+          "description": "Watch and take control to act in the page; Human pauses resolve only\nthrough `until` or a Page check, never by \"Done\", confirmation or\nreconciliation.",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveViewGrantRefusalReason": {
+      "description": "Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014).",
+      "oneOf": [
+        {
+          "const": "origin",
+          "description": "The channel's `Origin` header is not in the grant's allowed origins\n(or an `Origin` was sent for a grant that admits none).",
+          "type": "string"
+        },
+        {
+          "const": "used",
+          "description": "The single-use grant was already used to open a channel.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "The grant was revoked (by `session.revoke_live_view` or Session end).",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "The grant's TTL elapsed.",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveViewGrantRevoked": {
+      "description": "What `session.revoke_live_view` answers (ADR 0031; issue 1014).",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/LiveViewGrantId",
+          "arrived_in": "0.1",
+          "description": "The grant identifier."
+        },
+        "revoked": {
+          "arrived_in": "0.1",
+          "description": "Whether an active grant was revoked; `false` when it had already ended.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "revoked"
       ],
       "type": "object"
     },
@@ -34039,6 +34159,46 @@
       ],
       "type": "object"
     },
+    "SessionGrantLiveViewParams": {
+      "additionalProperties": false,
+      "description": "What `session.grant_live_view` takes (ADRs 0031 and 0149; issue 1014).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "mode": {
+          "$ref": "#/$defs/LiveViewGrantMode",
+          "arrived_in": "0.1",
+          "description": "Whether the grant holder may only view (`view`) or also take control\n(`control`)."
+        },
+        "origins": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "The origins admitted on the channel WebSocket handshake's `Origin`\nheader; an empty list admits only a viewer that sends no `Origin`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session the grant is scoped to."
+        },
+        "ttl": {
+          "$ref": "#/$defs/Milliseconds",
+          "arrived_in": "0.1",
+          "description": "How long the grant stays valid, in milliseconds; must be positive and\nat most `live_view.grant.max_ttl`."
+        }
+      },
+      "required": [
+        "session_id",
+        "mode",
+        "ttl"
+      ],
+      "type": "object"
+    },
     "SessionId": {
       "description": "A Session of a Run, named by the engine when it opens it.",
       "type": "string"
@@ -34225,6 +34385,31 @@
       },
       "required": [
         "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionRevokeLiveViewParams": {
+      "additionalProperties": false,
+      "description": "What `session.revoke_live_view` takes (ADR 0031; issue 1014).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "grant_id": {
+          "$ref": "#/$defs/LiveViewGrantId",
+          "arrived_in": "0.1",
+          "description": "The grant to revoke."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session the grant was issued for."
+        }
+      },
+      "required": [
+        "session_id",
+        "grant_id"
       ],
       "type": "object"
     },
@@ -40778,6 +40963,17 @@
                       }
                     },
                     "type": "object"
+                  },
+                  "grant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_ttl": {
+                        "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -45080,6 +45276,17 @@
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
+                  },
+                  "grant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_ttl": {
+                        "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
                   },
                   "hiding": {
                     "description": "Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.",
@@ -52466,6 +52673,17 @@
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
+                  },
+                  "grant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_ttl": {
+                        "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
                   },
                   "hiding": {
                     "description": "Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.",
@@ -60458,6 +60676,17 @@
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
+                  },
+                  "grant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_ttl": {
+                        "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
                   },
                   "hiding": {
                     "description": "Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.",

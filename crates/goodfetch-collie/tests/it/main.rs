@@ -111,6 +111,8 @@ mod lazyfs;
 mod lending;
 #[cfg(unix)]
 mod live_view;
+#[cfg(unix)]
+mod live_view_grants;
 mod locator;
 mod log;
 mod mcp;

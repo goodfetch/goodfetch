@@ -197,6 +197,9 @@ idle_warning = 30000
 idle_release = 30000
 request_timeout = 30000
 
+[settings.live_view.grant]
+max_ttl = 30000
+
 [settings.content]
 extractor = "dom_smoothie"
 
@@ -834,6 +837,9 @@ idle_warning = 30000
 idle_release = 30000
 request_timeout = 30000
 
+[lock.live_view.grant]
+max_ttl = 30000
+
 [lock.content]
 extractor = "dom_smoothie"
 
@@ -1366,6 +1372,9 @@ cookie_expiry_window = 30000
 idle_warning = 30000
 idle_release = 30000
 request_timeout = 30000
+
+[cap.live_view.grant]
+max_ttl = 30000
 
 [cap.run_state]
 commit_interval = 30000

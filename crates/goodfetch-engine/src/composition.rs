@@ -223,6 +223,11 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn stop(&self, closing: CallError) -> Answering<'_, DaemonStopping>;
     /// The Daemon's Live view, which its Live view channels watch through.
     fn live_view(&self) -> LiveView;
+    /// The WebSocket URL of the Daemon's Live view channel (`ws://.../live-view`
+    /// or `wss://.../live-view`), or `None` when no Live view listener is open.
+    fn live_view_url(&self) -> Option<String> {
+        None
+    }
     /// Whether this Daemon runs with accounts enabled (`accounts.enabled`, ADR 0149).
     fn has_accounts(&self) -> bool;
 }

@@ -157,6 +157,8 @@ const SYNC: Mode = Mode {
 /// What the module imports besides its fixed lines.
 #[derive(Default)]
 struct Imports {
+    /// The names it imports from `datetime` (`datetime`, `timedelta`).
+    datetime: BTreeSet<&'static str>,
     /// The names it imports from `typing`, besides `Self`.
     typing: BTreeSet<&'static str>,
     models: bool,
@@ -238,6 +240,11 @@ fn wrapped(
         None => (schema, false),
     };
     let model = reference["$ref"].as_str()?.strip_prefix("#/$defs/")?;
+    if super::durations::client_type(model).is_some()
+        || super::points_in_time::client_type(model).is_some()
+    {
+        return None;
+    }
     let definition = layer.definitions.get(model)?;
     if definition.get("properties").is_some() {
         return None;
@@ -305,6 +312,14 @@ fn annotation(schema: &Value, imports: &mut Imports) -> Option<String> {
     }
     if let Some(name) = schema["$ref"].as_str() {
         let name = name.strip_prefix("#/$defs/")?;
+        if super::durations::client_type(name).is_some() {
+            imports.datetime.insert("timedelta");
+            return Some("timedelta".to_owned());
+        }
+        if super::points_in_time::client_type(name).is_some() {
+            imports.datetime.insert("datetime");
+            return Some("datetime".to_owned());
+        }
         return Some(imports.model(name));
     }
     if let Some(variants) = schema["anyOf"].as_array() {
@@ -946,7 +961,11 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     ));
     text.push('\n');
     if imports.handle.contains(TIMEOUT_OF) {
-        text.push_str("from datetime import timedelta\n");
+        imports.datetime.insert("timedelta");
+    }
+    if !imports.datetime.is_empty() {
+        let names: Vec<&str> = imports.datetime.into_iter().collect();
+        let _ = writeln!(text, "from datetime import {}", names.join(", "));
     }
     imports.typing.insert("Self");
     let typing: Vec<&str> = imports.typing.into_iter().collect();

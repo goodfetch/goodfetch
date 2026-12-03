@@ -428,8 +428,13 @@ enum Writing {
 enum Way {
     /// The protocol: how its messages travel, and its listener.
     Protocol(Reading, Writing, Listener),
-    /// A Live view channel (ADR 0031), boxed as [`Opened`] holds it.
-    LiveView(Box<LiveViewSocket>),
+    /// A Live view channel (ADR 0031), boxed as [`Opened`] holds it, with its
+    /// handshake `Origin` and whether it matched the Daemon's authorities.
+    LiveView {
+        socket: Box<LiveViewSocket>,
+        origin: Option<String>,
+        origin_matches_daemon: bool,
+    },
 }
 
 /// What `connection`, reached through `access`, carries; `None` when an
@@ -513,11 +518,32 @@ async fn carriage(
     } else {
         served.strip_suffix(&[Path::LiveView]).unwrap_or(served)
     };
-    match websocket::accept(
+    accept_websocket(
         Rejoined::new(reader, writer),
         &authorities,
         forwarded,
         paths,
+        access,
+        engine,
+    )
+    .await
+}
+
+async fn accept_websocket(
+    stream: Rejoined,
+    authorities: &Authorities,
+    forwarded: Forwarded,
+    paths: &[Path],
+    access: &Access,
+    engine: &EngineContext,
+) -> Option<Way> {
+    let live_view = access.daemon().map(|daemon| daemon.live_view());
+    match websocket::accept(
+        stream,
+        authorities,
+        forwarded,
+        paths,
+        live_view.as_ref().map(live_view::LiveView::grants),
     )
     .await
     {
@@ -526,7 +552,15 @@ async fn carriage(
             Writing::Messages(sent),
             Listener::DaemonWebsocket,
         )),
-        Ok(Opened::LiveView(socket)) => Some(Way::LiveView(socket)),
+        Ok(Opened::LiveView {
+            socket,
+            origin,
+            origin_matches_daemon,
+        }) => Some(Way::LiveView {
+            socket,
+            origin,
+            origin_matches_daemon,
+        }),
         Err(NotOpened::Refused(refusal, path)) => {
             let listener = match path {
                 Path::Protocol => Listener::DaemonWebsocket,
@@ -548,6 +582,8 @@ async fn carriage(
 /// the protocol's are.
 async fn watch(
     socket: LiveViewSocket,
+    origin: Option<String>,
+    origin_matches_daemon: bool,
     access: &Access,
     masks: Masks,
     opening: Option<(Opening, Arc<MachineSettings>)>,
@@ -577,6 +613,8 @@ async fn watch(
         deadline: opening.deadline,
         max_open_size: opening.max_size,
         group_router: engine.group_router(),
+        origin,
+        origin_matches_daemon,
     };
     let closing = daemon.closing().clone();
     let served = live_view::serve(channel, socket, async move { closing.closed().await }).await;
@@ -698,9 +736,22 @@ pub(crate) async fn serve(
         };
         let (reading, writing, listener) = match carried {
             Some(Way::Protocol(reading, writing, listener)) => (reading, writing, listener),
-            Some(Way::LiveView(socket)) => {
+            Some(Way::LiveView {
+                socket,
+                origin,
+                origin_matches_daemon,
+            }) => {
                 let opened = opening.zip(machine);
-                watch(*socket, &access, dispatch.masks.clone(), opened, &engine).await;
+                watch(
+                    *socket,
+                    origin,
+                    origin_matches_daemon,
+                    &access,
+                    dispatch.masks.clone(),
+                    opened,
+                    &engine,
+                )
+                .await;
                 return false;
             }
             None => return false,

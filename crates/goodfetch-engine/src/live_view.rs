@@ -18,6 +18,8 @@
 mod channel;
 mod control_lock;
 mod driver;
+mod grant;
+mod grants;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +42,8 @@ pub use channel::fuzz_viewer_message;
 pub(crate) use channel::{Admission, Channel, RelayedChannel, serve, serve_relayed};
 pub(crate) use driver::LiveView;
 use driver::{Frame, NotWatched, Tiers, Viewing};
+pub(crate) use grant::validate_origin;
+pub(crate) use grants::Grants;
 
 /// Timings of a Session's Live view control lock (ADR 0031): idle warning,
 /// idle release, and request timeout.
@@ -66,18 +70,21 @@ impl Default for ControlTimings {
 /// What a Live view channel's viewer is permitted to do with Session control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewerRole {
-    /// May watch, take/hand back control, send input, and force control.
+    /// May watch, take/hand back control, send input, force control, and
+    /// answer Human pauses.
     Operator,
-    /// May watch, take/hand back control, and send input (cannot force).
+    /// May watch, take/hand back control, send input, and answer Human pauses
+    /// (cannot force).
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "assigned to non-operator accounts and control grants in #1014/#1096"
-        )
+        expect(dead_code, reason = "assigned to non-operator accounts in #1096")
     )]
     Member,
-    /// View-only: cannot take control, force, or send input.
+    /// Control grant holder: may watch, take/hand back control, and send input,
+    /// but cannot force control or resolve a Human pause by "Done"/"Decline"
+    /// (pauses resolve only through `until` or a Page check, ADR 0092).
+    ControlGrant,
+    /// View-only: cannot take control, force, answer pauses, or send input.
     Viewer,
 }
 

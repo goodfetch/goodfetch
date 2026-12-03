@@ -244,6 +244,17 @@ class AsyncSession(AsyncHandle):
             params.urls = urls
         return result_of(models.SessionCookiesResult, await self._host.call("session.cookies", params)).cookies
 
+    async def grant_live_view(self, mode: Literal["view", "control"], ttl: timedelta, *, origins: list[str] | NotGiven = not_given) -> models.LiveViewGrant:
+        """Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by "Done", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.grant_live_view")
+        params = models.SessionGrantLiveViewParams(session_id=self._host.id, mode=models.LiveViewGrantMode(mode), ttl=ttl)
+        if not isinstance(origins, NotGiven):
+            params.origins = origins
+        return result_of(models.LiveViewGrant, await self._host.call("session.grant_live_view", params))
+
     async def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> AsyncPage:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
 
@@ -264,6 +275,14 @@ class AsyncSession(AsyncHandle):
         """
         warn_experimental("session.pages")
         return result_of(models.SessionPages, await self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
+
+    async def revoke_live_view(self, grant_id: str) -> models.LiveViewGrantRevoked:
+        """Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.revoke_live_view")
+        return result_of(models.LiveViewGrantRevoked, await self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=models.LiveViewGrantId(grant_id))))
 
     async def save_identity(self, name: str) -> str:
         """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
@@ -1228,6 +1247,17 @@ class Session(Handle):
             params.urls = urls
         return result_of(models.SessionCookiesResult, self._host.call("session.cookies", params)).cookies
 
+    def grant_live_view(self, mode: Literal["view", "control"], ttl: timedelta, *, origins: list[str] | NotGiven = not_given) -> models.LiveViewGrant:
+        """Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by "Done", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.grant_live_view")
+        params = models.SessionGrantLiveViewParams(session_id=self._host.id, mode=models.LiveViewGrantMode(mode), ttl=ttl)
+        if not isinstance(origins, NotGiven):
+            params.origins = origins
+        return result_of(models.LiveViewGrant, self._host.call("session.grant_live_view", params))
+
     def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> Page:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
 
@@ -1248,6 +1278,14 @@ class Session(Handle):
         """
         warn_experimental("session.pages")
         return result_of(models.SessionPages, self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
+
+    def revoke_live_view(self, grant_id: str) -> models.LiveViewGrantRevoked:
+        """Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.revoke_live_view")
+        return result_of(models.LiveViewGrantRevoked, self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=models.LiveViewGrantId(grant_id))))
 
     def save_identity(self, name: str) -> str:
         """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.

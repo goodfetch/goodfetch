@@ -2899,6 +2899,52 @@ class ListenerEventsLostDetails(BaseModel):
     """How many of its events the listener lost."""
 
 
+class LiveViewGrantId(RootModel[str]):
+    root: str
+    """A Live view grant's identifier (ADR 0031; issue 1014)."""
+
+
+class LiveViewGrantMode(StrEnum):
+    """What a Live view grant allows its holder to do (ADR 0031; issue 1014)."""
+
+    view = "view"
+    """Watch frames only; the engine drops every input event and refuses control."""
+    control = "control"
+    """
+    Watch and take control to act in the page; Human pauses resolve only
+    through `until` or a Page check, never by "Done", confirmation or
+    reconciliation.
+    """
+
+
+class LiveViewGrantRefusalReason(StrEnum):
+    """Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014)."""
+
+    origin = "origin"
+    """
+    The channel's `Origin` header is not in the grant's allowed origins
+    (or an `Origin` was sent for a grant that admits none).
+    """
+    used = "used"
+    """The single-use grant was already used to open a channel."""
+    revoked = "revoked"
+    """The grant was revoked (by `session.revoke_live_view` or Session end)."""
+    expired = "expired"
+    """The grant's TTL elapsed."""
+
+
+class LiveViewGrantRevoked(BaseModel):
+    """What `session.revoke_live_view` answers (ADR 0031; issue 1014)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: LiveViewGrantId
+    """The grant identifier."""
+    revoked: bool
+    """Whether an active grant was revoked; `false` when it had already ended."""
+
+
 class LiveViewTier(StrEnum):
     """A tier a Session is captured by."""
 
@@ -7125,6 +7171,18 @@ class SessionReservedDetails(BaseModel):
     """The Session that is already reserved by an open attach."""
 
 
+class SessionRevokeLiveViewParams(BaseModel):
+    """What `session.revoke_live_view` takes (ADR 0031; issue 1014)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    grant_id: LiveViewGrantId
+    """The grant to revoke."""
+    session_id: SessionId
+    """The Session the grant was issued for."""
+
+
 class SessionSource1(BaseModel):
     """A Saved identity, by its name."""
 
@@ -10578,6 +10636,36 @@ class ListField(BaseModel):
     """The field read from each element."""
 
 
+class LiveViewGrant(BaseModel):
+    """
+    A short-lived, single-use Live view grant returned by
+    `session.grant_live_view` (ADRs 0031 and 0149; issue 1014).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    expires_at: PointInTime
+    """When the grant expires and closes any open channel it authorized."""
+    id: LiveViewGrantId
+    """The grant's identifier, passed to `session.revoke_live_view`."""
+    token: str
+    """The single-use secret token sent in the channel's `open` message."""
+    url: str
+    """The WebSocket address of the Live view channel (never carrying a token)."""
+
+
+class LiveViewGrantInvalidDetails(BaseModel):
+    """What `live_view_grant_invalid` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: LiveViewGrantRefusalReason
+    """Why the grant was refused (`origin`, `used`, `revoked` or `expired`)."""
+
+
 class LogEvent(BaseModel):
     """What `$/log` carries: one log event of the engine."""
 
@@ -12729,6 +12817,32 @@ class SessionCookiesResult(BaseModel):
     """
     The matching cookies, bounded to the Session source's `domains` when
     bound.
+    """
+
+
+class SessionGrantLiveViewParams(BaseModel):
+    """What `session.grant_live_view` takes (ADRs 0031 and 0149; issue 1014)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    mode: LiveViewGrantMode
+    """
+    Whether the grant holder may only view (`view`) or also take control
+    (`control`).
+    """
+    origins: list[str] | None = []
+    """
+    The origins admitted on the channel WebSocket handshake's `Origin`
+    header; an empty list admits only a viewer that sends no `Origin`.
+    """
+    session_id: SessionId
+    """The Session the grant is scoped to."""
+    ttl: Duration
+    """
+    How long the grant stays valid, in milliseconds; must be positive and
+    at most `live_view.grant.max_ttl`.
     """
 
 

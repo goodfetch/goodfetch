@@ -2748,6 +2748,9 @@ const SPELLING: Spelling = {
       requestTimeout: "request_timeout",
     }],
     enabled: "enabled",
+    grant: ["grant", {
+      maxTtl: "max_ttl",
+    }],
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",

@@ -444,6 +444,26 @@ impl Shared {
         self.keep_alive || self.holds.held()
     }
 
+    fn live_view_url(&self) -> Option<String> {
+        let at = self.live_view_at?;
+        let (scheme, host) = match &self.websocket {
+            Some(exposure) => {
+                let scheme = match exposure.termination {
+                    crate::endpoint::Termination::Plain => "ws",
+                    crate::endpoint::Termination::Tls(_)
+                    | crate::endpoint::Termination::Upstream(_) => "wss",
+                };
+                let host = exposure.authorities.advertised(at);
+                (scheme, host)
+            }
+            None => ("ws", at.to_string()),
+        };
+        Some(format!(
+            "{scheme}://{host}{}",
+            goodfetch_protocol::live_view::CHANNEL_PATH
+        ))
+    }
+
     async fn authenticates(&self, token: &str, exposed: bool) -> TokenAcceptance {
         if same_token(token, &self.token) {
             return TokenAcceptance::Program;
@@ -819,6 +839,10 @@ impl DaemonSide for ConnectionSide {
 
     fn live_view(&self) -> LiveView {
         self.live_view.clone()
+    }
+
+    fn live_view_url(&self) -> Option<String> {
+        self.shared.live_view_url()
     }
 
     fn has_accounts(&self) -> bool {
@@ -1604,8 +1628,8 @@ pub fn refusal_fix(client: &RefusedClient<'_>) -> String {
     fix
 }
 
-/// The `daemon.*` handlers.
-pub(crate) fn handlers() -> [Handler; 4] {
+/// The `daemon.*` and Daemon-owned Live view grant handlers.
+pub(crate) fn handlers() -> [Handler; 6] {
     [
         Handler::new(
             &STATUS,
@@ -1632,7 +1656,187 @@ pub(crate) fn handlers() -> [Handler; 4] {
                     .await
             },
         ),
+        Handler::new(
+            &goodfetch_protocol::live_view::SESSION_GRANT_LIVE_VIEW,
+            grant_live_view,
+        ),
+        Handler::new(
+            &goodfetch_protocol::live_view::SESSION_REVOKE_LIVE_VIEW,
+            revoke_live_view,
+        ),
     ]
+}
+
+fn validate_grant_ttl(
+    requested: Duration,
+    resolved: Option<&crate::settings::Resolved>,
+) -> Result<(), CallError> {
+    use goodfetch_protocol::live_view::GRANT_MAX_TTL;
+    use goodfetch_protocol::settings::{
+        SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
+    };
+
+    let max_ttl: Duration = crate::settings::get_or_default(resolved, &GRANT_MAX_TTL);
+    let (layer, origin) = resolved
+        .and_then(|r| r.effective(&GRANT_MAX_TTL))
+        .map_or((SettingsLayer::Default, None), |e| (e.layer, e.origin));
+    let max_ttl_ms = u64::try_from(max_ttl.as_millis()).unwrap_or(u64::MAX);
+    let limit = SettingLimit {
+        key: GRANT_MAX_TTL.name.to_owned(),
+        value: max_ttl_ms.into(),
+        layer,
+        origin,
+    };
+    if requested.is_zero() {
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            "Live view grant `ttl` must be at least 1 ms",
+            &SettingInvalidDetails {
+                key: GRANT_MAX_TTL.name.to_owned(),
+                layer: Some(layer),
+                reason: "ttl must be greater than 0 ms".to_owned(),
+                limit: Some(limit),
+                fix: Some("give a positive `ttl` within `live_view.grant.max_ttl`".to_owned()),
+            },
+        ));
+    }
+    if requested > max_ttl {
+        let requested_ms = u64::try_from(requested.as_millis()).unwrap_or(u64::MAX);
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            format!(
+                "Live view grant `ttl` ({requested_ms} ms) exceeds `live_view.grant.max_ttl` ({max_ttl_ms} ms)"
+            ),
+            &SettingInvalidDetails {
+                key: GRANT_MAX_TTL.name.to_owned(),
+                layer: Some(layer),
+                reason: format!(
+                    "requested ttl ({requested_ms} ms) exceeds live_view.grant.max_ttl ({max_ttl_ms} ms)"
+                ),
+                limit: Some(limit),
+                fix: Some(format!(
+                    "request a `ttl` of at most {max_ttl_ms} ms, or raise `live_view.grant.max_ttl`"
+                )),
+            },
+        ));
+    }
+    Ok(())
+}
+
+async fn grant_live_view(
+    params: goodfetch_protocol::live_view::SessionGrantLiveViewParams,
+    context: CallContext,
+) -> Result<goodfetch_protocol::live_view::LiveViewGrant, CallError> {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::live_view::{ENABLED, SESSION_GRANT_LIVE_VIEW};
+    use goodfetch_protocol::settings::{
+        CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+    };
+
+    let daemon = daemon_of(&context, SESSION_GRANT_LIVE_VIEW.name)?;
+    let machine = context.engine().settings().snapshot().await;
+    let resolved = machine.resolved().ok();
+
+    let live_view_enabled: bool = crate::settings::get_or_default(resolved, &ENABLED);
+    let enabled_layer = resolved
+        .and_then(|r| r.effective(&ENABLED))
+        .map_or(SettingsLayer::Default, |e| e.layer);
+    if !live_view_enabled {
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "Live view is disabled (`live_view.enabled = false`), so no grant can be issued",
+            &CapabilityUnavailableDetails {
+                key: ENABLED.name.to_owned(),
+                layer: enabled_layer,
+                kind: "live_view".to_owned(),
+                fix: "set `live_view.enabled = true` and restart the Daemon".to_owned(),
+            },
+        ));
+    }
+
+    let Some(url) = daemon.live_view_url() else {
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "This Daemon has no Live view listener open; enable `live_view.enabled` and restart the Daemon",
+            &CapabilityUnavailableDetails {
+                key: ENABLED.name.to_owned(),
+                layer: enabled_layer,
+                kind: "live_view".to_owned(),
+                fix: "enable `live_view.enabled` and restart the Daemon".to_owned(),
+            },
+        ));
+    };
+
+    validate_grant_ttl(params.ttl, resolved)?;
+
+    let mut origins = Vec::with_capacity(params.origins.len());
+    for raw in &params.origins {
+        let normalized = crate::live_view::validate_origin(raw)
+            .map_err(|reason| CallError::protocol(ProtocolFailure::InvalidParams, reason))?;
+        origins.push(normalized);
+    }
+
+    let live_view = daemon.live_view();
+    let Some((tabs, run_id)) = live_view.session_tabs_and_run(&params.session_id) else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "no open Session of this Daemon is `{}`",
+                params.session_id.0
+            ),
+        ));
+    };
+
+    let actor = crate::audit::Origin {
+        actor: Actor::ClientSurface {
+            surface: context.surface(),
+        },
+        surface: Some(context.surface()),
+        layer: None,
+        run_id: run_id.clone(),
+    };
+
+    live_view
+        .grants()
+        .issue(
+            params.session_id,
+            run_id,
+            tabs,
+            params.mode,
+            params.ttl,
+            origins,
+            url,
+            actor,
+        )
+        .await
+}
+
+async fn revoke_live_view(
+    params: goodfetch_protocol::live_view::SessionRevokeLiveViewParams,
+    context: CallContext,
+) -> Result<goodfetch_protocol::live_view::LiveViewGrantRevoked, CallError> {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::{LiveViewGrantRevoked, SESSION_REVOKE_LIVE_VIEW};
+
+    let daemon = daemon_of(&context, SESSION_REVOKE_LIVE_VIEW.name)?;
+    let actor = crate::audit::Origin {
+        actor: Actor::ClientSurface {
+            surface: context.surface(),
+        },
+        surface: Some(context.surface()),
+        layer: None,
+        run_id: None,
+    };
+    let revoked = daemon
+        .live_view()
+        .grants()
+        .revoke(&params.session_id, &params.grant_id, actor)
+        .await;
+    Ok(LiveViewGrantRevoked {
+        id: params.grant_id,
+        revoked,
+    })
 }
 
 fn daemon_of<'a>(

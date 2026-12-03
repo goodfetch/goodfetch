@@ -841,22 +841,28 @@ fn projection_rejects_invalid_names_long_descriptions_and_live_view_grants() {
     );
 
     // Issue #1014: Live view grant entries are refused on the MCP surface.
-    let live_view_grant = fixture_operation(
+    for grant_op in [
         "live_view.grant",
-        "Grants a Live view channel.",
-        OperationClass::IdempotentWrite,
-        None,
-    );
-    assert_eq!(
-        validate_operation(&live_view_grant),
-        Err(ProjectionViolation::LiveViewGrantNotAllowed {
-            operation: "live_view.grant".to_owned(),
-        })
-    );
-    assert!(
-        !is_mcp_eligible(&live_view_grant),
-        "live_view.grant must be excluded from every MCP profile"
-    );
+        "session.grant_live_view",
+        "session.revoke_live_view",
+    ] {
+        let live_view_grant = fixture_operation(
+            grant_op,
+            "Grants or revokes a Live view channel.",
+            OperationClass::Effect,
+            None,
+        );
+        assert_eq!(
+            validate_operation(&live_view_grant),
+            Err(ProjectionViolation::LiveViewGrantNotAllowed {
+                operation: grant_op.to_owned(),
+            })
+        );
+        assert!(
+            !is_mcp_eligible(&live_view_grant),
+            "{grant_op} must be excluded from every MCP profile"
+        );
+    }
 }
 
 /// Covers: story:11-226, story:11-232
@@ -3261,6 +3267,8 @@ fn foxhound_profiles_projection_snapshots_and_invariants() {
             "plugin_add",
             "usage_raise",
             "page_lend",
+            "session_grant_live_view",
+            "session_revoke_live_view",
         ] {
             assert!(
                 !names.contains(forbidden),
@@ -3884,6 +3892,14 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
             "data decls leaked sink.deliver"
         );
         assert!(!decls.contains("page.lend"), "decls leaked page.lend");
+        assert!(
+            !decls.contains("session.grant_live_view"),
+            "decls leaked session.grant_live_view"
+        );
+        assert!(
+            !decls.contains("session.revoke_live_view"),
+            "decls leaked session.revoke_live_view"
+        );
         assert!(!decls.contains("run.erase"), "decls leaked run.erase");
         assert!(
             !decls.contains("run.add_seeds"),
@@ -3932,6 +3948,8 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     assert!(!code_decls.contains("run.erase"));
     assert!(!code_decls.contains("run.add_seeds"));
     assert!(!code_decls.contains("page.lend"));
+    assert!(!code_decls.contains("session.grant_live_view"));
+    assert!(!code_decls.contains("session.revoke_live_view"));
     assert!(!code_decls.contains("plugin.add"));
 }
 

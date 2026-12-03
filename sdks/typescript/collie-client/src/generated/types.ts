@@ -1573,6 +1573,27 @@ export type LimitStanding = "held" | "foxhound" | "not_understood";
  */
 export type ListEnded = "end_of_list" | "max_rows" | (string & {});
 /**
+ * A Live view grant's identifier (ADR 0031; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantId".
+ */
+export type LiveViewGrantId = string;
+/**
+ * Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantRefusalReason".
+ */
+export type LiveViewGrantRefusalReason = "origin" | "used" | "revoked" | "expired";
+/**
+ * What a Live view grant allows its holder to do (ADR 0031; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantMode".
+ */
+export type LiveViewGrantMode = "view" | "control";
+/**
  * A tier a Session is captured by.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8182,6 +8203,59 @@ export interface ListenerEventsLostDetails {
   lost: number;
 }
 /**
+ * A short-lived, single-use Live view grant returned by
+ * `session.grant_live_view` (ADRs 0031 and 0149; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrant".
+ */
+export interface LiveViewGrant {
+  /**
+   * When the grant expires and closes any open channel it authorized.
+   */
+  expiresAt: PointInTime;
+  /**
+   * The grant's identifier, passed to `session.revoke_live_view`.
+   */
+  id: LiveViewGrantId;
+  /**
+   * The single-use secret token sent in the channel's `open` message.
+   */
+  token: string;
+  /**
+   * The WebSocket address of the Live view channel (never carrying a token).
+   */
+  url: string;
+}
+/**
+ * What `live_view_grant_invalid` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantInvalidDetails".
+ */
+export interface LiveViewGrantInvalidDetails {
+  /**
+   * Why the grant was refused (`origin`, `used`, `revoked` or `expired`).
+   */
+  reason: LiveViewGrantRefusalReason;
+}
+/**
+ * What `session.revoke_live_view` answers (ADR 0031; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantRevoked".
+ */
+export interface LiveViewGrantRevoked {
+  /**
+   * The grant identifier.
+   */
+  id: LiveViewGrantId;
+  /**
+   * Whether an active grant was revoked; `false` when it had already ended.
+   */
+  revoked: boolean;
+}
+/**
  * What `live_view_viewer_limit` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -14764,6 +14838,33 @@ export interface SessionExportOpenFailedDetails {
   reference: string;
 }
 /**
+ * What `session.grant_live_view` takes (ADRs 0031 and 0149; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionGrantLiveViewParams".
+ */
+export interface SessionGrantLiveViewParams {
+  /**
+   * Whether the grant holder may only view (`view`) or also take control
+   * (`control`).
+   */
+  mode: LiveViewGrantMode;
+  /**
+   * The origins admitted on the channel WebSocket handshake's `Origin`
+   * header; an empty list admits only a viewer that sends no `Origin`.
+   */
+  origins?: string[];
+  /**
+   * The Session the grant is scoped to.
+   */
+  sessionId: SessionId;
+  /**
+   * How long the grant stays valid, in milliseconds; must be positive and
+   * at most `live_view.grant.max_ttl`.
+   */
+  ttl: Milliseconds;
+}
+/**
  * What `session.on_login` answers when its Session closes.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -14909,6 +15010,22 @@ export interface SessionParams {
 export interface SessionReservedDetails {
   /**
    * The Session that is already reserved by an open attach.
+   */
+  sessionId: SessionId;
+}
+/**
+ * What `session.revoke_live_view` takes (ADR 0031; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionRevokeLiveViewParams".
+ */
+export interface SessionRevokeLiveViewParams {
+  /**
+   * The grant to revoke.
+   */
+  grantId: LiveViewGrantId;
+  /**
+   * The Session the grant was issued for.
    */
   sessionId: SessionId;
 }

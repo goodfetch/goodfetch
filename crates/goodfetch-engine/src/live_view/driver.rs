@@ -36,6 +36,7 @@ use super::control_lock::{
     self, ControlAudit, ControlDecision, ControlEffect, ControlLockEvent, ControlLockState,
     ControlRefusal, Holder, TakeOutcome,
 };
+use super::grants::Grants;
 use super::{
     ControlTimings, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
     LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, VideoOutput, ViewerRole,
@@ -64,8 +65,9 @@ struct Inner {
     sessions: Arc<[Arc<dyn WatchedSessions>]>,
     owner: TaskOwner,
     clock: Clock,
-    audit: OnceLock<AuditLog>,
+    audit: Arc<OnceLock<AuditLog>>,
     watches: Mutex<Watches>,
+    grants: Grants,
 }
 
 #[derive(Default)]
@@ -207,21 +209,46 @@ impl LiveView {
     ) -> Self {
         let live_owner = owner.child_for(OwnerKind::LiveView);
         let watches = Mutex::owned(Watches::default(), live_owner.state_owner());
+        let audit = Arc::new(OnceLock::new());
+        let grants = Grants::new(
+            live_owner.clone(),
+            live_owner.state_owner(),
+            clock,
+            Arc::clone(&audit),
+        );
         Self(Arc::new(Inner {
             sessions,
             owner: live_owner,
             clock,
-            audit: OnceLock::new(),
+            audit,
             watches,
+            grants,
         }))
     }
 
     /// Attaches the Daemon's Audit log so control-lock takeovers, hand-backs,
-    /// and input start/end are recorded through E2's single owner (ADRs 0031
-    /// and 0140).
+    /// input start/end, and Live view grants are recorded through E2's single
+    /// owner (ADRs 0031 and 0140).
     pub(crate) fn with_audit(self, audit: AuditLog) -> Self {
         let _ = self.0.audit.set(audit);
         self
+    }
+
+    /// The Daemon's Live view grants store (ADRs 0031, 0128 and 0149).
+    pub(crate) fn grants(&self) -> &Grants {
+        &self.0.grants
+    }
+
+    /// Returns a Session's tab watch receiver and Run ID if open on this
+    /// Daemon, so a grant can observe Session closure without polling.
+    pub(crate) fn session_tabs_and_run(
+        &self,
+        session: &SessionId,
+    ) -> Option<(watch::Receiver<Vec<PageId>>, Option<RunId>)> {
+        self.0.sessions.iter().find_map(|sessions| {
+            let watched = sessions.watch(session)?;
+            Some((watched.tabs, watched.run_id))
+        })
     }
 
     /// Whether this Live view currently knows an open Session with ID `session`
@@ -622,8 +649,13 @@ impl Feed {
                         if role == ViewerRole::Viewer {
                             Some(permission_denied("member or operator"))
                         } else {
-                            self.apply_lock_event(ControlLockEvent::HandBack(holder), None)
-                                .await
+                            let allow_end_pause = role != ViewerRole::ControlGrant;
+                            self.apply_lock_event_with_options(
+                                ControlLockEvent::HandBack(holder),
+                                None,
+                                allow_end_pause,
+                            )
+                            .await
                         }
                     }
                     LiveViewControlAct::Force => {
@@ -676,7 +708,16 @@ impl Feed {
     async fn apply_lock_event(
         &mut self,
         event: ControlLockEvent,
+        input: Option<LiveViewInput>,
+    ) -> Option<CallError> {
+        self.apply_lock_event_with_options(event, input, true).await
+    }
+
+    async fn apply_lock_event_with_options(
+        &mut self,
+        event: ControlLockEvent,
         mut input: Option<LiveViewInput>,
+        allow_end_pause: bool,
     ) -> Option<CallError> {
         let prev_holder = self.control_lock.holder().cloned();
         let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
@@ -695,6 +736,7 @@ impl Feed {
                 prev_holder.as_ref(),
                 &mut input,
                 &mut recorded_release_for_prev,
+                allow_end_pause,
             )
             .await;
         }
@@ -727,6 +769,7 @@ impl Feed {
         prev_holder: Option<&Holder>,
         input: &mut Option<LiveViewInput>,
         recorded_release_for_prev: &mut bool,
+        allow_end_pause: bool,
     ) {
         match effect {
             ControlEffect::TakeReply { to, outcome } => {
@@ -784,7 +827,14 @@ impl Feed {
                 self.idle_release_at = Some(now + self.timings.idle_release);
             }
             ControlEffect::RunPageCheckAndEndPause => {
-                self.handle_hand_back_effect(prev_holder).await;
+                if allow_end_pause {
+                    self.handle_hand_back_effect(prev_holder).await;
+                } else {
+                    // A control grant holder never resolves a Human pause by
+                    // "Done" or hand-back: the pause stays waiting to resolve
+                    // only through `until` or a Page check (ADRs 0031, 0092).
+                    self.waiting_after_release = self.showing.borrow().pause.is_some();
+                }
             }
             ControlEffect::ResumeAutomation => {
                 self.waiting_after_release = false;
@@ -1192,12 +1242,18 @@ impl Viewing {
     }
 
     /// Delivers a viewer's pause answer (`done` or `decline`) to the Session's
-    /// waiting Human pause.
+    /// waiting Human pause. Refused for Live view grant holders (`ControlGrant`
+    /// and `Viewer`), whose pauses resolve only through `until` or a Page check
+    /// (ADRs 0031 and 0092).
     pub(super) async fn answer_pause(
         &self,
         answer: LiveViewPauseAnswer,
         person: String,
+        role: ViewerRole,
     ) -> Result<(), CallError> {
+        if matches!(role, ViewerRole::ControlGrant | ViewerRole::Viewer) {
+            return Err(permission_denied("person"));
+        }
         let Some(responder) = &self.pause_responder else {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,

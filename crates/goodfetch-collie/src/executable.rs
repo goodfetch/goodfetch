@@ -136,6 +136,7 @@ mod recipe;
 mod runs;
 mod saved_identities;
 mod service;
+mod session_live;
 mod settings_flags;
 mod skills;
 mod upgrade;
@@ -286,6 +287,13 @@ enum Command {
         #[command(flatten)]
         _colour: ColourFlag,
     },
+    /// Works on Sessions, including issuing interactive Live view grants.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+        #[command(flatten)]
+        _colour: ColourFlag,
+    },
     /// Installs the agent skills this executable carries for a coding
     /// agent.
     Skill {
@@ -367,6 +375,49 @@ enum OwnUsageCommand {
 
 impl Joined for OwnUsageCommand {
     const NAMESPACE: &'static str = "usage";
+}
+
+// The `session` group's commands: the catalog's `session` commands, listed
+// first, then its own. No doc comment: clap would make it the group's help.
+#[derive(Subcommand)]
+enum SessionCommand {
+    #[command(flatten)]
+    Generated(Joining<OwnSessionCommand>),
+    #[command(flatten)]
+    Own(OwnSessionCommand),
+}
+
+// The `session` group's hand-written commands; no doc comment either.
+#[derive(Subcommand)]
+enum OwnSessionCommand {
+    /// Issues a short-lived, single-use Live view grant for an open Session on
+    /// the running Daemon so a person can open the documented sample page
+    /// themselves. Runs at a terminal only; refused with `person_required`
+    /// under `--json`, in a pipe, or from a script. Serves nothing.
+    Live {
+        /// The Session ID to grant Live view access to.
+        session: String,
+        /// Allowed `Origin` header(s) on the Live view channel handshake
+        /// (repeatable). When omitted, only a viewer sending no `Origin` is
+        /// admitted.
+        #[arg(long = "origin", value_name = "ORIGIN")]
+        origins: Vec<String>,
+        /// Grant access mode: `view` (engine drops input) or `control`.
+        #[arg(long, value_enum, default_value_t = session_live::ModeArg::Control)]
+        mode: session_live::ModeArg,
+        /// Grant lifetime in milliseconds (at most `live_view.grant.max_ttl`).
+        #[arg(long, default_value_t = session_live::DEFAULT_TTL_MS)]
+        ttl: u64,
+        /// Refused: a person answers at a terminal, never under `--json`.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        engine: EngineFlags,
+    },
+}
+
+impl Joined for OwnSessionCommand {
+    const NAMESPACE: &'static str = "session";
 }
 
 #[derive(Subcommand)]
@@ -1001,6 +1052,9 @@ fn run(
         Command::Recipe { command, .. } => {
             recipe::run(command, engine, dependencies, &machine, human)
         }
+        Command::Session { command, .. } => {
+            session_command(command, engine, dependencies, &machine, human)
+        }
         Command::Skill { command, .. } => command.run(start.skills, environment, human),
         Command::UpgradeFiles { from, json, .. } => {
             upgrade::upgrade(engine.identity(), &home, from.as_deref(), json, human)
@@ -1078,6 +1132,41 @@ fn usage_command(
         dependencies,
         (machine, flags.choice()),
         (&params, json),
+        human,
+    )
+}
+
+/// Runs the `session` command `command`.
+fn session_command(
+    command: SessionCommand,
+    engine: &Engine,
+    dependencies: Dependencies,
+    machine: &daemon::Machine<'_>,
+    human: &Human,
+) -> ExitCode {
+    let command = match command {
+        SessionCommand::Generated(joining) => {
+            return joining.call().run(engine, dependencies, machine, human);
+        }
+        SessionCommand::Own(command) => command,
+    };
+    let OwnSessionCommand::Live {
+        session,
+        origins,
+        mode,
+        ttl,
+        json,
+        engine: flags,
+    } = command;
+    session_live::live(
+        engine,
+        dependencies,
+        (machine, flags.choice()),
+        session,
+        origins,
+        mode,
+        ttl,
+        json,
         human,
     )
 }

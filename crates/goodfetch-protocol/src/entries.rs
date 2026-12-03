@@ -552,7 +552,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 162] = [
+    const COLLIE: [&str; 164] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -654,6 +654,8 @@ mod tests {
         "signing_key.create",
         "signing_key.directory",
         "session.control",
+        "session.grant_live_view",
+        "session.revoke_live_view",
         "run.start",
         "run.started_as",
         "run.finish",

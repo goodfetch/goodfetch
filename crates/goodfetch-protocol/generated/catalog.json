@@ -1245,6 +1245,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.",
+      "details": {
+        "$ref": "#/$defs/LiveViewGrantInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "live_view_grant_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "As many viewers as `live_view.max_viewers` allows already watch the Session, so the channel opened none. `limit` names the setting, its value and the layer that set it. Open the channel again once a viewer leaves, or raise the setting.",
       "details": {
         "$ref": "#/$defs/LiveViewViewerLimitDetails"
@@ -7721,6 +7734,25 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
+      "description": "Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by \"Done\", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "session.grant_live_view",
+      "params": {
+        "$ref": "#/$defs/SessionGrantLiveViewParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LiveViewGrant"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.",
       "events": [],
       "kind": "round_trip",
@@ -7791,6 +7823,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SessionPages"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "session.revoke_live_view",
+      "params": {
+        "$ref": "#/$defs/SessionRevokeLiveViewParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LiveViewGrantRevoked"
       },
       "stability": "experimental"
     },
@@ -14841,6 +14892,29 @@
       "scopes": [],
       "value": {
         "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": 3600000,
+      "deprecated": null,
+      "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "live_view.grant.max_ttl",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -22765,6 +22839,27 @@
       "arrived_in": "0.1",
       "description": "A person took or forced control of a Session through the Live view or `session control` (ADR 0031).",
       "name": "live_view_control_taken",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A short-lived Live view grant was issued for a Session; the grant token is never recorded (ADRs 0031 and 0149).",
+      "name": "live_view_grant_issued",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A viewer opened a Live view channel using a Live view grant (ADRs 0031 and 0149).",
+      "name": "live_view_grant_opened",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Live view grant was revoked, expired, or ended with its Session (ADRs 0031 and 0149).",
+      "name": "live_view_grant_revoked",
       "product": "collie",
       "type": "audit_kind"
     },

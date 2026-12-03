@@ -22,6 +22,7 @@ Commands:
   needs-you        Lists what waits for a person, and takes them through it
   recipe           Starts a Recipe and prints the digest that names a version of one
   runs             Works on the runs of this executable's major, of both Products
+  session          Works on Sessions, including issuing interactive Live view grants
   skill            Installs the agent skills this executable carries for a coding agent
   usage            Shows, sets and raises the Limits of the user's Usage ledger, which hold every engine of the user
   upgrade-files    Gives this executable's major its own copy of an older major's settings, Operator policy, Run index and runs in Goodfetch home, never changing the older major's files
@@ -30,7 +31,6 @@ Commands:
   events           Calls the catalog's `events` operations
   notification     Calls the catalog's `notification` operations
   run              Calls the catalog's `run` operations
-  session          Calls the catalog's `session` operations
   page             Calls the catalog's `page` operations
   locator          Calls the catalog's `locator` operations
   response         Calls the catalog's `response` operations
@@ -877,6 +877,147 @@ Options:
       --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                       Print help
 
+$ goodfetch-collie session --help
+Works on Sessions, including issuing interactive Live view grants
+
+Usage: goodfetch-collie session [OPTIONS] <COMMAND>
+
+Commands:
+  new-page       Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
+  close          Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
+  pages          Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
+  save-identity  Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
+  control        Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page
+  live           Issues a short-lived, single-use Live view grant for an open Session on the running Daemon so a person can open the documented sample page themselves. Runs at a terminal only; refused with `person_required` under `--json`, in a pipe, or from a script. Serves nothing
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie session new-page --help
+Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
+
+Usage: goodfetch-collie session new-page [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session
+
+Options:
+      --attempt <ATTEMPT>  The crawl attempt whose handler opens the page: the page takes that attempt's navigation gate and Lease check. Absent, the page is the program's own, with neither (ADR 0087)
+      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie session close --help
+Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
+
+Usage: goodfetch-collie session close [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie session pages --help
+Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
+
+Usage: goodfetch-collie session pages [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie session save-identity --help
+Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
+
+Usage: goodfetch-collie session save-identity [OPTIONS] --name <NAME> <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session whose login is saved
+
+Options:
+      --name <NAME>   The Saved identity's name
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie session control --help
+Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page
+
+Usage: goodfetch-collie session control [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie session live --help
+Issues a short-lived, single-use Live view grant for an open Session on the running Daemon so a person can open the documented sample page themselves. Runs at a terminal only; refused with `person_required` under `--json`, in a pipe, or from a script. Serves nothing
+
+Usage: goodfetch-collie session live [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>
+          The Session ID to grant Live view access to
+
+Options:
+      --origin <ORIGIN>
+          Allowed `Origin` header(s) on the Live view channel handshake (repeatable). When omitted, only a viewer sending no `Origin` is admitted
+
+      --mode <MODE>
+          Grant access mode: `view` (engine drops input) or `control`
+
+          Possible values:
+          - view:    Watch frames only; the engine drops all input
+          - control: Watch and take control of the Session
+          
+          [default: control]
+
+      --ttl <TTL>
+          Grant lifetime in milliseconds (at most `live_view.grant.max_ttl`)
+          
+          [default: 900000]
+
+      --json
+          Refused: a person answers at a terminal, never under `--json`
+
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty
+          
+          [default: auto]
+          [possible values: auto, always, never]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
 $ goodfetch-collie skill --help
 Installs the agent skills this executable carries for a coding agent
 
@@ -1420,101 +1561,6 @@ Options:
       --attached                     Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon                       Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
   -h, --help                         Print help
-
-$ goodfetch-collie session --help
-Calls the catalog's `session` operations
-
-Usage: goodfetch-collie session [OPTIONS] <COMMAND>
-
-Commands:
-  new-page       Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
-  close          Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
-  pages          Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
-  save-identity  Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
-  control        Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page
-
-Options:
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
-
-$ goodfetch-collie session new-page --help
-Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
-
-Usage: goodfetch-collie session new-page [OPTIONS] <SESSION_ID>
-
-Arguments:
-  <SESSION_ID>  The Session
-
-Options:
-      --attempt <ATTEMPT>  The crawl attempt whose handler opens the page: the page takes that attempt's navigation gate and Lease check. Absent, the page is the program's own, with neither (ADR 0087)
-      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
-      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --json               Prints the result as JSON
-      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help               Print help
-
-$ goodfetch-collie session close --help
-Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
-
-Usage: goodfetch-collie session close [OPTIONS] <SESSION_ID>
-
-Arguments:
-  <SESSION_ID>  The Session
-
-Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
-
-$ goodfetch-collie session pages --help
-Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
-
-Usage: goodfetch-collie session pages [OPTIONS] <SESSION_ID>
-
-Arguments:
-  <SESSION_ID>  The Session
-
-Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
-
-$ goodfetch-collie session save-identity --help
-Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
-
-Usage: goodfetch-collie session save-identity [OPTIONS] --name <NAME> <SESSION_ID>
-
-Arguments:
-  <SESSION_ID>  The Session whose login is saved
-
-Options:
-      --name <NAME>   The Saved identity's name
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
-
-$ goodfetch-collie session control --help
-Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page
-
-Usage: goodfetch-collie session control [OPTIONS] <SESSION_ID>
-
-Arguments:
-  <SESSION_ID>  The Session
-
-Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
 
 $ goodfetch-collie page --help
 Calls the catalog's `page` operations

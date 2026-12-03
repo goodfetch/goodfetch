@@ -333,6 +333,46 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 59
+title = "As a developer, I want `session.grant_live_view` to return a short-lived, single-use token scoped to one Session and tied to its origins, so that my end users finish a login without an account (ADRs 0031, 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 61
+title = "As a developer, I want view-only enforced by the engine, which drops a viewer's input, so that my page cannot be tricked into control (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 62
+title = "As a developer, I want a control grant's pause to resolve only through its `until` or Page check, never by \"Done\", a confirmation or a reconciliation, so that a grant holder is never taken for a person (ADRs 0031, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 63
+title = "As a developer, I want a grant revoked when its Session ends or when I revoke it, so that it cannot outlive its use (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 64
+title = "As an operator, I want every grant, and consent answers made under it, in the Audit log, so that I know who could act (ADRs 0031, 0048)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 91
 title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
 milestone = "M3 Browser automation"
@@ -644,6 +684,14 @@ status = "active"
 [[story]]
 id = 144
 title = "As an operator, I want to switch the Live view off, so that a deployment that does not want it costs nothing for it."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 145
+title = "As a person with only the CLI and a headless browser, I want a grant for a page of my own, with a sample to run, so that I can still watch and act (ADR 0149)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

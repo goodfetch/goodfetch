@@ -308,7 +308,7 @@ fn mcp_projection_refusals(operations: &[OperationEntry], refused: &mut BTreeSet
         if !is_mcp_candidate {
             continue;
         }
-        if op.name.starts_with("live_view.") {
+        if goodfetch_protocol::mcp_projection::is_live_view_grant(&op.name) {
             refused.insert(format!(
                 "operation `{}`: Live view grant entries are refused on the MCP surface (issue 1014)",
                 op.name
@@ -468,6 +468,18 @@ mod tests {
                     "description": "Grant live view",
                     "reach": "all_surfaces",
                     "kind": "round_trip"
+                },
+                {
+                    "name": "session.grant_live_view",
+                    "description": "Grant live view",
+                    "reach": "all_surfaces",
+                    "kind": "round_trip"
+                },
+                {
+                    "name": "session.revoke_live_view",
+                    "description": "Revoke live view",
+                    "reach": "all_surfaces",
+                    "kind": "round_trip"
                 }
             ],
             "events": [],
@@ -494,10 +506,16 @@ mod tests {
                 .any(|line| line.contains("page.verbose") && line.contains("2049 chars")),
             "expected >2048 char description refusal, got: {got:?}"
         );
-        assert!(
-            got.iter()
-                .any(|line| line.contains("live_view.grant") && line.contains("Live view grant")),
-            "expected live_view.grant refusal, got: {got:?}"
-        );
+        for grant_op in [
+            "live_view.grant",
+            "session.grant_live_view",
+            "session.revoke_live_view",
+        ] {
+            assert!(
+                got.iter()
+                    .any(|line| line.contains(grant_op) && line.contains("Live view grant")),
+                "expected {grant_op} refusal, got: {got:?}"
+            );
+        }
     }
 }

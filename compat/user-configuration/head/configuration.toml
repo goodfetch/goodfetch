@@ -197,6 +197,9 @@ idle_warning = 30000
 idle_release = 30000
 request_timeout = 30000
 
+[settings.live_view.grant]
+max_ttl = 30000
+
 [settings.content]
 extractor = "dom_smoothie"
 

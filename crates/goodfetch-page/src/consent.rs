@@ -761,6 +761,10 @@ async fn record_person_consent_answer(
     let _ = shared.walls.take();
     let _ = shared.walls.take_ask();
     let person = shared.control_holder.borrow().clone();
+    let grant_id = person
+        .as_deref()
+        .and_then(|who| who.strip_prefix("grant:"))
+        .map(ToOwned::to_owned);
     let domain = domain_key(url);
     let answer_str = match answer {
         PersonConsentAnswer::Accepted => "accepted_by_person",
@@ -796,6 +800,9 @@ async fn record_person_consent_answer(
     if let Some(who) = &person {
         entry["person"] = json!(who);
     }
+    if let Some(grant) = &grant_id {
+        entry["grant_id"] = json!(grant);
+    }
     shared
         .identity
         .metrics()
@@ -809,21 +816,20 @@ async fn record_person_consent_answer(
         layer: None,
         run_id: Some(shared.identity.id().clone()),
     };
+    let mut audit_details = json!({
+        "domain": domain,
+        "session_id": shared.session_id,
+        "url": url,
+        "answer": answer_str,
+        "scope": "session",
+    });
+    if let Some(grant) = &grant_id {
+        audit_details["grant_id"] = json!(grant);
+    }
     let now = Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
     if let Err(error) = shared
         .audit
-        .record(
-            &origin,
-            &CONSENT_WALL_ACCEPTED,
-            json!({
-                "domain": domain,
-                "session_id": shared.session_id,
-                "url": url,
-                "answer": answer_str,
-                "scope": "session",
-            }),
-            now,
-        )
+        .record(&origin, &CONSENT_WALL_ACCEPTED, audit_details, now)
         .await
     {
         tracing::warn!(%error, "could not record person's consent answer in Audit log");

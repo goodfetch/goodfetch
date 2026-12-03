@@ -276,13 +276,15 @@ impl Reach {
 /// 0099), which the catalog marks [`Reach::SdkOnly`] when it defines them.
 /// Each surface generator other than the SDKs' refuses to offer an entry of
 /// these names, so one added without the marker fails its checks.
-pub const SDK_ONLY: [&str; 9] = [
+pub const SDK_ONLY: [&str; 11] = [
     "session.cookies",
     "session.add_cookies",
     "session.clear_cookies",
     "page.local_storage",
     "page.session_storage",
     "page.lend",
+    "session.grant_live_view",
+    "session.revoke_live_view",
     "effect.open",
     "effect.close",
     "run.started_as",

@@ -16,8 +16,12 @@
 //!
 //! Each field records the protocol minor that added it, as `arrived_in` in
 //! its schema (ADR 0096).
+//!
+//! Size: one concern — the Live view channel messages, settings, control lock
+//! types, short-lived grants, Audit kinds, and catalog entries belong to one
+//! protocol module.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,7 @@ use crate::catalog::{
 };
 use crate::daemon::DaemonToken;
 use crate::jsonrpc::ErrorObject;
+use crate::milliseconds::Milliseconds;
 use crate::page::session::SessionParams;
 use crate::page::{PageId, SessionId};
 use crate::point_in_time::PointInTime;
@@ -156,6 +161,25 @@ pub const CONTROL_REQUEST_TIMEOUT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+fn one_hour() -> serde_json::Value {
+    serde_json::json!(60_u64 * 60 * 1000)
+}
+
+/// `live_view.grant.max_ttl` (ADR 0031, issue 1014).
+pub const GRANT_MAX_TTL: Setting = Setting {
+    name: "live_view.grant.max_ttl",
+    description: "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::Duration,
+    default: one_hour,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// One viewer more than `live_view.max_viewers`.
 pub const LIVE_VIEW_VIEWER_LIMIT: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "live_view_viewer_limit",
@@ -172,6 +196,40 @@ pub struct LiveViewViewerLimitDetails {
     /// `live_view.max_viewers`, its value and its layer.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limit: SettingLimit,
+}
+
+/// Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewGrantRefusalReason {
+    /// The channel's `Origin` header is not in the grant's allowed origins
+    /// (or an `Origin` was sent for a grant that admits none).
+    Origin,
+    /// The single-use grant was already used to open a channel.
+    Used,
+    /// The grant was revoked (by `session.revoke_live_view` or Session end).
+    Revoked,
+    /// The grant's TTL elapsed.
+    Expired,
+}
+
+/// A Live view grant was refused: wrong `Origin`, already used, revoked or
+/// expired (ADRs 0031, 0128 and 0149; issue 1014).
+pub const LIVE_VIEW_GRANT_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "live_view_grant_invalid",
+    description: "The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `live_view_grant_invalid` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveViewGrantInvalidDetails {
+    /// Why the grant was refused (`origin`, `used`, `revoked` or `expired`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: LiveViewGrantRefusalReason,
 }
 
 /// A viewer's screen: the area its Live view fills.
@@ -609,6 +667,10 @@ pub enum LiveViewEnd {
     CaptureLost,
     /// The Daemon is stopping.
     DaemonStopping,
+    /// The channel's Live view grant expired.
+    GrantExpired,
+    /// The channel's Live view grant was revoked.
+    GrantRevoked,
 }
 
 /// A message the engine sends on a channel.
@@ -843,6 +905,152 @@ pub const LIVE_VIEW_INPUT_ENDED: SharedTypeValue = SharedTypeValue {
     arrived_in: ARRIVED_IN,
 };
 
+/// Audit log kind: a Live view grant was issued for a Session (ADRs 0031 and
+/// 0149; issue 1014). Never records the grant token.
+pub const LIVE_VIEW_GRANT_ISSUED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_grant_issued",
+    description: "A short-lived Live view grant was issued for a Session; the grant token is never recorded (ADRs 0031 and 0149).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// Audit log kind: a Live view grant opened a Live view channel (ADRs 0031 and
+/// 0149; issue 1014).
+pub const LIVE_VIEW_GRANT_OPENED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_grant_opened",
+    description: "A viewer opened a Live view channel using a Live view grant (ADRs 0031 and 0149).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// Audit log kind: a Live view grant ended by revocation, Session end, expiry
+/// or completion (ADRs 0031 and 0149; issue 1014).
+pub const LIVE_VIEW_GRANT_REVOKED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_grant_revoked",
+    description: "A Live view grant was revoked, expired, or ended with its Session (ADRs 0031 and 0149).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// A Live view grant's identifier (ADR 0031; issue 1014).
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct LiveViewGrantId(pub String);
+
+/// What a Live view grant allows its holder to do (ADR 0031; issue 1014).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewGrantMode {
+    /// Watch frames only; the engine drops every input event and refuses control.
+    View,
+    /// Watch and take control to act in the page; Human pauses resolve only
+    /// through `until` or a Page check, never by "Done", confirmation or
+    /// reconciliation.
+    Control,
+}
+
+/// What `session.grant_live_view` takes (ADRs 0031 and 0149; issue 1014).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGrantLiveViewParams {
+    /// The Session the grant is scoped to.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+    /// Whether the grant holder may only view (`view`) or also take control
+    /// (`control`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub mode: LiveViewGrantMode,
+    /// How long the grant stays valid, in milliseconds; must be positive and
+    /// at most `live_view.grant.max_ttl`.
+    #[serde(with = "crate::milliseconds")]
+    #[schemars(with = "Milliseconds", extend("arrived_in" = "0.1"))]
+    pub ttl: Duration,
+    /// The origins admitted on the channel WebSocket handshake's `Origin`
+    /// header; an empty list admits only a viewer that sends no `Origin`.
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub origins: Vec<String>,
+}
+
+/// A short-lived, single-use Live view grant returned by
+/// `session.grant_live_view` (ADRs 0031 and 0149; issue 1014).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveViewGrant {
+    /// The grant's identifier, passed to `session.revoke_live_view`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub id: LiveViewGrantId,
+    /// The single-use secret token sent in the channel's `open` message.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub token: DaemonToken,
+    /// The WebSocket address of the Live view channel (never carrying a token).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// When the grant expires and closes any open channel it authorized.
+    #[serde(with = "crate::point_in_time")]
+    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
+    pub expires_at: SystemTime,
+}
+
+/// What `session.revoke_live_view` takes (ADR 0031; issue 1014).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRevokeLiveViewParams {
+    /// The Session the grant was issued for.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+    /// The grant to revoke.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub grant_id: LiveViewGrantId,
+}
+
+/// What `session.revoke_live_view` answers (ADR 0031; issue 1014).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveViewGrantRevoked {
+    /// The grant identifier.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub id: LiveViewGrantId,
+    /// Whether an active grant was revoked; `false` when it had already ended.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub revoked: bool,
+}
+
+/// `session.grant_live_view`.
+pub const SESSION_GRANT_LIVE_VIEW: Operation = Operation {
+    name: "session.grant_live_view",
+    description: "Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by \"Done\", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::SdkOnly,
+    params: schema_of::<SessionGrantLiveViewParams>,
+    result: schema_of::<LiveViewGrant>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.revoke_live_view`.
+pub const SESSION_REVOKE_LIVE_VIEW: Operation = Operation {
+    name: "session.revoke_live_view",
+    description: "Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+    class: OperationClass::IdempotentWrite,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::SdkOnly,
+    params: schema_of::<SessionRevokeLiveViewParams>,
+    result: schema_of::<LiveViewGrantRevoked>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `session.control` answers once the headful browser window is brought
 /// to the front (ADR 0031, `window` tier).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -879,10 +1087,14 @@ pub const SESSION_CONTROL: Operation = Operation {
 /// The Live view's entries.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[SESSION_CONTROL],
+    operations: &[
+        SESSION_CONTROL,
+        SESSION_GRANT_LIVE_VIEW,
+        SESSION_REVOKE_LIVE_VIEW,
+    ],
     events: &[],
     handler_requests: &[],
-    error_codes: &[LIVE_VIEW_VIEWER_LIMIT],
+    error_codes: &[LIVE_VIEW_VIEWER_LIMIT, LIVE_VIEW_GRANT_INVALID],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[
@@ -892,6 +1104,7 @@ pub const ENTRIES: Entries = Entries {
         CONTROL_IDLE_WARNING,
         CONTROL_IDLE_RELEASE,
         CONTROL_REQUEST_TIMEOUT,
+        GRANT_MAX_TTL,
     ],
     hook_stages: &[],
     shared_type_values: &[
@@ -899,5 +1112,8 @@ pub const ENTRIES: Entries = Entries {
         LIVE_VIEW_CONTROL_HANDED_BACK,
         LIVE_VIEW_INPUT_STARTED,
         LIVE_VIEW_INPUT_ENDED,
+        LIVE_VIEW_GRANT_ISSUED,
+        LIVE_VIEW_GRANT_OPENED,
+        LIVE_VIEW_GRANT_REVOKED,
     ],
 };

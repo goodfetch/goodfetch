@@ -17,17 +17,19 @@ use goodfetch_protocol::audit::RefusalReason;
 use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
-    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_VIEWER_LIMIT,
-    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTier, LiveViewViewerLimitDetails,
-    LiveViewViewerMessage, MAX_VIEWERS, TIER,
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_GRANT_INVALID,
+    LIVE_VIEW_VIEWER_LIMIT, LiveViewEnd, LiveViewEngineMessage, LiveViewGrantInvalidDetails,
+    LiveViewGrantMode, LiveViewGrantRefusalReason, LiveViewScreen, LiveViewTier,
+    LiveViewViewerLimitDetails, LiveViewViewerMessage, MAX_VIEWERS, TIER,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
+use super::grants::{GrantOpenAttempt, OpenedGrant, grant_principal};
 use super::{
     ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
     WatchFailure, Watching,
@@ -116,12 +118,25 @@ pub(crate) struct Channel {
     /// Daemon group router for redirecting or relaying remote Sessions and
     /// verifying single-use redirect tokens (ADRs 0055 and 0149).
     pub(crate) group_router: Option<Arc<dyn GroupRouter>>,
+    /// The `Origin` header sent on the channel's WebSocket handshake, if any
+    /// (ADR 0149).
+    pub(crate) origin: Option<String>,
+    /// Whether the handshake's `Origin` matched the Daemon's own authorities
+    /// (required for the Daemon token and redirect tokens).
+    pub(crate) origin_matches_daemon: bool,
 }
 
 /// How a viewer's first message opens its channel.
 enum Opening {
-    /// It watches this Session on this screen.
-    Open(SessionId, LiveViewScreen),
+    /// It watches this Session on this screen, optionally under a Live view
+    /// grant.
+    Open {
+        session: SessionId,
+        screen: LiveViewScreen,
+        grant: Option<OpenedGrant>,
+    },
+    /// A grant token was presented but refused (`live_view_grant_invalid`).
+    GrantRefused(LiveViewGrantRefusalReason),
     /// Its token was right, its message not: answered, then closed.
     Invalid(String),
     /// Closed unanswered, for this reason.
@@ -157,18 +172,23 @@ where
     S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Send + Unpin,
 {
     let (mut sink, mut stream) = socket.split();
-    let opening = {
-        let clock = channel.clock;
-        let deadline = channel.deadline;
-        let reading = opening(&mut stream, &channel);
-        tokio::select! {
-            biased;
-            opening = reading => opening,
-            () = sleep_until(clock, deadline) => Opening::Refused(RefusalReason::HelloTimedOut),
+    let (session, screen, opened_grant) = match read_opening(&mut stream, &channel).await {
+        Opening::Open {
+            session,
+            screen,
+            grant,
+        } => (session, screen, grant),
+        Opening::GrantRefused(reason) => {
+            let refused = error_message(&grant_invalid_error(reason));
+            end(
+                &mut sink,
+                &mut stream,
+                channel.clock,
+                Some((refused, &channel.masks)),
+            )
+            .await;
+            return Ok(());
         }
-    };
-    let (session, screen) = match opening {
-        Opening::Open(session, screen) => (session, screen),
         Opening::Refused(reason) => {
             end(&mut sink, &mut stream, channel.clock, None).await;
             return Err(reason);
@@ -187,23 +207,27 @@ where
         }
         Opening::Gone => return Ok(()),
     };
+    let (person, role, grant_id, grant_close_rx) = principal_of(opened_grant, &channel);
     let admission = &channel.admission;
     let watched = channel.live_view.watch(
         &session,
         screen,
         admission.max_viewers.get(),
         admission.tiers,
-        channel.person.to_string(),
+        person.clone(),
         admission.control_timings,
     );
     let mut viewing = match watched {
         Ok(viewing) => viewing,
-        Err(NotWatched::UnknownSession) if channel.group_router.is_some() => {
+        Err(NotWatched::UnknownSession) if grant_id.is_none() && channel.group_router.is_some() => {
             serve_remote_group_session(&channel, &session, screen, &mut sink, &mut stream, closing)
                 .await;
             return Ok(());
         }
         Err(not_watched) => {
+            if let Some(id) = &grant_id {
+                channel.live_view.grants().close(id).await;
+            }
             let last = refusal(not_watched, &session, admission);
             end(
                 &mut sink,
@@ -219,38 +243,101 @@ where
         session,
         tier: viewing.tier(),
     };
-    let ending = {
-        let watching = watch(
-            &mut viewing,
+    let ending = run_session(
+        &mut viewing,
+        &mut sink,
+        &mut stream,
+        &channel.masks,
+        (&person, role),
+        opened,
+        closing,
+        grant_close_rx,
+    )
+    .await;
+    drop(viewing);
+    if let Some(id) = &grant_id {
+        channel.live_view.grants().close(id).await;
+    }
+    if let Ending::Told(last) = ending {
+        end(
             &mut sink,
             &mut stream,
-            &channel.masks,
-            &channel.person,
-            channel.role,
-            opened,
-        );
-        tokio::select! {
-            biased;
-            () = closing => Ending::Told(LiveViewEngineMessage::Ended {
-                reason: LiveViewEnd::DaemonStopping,
-            }),
-            ending = watching => ending,
-        }
-    };
-    drop(viewing);
-    match ending {
-        Ending::Told(last) => {
-            end(
-                &mut sink,
-                &mut stream,
-                channel.clock,
-                Some((last, &channel.masks)),
-            )
-            .await;
-        }
-        Ending::Gone => {}
+            channel.clock,
+            Some((last, &channel.masks)),
+        )
+        .await;
     }
     Ok(())
+}
+
+async fn read_opening<S>(stream: &mut S, channel: &Channel) -> Opening
+where
+    S: Stream<Item = Result<Message, Error>> + Unpin,
+{
+    let clock = channel.clock;
+    let deadline = channel.deadline;
+    let reading = opening(stream, channel);
+    tokio::select! {
+        biased;
+        opening = reading => opening,
+        () = sleep_until(clock, deadline) => Opening::Refused(RefusalReason::HelloTimedOut),
+    }
+}
+
+fn principal_of(
+    opened_grant: Option<OpenedGrant>,
+    channel: &Channel,
+) -> (
+    String,
+    ViewerRole,
+    Option<goodfetch_protocol::live_view::LiveViewGrantId>,
+    Option<oneshot::Receiver<LiveViewEnd>>,
+) {
+    match opened_grant {
+        Some(grant) => {
+            let role = match grant.mode {
+                LiveViewGrantMode::View => ViewerRole::Viewer,
+                LiveViewGrantMode::Control => ViewerRole::ControlGrant,
+            };
+            (
+                grant_principal(&grant.id),
+                role,
+                Some(grant.id),
+                Some(grant.close_rx),
+            )
+        }
+        None => (channel.person.to_string(), channel.role, None, None),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal watch loop adapter separating select arms from channel setup"
+)]
+async fn run_session<S>(
+    viewing: &mut Viewing,
+    sink: &mut SplitSink<S, Message>,
+    stream: &mut futures_util::stream::SplitStream<S>,
+    masks: &Masks,
+    viewer: (&str, ViewerRole),
+    opened: LiveViewEngineMessage,
+    closing: impl Future<Output = ()>,
+    grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
+) -> Ending
+where
+    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Send + Unpin,
+{
+    let watching = watch(viewing, sink, stream, masks, viewer.0, viewer.1, opened);
+    tokio::select! {
+        biased;
+        () = closing => Ending::Told(LiveViewEngineMessage::Ended {
+            reason: LiveViewEnd::DaemonStopping,
+        }),
+        reason = wait_grant_close(grant_close_rx) => Ending::Told(LiveViewEngineMessage::Ended {
+            reason,
+        }),
+        ending = watching => ending,
+    }
 }
 
 /// The last message of a channel `open` asked for in vain.
@@ -308,7 +395,111 @@ where
     if bytes.len() > channel.max_open_size {
         return Opening::Refused(RefusalReason::HelloTooLarge);
     }
-    opened(&bytes, &channel.token, channel.group_router.as_deref())
+    opened_with_grants(&bytes, channel).await
+}
+
+async fn opened_with_grants(bytes: &[u8], channel: &Channel) -> Opening {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Opening::Refused(RefusalReason::HelloNotFirst);
+    };
+    if value.get("kind").and_then(Value::as_str) != Some("open") {
+        return Opening::Refused(RefusalReason::HelloNotFirst);
+    }
+    let Some(given) = value.get("token").and_then(Value::as_str) else {
+        return Opening::Refused(RefusalReason::TokenMissing);
+    };
+    let daemon_token_ok = same_token(given, &channel.token);
+    let session_hint = value
+        .get("session")
+        .and_then(Value::as_str)
+        .map(|s| SessionId(s.to_owned()));
+    let redirect_token_ok = !daemon_token_ok
+        && channel.origin_matches_daemon
+        && session_hint.as_ref().is_some_and(|session| {
+            channel
+                .group_router
+                .as_deref()
+                .is_some_and(|router| router.verify_live_view_token(session, given))
+        });
+
+    if (daemon_token_ok && channel.origin_matches_daemon) || redirect_token_ok {
+        return match serde_json::from_value::<LiveViewViewerMessage>(value) {
+            Ok(LiveViewViewerMessage::Open {
+                session, screen, ..
+            }) => Opening::Open {
+                session,
+                screen,
+                grant: None,
+            },
+            Ok(_) => Opening::Refused(RefusalReason::HelloNotFirst),
+            Err(error) => Opening::Invalid(format!("`open` is not a Live view's: {error}")),
+        };
+    }
+
+    if let Some(session) = &session_hint {
+        match channel
+            .live_view
+            .grants()
+            .open(given, session, channel.origin.as_deref())
+            .await
+        {
+            GrantOpenAttempt::Admitted(grant) => {
+                return match serde_json::from_value::<LiveViewViewerMessage>(value) {
+                    Ok(LiveViewViewerMessage::Open {
+                        session, screen, ..
+                    }) => Opening::Open {
+                        session,
+                        screen,
+                        grant: Some(grant),
+                    },
+                    Ok(_) => {
+                        channel.live_view.grants().close(&grant.id).await;
+                        Opening::Refused(RefusalReason::HelloNotFirst)
+                    }
+                    Err(error) => {
+                        channel.live_view.grants().close(&grant.id).await;
+                        Opening::Invalid(format!("`open` is not a Live view's: {error}"))
+                    }
+                };
+            }
+            GrantOpenAttempt::Refused(reason) => return Opening::GrantRefused(reason),
+            GrantOpenAttempt::WrongSession => return Opening::Refused(RefusalReason::TokenWrong),
+            GrantOpenAttempt::NotAGrant => {}
+        }
+    }
+
+    if daemon_token_ok {
+        return Opening::Refused(if channel.origin.is_some() {
+            RefusalReason::OriginForeign
+        } else {
+            RefusalReason::OriginMissing
+        });
+    }
+    Opening::Refused(RefusalReason::TokenWrong)
+}
+
+fn grant_invalid_error(reason: LiveViewGrantRefusalReason) -> CallError {
+    let reason_text = match reason {
+        LiveViewGrantRefusalReason::Origin => "origin",
+        LiveViewGrantRefusalReason::Used => "used",
+        LiveViewGrantRefusalReason::Revoked => "revoked",
+        LiveViewGrantRefusalReason::Expired => "expired",
+    };
+    CallError::new(
+        &LIVE_VIEW_GRANT_INVALID,
+        format!("Live view grant invalid ({reason_text})"),
+        &LiveViewGrantInvalidDetails { reason },
+    )
+}
+
+async fn wait_grant_close(close_rx: Option<oneshot::Receiver<LiveViewEnd>>) -> LiveViewEnd {
+    match close_rx {
+        Some(rx) => match rx.await {
+            Ok(reason) => reason,
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// What the first message `bytes` opens, under the Daemon's `token` or a
@@ -338,7 +529,11 @@ fn opened(bytes: &[u8], token: &str, group_router: Option<&dyn GroupRouter>) -> 
     match serde_json::from_value::<LiveViewViewerMessage>(value) {
         Ok(LiveViewViewerMessage::Open {
             session, screen, ..
-        }) => Opening::Open(session, screen),
+        }) => Opening::Open {
+            session,
+            screen,
+            grant: None,
+        },
         Ok(_) => Opening::Refused(RefusalReason::HelloNotFirst),
         Err(error) => Opening::Invalid(format!("`open` is not a Live view's: {error}")),
     }
@@ -420,9 +615,10 @@ async fn received(
             viewing.input(input, role).await;
             None
         }
-        Ok(LiveViewViewerMessage::Pause { answer }) => {
-            viewing.answer_pause(answer, person.to_owned()).await.err()
-        }
+        Ok(LiveViewViewerMessage::Pause { answer }) => viewing
+            .answer_pause(answer, person.to_owned(), role)
+            .await
+            .err(),
         Ok(LiveViewViewerMessage::Open { .. }) => Some(CallError::protocol(
             ProtocolFailure::InvalidRequest,
             "the channel is open already",

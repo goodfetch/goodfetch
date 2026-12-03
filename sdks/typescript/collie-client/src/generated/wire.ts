@@ -134,6 +134,7 @@ export type CollieWireType =
   | "LimitRaiseRefusedDetails"
   | "LimitUsage"
   | "ListField"
+  | "LiveViewGrant"
   | "Locator"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
@@ -305,12 +306,14 @@ export type CollieWireType =
   | "SessionControlled"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
+  | "SessionGrantLiveViewParams"
   | "SessionLoginHandleParams"
   | "SessionOnLoginParams"
   | "SessionOnParams"
   | "SessionOpened"
   | "SessionParams"
   | "SessionReservedDetails"
+  | "SessionRevokeLiveViewParams"
   | "SessionRouteParams"
   | "SessionSource"
   | "SetLogLevelParams"
@@ -483,6 +486,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": { fields: { "usage_kind": "usageKind" } },
     "LimitUsage": { fields: { "limit": ["limit", { type: "Limit" }], "managed_major": "managedMajor", "period_started_at": ["periodStartedAt", "time"], "resets_at": ["resetsAt", "time"] } },
     "ListField": { fields: { "list": ["list", { type: "ValueField" }] } },
+    "LiveViewGrant": { fields: { "expires_at": ["expiresAt", "time"] } },
     "Locator": { fields: { "page_id": "pageId", "steps": ["steps", { items: { type: "LocatorStep" } }] } },
     "LocatorEvaluateAllParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LocatorQuery": { fields: { "steps": ["steps", { items: { type: "LocatorStep" } }] } },
@@ -654,12 +658,14 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionControlled": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
+    "SessionGrantLiveViewParams": { fields: { "session_id": "sessionId" } },
     "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "SessionOnLoginParams": { fields: { "session_id": "sessionId" } },
     "SessionOnParams": { fields: { "session_id": "sessionId" } },
     "SessionOpened": { fields: { "session_id": "sessionId" } },
     "SessionParams": { fields: { "session_id": "sessionId" } },
     "SessionReservedDetails": { fields: { "session_id": "sessionId" } },
+    "SessionRevokeLiveViewParams": { fields: { "grant_id": "grantId", "session_id": "sessionId" } },
     "SessionRouteParams": { fields: { "session_id": "sessionId" } },
     "SessionSource": { fields: { "chromium_profile": "chromiumProfile" } },
     "SetLogLevelParams": { fields: { "log_level": "logLevel" } },
@@ -809,10 +815,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.close": { type: "SessionParams" },
     "session.control": { type: "SessionParams" },
     "session.cookies": { type: "SessionCookiesParams" },
+    "session.grant_live_view": { type: "SessionGrantLiveViewParams" },
     "session.new_page": { type: "NewSessionPageParams" },
     "session.on": { type: "SessionOnParams" },
     "session.on_login": { type: "SessionOnLoginParams" },
     "session.pages": { type: "SessionParams" },
+    "session.revoke_live_view": { type: "SessionRevokeLiveViewParams" },
     "session.route": { type: "SessionRouteParams" },
     "session.save_identity": { type: "SaveIdentityParams" },
     "signing_key.create": { type: "SigningKeyCreateParams" },
@@ -890,6 +898,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.preview": { type: "SchedulePreview" },
     "session.control": { type: "SessionControlled" },
     "session.cookies": { type: "SessionCookiesResult" },
+    "session.grant_live_view": { type: "LiveViewGrant" },
     "session.new_page": { type: "PageOpened" },
     "signing_key.create": { type: "SigningKeyCreated" },
     "signing_key.directory": { type: "SigningKeyDirectory" },

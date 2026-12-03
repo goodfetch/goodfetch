@@ -815,6 +815,8 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         deadline: Some(watched.clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
     }
 }
 
@@ -1077,6 +1079,8 @@ fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
         deadline: Some(clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
     }
 }
 
@@ -1241,6 +1245,8 @@ fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: Viewer
         deadline: Some(clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
     }
 }
 
@@ -1636,6 +1642,342 @@ fn hand_back_and_pause_resolution_drive_control_observer_and_resume() {
                 "released",
             ]
         );
+    });
+}
+
+/// Exercises grant issuance, Origin enforcement, single-use, view-only input
+/// drop, control grant refusing "Done" and never resolving a pause on
+/// hand-back, expiry bounding an open channel, revocation closing an open
+/// channel, Session end revoking issued grants, and Audit log entries with
+/// zero token leaks on a paused `Clock`.
+///
+/// Covers: story:12-59, story:12-61, story:12-62, story:12-63, story:12-64, error:live_view_grant_invalid
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single paused-clock test covering grant lifecycle, origin, mode, expiry, revocation, and audit"
+)]
+fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::{LiveViewGrantMode, LiveViewPauseAnswer};
+    use goodfetch_protocol::run::PauseOrigin;
+
+    use super::{HandBackOutcome, LiveViewInputDispatcher, LiveViewPauseResponder, WatchedPause};
+    use crate::CallError;
+    use crate::audit::{AuditLog, Origin};
+    use crate::home::Home;
+
+    struct NeverResolvedPause {
+        answers: Arc<Mutex<Vec<String>>>,
+        hand_backs: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LiveViewPauseResponder for NeverResolvedPause {
+        fn answer(
+            &self,
+            _answer: LiveViewPauseAnswer,
+            person: String,
+        ) -> Watching<'_, Result<(), CallError>> {
+            self.answers.lock().unwrap().push(person);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn hand_back(&self, person: String) -> Watching<'_, HandBackOutcome> {
+            self.hand_backs.lock().unwrap().push(person);
+            Box::pin(async { HandBackOutcome::Resumed })
+        }
+    }
+
+    struct GrantSessionProvider {
+        tabs: watch::Receiver<Vec<PageId>>,
+        pause: watch::Receiver<Option<WatchedPause>>,
+        responder: Arc<dyn LiveViewPauseResponder>,
+        input_dispatcher: Arc<dyn LiveViewInputDispatcher>,
+        frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+    }
+
+    impl WatchedSessions for GrantSessionProvider {
+        fn watch(&self, s: &SessionId) -> Option<WatchedSession> {
+            if *s != session() {
+                return None;
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.frame_senders.lock().unwrap().push(tx);
+            Some(WatchedSession {
+                tabs: self.tabs.clone(),
+                sources: vec![Box::new(Source {
+                    name: "s",
+                    log: Arc::new(Mutex::new(Log::default())),
+                    start: Start::Answers,
+                    frames: rx,
+                })],
+                pause: self.pause.clone(),
+                pause_responder: Some(Arc::clone(&self.responder)),
+                input_dispatcher: Some(Arc::clone(&self.input_dispatcher)),
+                control_timings: None,
+                run_id: None,
+            })
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let (tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(Some(WatchedPause {
+            id: "pause-grant".to_owned(),
+            page: page("p1"),
+            reason: Some("finish login".to_owned()),
+            until: Some("url:https://example.test/home".to_owned()),
+            raised_by: PauseOrigin::Program,
+            since: SystemTime::UNIX_EPOCH,
+            deadline: None,
+        }));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let hand_backs = Arc::new(Mutex::new(Vec::new()));
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let responder: Arc<dyn LiveViewPauseResponder> = Arc::new(NeverResolvedPause {
+            answers: Arc::clone(&answers),
+            hand_backs: Arc::clone(&hand_backs),
+        });
+        let input_dispatcher: Arc<dyn LiveViewInputDispatcher> =
+            Arc::new(RecordingDispatcher(Arc::clone(&dispatched)));
+
+        let live_view = LiveView::new(
+            Arc::from([Arc::new(GrantSessionProvider {
+                tabs: tabs_rx.clone(),
+                pause: pause_rx,
+                responder,
+                input_dispatcher,
+                frame_senders: Mutex::new(Vec::new()),
+            }) as Arc<dyn WatchedSessions>]),
+            &owner,
+            clock,
+        )
+        .with_audit(audit.clone());
+
+        let actor = Origin {
+            actor: Actor::Person {
+                name: "dev".to_owned(),
+            },
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        // 1. View-only grant tied to one origin: wrong origin gets
+        //    `live_view_grant_invalid(origin)`, right origin opens, input is
+        //    dropped and control refused, second open gets `used`, expiry
+        //    closes the open channel with `grant_expired`.
+        let view_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::View,
+                Duration::from_secs(10),
+                vec!["http://app.test:4321".to_owned()],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+
+        let make_grant_channel = |origin: Option<&str>| Channel {
+            live_view: live_view.clone(),
+            token: Arc::from(TOKEN),
+            person: Arc::from("os-user"),
+            role: ViewerRole::Operator,
+            masks: Masks::new(),
+            clock,
+            admission: Admission::of(None),
+            deadline: Some(clock.now() + Duration::from_secs(5)),
+            max_open_size: 4096,
+            group_router: None,
+            origin: origin.map(ToOwned::to_owned),
+            origin_matches_daemon: false,
+        };
+
+        // Wrong origin -> live_view_grant_invalid(origin), grant stays Issued.
+        let (bad_sock, mut bad_viewer) = socket();
+        let bad_serve = super::serve(
+            make_grant_channel(Some("http://evil.test:9999")),
+            bad_sock,
+            std::future::pending(),
+        );
+        let bad_drive = async {
+            bad_viewer.say(&open(view_grant.token.expose()));
+            let err = bad_viewer.hear().await;
+            assert_eq!(err["kind"], "error");
+            assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+            assert_eq!(err["error"]["data"]["reason"], "origin");
+            assert_eq!(bad_viewer.receives.recv().await, None);
+        };
+        let (bad_res, ()) = tokio::join!(bad_serve, bad_drive);
+        assert_eq!(bad_res, Ok(()));
+
+        // Listed origin -> opens; second open -> `used`; input dropped; expiry closes.
+        let (v_sock, mut v_viewer) = socket();
+        let v_serve = super::serve(
+            make_grant_channel(Some("http://app.test:4321")),
+            v_sock,
+            std::future::pending(),
+        );
+        let v_drive = async {
+            v_viewer.say(&open(view_grant.token.expose()));
+            assert_eq!(hear_kind(&mut v_viewer, "opened").await["kind"], "opened");
+
+            // Second open while active -> refused with `used`.
+            let (dup_sock, mut dup_viewer) = socket();
+            let dup_serve = super::serve(
+                make_grant_channel(Some("http://app.test:4321")),
+                dup_sock,
+                std::future::pending(),
+            );
+            let dup_drive = async {
+                dup_viewer.say(&open(view_grant.token.expose()));
+                let err = dup_viewer.hear().await;
+                assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+                assert_eq!(err["error"]["data"]["reason"], "used");
+            };
+            let (dup_res, ()) = tokio::join!(dup_serve, dup_drive);
+            assert_eq!(dup_res, Ok(()));
+
+            // View-only control refused and input dropped.
+            v_viewer.say(&json!({ "kind": "control", "act": "take" }));
+            let denied = hear_kind(&mut v_viewer, "error").await;
+            assert_eq!(denied["error"]["data"]["code"], "permission_denied");
+            v_viewer.say(&json!({
+                "kind": "input",
+                "input": { "device": "composition", "text": "ignored", "ended": true }
+            }));
+
+            // Advance past TTL -> open channel closes with `grant_expired`.
+            tokio::time::advance(Duration::from_secs(11)).await;
+            let ended = hear_kind(&mut v_viewer, "ended").await;
+            assert_eq!(ended["reason"], "grant_expired");
+        };
+        let (v_res, ()) = tokio::join!(v_serve, v_drive);
+        assert_eq!(v_res, Ok(()));
+        assert!(dispatched.lock().unwrap().is_empty());
+
+        // 2. Control grant with empty origins (admits no Origin): can take
+        //    control and send input, cannot send Pause "done", hand_back does
+        //    not call pause_responder.hand_back, revocation closes channel.
+        let ctrl_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::Control,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+
+        let (c_sock, mut c_viewer) = socket();
+        let c_serve = super::serve(make_grant_channel(None), c_sock, std::future::pending());
+        let c_drive = async {
+            c_viewer.say(&open(ctrl_grant.token.expose()));
+            assert_eq!(hear_kind(&mut c_viewer, "opened").await["kind"], "opened");
+
+            c_viewer.say(&json!({ "kind": "control", "act": "take" }));
+            assert_eq!(
+                hear_kind(&mut c_viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+
+            // Pause "done" refused with permission_denied.
+            c_viewer.say(&json!({ "kind": "pause", "answer": { "answer": "done" } }));
+            let denied = hear_kind(&mut c_viewer, "error").await;
+            assert_eq!(denied["error"]["data"]["code"], "permission_denied");
+
+            // Input dispatched when holding control.
+            c_viewer.say(&json!({
+                "kind": "input",
+                "input": { "device": "composition", "text": "ok", "ended": true }
+            }));
+            // Hand back does NOT end pause (stays `waiting`).
+            c_viewer.say(&json!({ "kind": "control", "act": "hand_back" }));
+            let ctrl = hear_kind(&mut c_viewer, "control").await;
+            assert_eq!(ctrl["holder"], "waiting");
+
+            // Revocation closes the open channel with `grant_revoked`.
+            let revoked = live_view
+                .grants()
+                .revoke(&session(), &ctrl_grant.id, actor.clone())
+                .await;
+            assert!(revoked);
+            let ended = hear_kind(&mut c_viewer, "ended").await;
+            assert_eq!(ended["reason"], "grant_revoked");
+        };
+        let (c_res, ()) = tokio::join!(c_serve, c_drive);
+        assert_eq!(c_res, Ok(()));
+        assert!(answers.lock().unwrap().is_empty());
+        assert!(hand_backs.lock().unwrap().is_empty());
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
+
+        // 3. Session end revokes an issued grant.
+        let end_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .unwrap();
+        drop(tabs_tx);
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let (e_sock, mut e_viewer) = socket();
+        let e_serve = super::serve(make_grant_channel(None), e_sock, std::future::pending());
+        let e_drive = async {
+            e_viewer.say(&open(end_grant.token.expose()));
+            let err = e_viewer.hear().await;
+            assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+            assert_eq!(err["error"]["data"]["reason"], "revoked");
+        };
+        let (e_res, ()) = tokio::join!(e_serve, e_drive);
+        assert_eq!(e_res, Ok(()));
+
+        // Audit log recorded issued/opened/revoked and contains zero grant tokens.
+        let exported = audit.export().unwrap();
+        let serialized = serde_json::to_string(&exported).unwrap();
+        assert!(!serialized.contains(view_grant.token.expose()));
+        assert!(!serialized.contains(ctrl_grant.token.expose()));
+        assert!(!serialized.contains(end_grant.token.expose()));
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_issued")
+        );
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_opened")
+        );
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_revoked")
+        );
+
+        live_view.stop().await;
     });
 }
 

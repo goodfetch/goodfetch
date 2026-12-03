@@ -22,6 +22,7 @@ use bytes::Bytes;
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
+use goodfetch_clean_up_rules::matching::ResourceKind;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{ClientRequestError, Sent};
@@ -1248,6 +1249,18 @@ impl PageContext {
     async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
         if !held.navigation && self.state.blocked_by_hook(held.url()) {
             return Err(self.blocked(held).await);
+        }
+        if !held.navigation
+            && !fetch
+            && self.state.suppress_favicon
+            && is_default_favicon(held.url(), held.paused.kind(false))
+        {
+            // Suppress Chromium's implicit `/favicon.ico` probe on headless
+            // non-stealth pool pages without leaving a refusal or Run trace
+            // entry (#2100).
+            self.fail(held.paused.id(), AbortReason::BlockedByClient)
+                .await;
+            return Ok(());
         }
         let id = held.paused.id();
         let mut document = None;
@@ -3201,6 +3214,21 @@ fn charset_completeness(
     } else {
         CharsetCompleteness::Whole
     }
+}
+
+/// Whether a non-navigation subresource request is Chromium's implicit default
+/// `/favicon.ico` probe (`http`/`https`, path `/favicon.ico`, no query,
+/// `Other` or `Image` resource kind; #2100).
+fn is_default_favicon(url: &str, kind: ResourceKind) -> bool {
+    if !matches!(kind, ResourceKind::Other | ResourceKind::Image) || !url.ends_with("/favicon.ico")
+    {
+        return false;
+    }
+    url::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.path() == "/favicon.ico"
+            && parsed.query().is_none()
+    })
 }
 
 #[cfg(test)]

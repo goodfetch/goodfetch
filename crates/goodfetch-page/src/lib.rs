@@ -92,6 +92,7 @@ pub use proxy::{Answer as ProxyAnswer, Party, party};
 pub use proxy::{
     OfferedProxyKind, ProxyRoute, TransportPermit, TransportProxy, offered_proxy_kinds,
 };
+pub use recovery::is_login_redirect;
 pub use sessions::open_signing_plan;
 pub use trace::provenance;
 

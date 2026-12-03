@@ -129,10 +129,10 @@ use goodfetch_protocol::foxhound::settings::{
     POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
 };
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
+use goodfetch_protocol::page::{LOGGED_OUT, NAVIGATION_FAILED, PageId, PageResponse};
 use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
-use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::settings::{SESSION_PAGE_CHECK, SESSION_SOURCE};
 use goodfetch_session_pool::escalation::{self, Action, Met};
 use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom};
 use serde_json::{Map, Value};
@@ -2431,8 +2431,66 @@ impl On<'_> {
                 .reclassify_request_as_cache_hit()
                 .await;
         }
-        match judged(&run.browser.identity, tiering, page_id).await {
-            Some(Judged::Passed) | None => None,
+        self.judge_unhandled(tiering, page_id, facts, how).await
+    }
+
+    /// Judges a served non-browser page against its Page check (and, on a
+    /// resumed Session's first page with `revalidate: true`, escalates a login
+    /// page or built-in login redirect to the browser recovery ladder; #2393).
+    async fn judge_unhandled(
+        &self,
+        tiering: &Tiering,
+        page_id: &PageId,
+        facts: &PageFacts,
+        how: Chosen,
+    ) -> Option<Result<HttpRun, Answer>> {
+        let tiers = &tiering.tiers;
+        let page_check = tiering
+            .page_check
+            .clone()
+            .or_else(|| run_page_check(&self.run.browser.identity));
+        match judged_with(tiering, page_id, page_check.as_ref()).await {
+            Some(Judged::Passed) | None => {
+                // On the first page after a resume (`revalidate: true`), if no
+                // `session.page_check` is declared (and it is not explicitly
+                // `off`) and the Session holds a login, check ADR 0006's
+                // built-in login redirect detector and escalate to the browser
+                // recovery ladder. When `revalidate` is `false`, skip this
+                // check completely (#2393).
+                if self.session.revalidate
+                    && !matches!(how, Chosen::Sample(_))
+                    && page_check.is_none()
+                    && self.session_holds_login()
+                    && facts.response.as_ref().is_some_and(|response| {
+                        goodfetch_fetch_tier::is_login_redirect(
+                            &self.leased.crawl_request.url,
+                            &response.url,
+                        )
+                    })
+                {
+                    tiers.close(page_id);
+                    let message = "The resumed Session redirected to a login page on a tier short of the browser and escalates to the recovery ladder.";
+                    return Some(Ok(escalated_unhandled(
+                        LOGGED_OUT.name,
+                        message,
+                        PAGE_CHECK_CALL,
+                    )));
+                }
+                None
+            }
+            Some(Judged::Failed(error))
+                if self.session.revalidate
+                    && !matches!(how, Chosen::Sample(_))
+                    && error.code() == LOGGED_OUT.name =>
+            {
+                tiers.close(page_id);
+                let message = "The resumed Session reached a login page on a tier short of the browser and escalates to the recovery ladder.";
+                Some(Ok(escalated_unhandled(
+                    LOGGED_OUT.name,
+                    message,
+                    PAGE_CHECK_CALL,
+                )))
+            }
             Some(Judged::Failed(error)) => {
                 tiers.close(page_id);
                 Some(Err(failed(&error)))
@@ -2448,6 +2506,23 @@ impl On<'_> {
                     PAGE_CHECK_CALL,
                 )))
             }
+        }
+    }
+
+    /// Whether this attempt's pool Session holds a login from a configured
+    /// Session source (Label's `session.source` / `session.pool.sources`, or
+    /// the Run's `session.source` / `session.pool.sources`).
+    fn session_holds_login(&self) -> bool {
+        match &self.in_browser.source {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => self
+                .run
+                .browser
+                .identity
+                .settings()
+                .and_then(|settings| settings.resolved().effective(&SESSION_SOURCE))
+                .is_some_and(|effective| !effective.value.is_null()),
         }
     }
 
@@ -3469,7 +3544,17 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
 /// request's Label, else the Run's (ADR 0093).
 async fn judged(run: &RunIdentity, tiering: &Tiering, page_id: &PageId) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
-    match &check {
+    judged_with(tiering, page_id, check.as_ref()).await
+}
+
+/// How the served page `page_id` fares against the already-resolved Page check
+/// `check` of its request's Label, else the Run's (ADR 0093).
+async fn judged_with(
+    tiering: &Tiering,
+    page_id: &PageId,
+    check: Option<&PageCheck>,
+) -> Option<Judged> {
+    match check {
         Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
         _ => Some(Judged::Passed),
     }
@@ -3737,6 +3822,7 @@ pub(super) fn effect(answer: &Answer) -> Effect {
         Answer::Failed(failure) => match failure.why() {
             Why::Blocked(cause) => Effect::Blocked(cause.clone()),
             Why::PageCheckFailed { .. } => Effect::PageCheckFailed,
+            Why::LoggedOut => Effect::LoggedOut,
             _ => Effect::Neutral,
         },
         Answer::Handled(CrawlRequestHandled {

@@ -1884,6 +1884,9 @@ impl Sessions {
                 }
                 return Err(error);
             }
+            if carried.is_some() || held.is_profile_directory || held.borrowed_source.is_some() {
+                held.pages.mark_login_held();
+            }
             self.index.opened(&session, Arc::clone(&held));
             self.watch_session(session.clone(), &held);
         }

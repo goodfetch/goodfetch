@@ -495,6 +495,10 @@ fn answer_progress_pauses(
 
 /// Runs a crawl with concurrency 1 while watching `run.progress` and answering
 /// any engine-raised Human pause with `done`, returning `(finished, pauses, seen)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test loop driving crawl.start, run.progress pause polling, cookie evaluation, and run.finish"
+)]
 fn crawl_answering_pauses(
     engine: &mut Attached,
     run_id: &str,

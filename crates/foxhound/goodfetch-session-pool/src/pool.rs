@@ -85,6 +85,9 @@ pub enum Effect {
     TransportRefused,
     /// Its page failed its Page check.
     PageCheckFailed,
+    /// Its Session's login was lost and not recovered (`logged_out`, ADR 0006):
+    /// retires a non-exempt Session so its replacement opens fresh.
+    LoggedOut,
     /// A Wall allowance refetch was refused by the site (ADR 0052): never
     /// scores down, retires, rotates, or escalates the Session. Wired once
     /// Wall allowance refetch lands (issue 757).
@@ -120,6 +123,8 @@ enum Retirement {
     /// It made room for a Session at another proxy tier, or of the other
     /// client.
     PoolFull,
+    /// Its login was lost and not recovered (`logged_out`, ADR 0006).
+    LoggedOut,
 }
 
 impl Retirement {
@@ -131,6 +136,7 @@ impl Retirement {
             Self::Escalated => "escalated",
             Self::Blocked => "blocked",
             Self::PoolFull => "pool_full",
+            Self::LoggedOut => "logged_out",
         }
     }
 }
@@ -865,24 +871,7 @@ impl SessionPool {
             .retiring
             .get(&session.id)
             .is_some_and(|(_, by_block)| *by_block);
-        let settle_cause = match &effect {
-            Effect::Success => SettleCause::Success,
-            Effect::Blocked(BlockCause::RateLimit | BlockCause::IpBlock) => {
-                SettleCause::BlockWithoutChallenge {
-                    session_tier: session.proxy_tier,
-                    retired_by_block: already_retired_by_block,
-                }
-            }
-            Effect::Blocked(
-                BlockCause::PaymentRequired | BlockCause::ConsentRequired | BlockCause::Decoy,
-            )
-            | Effect::WallRefetchRefused => SettleCause::StoppingCause,
-            Effect::Blocked(BlockCause::Challenge | BlockCause::Captcha) => SettleCause::Challenge,
-            Effect::Neutral
-            | Effect::PageCheckFailed
-            | Effect::TransportRefused
-            | Effect::Blocked(_) => SettleCause::Other,
-        };
+        let settle_cause = settle_cause_of(&effect, session.proxy_tier, already_retired_by_block);
         let decision = decide_settle(
             self.domain_escalation(domain_key),
             settle_cause,
@@ -908,6 +897,7 @@ impl SessionPool {
             Effect::PageCheckFailed => self
                 .scored_down(&pool, position, settings)
                 .then_some(Retirement::ErrorScore),
+            Effect::LoggedOut => Some(Retirement::LoggedOut),
             Effect::TransportRefused => {
                 self.scored_down(&pool, position, settings);
                 Some(Retirement::Blocked)
@@ -1238,6 +1228,33 @@ impl SessionPool {
         } else {
             self.closable.push(session);
         }
+    }
+}
+
+/// Maps a Session's attempt [`Effect`] to the domain escalation [`SettleCause`].
+fn settle_cause_of(
+    effect: &Effect,
+    session_tier: ProxyTier,
+    retired_by_block: bool,
+) -> SettleCause {
+    match effect {
+        Effect::Success => SettleCause::Success,
+        Effect::Blocked(BlockCause::RateLimit | BlockCause::IpBlock) => {
+            SettleCause::BlockWithoutChallenge {
+                session_tier,
+                retired_by_block,
+            }
+        }
+        Effect::Blocked(
+            BlockCause::PaymentRequired | BlockCause::ConsentRequired | BlockCause::Decoy,
+        )
+        | Effect::WallRefetchRefused => SettleCause::StoppingCause,
+        Effect::Blocked(BlockCause::Challenge | BlockCause::Captcha) => SettleCause::Challenge,
+        Effect::Neutral
+        | Effect::PageCheckFailed
+        | Effect::LoggedOut
+        | Effect::TransportRefused
+        | Effect::Blocked(_) => SettleCause::Other,
     }
 }
 

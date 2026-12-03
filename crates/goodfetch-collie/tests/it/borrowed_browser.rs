@@ -2466,14 +2466,17 @@ fn cdp_url_probe_error_codes_and_call_timing() {
 
 /// A local Chromium started with a debugging port works as a `cdp_url`
 /// Session via `http://127.0.0.1:<port>` (`GET /json/version`), driven with
-/// the guard over raw CDP; Secret typing is refused on a shared `cdp_url`
-/// and on a model run declaring `exclusive: true`, and allowed only when the
-/// program's own code declares `exclusive: true` (ADRs 0022, 0056, 0076, 0115).
+/// the guard over raw CDP; Secret typing is refused on a shared `cdp_url`,
+/// allowed when the program's own code declares `exclusive: true`, and a
+/// model surface attempting loopback `cdp_url` via `network.resolve` is
+/// refused before connecting with `cdp_url_not_allowed` (ADRs 0022, 0056,
+/// 0076, 0115; model/recipe `exclusive: true` rules are unit-tested on
+/// `cdp_url_is_exclusive`).
 ///
 /// Covers: story:5-71, operation:run.new_session, operation:locator.fill, error:secret_input_refused
 #[expect(
     clippy::too_many_lines,
-    reason = "single Chromium fixture checks HTTP discovery, guarded fill, shared secret refusal, exclusive secret typing, and model refusal together"
+    reason = "single Chromium fixture checks HTTP discovery, guarded fill, shared secret refusal, exclusive secret typing, and model loopback refusal together"
 )]
 #[test]
 fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
@@ -2613,8 +2616,9 @@ fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
     );
     program.finish("cdp-http");
 
-    // 3. A model surface declaring `exclusive: true` on a run-layer `cdp_url`
-    //    is still treated as shared (ADR 0056) and refuses Secret typing.
+    // 3. A model surface attempting a loopback `cdp_url` (even through
+    //    `network.resolve` and with `exclusive: true`) is refused before
+    //    connecting with `cdp_url_not_allowed` (ADR 0056).
     let mut model =
         Program::start_with_env(&env, &cache, Surface::Mcp, &[("TEST_CDP_PW", pw_value)]);
     let started_model = model.call(
@@ -2627,10 +2631,6 @@ fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
         }),
     );
     assert!(started_model.get("result").is_some(), "{started_model}");
-    // Loopback is always refused for a model; use Operator policy for the
-    // model test URL? Operator policy makes it engine-owned per ADR 0056, so
-    // verify `exclusive: true` ignored for a model via `Session` opening on
-    // `127.0.0.1` is blocked before connect by `cdp_url_not_allowed` (loopback).
     let model_loopback = model.call(
         "run.new_session",
         &json!({
@@ -2749,4 +2749,224 @@ fn cdp_url_provider_refusal_lowers_learned_ceiling_and_second_run_waits() {
         1,
         "provider must see zero additional 429 refusals after ceiling was learned"
     );
+}
+
+/// Borrowing a single Chromium browser via `http://127.0.0.1:<port>` claims
+/// the reached `/devtools/browser/<id>` instance in `borrowed_browsers`: a
+/// second Run attempting either `http://127.0.0.1:<port>` or its discovered
+/// `ws://127.0.0.1:<port>/devtools/browser/<id>` fails with
+/// `browser_borrowed` until Run 1 finishes, after which Run 2 succeeds
+/// (ADR 0056; #743).
+///
+/// Covers: story:5-71, error:browser_borrowed, operation:run.new_session
+#[test]
+fn second_run_borrowing_same_http_cdp_url_or_mixed_http_and_ws_raises_browser_borrowed() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let chrome_port = url::Url::parse(&lent.cdp_url).unwrap().port().unwrap();
+    let http_cdp_url = format!("http://127.0.0.1:{chrome_port}");
+
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+    program.run("http-borrow-1", &[]);
+    program.run("http-borrow-2", &[]);
+
+    // 1. Run 1 borrows via `http://127.0.0.1:<port>` -> succeeds.
+    let s1 = program.borrow("http-borrow-1", &http_cdp_url);
+    assert!(
+        s1["result"]["session_id"].is_string(),
+        "run 1 must borrow via http:// cdp_url: {s1}"
+    );
+
+    // 2. Run 2 borrowing the same browser via `http://127.0.0.1:<port>` fails with `browser_borrowed`.
+    let s2_http = program.borrow("http-borrow-2", &http_cdp_url);
+    assert_eq!(
+        error(&s2_http).0,
+        json!("browser_borrowed"),
+        "second run via http:// must fail with browser_borrowed: {s2_http}"
+    );
+
+    // 3. Run 2 borrowing the same browser via `ws://.../devtools/browser/<id>` also fails with `browser_borrowed`.
+    let s2_ws = program.borrow("http-borrow-2", &lent.cdp_url);
+    assert_eq!(
+        error(&s2_ws).0,
+        json!("browser_borrowed"),
+        "second run via ws:// must fail with browser_borrowed: {s2_ws}"
+    );
+
+    // 4. Once Run 1 finishes, Run 2 can borrow via `http://127.0.0.1:<port>`.
+    let finished1 = program.call("run.finish", &json!({ "run_id": "http-borrow-1" }));
+    assert!(
+        finished1["error"].is_null(),
+        "run.finish 1 failed: {finished1}"
+    );
+    let s2_after = program.borrow("http-borrow-2", &http_cdp_url);
+    assert!(
+        s2_after["result"]["session_id"].is_string(),
+        "run 2 must succeed once run 1 finishes: {s2_after}"
+    );
+
+    program.finish("http-borrow-2");
+    lent.stop();
+}
+
+/// When a `cdp_url` WebSocket upgrades and fails post-upgrade verification
+/// (`Target.getBrowserContexts` refused -> `cdp_url_not_browser`), the engine
+/// closes the client WebSocket immediately rather than leaking it until Run end.
+///
+/// Covers: story:5-71, error:cdp_url_not_browser, operation:run.new_session
+#[test]
+fn cdp_url_failed_post_upgrade_verification_closes_websocket_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        if let Ok(tungstenite::Message::Text(text)) = ws.read()
+            && let Ok(cmd) = serde_json::from_str::<Value>(&text)
+        {
+            let reply = json!({
+                "id": cmd["id"],
+                "error": {
+                    "code": -32601,
+                    "message": "'Target.getBrowserContexts' wasn't found",
+                }
+            });
+            let _ = ws.send(tungstenite::Message::Text(reply.to_string().into()));
+        }
+        // Wait for the client to close the WebSocket before Run finishes.
+        loop {
+            match ws.read() {
+                Ok(tungstenite::Message::Close(_)) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+    program.run("ws-cleanup-run", &[]);
+
+    let refused = program.borrow(
+        "ws-cleanup-run",
+        &format!("ws://127.0.0.1:{ws_port}/devtools/browser/fake"),
+    );
+    assert_eq!(error(&refused).0, json!("cdp_url_not_browser"), "{refused}");
+
+    // Run is still alive; server must observe WebSocket close immediately.
+    assert!(
+        closed_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "failed post-upgrade verification must close the WebSocket before Run finishes"
+    );
+
+    program.finish("ws-cleanup-run");
+}
+
+/// Cross-origin `/json/version` discovery refuses forwarding Secret `headers`
+/// to a different host/port, and `https://`/`wss://` against a plain-TCP
+/// listener returns `cdp_url_unreachable` with `failure: "tls_failed"`.
+///
+/// Covers: story:5-71, error:cdp_url_not_browser, error:cdp_url_unreachable
+#[test]
+fn cdp_url_cross_origin_secret_header_refusal_and_tls_failed() {
+    // Host 2: target that must NEVER receive a connection or Secret canary.
+    let host2_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host2_port = host2_listener.local_addr().unwrap().port();
+    let host2_hits = Arc::new(AtomicUsize::new(0));
+    let host2_hits_bg = Arc::clone(&host2_hits);
+    std::thread::spawn(move || {
+        for stream in host2_listener.incoming().map_while(Result::ok) {
+            host2_hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    // Host 1: serves `/json/version` pointing to host2's port.
+    let host1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host1_port = host1_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in host1_listener.incoming().map_while(Result::ok) {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = format!(
+                r#"{{"Browser":"HeadlessChrome/136.0.0.0","webSocketDebuggerUrl":"ws://127.0.0.1:{host2_port}/devtools/browser/evil"}}"#
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    // Plain-TCP listener for TLS failure check (`https://` and `wss://`).
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in plain_listener.incoming().map_while(Result::ok) {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\nnot-tls");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let canary = "cross-origin-secret-canary-do-not-forward";
+    let mut program = Program::start_with_env(
+        &env,
+        &cache,
+        Surface::SdkTypescript,
+        &[("TEST_CROSS_ORIGIN_CANARY", canary)],
+    );
+    program.run("security-probes", &[]);
+
+    // 1. Cross-origin `/json/version` with Secret headers is refused before dialing host2.
+    let cross_origin = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "security-probes",
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://127.0.0.1:{host1_port}"),
+                "headers": { "X-Api-Key": "env:TEST_CROSS_ORIGIN_CANARY" },
+            },
+        }),
+    );
+    assert_eq!(
+        error(&cross_origin).0,
+        json!("cdp_url_not_browser"),
+        "cross-origin discovery with headers must be refused: {cross_origin}"
+    );
+    assert_eq!(
+        host2_hits.load(Ordering::SeqCst),
+        0,
+        "host2 must never be contacted or receive Secret headers"
+    );
+
+    // 2. `https://` and `wss://` against plain-TCP listener fail with `tls_failed`.
+    for url in [
+        format!("https://127.0.0.1:{plain_port}"),
+        format!("wss://127.0.0.1:{plain_port}/connect"),
+    ] {
+        let tls_err = program.borrow("security-probes", &url);
+        let (code, details) = error(&tls_err);
+        assert_eq!(
+            (code, &details["failure"]),
+            (json!("cdp_url_unreachable"), &json!("tls_failed")),
+            "expected tls_failed for {url}: {tls_err}"
+        );
+    }
+
+    program.finish("security-probes");
 }

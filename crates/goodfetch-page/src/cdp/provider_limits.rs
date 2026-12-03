@@ -1,7 +1,7 @@
 //! Cloud-browser provider limits (ADRs 0040, 0053, 0088; spec #577, #743):
 //! the ceiling learned per provider from HTTP 429 refusals, shared across
 //! every run of the user through Politeness (`politeness.sharing`), so a
-//! second Run waits for a slot rather than turning plan refusals into failed
+//! second Run waits for room rather than turning plan refusals into failed
 //! calls.
 //!
 //! State lives in `cdp_provider_limits` inside the per-user Politeness file;
@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
     RECOVERY, SharedRule, Step, Verdict, milliseconds,
@@ -244,7 +245,7 @@ impl PermitRule for ProviderRule {
                     state.ceiling_changed_at = Some(now);
                 }
             }
-            // Abandoned opens (non-429 failures) release the slot without
+            // Abandoned opens (non-429 failures) release the Permit without
             // changing the learned ceiling.
             Ending::BackOff(_) | Ending::Until(_) => {}
         }
@@ -307,6 +308,32 @@ impl std::fmt::Debug for ProviderLimits {
     }
 }
 
+/// Outcome of asking for a cloud-browser provider Permit: granted, unlimited
+/// (Politeness unavailable), or cancelled before a Permit was obtained.
+pub(crate) enum PermitOutcome<P = ProviderPermit> {
+    Granted(P),
+    Unlimited,
+    Cancelled,
+}
+
+async fn take_outcome(
+    politeness: &Politeness,
+    key: &str,
+    holder: &Holder,
+    rule: &SharedRule,
+    clock: &Clock,
+    ending: &CancellationToken,
+) -> PermitOutcome<Permit> {
+    if ending.is_cancelled() {
+        return PermitOutcome::Cancelled;
+    }
+    match taken(politeness, key, holder, rule, clock, ending).await {
+        Some(permit) => PermitOutcome::Granted(permit),
+        None if ending.is_cancelled() => PermitOutcome::Cancelled,
+        None => PermitOutcome::Unlimited,
+    }
+}
+
 impl ProviderLimits {
     /// Opens shared Politeness limits for `url` and `headers` under `run`;
     /// returns `None` (with a warning) if Politeness cannot be opened so the
@@ -337,9 +364,9 @@ impl ProviderLimits {
     }
 
     /// Acquires a Permit for one `cdp_url` Session on this provider, waiting
-    /// for a slot when the learned ceiling is reached.
-    pub(crate) async fn take(self: &Arc<Self>) -> Option<ProviderPermit> {
-        let permit = taken(
+    /// for room when the learned ceiling is reached.
+    pub(crate) async fn take(self: &Arc<Self>) -> PermitOutcome {
+        match take_outcome(
             &self.politeness,
             &self.key,
             &self.holder,
@@ -347,11 +374,15 @@ impl ProviderLimits {
             &self.run.clock(),
             &self.ending,
         )
-        .await?;
-        Some(ProviderPermit {
-            permit: Some(permit),
-            limits: Arc::clone(self),
-        })
+        .await
+        {
+            PermitOutcome::Granted(permit) => PermitOutcome::Granted(ProviderPermit {
+                permit: Some(permit),
+                limits: Arc::clone(self),
+            }),
+            PermitOutcome::Unlimited => PermitOutcome::Unlimited,
+            PermitOutcome::Cancelled => PermitOutcome::Cancelled,
+        }
     }
 }
 

@@ -97,6 +97,12 @@ const STOPPED_OPEN: Operation = Operation {
     arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
 };
 
+const CANCELLED_BORROWED_OPEN: Operation = Operation {
+    name: "test.cancelled_borrowed_open",
+    description: "Cancels open_held while record() is pending on a borrowed cdp_url and verifies a second Run can borrow it immediately.",
+    ..STOPPED_OPEN
+};
+
 /// Ends a page past its memory cap and confirms its close, as the page's
 /// watch does when its target's end arrives first.
 const ENDED_PAST_CAP: Operation = Operation {
@@ -651,6 +657,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &UNSUPPORTED_PAGE_CHECK_OPEN,
                     unsupported_page_check_open,
+                ))
+                .with_handler(Handler::new(
+                    &CANCELLED_BORROWED_OPEN,
+                    cancelled_borrowed_open,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1137,7 +1147,6 @@ fn exclusive_borrowed_source() -> ResolvedSource {
             },
             running_browser_key: None,
             source_kind: "cdp_url",
-            exclusive: true,
         }),
         source_domains: None,
         login_audit: None,
@@ -2387,4 +2396,137 @@ fn resumed_session_keeps_inheriting_run_source_when_own_source_omitted() {
         })
     );
     assert!(finished["result"].is_object(), "{finished}");
+}
+
+async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let run1 = started(&run1_id, &context).await?;
+    let run2 = started(&run2_id, &context).await?;
+    let sessions = table();
+    let browser1 = browser_run(&run1, &context);
+    let browser2 = browser_run(&run2, &context);
+    sessions.reach(&browser1, &context).await?;
+    sessions.reach(&browser2, &context).await?;
+
+    let emulation = super::SessionEmulation::default();
+    let borrowed = exclusive_borrowed_source();
+    let positioned = async || {
+        sessions
+            .state
+            .lock()
+            .await
+            .runs
+            .get(run1.identity.id())
+            .is_some_and(|runs| runs.last > 0)
+    };
+    {
+        let mut open = std::pin::pin!(sessions.open_held(
+            &browser1,
+            &borrowed,
+            (&STANDARD, &emulation),
+            Opener::Default,
+            &context
+        ));
+        loop {
+            let polled = std::future::poll_fn(|waker| Poll::Ready(open.as_mut().poll(waker))).await;
+            assert!(
+                polled.is_pending(),
+                "expected open_held to pause during record() before cancel"
+            );
+            if positioned().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Drop (cancel) `open` while Run 1 is still alive.
+    }
+
+    // Run 2 must immediately be able to borrow the same browser without `browser_borrowed`.
+    let run2_opened = sessions
+        .open_held(
+            &browser2,
+            &borrowed,
+            (&STANDARD, &emulation),
+            Opener::Default,
+            &context,
+        )
+        .await;
+    let run2_ok = run2_opened.is_ok();
+    let run2_err = run2_opened.err().map(|e| e.code().to_owned());
+    let_go(&run2).await;
+    let_go(&run1).await;
+    Ok(json!({ "run2_ok": run2_ok, "run2_err": run2_err }))
+}
+
+/// Dropping/cancelling `open_held` while `record()` is pending must not leak
+/// `borrowed_browser_key` for the rest of Run 1's lifetime (#743).
+///
+/// Covers: story:5-71
+#[test]
+fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.cancelled_borrowed_open",
+        json!({ "run1": "cancelled-borrow-1", "run2": "cancelled-borrow-2" }),
+    );
+    assert_eq!(reply["result"]["run2_ok"], json!(true), "{reply}");
+    assert_eq!(reply["result"]["run2_err"], json!(null), "{reply}");
+}
+
+/// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:
+/// operator/user/group layers default exclusive, Recipes are always shared,
+/// and run/project/default layers honour `exclusive: true` only for the
+/// program's own code (`!acting_for_model && !is_recipe_run`).
+///
+/// Covers: story:5-71
+#[test]
+fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
+    for layer in [
+        SettingsLayer::OperatorPolicy,
+        SettingsLayer::UserConfiguration,
+        SettingsLayer::GroupMember,
+    ] {
+        assert!(super::cdp_url_is_exclusive(layer, None, false, false));
+        assert!(super::cdp_url_is_exclusive(layer, None, true, true));
+        assert!(super::cdp_url_is_exclusive(layer, Some(true), true, true));
+        assert!(!super::cdp_url_is_exclusive(
+            layer,
+            Some(false),
+            false,
+            false
+        ));
+    }
+
+    for exclusive in [None, Some(true), Some(false)] {
+        for acting_for_model in [false, true] {
+            for is_recipe_run in [false, true] {
+                assert!(!super::cdp_url_is_exclusive(
+                    SettingsLayer::Recipe,
+                    exclusive,
+                    acting_for_model,
+                    is_recipe_run,
+                ));
+            }
+        }
+    }
+
+    for layer in [
+        SettingsLayer::ProjectConfiguration,
+        SettingsLayer::Run,
+        SettingsLayer::Default,
+    ] {
+        assert!(!super::cdp_url_is_exclusive(layer, None, false, false));
+        assert!(super::cdp_url_is_exclusive(layer, Some(true), false, false));
+        assert!(!super::cdp_url_is_exclusive(layer, Some(true), true, false));
+        assert!(!super::cdp_url_is_exclusive(layer, Some(true), false, true));
+        assert!(!super::cdp_url_is_exclusive(layer, Some(true), true, true));
+        assert!(!super::cdp_url_is_exclusive(
+            layer,
+            Some(false),
+            false,
+            false
+        ));
+    }
 }

@@ -1,7 +1,7 @@
 //! Cloud-browser provider limits tests (ADRs 0040, 0053, 0088; #743):
 //! verifies provider key canonicalization without leaking secrets, ceiling
 //! halving on HTTP 429 refusal, recovery after quiet periods, and cross-Run
-//! waiting for a slot through shared Politeness.
+//! waiting for a Permit through shared Politeness.
 #![expect(
     clippy::disallowed_methods,
     reason = "unit tests run on the test Clock and Tokio's paused clock (ADR 0059); its SQL statements are its own, on no Shared path (ADR 0140)"
@@ -19,7 +19,9 @@ use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 
-use super::{ProviderRule, ProviderState, TABLES, provider_key, taken};
+use super::{
+    PermitOutcome, ProviderRule, ProviderState, TABLES, provider_key, take_outcome, taken,
+};
 
 const KEY: &str = "cdp_provider cloud.example:443";
 
@@ -109,13 +111,13 @@ fn refusal_halves_provider_ceiling_and_recovers_after_quiet_period() {
     assert_eq!(admit(&file, KEY, 2, at(10_000)), Verdict::Busy);
 }
 
-/// When Run 1 holds a slot and a provider 429 halves the ceiling to 1, a
-/// second Run sharing Politeness waits for a slot and wakes as soon as Run 1
+/// When Run 1 holds a Permit and a provider 429 halves the ceiling to 1, a
+/// second Run sharing Politeness waits for room and wakes as soon as Run 1
 /// releases its Permit.
 ///
 /// Covers: story:5-71
 #[tokio::test(start_paused = true)]
-async fn second_run_waits_for_slot_until_first_run_releases_permit() {
+async fn second_run_waits_for_permit_until_first_run_releases() {
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
     let clock = Clock::paused(at(0));
@@ -134,11 +136,11 @@ async fn second_run_waits_for_slot_until_first_run_releases_permit() {
     let rule = SharedRule::new(ProviderRule);
     let ending = CancellationToken::new();
 
-    // Run 1 takes slot 1.
+    // Run 1 takes the first Permit.
     let permit1 = taken(&politeness, KEY, &run1, &rule, &clock, &ending)
         .await
-        .expect("run 1 gets first slot");
-    // Run 2 tries slot 2 and hits provider 429 -> ceiling halves to 1.
+        .expect("run 1 gets first Permit");
+    // Run 2 tries a second Permit and hits provider 429 -> ceiling halves to 1.
     let permit2_refused = taken(&politeness, KEY, &run2, &rule, &clock, &ending)
         .await
         .expect("run 2 initially admitted before ceiling learned");
@@ -154,8 +156,12 @@ async fn second_run_waits_for_slot_until_first_run_releases_permit() {
 
     // Now Run 2 tries again: it must wait while Run 1 holds permit1, then wake
     // immediately once Run 1 gives permit1 back.
-    let run2_wait = taken(&politeness, KEY, &run2, &rule, &clock, &ending);
-    let (permit2, ()) = tokio::join!(run2_wait, async {
+    let started = clock.now();
+    let run2_wait = async {
+        let permit = taken(&politeness, KEY, &run2, &rule, &clock, &ending).await;
+        (permit, clock.now())
+    };
+    let ((permit2, acquired_at), ()) = tokio::join!(run2_wait, async {
         clock.sleep(Duration::from_secs(2)).await;
         politeness
             .give_back(permit1, rule.clone(), Ending::Done, clock.wall())
@@ -165,10 +171,66 @@ async fn second_run_waits_for_slot_until_first_run_releases_permit() {
 
     assert!(
         permit2.is_some(),
-        "run 2 wakes once run 1 releases its slot"
+        "run 2 wakes once run 1 releases its Permit"
     );
     assert!(
-        clock.now() >= tokio::time::Instant::now() - Duration::from_millis(1),
-        "run 2 waited until run 1 released"
+        acquired_at >= started + Duration::from_secs(2),
+        "run 2 must wait until run 1 releases after 2s (elapsed {:?})",
+        acquired_at.saturating_duration_since(started)
+    );
+}
+
+/// Cancelling a Run/Session while waiting for a Permit returns
+/// `PermitOutcome::Cancelled`, never `PermitOutcome::Unlimited`.
+///
+/// Covers: story:5-71
+#[tokio::test(start_paused = true)]
+async fn cancelled_take_returns_cancelled_outcome() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let clock = Clock::paused(at(0));
+    let run1 = Holder {
+        run_id: "run-1".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("run-1"),
+        delegates: true,
+    };
+    let run2 = Holder {
+        run_id: "run-2".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("run-2"),
+        delegates: true,
+    };
+    let rule = SharedRule::new(ProviderRule);
+    let run1_ending = CancellationToken::new();
+    let run2_ending = CancellationToken::new();
+
+    let _permit1 = taken(&politeness, KEY, &run1, &rule, &clock, &run1_ending)
+        .await
+        .expect("run 1 gets first Permit");
+    let permit2_refused = taken(&politeness, KEY, &run2, &rule, &clock, &run2_ending)
+        .await
+        .expect("run 2 initially admitted before ceiling learned");
+    politeness
+        .give_back(
+            permit2_refused,
+            rule.clone(),
+            Ending::TooManyRequests(None),
+            clock.wall(),
+        )
+        .await
+        .unwrap();
+
+    let (outcome, ()) = tokio::join!(
+        take_outcome(&politeness, KEY, &run2, &rule, &clock, &run2_ending),
+        async {
+            clock.sleep(Duration::from_millis(50)).await;
+            run2_ending.cancel();
+        }
+    );
+
+    assert!(
+        matches!(outcome, PermitOutcome::Cancelled),
+        "cancelled wait must return PermitOutcome::Cancelled, never Unlimited"
     );
 }

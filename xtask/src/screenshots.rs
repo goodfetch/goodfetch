@@ -1,37 +1,22 @@
-//! Reference screenshots (ADR 0073): `fetch` applies the screenshots of one
-//! `update-screenshots` run, downloaded by `just screenshots-fetch <run>`,
-//! only when the run rendered them in the pinned Playwright image on the
-//! branch's head; `orphans` refuses a reference no visual test read; `check`
-//! (Quick) refuses a comparison tolerance set outside the shared visual
-//! config and a Reference screenshot over 512 KiB.
+//! Reference screenshots (ADR 0073): `orphans` refuses a reference no visual
+//! test read; `check` (Quick) refuses a comparison tolerance set outside the
+//! shared visual config and a Reference screenshot over 512 KiB.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
 )]
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
+use anyhow::{Context as _, Result};
 
 use crate::check::Finding;
 use crate::environment::Environment;
-use crate::output;
 use crate::tree;
 
 mod tolerance;
-
-/// The pinned Playwright image, read by the workflows and by this module.
-const PINNED_IMAGE: &str = "ci/visual/image.toml";
-
-/// What a downloaded run says about itself, written by the workflow.
-const RUN_PROVENANCE: &str = "provenance.json";
-
-/// Where a downloaded run keeps its screenshots, by repository path.
-const RUN_SCREENSHOTS: &str = "screenshots";
 
 /// Where the visual projects record each Reference screenshot they read, one
 /// repository path a line, in files of their own (the shared helper for
@@ -44,170 +29,6 @@ const SHARED_CONFIG: &str = "test-support/typescript/src/visual-config.ts";
 
 /// ADR 0073's limit for one Reference screenshot: 512 KiB.
 const REFERENCE_LIMIT_BYTES: u64 = 512 * 1024;
-
-/// An image's content digest, `sha256:` and 64 lowercase hexadecimal digits.
-#[derive(Debug, PartialEq, Eq)]
-struct Digest(String);
-
-impl Digest {
-    fn parse(text: &str) -> Result<Self> {
-        let hex = text
-            .strip_prefix("sha256:")
-            .context("an image digest starts with `sha256:`")?;
-        if hex.len() != 64 || !is_lower_hex(hex) {
-            bail!("`{text}` is not a sha256 digest");
-        }
-        Ok(Self(text.to_owned()))
-    }
-}
-
-impl fmt::Display for Digest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// A commit's full hexadecimal name: 40 digits for SHA-1, 64 for SHA-256.
-#[derive(Debug, PartialEq, Eq)]
-struct CommitId(String);
-
-impl CommitId {
-    fn parse(text: &str) -> Result<Self> {
-        let text = text.trim();
-        if !matches!(text.len(), 40 | 64) || !is_lower_hex(text) {
-            bail!("`{text}` is not a full commit name");
-        }
-        Ok(Self(text.to_owned()))
-    }
-}
-
-impl fmt::Display for CommitId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-fn is_lower_hex(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PinnedImage {
-    #[expect(
-        dead_code,
-        reason = "read by the workflows' scripts; parsed here so the file keeps its shape"
-    )]
-    repository: String,
-    #[expect(
-        dead_code,
-        reason = "read by the workflows' scripts; parsed here so the file keeps its shape"
-    )]
-    tag: String,
-    digest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Provenance {
-    digest: String,
-    commit: String,
-    /// The workflow run's ID, which the author's commit names.
-    run: u64,
-}
-
-fn pinned_digest(root: &Path) -> Result<Digest> {
-    let path = root.join(PINNED_IMAGE);
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let image: PinnedImage =
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Digest::parse(&image.digest).with_context(|| format!("reading {}", path.display()))
-}
-
-/// The commit checked out in the workspace at `root`.
-fn head(root: &Path) -> Result<CommitId> {
-    CommitId::parse(&String::from_utf8_lossy(&crate::git::bytes(
-        root,
-        &["rev-parse", "HEAD"],
-    )?))
-}
-
-/// Applies every screenshot of the downloaded run at `run` to the workspace,
-/// or nothing when the run was not made in the pinned image on the head.
-pub(crate) fn fetch(root: &Path, run: &Path) -> Result<Vec<Finding>> {
-    let pinned = pinned_digest(root)?;
-    let head = head(root)?;
-    let path = run.join(RUN_PROVENANCE);
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let provenance: Provenance =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let digest =
-        Digest::parse(&provenance.digest).with_context(|| format!("reading {}", path.display()))?;
-    let commit = CommitId::parse(&provenance.commit)
-        .with_context(|| format!("reading {}", path.display()))?;
-
-    let mut findings = Vec::new();
-    if digest != pinned {
-        findings.push(Finding::new(
-            "image-not-pinned",
-            digest.to_string(),
-            format!(
-                "the run rendered its screenshots in another image than {PINNED_IMAGE}'s {pinned}"
-            ),
-        ));
-    }
-    if commit != head {
-        findings.push(Finding::new(
-            "commit-not-head",
-            commit.to_string(),
-            format!("the run rendered another commit than the branch's head, {head}; dispatch the workflow again on the pushed head"),
-        ));
-    }
-
-    // A run that changed no screenshot uploads no folder of them.
-    let screenshots = run.join(RUN_SCREENSHOTS);
-    let mut files = Vec::new();
-    if screenshots.is_dir() {
-        collect(&screenshots, &mut files)?;
-    }
-    let mut relatives = Vec::new();
-    for file in &files {
-        let relative = file.strip_prefix(&screenshots)?;
-        if !is_reference_screenshot(relative) {
-            findings.push(Finding::new(
-                "not-a-reference-screenshot",
-                slash_path(relative),
-                "a run may write only PNG files in `__screenshots__/` and `-snapshots/` folders",
-            ));
-        }
-        relatives.push(relative);
-    }
-    if !findings.is_empty() {
-        return Ok(findings);
-    }
-
-    for (file, relative) in files.iter().zip(relatives) {
-        let target = root.join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        std::fs::copy(file, &target).with_context(|| format!("writing {}", target.display()))?;
-        output::line(&format!("applied {}", slash_path(relative)));
-    }
-    if files.is_empty() {
-        output::line("The run changed no Reference screenshot.");
-        return Ok(findings);
-    }
-    output::line(&format!(
-        "Commit them with your own sign-off (`git commit -s`), naming update-screenshots run {} in the message.",
-        provenance.run
-    ));
-    Ok(findings)
-}
 
 /// Every Reference screenshot of the workspace that no visual test read in
 /// the run recorded under `target/visual/read/` (ADR 0073's orphan check).
@@ -349,29 +170,9 @@ fn slash_path(relative: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
-fn collect(folder: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in
-        std::fs::read_dir(folder).with_context(|| format!("reading {}", folder.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect(&path, files)?;
-        } else {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
 /// `xtask screenshots`'s commands.
-#[derive(clap::Subcommand)]
+#[derive(Clone, Copy, clap::Subcommand)]
 pub(crate) enum Command {
-    /// Applies the screenshots of a downloaded `update-screenshots` run, or
-    /// fails when it was not made in the pinned image on the head.
-    Fetch {
-        /// The folder the run's artifact was downloaded into.
-        run: PathBuf,
-    },
     /// Fails on a Reference screenshot that no visual test read, after a
     /// run of every visual project.
     Orphans,
@@ -383,7 +184,6 @@ pub(crate) enum Command {
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     Ok(crate::check::report(&match command {
-        Command::Fetch { run } => fetch(root, &environment.path(&run))?,
         Command::Orphans => orphans(root)?,
         Command::Check => check(root)?,
     }))

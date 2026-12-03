@@ -398,8 +398,9 @@ impl Drop for Valkey {
 }
 
 /// A 3-primary Valkey Cluster in a container on loopback ports (Linux, ADR
-/// 0059): every primary binds `127.0.0.1` on an ephemeral port pair
-/// `(port, port + 10000)` and is removed when dropped.
+/// 0059): every primary binds `127.0.0.1` on a free non-ephemeral port pair
+/// `(port, port + 10000)` below Linux's ephemeral range and is removed when
+/// dropped.
 #[cfg(target_os = "linux")]
 pub struct ValkeyCluster {
     engine: &'static str,
@@ -433,6 +434,20 @@ impl ValkeyCluster {
                 "    --cluster-announce-bus-port $((p + 10000)) ",
                 "    --save '' --appendonly no --daemonize yes; ",
                 "done; ",
+                "for p in {p0} {p1} {p2}; do ",
+                "  i=0; ready=0; ",
+                "  while [ \"$i\" -lt 100 ]; do ",
+                "    if valkey-cli -h 127.0.0.1 -p $p ping >/dev/null 2>&1; then ",
+                "      ready=1; break; ",
+                "    fi; ",
+                "    i=$((i + 1)); ",
+                "    sleep 0.05; ",
+                "  done; ",
+                "  if [ \"$ready\" -ne 1 ]; then ",
+                "    echo \"valkey-server on port $p did not answer PING after 100 attempts\" >&2; ",
+                "    exit 1; ",
+                "  fi; ",
+                "done; ",
                 "valkey-cli --cluster create 127.0.0.1:{p0} 127.0.0.1:{p1} 127.0.0.1:{p2} ",
                 "  --cluster-replicas 0 --cluster-yes; ",
                 "exec tail -f /dev/null"
@@ -442,15 +457,7 @@ impl ValkeyCluster {
             p2 = p2,
         );
         let output = run(Command::new(engine)
-            .args([
-                "run",
-                "--detach",
-                "--rm",
-                "--network",
-                "host",
-                "--entrypoint",
-                "sh",
-            ])
+            .args(["run", "--detach", "--network", "host", "--entrypoint", "sh"])
             .arg(&image)
             .args(["-c", &script]));
         assert!(
@@ -665,38 +672,56 @@ impl Drop for ValkeySentinel {
     }
 }
 
-/// Picks three distinct loopback ports whose cluster bus ports (`port + 10000`)
-/// are also unbound.
+/// Lowest port reserved for a Valkey Cluster primary (`17_000..22_000`).
+/// Keeps every primary port and its `+ 10_000` cluster bus port
+/// (`27_000..32_000`) disjoint and strictly below Linux's default ephemeral
+/// range (`32_768..60_999`), avoiding `bind(0)` collisions under parallel test
+/// runs.
+#[cfg(target_os = "linux")]
+const CLUSTER_PORT_BASE: u16 = 17_000;
+
+/// Width of the Valkey Cluster primary port pool (`17_000..22_000`).
+#[cfg(target_os = "linux")]
+const CLUSTER_PORT_SPAN: u16 = 5_000;
+
+/// Fixed offset Valkey adds to a primary port for its cluster bus socket.
+#[cfg(target_os = "linux")]
+const CLUSTER_BUS_OFFSET: u16 = 10_000;
+
+/// Picks three distinct loopback ports in `17_000..22_000` whose cluster bus
+/// ports (`port + 10_000`, in `27_000..32_000`) are also unbound.
 #[cfg(target_os = "linux")]
 fn pick_cluster_ports() -> [u16; 3] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
     use std::net::{Ipv4Addr, TcpListener};
+
+    let seed = RandomState::new().hash_one((std::process::id(), Instant::now()));
+    let start_offset = u16::try_from(seed % u64::from(CLUSTER_PORT_SPAN))
+        .expect("invariant: remainder modulo CLUSTER_PORT_SPAN fits in u16");
 
     let mut chosen = Vec::with_capacity(3);
     let mut held = Vec::with_capacity(6);
-    for _ in 0..200 {
+    for step in 0..CLUSTER_PORT_SPAN {
         if chosen.len() == 3 {
             break;
         }
-        let Ok(primary) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else {
+        let port = CLUSTER_PORT_BASE + (start_offset + step) % CLUSTER_PORT_SPAN;
+        let Ok(primary) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
             continue;
         };
-        let port = primary
-            .local_addr()
-            .expect("bound listener has addr")
-            .port();
-        if port > 55_000 || chosen.contains(&port) {
+        let Ok(bus) = TcpListener::bind((Ipv4Addr::LOCALHOST, port + CLUSTER_BUS_OFFSET)) else {
             continue;
-        }
-        if let Ok(bus) = TcpListener::bind((Ipv4Addr::LOCALHOST, port + 10_000)) {
-            chosen.push(port);
-            held.push(primary);
-            held.push(bus);
-        }
+        };
+        chosen.push(port);
+        held.push(primary);
+        held.push(bus);
     }
     assert_eq!(
         chosen.len(),
         3,
-        "could not reserve 3 free cluster port pairs"
+        "could not reserve 3 free cluster port pairs in {CLUSTER_PORT_BASE}..{}",
+        CLUSTER_PORT_BASE + CLUSTER_PORT_SPAN
     );
     drop(held);
     [chosen[0], chosen[1], chosen[2]]
@@ -732,4 +757,43 @@ fn image() -> String {
 
 fn run(command: &mut Command) -> Output {
     command.output().expect("the container engine starts")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn pick_cluster_ports_returns_three_distinct_non_ephemeral_pairs() {
+        const LINUX_EPHEMERAL_MIN: u16 = 32_768;
+
+        let ports = pick_cluster_ports();
+        let primaries: HashSet<u16> = ports.into_iter().collect();
+        assert_eq!(
+            primaries.len(),
+            3,
+            "primary ports must be distinct: {ports:?}"
+        );
+
+        let mut all_ports = primaries;
+        for port in ports {
+            assert!(
+                (CLUSTER_PORT_BASE..CLUSTER_PORT_BASE + CLUSTER_PORT_SPAN).contains(&port),
+                "primary port {port} must stay in {CLUSTER_PORT_BASE}..{}",
+                CLUSTER_PORT_BASE + CLUSTER_PORT_SPAN
+            );
+            let bus = port + CLUSTER_BUS_OFFSET;
+            assert!(
+                bus < LINUX_EPHEMERAL_MIN,
+                "cluster bus port {bus} must stay below Linux's ephemeral range ({LINUX_EPHEMERAL_MIN})"
+            );
+            assert!(
+                all_ports.insert(bus),
+                "cluster bus port {bus} must not collide with any primary or other bus port: {ports:?}"
+            );
+        }
+        assert_eq!(all_ports.len(), 6);
+    }
 }

@@ -933,6 +933,7 @@ impl ReferenceStateMachine for Model {
 struct Crawl {
     owner: TaskOwner,
     writer: goodfetch_engine::run_state::RunState,
+    stored: Stored,
     state: RunState,
     asking: Asking,
     asked: Asked,
@@ -959,10 +960,6 @@ struct Running {
 }
 
 impl Crawl {
-    fn stored(&self) -> Stored {
-        self.state.stored().clone()
-    }
-
     /// What `call`, another task's, is answered once the loop, which this
     /// plays, took its ask from the mailbox and answered it.
     async fn asks<T>(&mut self, call: impl Future<Output = Result<T, StateError>>) -> T {
@@ -1243,12 +1240,13 @@ impl Subject {
             let Crawl {
                 owner,
                 writer,
+                stored,
                 state,
                 attempts,
                 ..
             } = crawl;
             // Every handle on the writer goes before its owner waits for it.
-            drop((writer, state, attempts));
+            drop((writer, stored, state, attempts));
             self.runtime.block_on(owner.wait());
         }
     }
@@ -1305,11 +1303,11 @@ impl Subject {
                     invariants: invariants.clone(),
                     staging: staging.clone(),
                     intake,
+                    recorder: None,
                 },
                 (keys.clone(), Clock::paused(start_time)),
                 &metrics,
             );
-            stored.fill_memory().await.unwrap();
             if resumed {
                 loop {
                     let unkeyed = stored.unkeyed(KEYED_AT_ONCE).await.unwrap();
@@ -1329,6 +1327,7 @@ impl Subject {
             Crawl {
                 owner,
                 writer,
+                stored: stored.clone(),
                 state: RunState::new(pool, TierChoices::default(), opening, stored),
                 asking,
                 asked,
@@ -1577,7 +1576,7 @@ impl Subject {
                         Err(CommitError::LeaseLost) => {
                             if !settled {
                                 // No job ran: its work item stays leased.
-                                let committed = crawl.stored().commits();
+                                let committed = crawl.state.commits();
                                 crawl.state.settled(leased, Again::Not, committed);
                             }
                             return false;
@@ -1615,10 +1614,10 @@ impl Subject {
             warc_files: Vec::new(),
             ending,
         };
-        let stored = crawl.stored();
+        let outcomes = crawl.state.outcome_writer();
         let written = self
             .runtime
-            .block_on(async { stored.end(outcome).await.await })
+            .block_on(async { outcomes.end(outcome).await.await })
             .unwrap();
         crawl.state.changed(written.answer.changed);
         let (ended, again) = match written.answer.ended {
@@ -1649,7 +1648,7 @@ impl Subject {
     /// the whole index of pending work items go, as `key_new` does; answers
     /// their pages.
     fn seal(&mut self) -> Vec<usize> {
-        let stored = self.crawl().stored();
+        let stored = self.crawl().stored.clone();
         let unkeyed = self
             .runtime
             .block_on(stored.unkeyed(KEYED_AT_ONCE))
@@ -1701,11 +1700,10 @@ impl Subject {
         else {
             return false;
         };
-        let stored = crawl.stored();
         let unsent = vec![(waiting.id.clone(), failure(SITE_REFUSED))];
         let ran = self
             .runtime
-            .block_on(stored.end_unsent(unsent, ended_at()))
+            .block_on(crawl.state.end_unsent(unsent, ended_at()))
             .unwrap();
         crawl.state.changed(ran.answer);
         crawl.state.gone([(waiting.id, ran.commits)]);
@@ -1719,12 +1717,15 @@ impl Subject {
         if self.crawl().in_flight > 0 {
             return None;
         }
-        let stored = self.crawl().stored();
         let counted = self.crawl().state.counted();
         let unwritten = (failure("outcome_unwritten"), POLICY.retry_max);
+        let crawl = self
+            .crawl
+            .as_mut()
+            .expect("invariant: the crawl runs until the case ends");
         let (short, changed) = self
             .runtime
-            .block_on(stored.close_if_drained(counted, unwritten, ended_at()))
+            .block_on(crawl.state.close_if_drained(counted, unwritten, ended_at()))
             .unwrap();
         let state = &mut self.crawl().state;
         state.changed(changed);
@@ -2015,10 +2016,10 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
             ended_at: ended_at(),
         },
     };
-    let stored = crawl.stored();
+    let outcomes = crawl.state.outcome_writer();
     let written = subject
         .runtime
-        .block_on(async { stored.end(outcome).await.await })
+        .block_on(async { outcomes.end(outcome).await.await })
         .unwrap();
     assert!(matches!(
         written.answer.ended,
@@ -2051,7 +2052,7 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
     );
     assert!(subject.runtime.block_on(crawl.state.any_pending()).unwrap());
     // The writer closes once nothing holds it.
-    drop((stored, lease));
+    drop((outcomes, lease));
     subject.close();
 }
 
@@ -2554,7 +2555,7 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, &labels.settings);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
     let drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),
@@ -2667,7 +2668,7 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, &labels.settings);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
     let browser_drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),

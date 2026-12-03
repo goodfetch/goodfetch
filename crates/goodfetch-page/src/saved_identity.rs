@@ -537,7 +537,7 @@ async fn approve_model_action(
             actor: caller_actor_label(context, false),
             run: None,
             engine: context.engine(),
-            cancellation: context.cancellation().clone(),
+            cancellation: context.child_cancellation(),
         })
         .await?;
     Ok(())

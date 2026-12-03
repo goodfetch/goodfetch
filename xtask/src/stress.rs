@@ -4,7 +4,8 @@
 //!   changed, plus what Vitest's `--changed` and Playwright's
 //!   `--only-changed` reach) run 20 times; a test the change takes off the
 //!   quarantine list, on it at the base or at any of the change's commits and
-//!   not at the head, runs 200 times, whatever its file's state. A test still
+//!   not at the head, runs 50 times (lightweight) or 20 times (heavy `T3`),
+//!   whatever its file's state. A test still
 //!   on the list runs never, as in every suite. The base's listings are read
 //!   from those the cache-warming job saved for its commit, else listed from
 //!   a checkout of the base in the same job.
@@ -16,8 +17,9 @@
 //!   Stress runs are always scoped to the pull request's merge base (cumulative
 //!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
 //!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
-//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/integration
-//!   tests), with stratified quarantine exit (`200` lightweight / `50` heavy).
+//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/Valgrind/
+//!   harness tests 20x), with stratified quarantine exit (`50` lightweight /
+//!   `20` heavy; ADR 0064 amended 2026-12-02 in `#4368`).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
 //!   Floor; `deleted`).
@@ -454,6 +456,7 @@ fn base_listings(
         let checkout = Checkout::new(root, base)?;
         let listed = checkout
             .build_console(runners.cargo, &target_directory)
+            .and_then(|()| checkout.extract_docs_samples())
             .and_then(|()| {
                 missing
                     .iter()
@@ -617,6 +620,15 @@ impl<'a> Checkout<'a> {
         )
     }
 
+    /// Extracts the checkout's own docs samples into its `target/docs-samples/`
+    /// when the head workspace has an extracted manifest, so base and head
+    /// share identical manifest presence during pytest listing (avoiding
+    /// `[NOTSET]` placeholders in the base checkout that `stress` would
+    /// otherwise report as `error[deleted-test]`).
+    fn extract_docs_samples(&self) -> Result<()> {
+        extract_docs_samples_if_present(self.root, &self.path)
+    }
+
     fn run_install(&self, command: &mut Process, name: &str) -> Result<()> {
         let output = command
             .current_dir(&self.path)
@@ -651,6 +663,18 @@ impl<'a> Checkout<'a> {
     }
 }
 
+fn extract_docs_samples_if_present(root: &Path, checkout: &Path) -> Result<()> {
+    if !root.join(crate::docs_samples::MANIFEST_PATH).is_file() {
+        return Ok(());
+    }
+    let exit = crate::docs_samples::extract_to(checkout, output::error)
+        .context("extracting docs samples in the checkout of the base")?;
+    if exit != ExitCode::SUCCESS {
+        bail!("xtask docs-samples extract in the checkout of the base failed");
+    }
+    Ok(())
+}
+
 /// Writes the four listings of the workspace at `root` into
 /// `<folder>/<HEAD's commit>/`, for later changes whose base it is.
 fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
@@ -674,8 +698,8 @@ fn canonical(path: &Path) -> Result<PathBuf> {
 pub(crate) enum Command {
     /// Prints the tests a change stresses, as `<count>\t<runner>\t<test ID>`
     /// lines: each new or changed test 20 times, each test the change takes
-    /// off the quarantine list 200 times, less the clean passes `--earned`
-    /// gives it.
+    /// off the quarantine list 50 times (lightweight) or 20 times (heavy `T3`),
+    /// less the clean passes `--earned` gives it.
     Select {
         /// The commit the head is compared with: the change's base, or the
         /// head of the last full gate from `just merge`'s full gate.
@@ -870,6 +894,119 @@ reason = "Pre-existing baseline failure"
             read_t2_known_failures(dir.path(), StressTier::All)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn owed_count_uses_20x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
+        let light = Listed {
+            test: TestId::parse(Runner::Nextest, "goodfetch-engine::it router::matches").unwrap(),
+            location: Location::File(None),
+            tags: Vec::new(),
+        };
+        let heavy = Listed {
+            test: TestId::parse(
+                Runner::Nextest,
+                "goodfetch-foxhound::it exports::whole_after_kill",
+            )
+            .unwrap(),
+            location: Location::File(None),
+            tags: Vec::new(),
+        };
+        let empty = BTreeSet::new();
+        let empty_files = BTreeSet::new();
+        let eval = |listed: &Listed,
+                    quarantined: &BTreeSet<(Runner, TestId)>,
+                    tier: StressTier,
+                    deferred: &mut usize| {
+            owed_count(
+                Runner::Nextest,
+                listed,
+                None,
+                quarantined,
+                &empty,
+                &empty,
+                &empty_files,
+                &empty_files,
+                None,
+                tier,
+                deferred,
+            )
+        };
+
+        let empty_q = BTreeSet::new();
+        let mut deferred = 0;
+        // New lightweight test: 20x in T2, skipped in T3.
+        assert_eq!(
+            eval(&light, &empty_q, StressTier::T2, &mut deferred),
+            Some(20)
+        );
+        assert_eq!(deferred, 0);
+        assert_eq!(eval(&light, &empty_q, StressTier::T3, &mut deferred), None);
+
+        // New HeavyT3 test (`exports::`): deferred in T2, selected at 20x in T3.
+        assert_eq!(eval(&heavy, &empty_q, StressTier::T2, &mut deferred), None);
+        assert_eq!(deferred, 1);
+        assert_eq!(
+            eval(&heavy, &empty_q, StressTier::T3, &mut deferred),
+            Some(20)
+        );
+
+        // Unquarantined tests: 50x lightweight in T2, 20x heavy in T3.
+        let quarantined = BTreeSet::from([
+            (Runner::Nextest, light.test.clone()),
+            (Runner::Nextest, heavy.test.clone()),
+        ]);
+        assert_eq!(
+            eval(&light, &quarantined, StressTier::T2, &mut deferred),
+            Some(50)
+        );
+        assert_eq!(
+            eval(&heavy, &quarantined, StressTier::T3, &mut deferred),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn extract_docs_samples_mirrors_head_manifest_presence_and_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let docs = checkout.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(
+            docs.join("guide.md"),
+            "# Guide\n\n```python\nprint('hello')\n```\n",
+        )
+        .unwrap();
+
+        let checkout_manifest = checkout.path().join(crate::docs_samples::MANIFEST_PATH);
+
+        // When head has no extracted manifest, base checkout skips extraction.
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        assert!(!checkout_manifest.exists());
+
+        // When head has an extracted manifest, base checkout extracts its own.
+        let root_manifest = root.path().join(crate::docs_samples::MANIFEST_PATH);
+        std::fs::create_dir_all(root_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&root_manifest, "{\"samples\":[]}\n").unwrap();
+
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        let manifest_text = std::fs::read_to_string(&checkout_manifest).unwrap();
+        assert!(
+            manifest_text.contains("docs/guide.md"),
+            "expected extracted manifest to contain docs/guide.md, got: {manifest_text}"
+        );
+
+        // Malformed docs samples in the base checkout fail closed.
+        std::fs::write(
+            docs.join("guide.md"),
+            "# Guide\n\n```json mcp-answer\n{\"ok\": true}\n```\n",
+        )
+        .unwrap();
+        let err = extract_docs_samples_if_present(root.path(), checkout.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("docs-samples extract"),
+            "unexpected error: {err}"
         );
     }
 }

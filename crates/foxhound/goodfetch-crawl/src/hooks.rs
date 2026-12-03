@@ -20,7 +20,6 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::LabelSettings;
 use goodfetch_protocol::foxhound::hook::{
     CrawlHookDeclaration, CrawlHookStage, HOOK_UNDECLARED, HookUndeclaredDetails,
 };
@@ -46,11 +45,11 @@ pub(crate) struct Hooks {
 
 impl Hooks {
     /// The chains of `declared`, under the Run's `resolved` settings and
-    /// its Labels' `labels`.
-    pub(crate) fn of(
+    /// its Labels' `hook_timeouts`.
+    pub(crate) fn of<'a>(
         declared: Vec<CrawlHookDeclaration>,
         resolved: &Resolved,
-        labels: &LabelSettings,
+        hook_timeouts: impl IntoIterator<Item = (&'a str, u64)>,
     ) -> Self {
         let mut chains: [Vec<CrawlHookDeclaration>; STAGES] = Default::default();
         for hook in declared {
@@ -62,8 +61,8 @@ impl Hooks {
         Self {
             chains,
             run_deadline: Deadline::of_resolved(Some(resolved), &TIMEOUT_HOOK),
-            label_deadlines: labels
-                .hook_timeouts()
+            label_deadlines: hook_timeouts
+                .into_iter()
                 .map(|(label, millis)| {
                     (
                         label.to_owned(),

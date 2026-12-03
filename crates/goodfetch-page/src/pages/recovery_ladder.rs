@@ -121,7 +121,7 @@ pub(super) fn with_recovery_handlers(contribution: Contribution, pages: &Pages) 
                     .await?;
                 let _guard = ladder.arm(
                     params.session_id.clone(),
-                    context.id().clone(),
+                    context.id(),
                     context.client().clone(),
                 );
                 std::future::pending::<()>().await;

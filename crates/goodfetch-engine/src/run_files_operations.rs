@@ -258,7 +258,7 @@ async fn deliver_recording_bytes(
         Some(path) if context.daemon().is_none() => {
             let target = PathBuf::from(&path);
             let owner = Arc::clone(context.engine().owner());
-            let token = context.cancellation().clone();
+            let token = context.child_cancellation();
             owner
                 .blocking(move || {
                     if token.is_cancelled() {
@@ -283,7 +283,7 @@ async fn deliver_recording_bytes(
         _ => {
             let sent = context.stream().send_bytes(&bytes).await;
             if sent < size {
-                let error = if context.cancellation().is_cancelled() {
+                let error = if context.is_cancelled() {
                     SaveError::Cancelled
                 } else {
                     SaveError::Source {
@@ -541,7 +541,7 @@ async fn written(
     path: String,
 ) -> Result<(), CallError> {
     let owner = Arc::clone(context.engine().owner());
-    let token = context.cancellation().clone();
+    let token = context.child_cancellation();
     let target = PathBuf::from(&path);
     owner
         .blocking(move || run_files::save(&source, &target, &|| token.is_cancelled()))

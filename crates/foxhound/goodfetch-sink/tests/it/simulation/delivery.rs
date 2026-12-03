@@ -501,8 +501,7 @@ fn crash_resume_and_zombie_pass_fencing_checker(
     ];
     let log = run_delivery(env.seed(), env.start_time(), class, injections).unwrap();
     assert!(
-        log.records()
-            .iter()
+        log.iter()
             .any(|r| matches!(r.operation, Operation::Fence { epoch } if epoch >= 2)),
         "expected resume under epoch >= 2"
     );

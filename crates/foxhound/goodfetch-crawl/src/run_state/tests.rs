@@ -233,6 +233,7 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
                     invariants,
                     staging: Staging::default(),
                     intake,
+                    recorder: None,
                 },
                 (
                     Keys::new(|_| KEY.to_owned()),

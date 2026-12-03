@@ -96,8 +96,10 @@ prometheus = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 goodfetch-workspace-hack.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# The foreground Daemon's reaper: the subreaper, `waitpid` and `kill` (ADR 0049).
+[target.'cfg(unix)'.dependencies]
+# `daemon start` marks inherited file descriptors beyond stdio close-on-exec
+# before exec, and on Linux the foreground Daemon's reaper uses the subreaper,
+# `waitpid` and `kill` (ADR 0049).
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

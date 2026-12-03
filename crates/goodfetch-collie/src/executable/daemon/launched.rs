@@ -89,12 +89,80 @@ pub(super) fn launch(
     }
 }
 
-/// Starts the Daemon's process outside this process's group, so a signal
-/// to this command's terminal never reaches it.
+/// Upper bound for the per-descriptor `fcntl(FD_CLOEXEC)` fallback when
+/// `close_range(CLOSE_RANGE_CLOEXEC)` is unavailable.
 #[cfg(unix)]
+const MAX_FD_SCAN: libc::c_int = 65_536;
+
+/// Queries the process's open-descriptor soft limit before `fork` so the
+/// async-signal-safe `pre_exec` fallback never calls `getrlimit` post-fork.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "getrlimit is a POSIX C call that reads the process's open-descriptor ceiling before fork (STYLE.md, `unsafe`)"
+)]
+fn open_fd_limit() -> libc::c_int {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `libc::rlimit` value.
+    let ok = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0;
+    if !ok || limit.rlim_cur == libc::RLIM_INFINITY {
+        return MAX_FD_SCAN;
+    }
+    libc::c_int::try_from(limit.rlim_cur)
+        .unwrap_or(MAX_FD_SCAN)
+        .clamp(3, MAX_FD_SCAN)
+}
+
+/// Marks every open file descriptor `>= 3` close-on-exec in the forked child
+/// before `exec`, preserving `std`'s internal exec-error pipe until `exec`
+/// succeeds.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "fcntl(F_GETFD/F_SETFD) is an async-signal-safe C call needed to mark inherited FDs close-on-exec before exec on non-Linux Unix and older kernels (STYLE.md, `unsafe`)"
+)]
+fn mark_fds_cloexec(max_fd: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    if goodfetch_confinement::linux::close_beyond_stdio().is_ok() {
+        return;
+    }
+    for fd in 3..max_fd {
+        // SAFETY: `fcntl(fd, F_GETFD)` is async-signal-safe and returns `-1`
+        // (`EBADF`) for closed descriptors.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            // SAFETY: `fcntl(fd, F_SETFD, ...)` is async-signal-safe and only
+            // sets `FD_CLOEXEC` on an already-open descriptor.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+}
+
+/// Starts the Daemon's process outside this process's group, so a signal
+/// to this command's terminal never reaches it, and marks every inherited
+/// file descriptor beyond stdio close-on-exec so a long-lived Daemon never
+/// pins a caller's lock or pipe descriptor open.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "CommandExt::pre_exec runs async-signal-safe close-on-exec setup between fork and exec (STYLE.md, `unsafe`)"
+)]
 fn detach(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt as _;
     command.process_group(0);
+    let max_fd = open_fd_limit();
+    // SAFETY: the closure runs between `fork` and `exec` in the child process
+    // and calls only async-signal-safe `close_range` / `fcntl` syscalls with
+    // no heap allocation, locks, or Rust I/O.
+    unsafe {
+        command.pre_exec(move || {
+            mark_fds_cloexec(max_fd);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(windows)]
@@ -147,7 +215,8 @@ fn keep_own_standard_handles() {
 }
 
 /// On Unix, a started process's standard descriptors are those it is given,
-/// and the standard library opens every other descriptor close-on-exec.
+/// the standard library opens its own descriptors close-on-exec, and
+/// [`detach`] marks any descriptor inherited beyond stdio close-on-exec.
 #[cfg(not(windows))]
 fn keep_own_standard_handles() {}
 

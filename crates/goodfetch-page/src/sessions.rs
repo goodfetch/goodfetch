@@ -131,14 +131,15 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility, counted_as_opening,
+    AttachedTarget, OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility,
+    counted_as_opening,
 };
 use crate::cdp::launch::{Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
 use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
 use crate::consent::gpc::GpcPlan;
-use crate::dialogs::Dialogs;
+use crate::dialogs::{Dialogs, PageDialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
@@ -150,7 +151,7 @@ use crate::human_input;
 use crate::interception::{
     EngineRequests, HeldBrowser, Interception, Lookups, RunPowers, SessionInterception,
 };
-use crate::page_events;
+use crate::page_events::{self, PageEvents};
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{
@@ -470,20 +471,20 @@ impl PopupHandler for SessionPopups {
 
     fn take_in(
         &self,
-        driver: PageDriver,
+        target: AttachedTarget,
         opener: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
+        Box::pin(async move { sessions.popup(&session, target, &opener, true).await })
     }
 
     fn take_in_lent(
         &self,
-        driver: PageDriver,
+        target: AttachedTarget,
         lent_page: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
+        Box::pin(async move { sessions.popup(&session, target, &lent_page, false).await })
     }
 }
 
@@ -1225,10 +1226,53 @@ impl Sessions {
         self.index.watched()
     }
 
-    /// Each open page's owner, by its ID, which a call that acts as it
-    /// arrives reads.
-    pub(crate) fn page_owners(&self) -> &PageOwners {
-        &self.page_owners
+    /// The owner of the open page `page_id`, if it is open.
+    pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.page_owners.get(page_id)
+    }
+
+    /// The events of the open page `page_id`, or `closed`.
+    pub(crate) fn page_events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
+        self.page_owners.events(page_id)
+    }
+
+    /// The dialog handlers of the open page `page_id`, or `closed`.
+    pub(crate) fn page_dialogs(&self, page_id: &PageId) -> Result<PageDialogs, CallError> {
+        self.page_owners.dialogs(page_id)
+    }
+
+    /// The wait until no init script of the open page `page_id` is on its way
+    /// in or out; none while none is, or for a page that is not open.
+    pub(crate) fn page_settling(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.settling(page_id)
+    }
+
+    /// The wait until no `page.on` of the open page `page_id` sent before now
+    /// is still turning `Runtime` on; none while none is, or for a page that
+    /// is not open.
+    pub(crate) fn page_arming(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.arming(page_id)
+    }
+
+    /// Registers `owner` as the owner of the kept page `page_id`.
+    pub(super) fn keep_page_owner(&self, page_id: PageId, owner: PageOwner) {
+        self.page_owners.kept(page_id, owner);
+    }
+
+    /// Closes the owners of `pages` as they leave the open-page index.
+    pub(super) fn close_page_owners(&self, pages: &[PageId]) {
+        self.page_owners.close(pages);
+    }
+
+    /// Renames `page_id` to `next` in the open-page index under `owner`.
+    pub(super) fn rename_page_owner(&self, page_id: &PageId, next: PageId, owner: PageOwner) {
+        self.page_owners.renamed(page_id, next, owner);
     }
 
     /// How browsers are launched (executable or in-process scripted).
@@ -2285,7 +2329,7 @@ impl Sessions {
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
-                    cancellation: context.cancellation().clone(),
+                    cancellation: context.child_cancellation(),
                 })
                 .await?;
         }
@@ -4778,7 +4822,7 @@ async fn opening_source(
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),
-                cancellation: context.cancellation().clone(),
+                cancellation: context.child_cancellation(),
             })
             .await?;
     }

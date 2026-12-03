@@ -717,7 +717,7 @@ fn reordered_and_lost_pushes_never_regress_and_all_members_converge() {
     ];
 
     let log = run_control_state(env.seed(), env.start_time(), injections).unwrap();
-    let saw_stale_ignored = log.records().iter().any(|record| {
+    let saw_stale_ignored = log.iter().any(|record| {
         matches!(
             record.operation,
             Operation::Other(Seen::IgnoredStale { .. })

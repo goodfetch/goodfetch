@@ -77,6 +77,7 @@ mod earlier;
 mod evidence;
 mod host;
 mod inventory;
+pub(crate) mod journal;
 mod lint;
 mod plan;
 mod quick_runs;
@@ -303,6 +304,13 @@ pub(crate) enum Command {
     /// Evicts expired or over-quota Level 1 sub-block cache artifacts and
     /// compacts the signed `subblocks.tsv` ledger (`#4373`).
     CacheGc(subblock_cache::GcArguments),
+    /// Level 2 signed per-test execution journal, exact 5-runner resume filter
+    /// planning, deterministic JUnit merge, and ADR 0064 `FAIL -> PASS` audit
+    /// (`#4375`).
+    Journal {
+        #[command(subcommand)]
+        command: journal::Command,
+    },
 }
 
 /// Subcommands of `xtask gate docs-axe`.
@@ -662,6 +670,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
         Command::TargetPool { command } => return target_pool::run(command, environment),
         Command::CacheGc(arguments) => return subblock_cache::run_gc(&arguments, environment),
+        Command::Journal { command } => return journal::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
 }

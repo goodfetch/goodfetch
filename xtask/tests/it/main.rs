@@ -82,6 +82,7 @@ mod image_pins;
 mod ingest;
 mod integration_docs;
 mod interrupted_locks;
+mod journal;
 mod journey_selection;
 mod journey_variants;
 mod journeys;

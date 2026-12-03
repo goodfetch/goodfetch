@@ -593,7 +593,7 @@ async fn by_built_in(
     let login = if login_path(&response.url) {
         judging
             .requested
-            .is_some_and(|requested| !same_document(requested, &response.url))
+            .is_some_and(|requested| is_login_redirect(requested, &response.url))
     } else {
         holds_login && detected.ran && detected.read.password
     };
@@ -681,7 +681,7 @@ pub(crate) async fn is_login_page_for_refetch(
     original_url: &str,
     work: &goodfetch_counted_work::CountedWork,
 ) -> bool {
-    if login_path(&response.url) && !same_document(original_url, &response.url) {
+    if is_login_redirect(original_url, &response.url) {
         return true;
     }
     work.count(Row::NavigationDetectionReads);
@@ -804,6 +804,13 @@ fn refused(matcher: &PageMatch, layer: SettingsLayer) -> CallError {
             fix: None,
         },
     )
+}
+
+/// Whether a navigation requested for `requested` and arriving at `reached`
+/// redirected onto a login path, per ADR 0006's built-in login detector.
+#[must_use]
+pub fn is_login_redirect(requested: &str, reached: &str) -> bool {
+    login_path(reached) && !same_document(requested, reached)
 }
 
 /// Whether `url`'s last path segment, any extension aside, is a login

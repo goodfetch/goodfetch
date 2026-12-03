@@ -1763,6 +1763,10 @@ fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
 ///
 /// Covers: story:6-254
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies exempt pool non-rotation across every retiring effect alongside a rotating sibling pool"
+)]
 fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate() {
     use std::collections::BTreeSet;
 
@@ -1885,6 +1889,100 @@ fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate
         t0 + Duration::from_hours(12),
     );
     assert_eq!(still_exempt.id, first.id);
+}
+
+/// Settling `Effect::LoggedOut` retires a non-exempt Session with
+/// `retired_because = "logged_out"` without escalating its domain's proxy tier
+/// so the next draw opens a fresh replacement, while an exempt Session never
+/// retires (ADR 0006, ADR 0056; #2393).
+///
+/// Covers: story:6-255
+#[test]
+fn logged_out_retires_non_exempt_session_and_opens_replacement_while_exempt_stays_open() {
+    use std::collections::BTreeSet;
+
+    use crate::escalation::LadderRung;
+
+    let connection = run_file();
+    let exempt_pool = PoolKey::Label("mine".to_owned());
+    let ladder = Ladder::build(
+        &[
+            LadderRung {
+                kind: ProxyKind::Datacenter,
+                rotatable: true,
+            },
+            LadderRung {
+                kind: ProxyKind::Residential,
+                rotatable: true,
+            },
+        ],
+        Some(ProxyKind::Datacenter),
+        None,
+    );
+    let mut pool = SessionPool::open(&connection, Entropy::seeded(7))
+        .unwrap()
+        .with_ladder(ladder)
+        .with_exempt_pools(BTreeSet::from([exempt_pool.clone()]));
+    let settings = PoolSettings { max_size: 2, ..ONE };
+    let t0 = start();
+
+    let first = pool.drawn(
+        &PoolKey::Run,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(first.id.0, "session-1");
+    let outcome = pool.settle(&first, "login.test", Effect::LoggedOut, &settings, t0);
+    assert_eq!(outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.escalation_state("login.test"), State::Base);
+    assert_eq!(pool.drain_notices().closable, vec![first.id.clone()]);
+    pool.changes().write(&connection).unwrap();
+    let retired_because: Option<String> = connection
+        .query_row(
+            "SELECT retired_because FROM pool_sessions WHERE pool = '' AND position = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired_because.as_deref(), Some("logged_out"));
+
+    let replacement = pool.drawn(
+        &PoolKey::Run,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(replacement.id.0, "session-2");
+    assert_eq!(replacement.proxy_tier, first.proxy_tier);
+
+    // An exempt Session never retires on `Effect::LoggedOut`.
+    let exempt_first = pool.drawn(
+        &exempt_pool,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    let exempt_outcome = pool.settle(
+        &exempt_first,
+        "login.test",
+        Effect::LoggedOut,
+        &settings,
+        t0,
+    );
+    assert_eq!(exempt_outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
+    let exempt_next = pool.drawn(
+        &exempt_pool,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(exempt_next.id, exempt_first.id);
 }
 
 mod on_demand;

@@ -366,7 +366,12 @@ fn blocking_effect_unwind_sends_cut_short() {
             writer
                 .write_all(&crate::connection::reply(
                     &start_line,
-                    &serde_json::json!({ "run_id": RUN_ID }),
+                    &serde_json::json!({
+                        "run_id": RUN_ID,
+                        "started_as": "new",
+                        "lifecycle": "running",
+                        "needs": "collie",
+                    }),
                 ))
                 .await
                 .unwrap();

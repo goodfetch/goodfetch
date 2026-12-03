@@ -354,6 +354,8 @@ fn select_with_listings_routes_mcp_skills_adapter_and_integration_surfaces() {
                 "vitest",
                 "--tags-filter=(J-001 && adapter-ai-sdk) || (J-001 && integration-n8n)".to_owned(),
             ),
+            ("vitest", "a.test.ts".to_owned()),
+            ("vitest", "b.test.ts".to_owned()),
             ("pytest", "-m".to_owned()),
             (
                 "pytest",
@@ -556,9 +558,20 @@ fn t2_evidence_skips_vitest_and_pytest_when_all_smoke_variants_passed_on_same_he
 }
 
 #[rstest]
+#[case::waived_provenance("HEAD", "pass", true, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest"])]
+#[case::waived_status("HEAD", "waived", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest"])]
+#[case::waived_status_and_flag("HEAD", "waived", true, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest"])]
+#[case::unrelated_failing_vitest_junit(
+    "HEAD",
+    "pass",
+    false,
+    false,
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/><testcase classname="other.test.ts" name="other" time="0.1"><failure message="boom"/></testcase></testsuite></testsuites>"#),
+    Some(PASSING_PYTEST_SMOKE_XML),
+    &["nextest"]
+)]
 #[case::stale_head("0000000000000000000000000000000000000000", "pass", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
-#[case::waived_provenance("HEAD", "pass", true, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
-#[case::waived_status("HEAD", "waived", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
+#[case::failed_status("HEAD", "fail", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
 #[case::inventory_fault("HEAD", "pass", false, true, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
 #[case::missing_pytest_xml("HEAD", "pass", false, false, Some(PASSING_VITEST_SMOKE_XML), None, &["nextest", "pytest"])]
 #[case::failing_vitest_junit(
@@ -566,7 +579,7 @@ fn t2_evidence_skips_vitest_and_pytest_when_all_smoke_variants_passed_on_same_he
     "pass",
     false,
     false,
-    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/><testcase classname="other.test.ts" name="other" time="0.1"><failure message="boom"/></testcase></testsuite></testsuites>"#),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"><failure message="smoke broke"/></testcase></testsuite></testsuites>"#),
     Some(PASSING_PYTEST_SMOKE_XML),
     &["nextest", "vitest"]
 )]
@@ -639,5 +652,132 @@ fn t2_evidence_fails_closed_per_runner_on_stale_waived_failing_or_incomplete_pro
         actual_runners, expected,
         "unexpected selected runners:\nstdout:\n{}\nstderr:\n{}",
         outcome.stdout, outcome.stderr
+    );
+}
+
+#[test]
+fn t2_evidence_deduplicates_individual_passing_smoke_variants_within_one_runner() {
+    let workspace = Workspace::from_fixture("journeys");
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.edit(
+        "journeys/J-003.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.commit_all();
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write(
+        "listings/vitest.json",
+        br#"[
+            { "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript", "tags": ["J-001", "sdk-typescript"] },
+            { "file": "sdks/typescript/foxhound/tests/journeys/J-003.test.ts", "name": "J-003@sdk-typescript", "tags": ["J-003", "sdk-typescript"] }
+        ]"#,
+    );
+    workspace.write("listings/pytest.json", br#"{ "tests": [] }"#);
+    workspace.write(
+        "evidence/provenance.json",
+        format!(
+            r#"{{"head":"{head}","step":"t2-suite","status":"waived","waived":true,"inventory_fault":false}}"#
+        )
+        .as_bytes(),
+    );
+    // J-001 passes, J-003 fails, plus an unrelated test fails: J-001 must be
+    // deduplicated while J-003 remains scheduled in Vitest.
+    workspace.write(
+        "evidence/vitest.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="vitest">
+    <testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/>
+    <testcase classname="sdks/typescript/foxhound/tests/journeys/J-003.test.ts" name="J-003@sdk-typescript" time="0.1"><failure message="smoke failed"/></testcase>
+    <testcase classname="other.test.ts" name="unrelated_waived" time="0.1"><failure message="waived"/></testcase>
+  </testsuite>
+</testsuites>
+"#,
+    );
+
+    let outcome = select(
+        &workspace,
+        &[
+            "--smoke",
+            "--listings",
+            "listings",
+            "--t2-evidence",
+            "evidence",
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let vitest_args: Vec<String> = filters(&outcome)
+        .into_iter()
+        .filter(|(runner, _)| runner == "vitest")
+        .map(|(_, arg)| arg)
+        .collect();
+    assert!(
+        vitest_args.iter().any(|arg| arg == J003_SDK_TYPESCRIPT),
+        "expected only unproved J-003@sdk-typescript to remain in vitest filter, got {vitest_args:?}\nstderr:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        !vitest_args.iter().any(|arg| arg.contains("J-001")),
+        "proved J-001@sdk-typescript must be deduplicated, got {vitest_args:?}\nstderr:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("note[smoke-dedup] vitest:")
+            && outcome.stderr.contains("J-001@sdk-typescript")
+            && outcome
+                .stderr
+                .contains("note[smoke-dedup-fallback] vitest:")
+            && outcome.stderr.contains("J-003@sdk-typescript"),
+        "expected both dedup and fallback notes for partial runner dedup:\n{}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn select_with_listings_emits_deduplicated_sorted_vitest_file_paths() {
+    let workspace = Workspace::from_fixture("journeys");
+    workspace.write("listings/nextest.json", br#"{ "rust-suites": {} }"#);
+    workspace.write(
+        "listings/vitest.json",
+        br#"[
+            { "file": "sdks/typescript/foxhound/tests/journeys/J-003.test.ts", "name": "J-003@sdk-typescript", "tags": ["J-003", "sdk-typescript"] },
+            { "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript (part 1)", "tags": ["J-001", "sdk-typescript"] },
+            { "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript (part 2)", "tags": ["J-001", "sdk-typescript"] },
+            { "file": "sdks/typescript/collie/tests/unrelated.test.ts", "name": "unrelated", "tags": [] }
+        ]"#,
+    );
+    workspace.write("listings/pytest.json", br#"{ "tests": [] }"#);
+
+    let outcome = select(
+        &workspace,
+        &["--surface", "sdk-typescript", "--listings", "listings"],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        filters(&outcome),
+        pairs(&[
+            ("vitest", BOTH_SDK_TYPESCRIPT.to_owned()),
+            (
+                "vitest",
+                "sdks/typescript/collie/tests/journeys/J-001.test.ts".to_owned(),
+            ),
+            (
+                "vitest",
+                "sdks/typescript/foxhound/tests/journeys/J-003.test.ts".to_owned(),
+            ),
+        ]),
+        "vitest selection with --listings must emit sorted, deduplicated carrying file paths:\n{}",
+        outcome.stderr
     );
 }

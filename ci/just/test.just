@@ -256,6 +256,9 @@ journeys *arguments:
       rm -f "${reports[@]/#/target/}"
     fi
     status=0
+    if $smoke; then
+      export GOODFETCH_JOURNEYS_PARALLEL=1
+    fi
     if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
       GOODFETCH_EVIDENCE_STEP="${GOODFETCH_EVIDENCE_STEP:-smoke-journeys}" "$just" {{ _just_xtask }} test pre-merge || status=$?
       if [[ -n "$junit" ]]; then
@@ -809,6 +812,126 @@ test suite *packages:
         nextest_no_tests=pass
         if [[ -n "$evidence_dir" ]] && { [[ ${#select_nextest[@]} -gt 0 ]] || [[ "${packages[0]:-}" == --workspace ]]; }; then
           nextest_no_tests=fail
+        fi
+        active_selected_runners=0
+        if [[ "${GOODFETCH_JOURNEYS_PARALLEL:-0}" == 1 && -n "${GOODFETCH_TEST_SELECTION:-}" ]]; then
+          $rust && ((active_selected_runners += 1)) || true
+          $vitest_runs && ((active_selected_runners += 1)) || true
+          $playwright_runs && ((active_selected_runners += 1)) || true
+          $python && ((active_selected_runners += 1)) || true
+        fi
+        if (( active_selected_runners > 1 )); then
+          # Parallel smoke-journeys execution (`GE5`, #4383): spawn each
+          # remaining selected runner concurrently with isolated log/status
+          # files, wait for all to complete, then capture JUnit artifacts and
+          # emit one unified evidence manifest in deterministic runner order.
+          par_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-smoke-par.XXXXXX")
+          cleanup_par_dir() { rm -rf "$par_dir"; }
+          trap cleanup_par_dir EXIT
+          pid_nextest="" pid_vitest="" pid_playwright="" pid_pytest=""
+          if $rust; then
+            [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
+            (
+              rc=0
+              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
+                --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/nextest.rc"
+              if [[ $rc -ne 0 && $rc -ne 100 ]]; then
+                printf 'nextest-crash:%s\n' "$rc" > "$par_dir/nextest.non_test"
+              fi
+            ) >"$par_dir/nextest.log" 2>&1 &
+            pid_nextest=$!
+          fi
+          if $vitest_runs; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+            vitest_empty_guard=()
+            if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_vitest[@]} -gt 0 ]] || [[ ${#vitest[@]} -eq 0 ]]; }; then
+              vitest_empty_guard=(--passWithNoTests=false)
+            fi
+            vitest_tier=()
+            if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 && -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
+              vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
+            fi
+            (
+              rc=0
+              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/vitest.rc"
+            ) >"$par_dir/vitest.log" 2>&1 &
+            pid_vitest=$!
+          fi
+          if $playwright_runs; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/playwright.xml
+            playwright_empty_flag=(--pass-with-no-tests)
+            if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_playwright[@]} -gt 0 ]] || [[ ${#vitest_folders[@]} -eq 0 && ${#playwright_files[@]} -eq 0 ]]; }; then
+              playwright_empty_flag=()
+            fi
+            (
+              rc=0
+              pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/playwright.rc"
+            ) >"$par_dir/playwright.log" 2>&1 &
+            pid_playwright=$!
+          fi
+          if $python; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+            (
+              rc=0
+              uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+              if [[ $rc -eq 5 ]]; then
+                if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
+                  printf 'pytest-no-tests:5\n' > "$par_dir/pytest.non_test"
+                else
+                  rc=0
+                fi
+              fi
+              printf '%s\n' "$rc" > "$par_dir/pytest.rc"
+            ) >"$par_dir/pytest.log" 2>&1 &
+            pid_pytest=$!
+          fi
+          [[ -z "$pid_nextest" ]] || wait "$pid_nextest" || true
+          [[ -z "$pid_vitest" ]] || wait "$pid_vitest" || true
+          [[ -z "$pid_playwright" ]] || wait "$pid_playwright" || true
+          [[ -z "$pid_pytest" ]] || wait "$pid_pytest" || true
+          collect_parallel_runner() {
+            local rname=$1 rlabel=$2 junit_src=$3 rc=1 line=""
+            if [[ -s "$par_dir/${rname}.log" ]]; then
+              cat "$par_dir/${rname}.log"
+            fi
+            if [[ -s "$par_dir/${rname}.rc" ]]; then
+              rc=$(tr -d '[:space:]' < "$par_dir/${rname}.rc")
+            fi
+            if [[ -s "$par_dir/${rname}.non_test" ]]; then
+              mkdir -p target
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                echo "$line" >> target/non-junit-failure.txt
+                evidence_non_test+=("$line")
+              done < "$par_dir/${rname}.non_test"
+            fi
+            evidence_capture_runner "$rname" "$rc" "$junit_src"
+            if [[ $rc -ne 0 ]]; then
+              failed_runners+=("$rlabel")
+              [[ $first_failure -ne 0 ]] || first_failure=$rc
+            fi
+          }
+          if $rust; then
+            collect_parallel_runner nextest nextest "target/nextest/${nextest_profile}/junit.xml"
+          fi
+          if $vitest_runs; then
+            collect_parallel_runner vitest Vitest target/junit/vitest.xml
+          fi
+          if $playwright_runs; then
+            collect_parallel_runner playwright Playwright target/junit/playwright.xml
+          fi
+          if $python; then
+            collect_parallel_runner pytest pytest target/junit/pytest.xml
+          fi
+          cleanup_par_dir
+          trap - EXIT
+          rust=false
+          vitest_runs=false
+          playwright_runs=false
+          python=false
         fi
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"

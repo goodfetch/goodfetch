@@ -461,7 +461,8 @@ impl ProcessStepExecutor {
 
     fn capture_t2_smoke_evidence(
         &self,
-        passed_cleanly: bool,
+        record_status: RecordStatus,
+        non_rust_waived: bool,
         halted: bool,
         inv_failed: bool,
         ev_dirs: &[String],
@@ -471,7 +472,12 @@ impl ProcessStepExecutor {
         }
         let smoke_dir = self.root.join("target/t2-smoke-evidence");
         let _ = std::fs::remove_dir_all(&smoke_dir);
-        if self.form != Form::T2 || !passed_cleanly || halted || inv_failed {
+        let status_str = match record_status {
+            RecordStatus::Pass => "pass",
+            RecordStatus::Waived => "waived",
+            RecordStatus::Fail => return,
+        };
+        if self.form != Form::T2 || halted || inv_failed {
             return;
         }
         let target = self.root.join("target");
@@ -511,10 +517,17 @@ impl ProcessStepExecutor {
         }
         let mut copied = false;
         for runner_name in ["vitest", "pytest"] {
+            // Allow clean passes (0) and JUnit test-failure exits (1, e.g. an
+            // unrelated `known-failures.toml` or `--observe-t2` waiver); reject
+            // crashes/usage/no-test exits (`>= 2` or negative) fail-closed.
+            // `evaluate_t2_smoke_evidence` verifies each smoke variant's exact
+            // `<testcase>` passed in the JUnit XML.
             let found = manifests.iter().find_map(|(abs_dir, manifest)| {
                 manifest.runners.iter().find_map(|r| {
-                    (r.runner == runner_name && r.exit_status == 0 && !r.junit_paths.is_empty())
-                        .then(|| abs_dir.join(&r.junit_paths[0]))
+                    (r.runner == runner_name
+                        && matches!(r.exit_status, 0 | 1)
+                        && !r.junit_paths.is_empty())
+                    .then(|| abs_dir.join(&r.junit_paths[0]))
                 })
             });
             if let Some(src) = found
@@ -528,8 +541,9 @@ impl ProcessStepExecutor {
             let _ = std::fs::remove_dir_all(&smoke_dir);
             return;
         }
+        let waived = record_status == RecordStatus::Waived || non_rust_waived;
         let provenance = format!(
-            "{{\"head\":\"{head}\",\"step\":\"t2-suite\",\"status\":\"pass\",\"waived\":false,\"inventory_fault\":false}}\n"
+            "{{\"head\":\"{head}\",\"step\":\"t2-suite\",\"status\":\"{status_str}\",\"waived\":{waived},\"inventory_fault\":false}}\n"
         );
         if std::fs::write(smoke_dir.join("provenance.json"), provenance).is_ok()
             && let Ok(mut guard) = self.t2_smoke_evidence.lock()
@@ -1050,7 +1064,8 @@ impl ProcessStepExecutor {
         }
         if step_name == "t2-suite" {
             self.capture_t2_smoke_evidence(
-                record_status == RecordStatus::Pass,
+                record_status,
+                false,
                 halt_kind.is_halted(),
                 inv_failed,
                 &step_evidence_dirs,
@@ -1720,7 +1735,8 @@ impl ProcessStepExecutor {
         let effective_status = effective_exit(record_status, state.overall);
         if step_name == "t2-suite" {
             self.capture_t2_smoke_evidence(
-                record_status == RecordStatus::Pass && !non_rust_waived,
+                record_status,
+                non_rust_waived,
                 halted,
                 inv_failed,
                 &ev_dirs_snapshot,

@@ -107,7 +107,15 @@ pub(super) fn runner(surface: &str) -> Option<Runner> {
 
 /// Each runner's arguments, as `(runner, argument)` pairs in the runners'
 /// order, and the IDs of the variants no runner runs yet.
-pub(super) fn filters(variants: &[Variant<'_>]) -> (Vec<(Runner, String)>, Vec<String>) {
+///
+/// When `carried` (from `--listings`) is provided, Vitest also receives the
+/// deduplicated, sorted repo-relative file paths carrying the chosen variants
+/// alongside `--tags-filter=...` so Vitest skips scanning unrelated test files
+/// (`GE5`, `#4383`).
+pub(super) fn filters(
+    variants: &[Variant<'_>],
+    carried: Option<&BTreeMap<String, Vec<(String, String)>>>,
+) -> (Vec<(Runner, String)>, Vec<String>) {
     let unrun = variants
         .iter()
         .filter(|variant| runner(&variant.surface).is_none())
@@ -134,6 +142,24 @@ pub(super) fn filters(variants: &[Variant<'_>]) -> (Vec<(Runner, String)>, Vec<S
             }
             Runner::Vitest => {
                 arguments.push((runner, format!("--tags-filter={}", joined(vitest, " || "))));
+                if let Some(carried) = carried {
+                    let mut files = BTreeSet::new();
+                    for variant in &of {
+                        for (carried_runner, test_id) in
+                            carried.get(&variant.id()).into_iter().flatten()
+                        {
+                            if carried_runner == Runner::Vitest.name()
+                                && let Some((file, _)) = test_id.split_once(" > ")
+                                && !file.is_empty()
+                            {
+                                files.insert(file);
+                            }
+                        }
+                    }
+                    for file in files {
+                        arguments.push((runner, file.to_owned()));
+                    }
+                }
             }
             // No surface's variants run on Playwright.
             Runner::Playwright => {}
@@ -200,9 +226,11 @@ pub(super) struct DedupReport {
 /// `current_head`, `chosen` smoke variants, and `carried` listing test IDs.
 ///
 /// Only `Runner::Vitest` and `Runner::Pytest` are eligible for deduplication
-/// (`Runner::Nextest` always runs in `smoke-journeys`). Fails closed on any
-/// absent, malformed, stale, waived, failing, inventory-faulted, or incomplete
-/// proof.
+/// (`Runner::Nextest` always runs in `smoke-journeys`). Individual passing
+/// smoke variants are reused even when unrelated `known-failures.toml` or
+/// `--observe-t2` waivers exist (`status` in `pass`/`waived`), while failing
+/// closed on absent, malformed, stale, failed, inventory-faulted, skipped,
+/// failing, or missing smoke variant proofs (`GE5`, `#4383`).
 pub(super) fn evaluate_t2_smoke_evidence(
     evidence_dir: &Path,
     current_head: &str,
@@ -251,11 +279,11 @@ pub(super) fn evaluate_t2_smoke_evidence(
         ));
         return report;
     }
-    if provenance.status != "pass" || provenance.waived || provenance.inventory_fault {
+    if !matches!(provenance.status.as_str(), "pass" | "waived") || provenance.inventory_fault {
         report.fallbacks.push((
             None,
             format!(
-                "t2-suite result is not a clean pass (status={}, waived={}, inventory_fault={})",
+                "t2-suite result is not eligible for smoke reuse (status={}, waived={}, inventory_fault={})",
                 provenance.status, provenance.waived, provenance.inventory_fault
             ),
         ));
@@ -270,44 +298,45 @@ pub(super) fn evaluate_t2_smoke_evidence(
         if runner_variants.is_empty() {
             continue;
         }
-        match verify_runner_junit(evidence_dir, candidate, &runner_variants, carried) {
-            Ok((junit_path, variants)) => report.skipped.push(SkippedHalf {
-                runner: candidate,
-                head: provenance.head.clone(),
-                junit_path,
-                variants,
-            }),
+        match verify_runner_variants(evidence_dir, candidate, &runner_variants, carried) {
+            Ok(proof) => {
+                if !proof.proved.is_empty() {
+                    report.skipped.push(SkippedHalf {
+                        runner: candidate,
+                        head: provenance.head.clone(),
+                        junit_path: proof.junit_path.clone(),
+                        variants: proof.proved,
+                    });
+                }
+                if !proof.unproved.is_empty() {
+                    report.fallbacks.push((
+                        Some(candidate),
+                        format!(
+                            "{} did not pass smoke variant(s): {}",
+                            proof.junit_path.display(),
+                            proof.unproved.join(", ")
+                        ),
+                    ));
+                }
+            }
             Err(reason) => report.fallbacks.push((Some(candidate), reason)),
         }
     }
     report
 }
 
-fn verify_runner_junit(
+struct RunnerVariantProof {
+    junit_path: PathBuf,
+    proved: Vec<String>,
+    unproved: Vec<String>,
+}
+
+fn verify_runner_variants(
     evidence_dir: &Path,
     runner: Runner,
     runner_variants: &[&Variant<'_>],
     carried: &BTreeMap<String, Vec<(String, String)>>,
-) -> Result<(PathBuf, Vec<String>), String> {
-    let mut required: Vec<(String, Vec<&str>)> = Vec::with_capacity(runner_variants.len());
-    for variant in runner_variants {
-        let id = variant.id();
-        let tests: Vec<&str> = carried
-            .get(&id)
-            .into_iter()
-            .flatten()
-            .filter(|(carried_runner, _)| carried_runner == runner.name())
-            .map(|(_, test_id)| test_id.as_str())
-            .collect();
-        if tests.is_empty() {
-            return Err(format!(
-                "no carrying {} test listed for {id}",
-                runner.name()
-            ));
-        }
-        required.push((id, tests));
-    }
-
+) -> Result<RunnerVariantProof, String> {
     let junit_path = evidence_dir.join(format!("{}.xml", runner.name()));
     let xml = std::fs::read_to_string(&junit_path)
         .map_err(|error| format!("missing or unreadable {}: {error}", junit_path.display()))?;
@@ -315,12 +344,6 @@ fn verify_runner_junit(
         .map_err(|error| format!("invalid JUnit XML {}: {error:#}", junit_path.display()))?;
     if cases.is_empty() {
         return Err(format!("{} contains zero test cases", junit_path.display()));
-    }
-    if cases.iter().any(|case| case.ending == Ending::Failed) {
-        return Err(format!(
-            "{} contains failing test case(s)",
-            junit_path.display()
-        ));
     }
 
     let mut passed = BTreeSet::new();
@@ -339,28 +362,33 @@ fn verify_runner_junit(
         }
     }
 
-    let mut missing = Vec::new();
-    for (variant_id, tests) in &required {
-        let all_passed = tests
-            .iter()
-            .all(|test_id| passed.contains(*test_id) && !non_passed.contains(*test_id));
-        if !all_passed {
-            missing.push(variant_id.as_str());
+    let mut proved = Vec::new();
+    let mut unproved = Vec::new();
+    for variant in runner_variants {
+        let id = variant.id();
+        let tests: Vec<&str> = carried
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|(carried_runner, _)| carried_runner == runner.name())
+            .map(|(_, test_id)| test_id.as_str())
+            .collect();
+        let all_passed = !tests.is_empty()
+            && tests
+                .iter()
+                .all(|test_id| passed.contains(*test_id) && !non_passed.contains(*test_id));
+        if all_passed {
+            proved.push(id);
+        } else {
+            unproved.push(id);
         }
     }
-    if !missing.is_empty() {
-        return Err(format!(
-            "{} did not pass smoke variant(s): {}",
-            junit_path.display(),
-            missing.join(", ")
-        ));
-    }
 
-    let variants = required
-        .into_iter()
-        .map(|(variant_id, _)| variant_id)
-        .collect();
-    Ok((junit_path, variants))
+    Ok(RunnerVariantProof {
+        junit_path,
+        proved,
+        unproved,
+    })
 }
 
 /// Formats a JUnit `TestCase` into the canonical listing test ID produced by

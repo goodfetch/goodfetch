@@ -5762,7 +5762,7 @@ fn t2_gate_deduplicates_smoke_journeys_when_t2_suite_proves_all_smoke_variants()
     100,
     false,
     true,
-    &["nextest", "vitest", "pytest"]
+    &["nextest"]
 )]
 #[case::omitted_pytest_variant(
     Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
@@ -5782,8 +5782,9 @@ fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_
     #[case] expected_runners: &[&str],
 ) {
     // When `t2_exit == 100`, put an unlisted failure in nextest JUnit with
-    // `GOODFETCH_OBSERVE_T2=1` so `evaluate_t2_ratchet` records `waived`, which
-    // must fail closed for N2 dedup.
+    // `GOODFETCH_OBSERVE_T2=1` so `evaluate_t2_ratchet` records `waived`:
+    // under GE5 (#4383), individually passing smoke variants in Vitest/pytest
+    // still deduplicate while failing/omitted/reused proofs fail closed.
     let nextest_xml = (t2_exit == 100).then_some(
         r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::unlisted_new_bug"><failure message="new"/></testcase></testsuite></testsuites>"#,
     );
@@ -5896,7 +5897,9 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
         run_a.stderr
     );
 
-    // (b) strict T2 pass: vitest exits 1 (known failure), pytest exits 0 -> ["nextest", "vitest"]
+    // (b) strict T2 pass: vitest exits 1 (unrelated known failure in
+    // known-failures.toml while J-001@sdk-typescript passed), pytest exits 0
+    // -> GE5 (#4383) deduplicates both vitest and pytest -> ["nextest"]
     let (run_b, runners_b) = run_t2_dedup_manifest_case(
         &T2SmokeDedupConfig {
             nextest_xml: None,
@@ -5920,9 +5923,40 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
     );
     assert_eq!(
         runners_b,
-        vec!["nextest", "vitest"],
-        "clean pytest must deduplicate while failing vitest stays in smoke-journeys:\nstderr:\n{}",
+        vec!["nextest"],
+        "passing smoke variant in vitest must deduplicate despite unrelated known vitest failure:\nstderr:\n{}",
         run_b.stderr
+    );
+
+    // (c) fail-closed: when the smoke variant itself fails (even if listed in
+    // known-failures.toml), vitest MUST NOT be deduplicated -> ["nextest", "vitest"]
+    let vitest_smoke_fail = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"><failure message="smoke broken"/></testcase></testsuite></testsuites>"#;
+    let (run_c, runners_c) = run_t2_dedup_manifest_case(
+        &T2SmokeDedupConfig {
+            nextest_xml: None,
+            nextest_exit: 0,
+            vitest_xml: Some(vitest_smoke_fail),
+            vitest_exit: 1,
+            pytest_xml: Some(pytest_ok),
+            pytest_exit: 0,
+            t2_reused: false,
+        },
+        Some(
+            "[[failure]]\nrunner = \"vitest\"\nid = \"J-001@sdk-typescript\"\nissue = 4259\nrecorded_at = \"2026-11-30\"\nreason = \"Smoke variant failing in T2.\"",
+        ),
+    );
+    assert_eq!(
+        run_c.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run_c.stdout,
+        run_c.stderr
+    );
+    assert_eq!(
+        runners_c,
+        vec!["nextest", "vitest"],
+        "failing smoke variant itself must never be deduplicated:\nstderr:\n{}",
+        run_c.stderr
     );
 }
 

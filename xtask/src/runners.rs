@@ -291,12 +291,24 @@ fn is_heavy_script_e2e(test: &TestId, test_file: Option<&str>, tags: &[String]) 
             || normalized.contains("n8n-integration")
             || normalized == "test-support/typescript/tests/integrations.test.ts"
             || normalized.ends_with("/test-support/typescript/tests/integrations.test.ts")
-            || normalized == "conformance/mcp/tests/client-matrix.test.ts"
-            || normalized.ends_with("/conformance/mcp/tests/client-matrix.test.ts")
+            || is_mcp_client_matrix_test(&normalized)
             || normalized == "conformance/mcp/tests/inspector.test.ts"
             || normalized.ends_with("/conformance/mcp/tests/inspector.test.ts")
     };
     test_file.is_some_and(matches_marker) || matches_marker(test.as_str())
+}
+
+fn is_mcp_client_matrix_test(normalized: &str) -> bool {
+    let tail = normalized
+        .strip_prefix("conformance/mcp/tests/")
+        .or_else(|| {
+            normalized
+                .rsplit_once("/conformance/mcp/tests/")
+                .map(|(_, tail)| tail)
+        });
+    tail.is_some_and(|file| {
+        !file.contains('/') && file.starts_with("client-matrix") && file.ends_with(".test.ts")
+    })
 }
 
 /// Evaluates Vitest declarative cost tags: `browser`, `container`, and
@@ -634,7 +646,23 @@ mod tests {
                 vec!["hermetic".to_owned()],
             ),
             (
-                "conformance/mcp/tests/client-matrix.test.ts",
+                "conformance/mcp/tests/client-matrix-collie-stdio.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-collie-http.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-foxhound-stdio.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-foxhound-http.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-negotiation.test.ts",
                 vec!["hermetic".to_owned()],
             ),
             (
@@ -647,6 +675,15 @@ mod tests {
                 "expected HeavyT3 classification for Vitest `{path}`"
             );
         }
+        assert!(
+            !is_heavy_test_with_tags(
+                Runner::Vitest,
+                &vitest_id,
+                Some("conformance/mcp/tests/conformance.test.ts"),
+                &["hermetic".to_owned()],
+            ),
+            "unrelated conformance.test.ts must stay lightweight"
+        );
 
         // Heavy Python journeys stay HeavyT3 with or without an explicit test_file.
         for raw in [

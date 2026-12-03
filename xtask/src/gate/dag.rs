@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::budget::derive_runner_grants;
+use super::budget::{derive_docs_browser_concurrency, derive_runner_grants};
 use super::plan::{StepScope, StepScopeKind, is_valid_commit_sha};
 use super::steps::{Kind, Stage, Step};
 
@@ -406,23 +406,36 @@ pub(crate) struct NonRustGrants {
 /// non-Rust DAG units:
 /// - Below [`NON_RUST_OVERLAP_MIN_CORES`], runners serialize and each receives
 ///   its full [`derive_runner_grants`] worker count.
-/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], Playwright keeps its full
-///   grant while Vitest and pytest cap at `min(full, budget_cores - pw)` so
-///   concurrent Playwright + sibling grants never exceed `budget_cores`.
+/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], all three runners are sized to
+///   fit concurrently inside `budget_cores` (`pw + vitest + pytest <= cores`,
+///   e.g. `pw=6, vitest=9, pytest=9` on a 24-core budget) so pytest starts
+///   immediately at `t=0` alongside sharded Playwright and Vitest (`#4382`).
 pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64) -> NonRustGrants {
     let cores = budget_cores.max(1);
     let mem = budget_memory_gib.max(1);
     let full = derive_runner_grants(cores, mem);
     let overlap = cores >= NON_RUST_OVERLAP_MIN_CORES;
-    let playwright_workers = full.playwright_workers;
-    let (vitest_workers, pytest_workers) = if overlap {
-        let sibling_headroom = cores.saturating_sub(playwright_workers).max(2);
-        (
-            full.vitest_workers.min(sibling_headroom),
-            full.pytest_workers.min(sibling_headroom),
-        )
+    let (
+        playwright_workers,
+        vitest_workers,
+        pytest_workers,
+        docs_page_concurrency,
+        docs_axe_concurrency,
+    ) = if overlap {
+        let pw = (cores / 4).clamp(2, full.playwright_workers);
+        let sibling_headroom = (cores.saturating_sub(pw) / 2).max(2);
+        let vt = full.vitest_workers.min(sibling_headroom);
+        let py = full.pytest_workers.min(sibling_headroom);
+        let (page_conc, axe_conc) = derive_docs_browser_concurrency(pw, mem);
+        (pw, vt, py, page_conc, axe_conc)
     } else {
-        (full.vitest_workers, full.pytest_workers)
+        (
+            full.playwright_workers,
+            full.vitest_workers,
+            full.pytest_workers,
+            full.docs_page_concurrency,
+            full.docs_axe_concurrency,
+        )
     };
     let playwright_memory_gib = u64::try_from(playwright_workers)
         .unwrap_or(16)
@@ -440,8 +453,8 @@ pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64
     NonRustGrants {
         overlap,
         playwright_workers,
-        docs_page_concurrency: full.docs_page_concurrency,
-        docs_axe_concurrency: full.docs_axe_concurrency,
+        docs_page_concurrency,
+        docs_axe_concurrency,
         vitest_workers,
         pytest_workers,
         playwright_memory_gib,
@@ -2298,9 +2311,9 @@ smoke-journeys.action=run\n";
     #[test]
     fn non_rust_dag_overlaps_with_playwright_at_twenty_or_more_cores_within_budget() {
         for (cores, mem, expected_pw, expected_vitest, expected_pytest) in [
-            (20usize, 45u64, 10usize, 10usize, 10usize),
-            (24, 64, 12, 12, 12),
-            (28, 107, 14, 12, 12),
+            (20usize, 45u64, 5usize, 7usize, 7usize),
+            (24, 64, 6, 9, 9),
+            (28, 107, 7, 10, 10),
         ] {
             let nodes = super::build_non_rust_dag(
                 "t2",
@@ -2324,7 +2337,12 @@ smoke-journeys.action=run\n";
             assert_eq!(summary.red, [], "cores={cores} mem={mem}");
             assert!(
                 fake.playwright_overlap_detected.load(Ordering::SeqCst),
-                "expected Vitest and/or pytest to overlap with Playwright at {cores} cores"
+                "expected Vitest and pytest to overlap with Playwright at {cores} cores"
+            );
+            assert_eq!(
+                fake.peak_total.load(Ordering::SeqCst),
+                3,
+                "expected Playwright, Vitest, and pytest to all run concurrently at {cores} cores"
             );
             assert!(
                 fake.peak_cpu.load(Ordering::SeqCst) <= cores,
@@ -2350,14 +2368,18 @@ smoke-journeys.action=run\n";
                 expected_pytest.to_string()
             );
         }
+    }
 
-        // Tight RAM container at >= 20 cores must still respect memory token budget.
+    #[test]
+    fn non_rust_dag_respects_tight_ram_token_caps() {
+        // Tight RAM container (8 GiB at 24 cores: pw=6 GiB + vitest=5 GiB > 8 GiB)
+        // must still respect memory token budget and prevent Playwright overlap.
         let low_ram_nodes =
-            super::build_non_rust_dag("t2", 24, 12, None, false, &super::NonRustScope::ShuffledAll);
+            super::build_non_rust_dag("t2", 24, 8, None, false, &super::NonRustScope::ShuffledAll);
         let low_ram_fake = Arc::new(FakeExecutor::new(15));
         let low_ram_cfg = SchedulerConfig {
             total_cpu: 24,
-            total_memory_gib: 12,
+            total_memory_gib: 8,
             fail_fast: true,
             only: None,
             plan: None,
@@ -2369,15 +2391,43 @@ smoke-journeys.action=run\n";
             schedule_dag(&low_ram_nodes, &low_ram_cfg, &low_ram_exec).expect("low-ram dag runs");
         assert_eq!(low_ram_summary.red, []);
         assert!(
-            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
-            "low-RAM peak mem {} exceeded 12 GiB",
+            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 8,
+            "low-RAM peak mem {} exceeded 8 GiB",
             low_ram_fake.peak_mem.load(Ordering::SeqCst)
         );
         assert!(
             !low_ram_fake
                 .playwright_overlap_detected
                 .load(Ordering::SeqCst),
-            "Playwright must not overlap when combined memory tokens exceed 12 GiB"
+            "Playwright must not overlap when combined memory tokens exceed 8 GiB"
+        );
+
+        // Medium RAM container (12 GiB at 24 cores: pw=6 + vitest=5 = 11 <= 12,
+        // but all 3 = 16 > 12) must cap concurrency to respect 12 GiB.
+        let med_ram_nodes =
+            super::build_non_rust_dag("t2", 24, 12, None, false, &super::NonRustScope::ShuffledAll);
+        let med_ram_fake = Arc::new(FakeExecutor::new(15));
+        let med_ram_cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 12,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let med_ram_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&med_ram_fake) as Arc<dyn StepExecutor>;
+        let med_ram_summary =
+            schedule_dag(&med_ram_nodes, &med_ram_cfg, &med_ram_exec).expect("med-ram dag runs");
+        assert_eq!(med_ram_summary.red, []);
+        assert!(
+            med_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
+            "med-RAM peak mem {} exceeded 12 GiB",
+            med_ram_fake.peak_mem.load(Ordering::SeqCst)
+        );
+        assert!(
+            med_ram_fake.peak_total.load(Ordering::SeqCst) <= 2,
+            "all 3 runners must not overlap simultaneously at 12 GiB"
         );
     }
 

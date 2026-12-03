@@ -419,16 +419,16 @@ fn the_gate_is_quick_only_when_no_job_but_the_docs_runs(
 #[case::the_engine_path_variables(&["crates/goodfetch-protocol/src/settings/deployment.rs"], "true")]
 #[case::the_format_types(&["crates/goodfetch-protocol/src/formats.rs"], "true")]
 #[case::the_refusal_types(&["crates/goodfetch-protocol/src/refusals.rs"], "true")]
-#[case::the_tests(&["xtask/tests/it/codegen.rs"], "true")]
-#[case::their_workspace_helper(&["xtask/tests/it/workspace.rs"], "true")]
-#[case::their_fixture(&["xtask/tests/it/fixtures/codegen/crates/goodfetch-protocol/generated/catalog.json"], "true")]
-#[case::their_snapshot(&["xtask/tests/it/snapshots/it__codegen__sdks__typescript__collie-client__src__generated.snap"], "true")]
+#[case::the_tests(&["xtask/tests/it_heavy_fixtures/codegen.rs"], "true")]
+#[case::their_workspace_helper(&["xtask/tests/common/workspace.rs"], "true")]
+#[case::their_fixture(&["xtask/tests/fixtures/codegen/crates/goodfetch-protocol/generated/catalog.json"], "true")]
+#[case::their_snapshot(&["xtask/tests/it_heavy_fixtures/snapshots/it_heavy_fixtures__codegen__sdks__typescript__collie-client__src__generated.snap"], "true")]
 #[case::another_protocol_module(&["crates/goodfetch-protocol/src/foxhound.rs"], "false")]
 #[case::another_xtask_module(&["xtask/src/gate/plan.rs"], "false")]
 #[case::another_compat_module(&["xtask/src/compat.rs"], "false")]
 #[case::another_settings_module(&["crates/goodfetch-protocol/src/settings.rs"], "false")]
-#[case::another_xtask_test(&["xtask/tests/it/affected.rs"], "false")]
-#[case::another_tests_snapshot(&["xtask/tests/it/snapshots/it__affected__selection.snap"], "false")]
+#[case::another_xtask_test(&["xtask/tests/it_gate/affected.rs"], "false")]
+#[case::another_tests_snapshot(&["xtask/tests/it_gate/snapshots/it_gate__affected__selection.snap"], "false")]
 #[case::a_crate(&["crates/goodfetch-engine/src/lib.rs"], "false")]
 #[case::a_workspace_input(&["Cargo.lock"], "false")]
 #[case::no_change(&[], "false")]
@@ -452,7 +452,8 @@ fn a_change_to_what_only_the_codegen_tests_check_selects_them(
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 fn each_protocol_file_the_codegen_fixture_copies_selects_the_codegen_tests() {
-    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/codegen.rs");
+    let tests =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it_heavy_fixtures/codegen.rs");
     let text = std::fs::read_to_string(&tests).unwrap();
     let copy_test = text
         .find("fn the_fixtures_catalog_module_is_the_protocol_crates_own(")

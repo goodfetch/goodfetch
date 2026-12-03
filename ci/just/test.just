@@ -1601,14 +1601,14 @@ test-affected suite *change:
       {{ just_executable() }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
     fi
 
-# xtask's codegen tests (xtask/tests/it/codegen.rs) when the change reaches
+# xtask's codegen tests (xtask/tests/it_heavy_fixtures/codegen.rs) when the change reaches
 # what only they check (`xtask affected`'s `codegen-tests=true`, from
 # `CODEGEN_TEST_INPUTS` in xtask/src/affected/selection.rs): the emitter and
 # what it renders the tests' fixture from. They are `tests/` tests, which the Quick
 # suite never runs, so `just quick` and the quick gate run them on their own
 # and a change like that cannot merge with them red (issue 2892); the
 # Pre-merge suite runs them with every test. They build with the
-# workspace's features (`--workspace --test it`), as the Pre-merge suite
+# workspace's features (`--workspace --test it_heavy_fixtures`), as the Pre-merge suite
 # and lint's quarantine listing build them: `-p xtask` alone gives some
 # dependencies other features, which rebuilt them for this step alone.
 # The change as `just test-affected` takes it, `--local` when none is given.
@@ -1628,8 +1628,8 @@ codegen-tests *change:
     skips=$(ci/nextest-skips.sh "$exclusions")
     skip_nextest=()
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
-    INSTA_UPDATE=no cargo nextest run --workspace --test it --cargo-profile {{ test_profile }} \
-      -E 'binary_id(xtask::it) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
+    INSTA_UPDATE=no cargo nextest run --workspace --test it_heavy_fixtures --cargo-profile {{ test_profile }} \
+      -E 'binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
 
 # Each suite lists the parts it could not run on this host, with the reason,
 # even when a part fails: the list is printed when the suite stops.

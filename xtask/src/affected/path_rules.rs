@@ -80,13 +80,14 @@ const CODEGEN_TEST_INPUTS: [&str; 20] = [
     "crates/goodfetch-protocol/src/settings/deployment.rs",
     "crates/goodfetch-protocol/src/formats.rs",
     "crates/goodfetch-protocol/src/refusals.rs",
-    "xtask/tests/it/codegen.rs",
-    "xtask/tests/it/fixtures/codegen",
-    "xtask/tests/it/workspace.rs",
+    "xtask/tests/it_heavy_fixtures/codegen.rs",
+    "xtask/tests/fixtures/codegen",
+    "xtask/tests/common",
 ];
 
 /// The file-name prefix of the codegen tests' insta snapshots.
-const CODEGEN_TEST_SNAPSHOTS: &str = "xtask/tests/it/snapshots/it__codegen__";
+const CODEGEN_TEST_SNAPSHOTS: &str =
+    "xtask/tests/it_heavy_fixtures/snapshots/it_heavy_fixtures__codegen__";
 
 /// Whether a change to the path can turn xtask's codegen tests red.
 pub(super) fn is_codegen_test_input(path: &RepoPath) -> bool {

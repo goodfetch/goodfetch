@@ -411,15 +411,16 @@ fn discover_smoke_journey_ids(root: &Path) -> Result<Option<BTreeSet<String>>> {
     Ok(Some(ids))
 }
 
-/// Discovers every workspace package with a `tests/it/main.rs` integration test
-/// target and reads its declared top-level modules.
+/// Discovers every workspace package integration test binary laid out as
+/// `tests/<target>/main.rs` and reads its declared top-level test modules
+/// (keyed by nextest `binary_id`, `<package>::<target>`).
 fn discover_workspace_it_modules(
     packages: &[metadata::Package],
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut map = BTreeMap::new();
     for package in packages {
         for target in &package.targets {
-            if !target.kind.iter().any(|kind| kind == "test") || target.name != "it" {
+            if !target.kind.iter().any(|kind| kind == "test") || target.name == "common" {
                 continue;
             }
             let src = &target.src_path;
@@ -427,7 +428,7 @@ fn discover_workspace_it_modules(
                 && src
                     .parent()
                     .and_then(Path::file_name)
-                    .is_some_and(|dir| dir == "it")
+                    .is_some_and(|dir| dir == target.name.as_str())
                 && src
                     .parent()
                     .and_then(Path::parent)
@@ -439,7 +440,7 @@ fn discover_workspace_it_modules(
             let source = std::fs::read_to_string(src)
                 .with_context(|| format!("reading {}", src.display()))?;
             let modules = parse_mod_declarations(&source);
-            map.insert(package.name.clone(), modules);
+            map.insert(format!("{}::{}", package.name, target.name), modules);
         }
     }
     Ok(map)
@@ -969,32 +970,32 @@ pub(crate) fn check_workspace_with_smoke(
                 continue;
             }
         };
-        for (pkg, modules) in parsed {
+        for (binary_id, modules) in parsed {
             for module in modules {
-                let key = (pkg.clone(), module.clone());
+                let key = (binary_id.clone(), module.clone());
                 if tier == CostTier::Hermetic {
                     hermetic_raw.insert(key.clone());
                 }
                 if let Some(previous) = assigned.insert(key, tier) {
                     findings.push(Finding::new(
                         "overlapping-it-module",
-                        format!("{pkg}::it::{module}"),
+                        format!("{binary_id}::{module}"),
                         format!(
-                            "classified in both `{}` and `{}`; each tests/it/ module must belong to exactly one cost tier",
+                            "classified in both `{}` and `{}`; each integration test module must belong to exactly one cost tier",
                             previous.name(),
                             tier.name()
                         ),
                     ));
                 }
                 let known = workspace_modules
-                    .get(&pkg)
+                    .get(&binary_id)
                     .is_some_and(|mods| mods.contains(&module));
                 if !known {
                     findings.push(Finding::new(
                         "unknown-it-module",
-                        format!("{pkg}::it::{module}"),
+                        format!("{binary_id}::{module}"),
                         format!(
-                            "listed in profile `{}` but no `mod {module};` exists in {pkg}'s tests/it/main.rs",
+                            "listed in profile `{}` but no `mod {module};` exists in {binary_id}'s main.rs",
                             tier.name()
                         ),
                     ));
@@ -1003,14 +1004,14 @@ pub(crate) fn check_workspace_with_smoke(
         }
     }
 
-    for (pkg, modules) in workspace_modules {
+    for (binary_id, modules) in workspace_modules {
         for module in modules {
-            if !assigned.contains_key(&(pkg.clone(), module.clone())) {
+            if !assigned.contains_key(&(binary_id.clone(), module.clone())) {
                 findings.push(Finding::new(
                     "unclassified-it-module",
-                    format!("{pkg}::it::{module}"),
+                    format!("{binary_id}::{module}"),
                     format!(
-                        "no cost tier profile (hermetic, browser, container, heavy) in {NEXTEST_CONFIG} classifies `{pkg}::it::{module}`"
+                        "no cost tier profile (hermetic, browser, container, heavy) in {NEXTEST_CONFIG} classifies `{binary_id}::{module}`"
                     ),
                 ));
             }
@@ -1053,19 +1054,19 @@ fn check_t2_hermetic_parity(
         .into_iter()
         .flat_map(|(pkg, mods)| mods.into_iter().map(move |m| (pkg.clone(), m)))
         .collect();
-    for (pkg, module) in hermetic_set.difference(&t2_set) {
+    for (binary_id, module) in hermetic_set.difference(&t2_set) {
         findings.push(Finding::new(
             "t2-hermetic-drift",
-            format!("{pkg}::it::{module}"),
+            format!("{binary_id}::{module}"),
             format!(
                 "classified in [profile.hermetic] but missing from [profile.t2] in {NEXTEST_CONFIG}"
             ),
         ));
     }
-    for (pkg, module) in t2_set.difference(hermetic_set) {
+    for (binary_id, module) in t2_set.difference(hermetic_set) {
         findings.push(Finding::new(
             "t2-hermetic-drift",
-            format!("{pkg}::it::{module}"),
+            format!("{binary_id}::{module}"),
             format!(
                 "listed in [profile.t2] but not classified in [profile.hermetic] in {NEXTEST_CONFIG}"
             ),
@@ -1172,7 +1173,7 @@ pub(crate) fn parse_mod_declarations(source: &str) -> BTreeSet<String> {
             let after_mod = after_mod.trim();
             if let Some(name) = after_mod.strip_suffix(';') {
                 let name = name.trim();
-                if is_ident(name) {
+                if is_ident(name) && name != "common" {
                     modules.insert(name.to_owned());
                 }
             }
@@ -1272,15 +1273,15 @@ fn parse_binary_id(part: &str) -> Result<String> {
     let inner = part
         .strip_prefix("binary_id(")
         .and_then(|s| s.strip_suffix(')'))
-        .with_context(|| format!("expected `binary_id(<pkg>::it)`, got `{part}`"))?
+        .with_context(|| format!("expected `binary_id(<pkg>::<target>)`, got `{part}`"))?
         .trim();
-    let pkg = inner
-        .strip_suffix("::it")
-        .with_context(|| format!("expected `<pkg>::it` binary_id, got `{inner}`"))?;
-    if pkg.is_empty() {
-        bail!("empty package name in `{part}`");
+    let Some((pkg, target)) = inner.split_once("::") else {
+        bail!("expected `<pkg>::<target>` binary_id, got `{inner}`");
+    };
+    if pkg.is_empty() || target.is_empty() {
+        bail!("empty package or target name in `{part}`");
     }
-    Ok(pkg.to_owned())
+    Ok(inner.to_owned())
 }
 
 fn parse_module_regex(part: &str) -> Result<Vec<String>> {
@@ -1312,11 +1313,11 @@ mod tests {
     fn sample_modules() -> BTreeMap<String, BTreeSet<String>> {
         BTreeMap::from([
             (
-                "crate-a".to_owned(),
+                "crate-a::it".to_owned(),
                 BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]),
             ),
             (
-                "crate-b".to_owned(),
+                "crate-b::it".to_owned(),
                 BTreeSet::from(["chrome".to_owned(), "pg".to_owned(), "soak".to_owned()]),
             ),
         ])
@@ -1364,7 +1365,7 @@ default-filter = "all()"
     fn unclassified_module_produces_finding() {
         let mut modules = sample_modules();
         modules
-            .get_mut("crate-a")
+            .get_mut("crate-a::it")
             .unwrap()
             .insert("untagged_new_mod".to_owned());
         let findings = check_workspace(valid_nextest_toml(), &modules).unwrap();

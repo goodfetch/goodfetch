@@ -184,3 +184,342 @@ fn deterministic_regression_bisects_to_exact_introducing_first_parent_merge_comm
     assert_eq!(safety_report["culprit_commit"], culprit_sha);
     assert_eq!(safety_report["mandatory_action"], "full-revert");
 }
+
+const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn checkpoint_cli(
+    workspace: &Workspace,
+    subcmd: &str,
+    records: &str,
+    key: &str,
+    head: &str,
+    extra: &[&str],
+) -> crate::workspace::Outcome {
+    let mut args = vec![
+        "gate",
+        "phase-checkpoint",
+        subcmd,
+        "--records",
+        records,
+        "--key",
+        key,
+        "--head",
+        head,
+        "--mode",
+        "quiet-window",
+        "--phase",
+        "daemon-soak",
+        "--host",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ];
+    args.extend_from_slice(extra);
+    workspace.xtask(&args)
+}
+
+#[test]
+fn phase_checkpoint_cli_enforces_same_commit_no_resume_tamper_and_junit_restore() {
+    let workspace = repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write("file.txt", b"v1\n");
+    workspace.git(&["add", "file.txt"]);
+    workspace.git(&["commit", "--quiet", "-m", "c1"]);
+    let c1 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let external = tempfile::tempdir().unwrap();
+    let records = external.path().join("records");
+    let records_s = records.to_str().unwrap().to_owned();
+    let key_path = external.path().join("gate.key");
+    std::fs::write(&key_path, format!("{TEST_KEY_HEX}\n")).unwrap();
+    let key_s = key_path.to_str().unwrap().to_owned();
+
+    let junit_src = external.path().join("t3-junit/daemon-soak");
+    std::fs::create_dir_all(&junit_src).unwrap();
+    let xml = "<testsuites tests=\"1\" failures=\"0\"><testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"soak::stable\" time=\"0.1\"/></testsuite></testsuites>\n";
+    std::fs::write(junit_src.join("nextest-t3.xml"), xml).unwrap();
+    let junit_src_s = junit_src.to_str().unwrap().to_owned();
+
+    let rec = checkpoint_cli(
+        &workspace,
+        "record",
+        &records_s,
+        &key_s,
+        &c1,
+        &["--now", "1800000000", "--junit-dir", &junit_src_s],
+    );
+    assert_eq!(rec.code, 0, "stderr: {}", rec.stderr);
+    assert!(rec.stdout.contains("recorded=true"), "{}", rec.stdout);
+
+    // Same commit hits and restores JUnit XML.
+    let restored = external.path().join("restored/daemon-soak");
+    let restored_s = restored.to_str().unwrap().to_owned();
+    let hit = checkpoint_cli(
+        &workspace,
+        "check",
+        &records_s,
+        &key_s,
+        &c1,
+        &["--now", "1800000060", "--restore-junit", &restored_s],
+    );
+    assert_eq!(hit.code, 0, "stderr: {}", hit.stderr);
+    assert!(
+        hit.stdout.contains("hit=true") && hit.stdout.contains("restored_junit_files=1"),
+        "{}",
+        hit.stdout
+    );
+    assert!(restored.join("nextest-t3.xml").is_file());
+
+    // --no-resume bypasses checkpoint hit.
+    let bypassed = checkpoint_cli(
+        &workspace,
+        "check",
+        &records_s,
+        &key_s,
+        &c1,
+        &["--now", "1800000060", "--no-resume"],
+    );
+    assert_eq!(bypassed.code, 0, "stderr: {}", bypassed.stderr);
+    assert!(bypassed.stdout.contains("hit=false"), "{}", bypassed.stdout);
+
+    // Tampered checkpoint ledger fails closed with non-zero exit.
+    let ledger = records.join(format!("t3-checkpoints/{c1}--aaaaaaaaaaaaaaaa.tsv"));
+    let mut raw = std::fs::read_to_string(&ledger).unwrap();
+    raw.push_str("checkpoint\tforged\tbadmac\n");
+    std::fs::write(&ledger, raw).unwrap();
+    let tampered = checkpoint_cli(
+        &workspace,
+        "check",
+        &records_s,
+        &key_s,
+        &c1,
+        &["--now", "1800000060"],
+    );
+    assert_ne!(tampered.code, 0, "tampered ledger must fail closed");
+
+    // New commit NEVER reuses prior commit's checkpoint.
+    workspace.write("unrelated.txt", b"v2\n");
+    workspace.git(&["add", "unrelated.txt"]);
+    workspace.git(&["commit", "--quiet", "-m", "c2"]);
+    let c2 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let cross = checkpoint_cli(
+        &workspace,
+        "check",
+        &records_s,
+        &key_s,
+        &c2,
+        &["--now", "1800000120"],
+    );
+    assert_eq!(cross.code, 0, "stderr: {}", cross.stderr);
+    assert!(cross.stdout.contains("hit=false"), "{}", cross.stdout);
+}
+
+fn synthetic_two_crate_workspace() -> (Workspace, String, String, String) {
+    let ws = Workspace::from_fixture("empty");
+    ws.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"crates/crate-a\", \"crates/crate-b\"]\nresolver = \"2\"\n",
+    );
+    for (name, val) in [("crate-a", 1_u32), ("crate-b", 2_u32)] {
+        ws.write(
+            &format!("crates/{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+                .as_bytes(),
+        );
+        ws.write(
+            &format!("crates/{name}/src/lib.rs"),
+            format!("pub fn val() -> u32 {{ {val} }}\n").as_bytes(),
+        );
+    }
+    ws.write(".gitignore", b"/target\n/records\n/gate.key\n");
+    ws.git(&["init", "-q", "-b", "main"]);
+    ws.git(&["config", "user.email", "test@goodfetch.dev"]);
+    ws.git(&["config", "user.name", "Test User"]);
+    ws.git(&["add", "-A"]);
+    ws.git(&["commit", "-q", "-m", "initial workspace"]);
+    let head = ws.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let records_s = ws.path().join("records").to_str().unwrap().to_owned();
+    let key_path = ws.path().join("gate.key");
+    std::fs::write(&key_path, format!("{TEST_KEY_HEX}\n")).unwrap();
+    let key_s = key_path.to_str().unwrap().to_owned();
+    (ws, head, records_s, key_s)
+}
+
+fn t3_phase_cli(
+    ws: &Workspace,
+    subcmd: &str,
+    records: &str,
+    key: &str,
+    head: &str,
+    extra: &[&str],
+) -> crate::workspace::Outcome {
+    let mut args = vec![
+        "gate",
+        "t3",
+        subcmd,
+        "--records",
+        records,
+        "--key",
+        key,
+        "--head",
+        head,
+        "--phase",
+        "nextest-t3",
+        "--host",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
+    args.extend_from_slice(extra);
+    ws.xtask(&args)
+}
+
+#[test]
+fn t3_deterministic_phase_plan_and_record_resumes_l1_l2_and_audits_fail_to_pass() {
+    let (ws, head, records_s, key_s) = synthetic_two_crate_workspace();
+    let run_cli = |subcmd: &str, extra: &[&str]| {
+        let out = t3_phase_cli(&ws, subcmd, &records_s, &key_s, &head, extra);
+        assert_eq!(out.code, 0, "{subcmd} stderr: {}", out.stderr);
+        out
+    };
+
+    // Attempt 1: crate-a passes, crate-b has t1 PASS and t2 FAIL.
+    let junit_1 = ws.path().join("target/t3-junit-a1/nextest-t3");
+    std::fs::create_dir_all(&junit_1).unwrap();
+    std::fs::write(
+        junit_1.join("nextest-t3.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"3\" failures=\"1\" errors=\"0\">\n  <testsuite name=\"crate-a::it\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"ok_a\" time=\"0.01\"/></testsuite>\n  <testsuite name=\"crate-b::it\" tests=\"2\" failures=\"1\" errors=\"0\"><testcase name=\"t1\" time=\"0.01\"/><testcase name=\"t2\" time=\"0.02\"><failure message=\"boom\"/></testcase></testsuite>\n</testsuites>\n",
+    )
+    .unwrap();
+    let junit_1_s = junit_1.to_str().unwrap().to_owned();
+    let rec1 = run_cli(
+        "phase-record",
+        &[
+            "--exit-status",
+            "100",
+            "--now",
+            "1800000000",
+            "--junit-dir",
+            &junit_1_s,
+        ],
+    );
+    assert!(rec1.stdout.contains("l1_recorded=1") && rec1.stdout.contains("l2_recorded=2"));
+
+    // Attempt 2 plan: crate-a hits L1, crate-b skips already-passed t1.
+    let junit_2 = ws.path().join("target/t3-junit-a2/nextest-t3");
+    let junit_2_s = junit_2.to_str().unwrap().to_owned();
+    let plan2 = run_cli(
+        "phase-plan",
+        &["--now", "1800000060", "--restore-junit", &junit_2_s],
+    );
+    for needle in [
+        "action=run",
+        "reused=1",
+        "missing=1",
+        "missing_crates=crate-b",
+        "resume_exclude_expr=not ((binary_id(=crate-b::it) & test(=t1)))",
+        "restored_junit_files=1",
+    ] {
+        assert!(
+            plan2.stdout.contains(needle),
+            "missing {needle}: {}",
+            plan2.stdout
+        );
+    }
+
+    // Attempt 2 passes crate-b::it t2 -> ADR 0064 FAIL -> PASS audit + blocks L1 promotion.
+    std::fs::write(
+        junit_2.join("nextest-t3.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"1\" failures=\"0\" errors=\"0\"><testsuite name=\"crate-b::it\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"t2\" time=\"0.01\"/></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    let rec2 = run_cli(
+        "phase-record",
+        &[
+            "--exit-status",
+            "0",
+            "--crates",
+            "crate-b",
+            "--now",
+            "1800000120",
+            "--junit-dir",
+            &junit_2_s,
+        ],
+    );
+    assert!(
+        rec2.stderr
+            .contains("warning[adr-0064-resume-fail-to-pass]")
+    );
+    assert!(rec2.stdout.contains("fail_to_pass=1") && rec2.stdout.contains("l1_recorded=0"));
+    assert!(ws.path().join("records/resume-audit.tsv").is_file());
+
+    // Attempt 3 plan: both crates reuse (L1 + L2) and restore raw audit JUnits for junit-scan.
+    let junit_3 = ws.path().join("target/t3-junit-a3/nextest-t3");
+    let junit_3_s = junit_3.to_str().unwrap().to_owned();
+    let plan3 = run_cli(
+        "phase-plan",
+        &["--now", "1800000180", "--restore-junit", &junit_3_s],
+    );
+    assert!(plan3.stdout.contains("action=reuse") && plan3.stdout.contains("reused=2"));
+    assert!(std::fs::read_dir(&junit_3).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("audit-")
+    }));
+
+    // --no-resume forces fresh execution.
+    let no_resume = run_cli("phase-plan", &["--now", "1800000180", "--no-resume"]);
+    assert!(no_resume.stdout.contains("action=run") && no_resume.stdout.contains("reused=0"));
+}
+
+#[test]
+fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("host.lock");
+
+    let run = |extra_args: &[&str], env_no_resume: Option<&str>| {
+        let mut cmd = Command::new(&script);
+        cmd.args(["--dry-run", "--records"])
+            .arg(&records)
+            .args(extra_args)
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .env_remove("GOODFETCH_GATE_NO_RESUME");
+        if let Some(val) = env_no_resume {
+            cmd.env("GOODFETCH_GATE_NO_RESUME", val);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "t3-run dry-run failed:\n{stdout}\n{stderr}"
+        );
+        stdout
+    };
+
+    let enabled = run(&[], None);
+    assert!(
+        enabled.contains("Resume: enabled"),
+        "expected resume enabled by default:\n{enabled}"
+    );
+
+    let via_flag = run(&["--no-resume"], None);
+    assert!(
+        via_flag.contains("Resume: disabled (--no-resume)"),
+        "expected --no-resume to disable resume:\n{via_flag}"
+    );
+
+    let via_env = run(&[], Some("1"));
+    assert!(
+        via_env.contains("Resume: disabled (--no-resume)"),
+        "expected GOODFETCH_GATE_NO_RESUME=1 to disable resume:\n{via_env}"
+    );
+}

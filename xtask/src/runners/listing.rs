@@ -60,9 +60,20 @@ pub(crate) enum Location {
         kind: String,
         name: String,
     },
-    /// A file, as a `/`-separated path from the workspace's folder; `None`
-    /// when it lies outside it.
-    File(Option<String>),
+    /// A file, as a `/`-separated path from the workspace's folder (`None`
+    /// when it lies outside it), plus an optional 1-based source line number
+    /// when the runner's listing reports task locations (Vitest).
+    File {
+        path: Option<String>,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Phase B MR5 consumes Location::File.line for FilterMode::VitestFileLine (#4371)"
+            )
+        )]
+        line: Option<u32>,
+    },
 }
 
 /// What `runner` prints when it lists the workspace's tests. With
@@ -457,6 +468,8 @@ struct VitestTest {
     tags: Vec<String>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
 }
 
 fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
@@ -474,7 +487,10 @@ fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Liste
         })
         .map(|test| Listed {
             test: TestId(test.name),
-            location: Location::File(relative(&root, &test.file)),
+            location: Location::File {
+                path: relative(&root, &test.file),
+                line: test.line,
+            },
             tags: test.tags,
         })
         .collect())
@@ -531,7 +547,10 @@ fn collect_playwright(
     for spec in &suite.specs {
         tests.push(Listed {
             test: TestId(format!("{title} › {}", spec.title)),
-            location: Location::File(file.cloned()),
+            location: Location::File {
+                path: file.cloned(),
+                line: None,
+            },
             tags: Vec::new(),
         });
     }
@@ -549,7 +568,10 @@ fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
             let id = line.trim();
             Listed {
                 test: TestId(id.to_owned()),
-                location: Location::File(id.split_once("::").map(|(file, _)| file.to_owned())),
+                location: Location::File {
+                    path: id.split_once("::").map(|(file, _)| file.to_owned()),
+                    line: None,
+                },
                 tags: Vec::new(),
             }
         })
@@ -1055,6 +1077,70 @@ echo "tests/test_shared.py::test_ok"
             calls.lines().count(),
             1,
             "stdout and marker listing must share one pytest --collect-only run"
+        );
+    }
+
+    #[test]
+    fn vitest_listing_plumbs_line_numbers_into_location_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let test_file = root.join("sdks/typescript/collie/src/sample.test.ts");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::write(&test_file, "// test\n").unwrap();
+
+        let payload = serde_json::json!([
+            {
+                "name": "suite > with line",
+                "file": test_file,
+                "project": "unit",
+                "tags": ["hermetic"],
+                "mode": "run",
+                "line": 42
+            },
+            {
+                "name": "suite > null line",
+                "file": test_file,
+                "project": "unit",
+                "tags": [],
+                "mode": "run",
+                "line": null
+            },
+            {
+                "name": "suite > omitted line",
+                "file": test_file,
+                "project": "unit",
+                "tags": [],
+                "mode": "run"
+            }
+        ]);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let listed = parse_executable(Runner::Vitest, root, &bytes).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(matches!(
+            &listed[0].location,
+            Location::File {
+                path: Some(path),
+                line: Some(42),
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(matches!(
+            &listed[1].location,
+            Location::File {
+                path: Some(path),
+                line: None,
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(matches!(
+            &listed[2].location,
+            Location::File {
+                path: Some(path),
+                line: None,
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(
+            VITEST_LISTING_SCRIPT.contains("includeTaskLocation: true")
+                && VITEST_LISTING_SCRIPT.contains("test.location?.line"),
+            "vitest-listing.mjs must enable includeTaskLocation and emit test.location?.line"
         );
     }
 }

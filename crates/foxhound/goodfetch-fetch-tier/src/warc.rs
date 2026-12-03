@@ -6,6 +6,7 @@
 //!
 //! When `warc.enabled` is false, no tap is installed and no work is done.
 
+use std::fmt;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -14,6 +15,8 @@ use goodfetch_engine::mask::Mask;
 use goodfetch_engine::response_cache::{CacheRequest, ResponseHead};
 use goodfetch_engine::response_recording::SanitizedExchange;
 use goodfetch_engine::sync::StateOwner;
+use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
+use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::warc::WarcContent;
 use url::Url;
@@ -24,12 +27,95 @@ use crate::sync::Mutex;
 /// Per-attempt WARC capture configuration and exchange buffer.
 #[derive(Clone)]
 pub struct WarcCapture {
-    /// Whether to capture `all` exchanges (including robots.txt and
-    /// `page.request`) or only `documents` (document + redirect hops).
+    /// Whether to capture `all` exchanges (including robots.txt, subresources
+    /// and `page.request`) or only `documents` (document + redirect hops).
     pub content: WarcContent,
     mask: Mask,
     clock: Clock,
     exchanges: Arc<Mutex<Vec<SanitizedExchange>>>,
+}
+
+impl fmt::Debug for WarcCapture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WarcCapture")
+            .field("content", &self.content)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResponseObserver for WarcCapture {
+    fn kept(&self) -> Kept {
+        let urls = match self.content {
+            WarcContent::All => {
+                vec![UrlPattern::glob("").expect("invariant: the empty glob compiles")]
+            }
+            WarcContent::Documents => Vec::new(),
+        };
+        Kept {
+            urls,
+            byte_cap: usize::MAX,
+        }
+    }
+
+    fn kept_documents(&self) -> Vec<UrlPattern> {
+        match self.content {
+            WarcContent::All => Vec::new(),
+            WarcContent::Documents => {
+                vec![UrlPattern::glob("").expect("invariant: the empty glob compiles")]
+            }
+        }
+    }
+
+    fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        if self.content == WarcContent::Documents && !response.is_main_frame_document {
+            return;
+        }
+        let Ok(url) = Url::parse(response.url) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let no_body_expected = response.method.eq_ignore_ascii_case("HEAD")
+            || matches!(response.status, 204 | 304)
+            || (300..400).contains(&response.status);
+        let (body_bytes, truncated) = match body {
+            Some(bytes) => (Bytes::copy_from_slice(bytes), false),
+            None if no_body_expected => (Bytes::new(), false),
+            None if !response.from_the_network => return,
+            None => (Bytes::new(), true),
+        };
+        let request = CacheRequest::new(
+            response.method,
+            &url,
+            response.request_headers,
+            response
+                .request_body
+                .map(Bytes::copy_from_slice)
+                .unwrap_or_default(),
+        );
+        // The browser gives the body decoded: strip Content-Encoding and
+        // Content-Length so replay never tries to re-decode uncompressed bytes.
+        let headers = if !truncated && !no_body_expected {
+            response
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("content-encoding")
+                        && !name.eq_ignore_ascii_case("content-length")
+                })
+                .cloned()
+                .collect()
+        } else {
+            response.headers.to_vec()
+        };
+        let head = ResponseHead {
+            status: response.status,
+            headers,
+        };
+        self.record(request, head, body_bytes, truncated);
+    }
 }
 
 impl WarcCapture {
@@ -297,6 +383,156 @@ mod tests {
         assert!(
             capture.take().is_empty(),
             "unwind drop must not record partial exchange or double-panic"
+        );
+    }
+
+    struct SampleObs<'a> {
+        url: &'a str,
+        resource_type: &'a str,
+        status: u16,
+        headers: &'a [(String, String)],
+        is_main_doc: bool,
+        from_net: bool,
+        body: Option<&'a [u8]>,
+    }
+
+    fn feed_sample_observations(capture: &WarcCapture) {
+        use goodfetch_protocol::page::PageId;
+
+        let page_id = PageId("page-1".to_owned());
+        let doc_headers = [
+            ("content-type".to_owned(), "text/html".to_owned()),
+            ("content-encoding".to_owned(), "gzip".to_owned()),
+            ("content-length".to_owned(), "999".to_owned()),
+        ];
+        let img_headers = [("content-type".to_owned(), "image/gif".to_owned())];
+        let font_headers = [("content-type".to_owned(), "font/woff2".to_owned())];
+        let redir_headers = [("location".to_owned(), "https://example.test/doc".to_owned())];
+
+        let observations = [
+            SampleObs {
+                url: "https://example.test/old",
+                resource_type: "document",
+                status: 302,
+                headers: &redir_headers,
+                is_main_doc: true,
+                from_net: true,
+                body: Some(b""),
+            },
+            SampleObs {
+                url: "https://example.test/doc",
+                resource_type: "document",
+                status: 200,
+                headers: &doc_headers,
+                is_main_doc: true,
+                from_net: true,
+                body: Some(b"<html>hi</html>"),
+            },
+            SampleObs {
+                url: "https://example.test/logo.gif",
+                resource_type: "image",
+                status: 200,
+                headers: &img_headers,
+                is_main_doc: false,
+                from_net: true,
+                body: Some(b"GIF89a"),
+            },
+            SampleObs {
+                url: "https://example.test/font.woff2",
+                resource_type: "font",
+                status: 200,
+                headers: &font_headers,
+                is_main_doc: false,
+                from_net: true,
+                body: Some(b"wOF2"),
+            },
+            SampleObs {
+                url: "data:image/gif;base64,R0lGODlh",
+                resource_type: "image",
+                status: 200,
+                headers: &img_headers,
+                is_main_doc: false,
+                from_net: false,
+                body: Some(b"GIF"),
+            },
+            SampleObs {
+                url: "https://example.test/cached.gif",
+                resource_type: "image",
+                status: 200,
+                headers: &img_headers,
+                is_main_doc: false,
+                from_net: false,
+                body: None,
+            },
+        ];
+
+        for obs in observations {
+            capture.on_response(
+                &ObservedResponse {
+                    page_id: &page_id,
+                    request_id: "r1",
+                    url: obs.url,
+                    method: "GET",
+                    request_headers: &[],
+                    request_body: None,
+                    resource_type: obs.resource_type,
+                    is_main_frame_document: obs.is_main_doc,
+                    from_the_network: obs.from_net,
+                    body_length: obs.body.map_or(0, <[u8]>::len),
+                    status: obs.status,
+                    status_text: "OK",
+                    headers: obs.headers,
+                    from_service_worker: false,
+                },
+                obs.body,
+            );
+        }
+    }
+
+    #[test]
+    fn browser_observer_records_subresources_strips_decoded_codings_and_filters_documents() {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let masks = Masks::new();
+
+        let all = WarcCapture::new(
+            WarcContent::All,
+            masks.for_run(Redaction::On),
+            Clock::system(),
+            owner.state_owner(),
+        );
+        assert_eq!(all.kept().urls.len(), 1);
+        assert!(all.kept_documents().is_empty());
+        feed_sample_observations(&all);
+
+        let all_recorded = all.take();
+        let all_urls: Vec<&str> = all_recorded.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            all_urls,
+            vec![
+                "https://example.test/old",
+                "https://example.test/doc",
+                "https://example.test/logo.gif",
+                "https://example.test/font.woff2",
+            ]
+        );
+        assert!(!all_recorded[1].response_headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("content-encoding") || k.eq_ignore_ascii_case("content-length")
+        }));
+
+        let docs_only = WarcCapture::new(
+            WarcContent::Documents,
+            masks.for_run(Redaction::On),
+            Clock::system(),
+            owner.state_owner(),
+        );
+        assert!(docs_only.kept().urls.is_empty());
+        assert_eq!(docs_only.kept_documents().len(), 1);
+        feed_sample_observations(&docs_only);
+
+        let doc_urls: Vec<String> = docs_only.take().into_iter().map(|e| e.url).collect();
+        assert_eq!(
+            doc_urls,
+            vec!["https://example.test/old", "https://example.test/doc"]
         );
     }
 }

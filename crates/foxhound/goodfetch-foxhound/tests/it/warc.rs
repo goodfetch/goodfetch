@@ -34,7 +34,7 @@ use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::{Attached, HomeLayout};
 #[cfg(target_os = "linux")]
 use goodfetch_test_client::{DaemonClient, Hello};
-use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
+use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, TestEnv};
 #[cfg(target_os = "linux")]
 use goodfetch_test_support::{
     Foreground, MESSAGE_DEADLINE, StorageMetrics, browser_cache, fill_filesystem, free_filesystem,
@@ -1279,4 +1279,229 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
 
     drop(client);
     assert!(daemon.terminate());
+}
+
+fn warc_response_uris(dir: &Path) -> (PathBuf, Vec<String>) {
+    let files = warc_files_in(dir);
+    assert_eq!(files.len(), 1, "expected 1 WARC file in {}", dir.display());
+    let warc_path = files[0].clone();
+    let raw = Bytes::from(std::fs::read(&warc_path).unwrap());
+    let parsed = warc::read(&raw, 100).expect("browser WARC must parse as valid WARC 1.1");
+    assert_eq!(parsed[0].record_type(), RecordType::Warcinfo);
+    let uris = parsed
+        .iter()
+        .filter(|r| r.record_type() == RecordType::Response)
+        .filter_map(|r| r.target_uri().map(str::to_owned))
+        .collect();
+    (warc_path, uris)
+}
+
+fn pictured_redirect_site() -> LocalHttpSite {
+    const GIF_1X1: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        Route::text("User-agent: *\nAllow: /\n"),
+    );
+    routes.insert("/old".to_owned(), Route::redirect("/page"));
+    routes.insert(
+        "/page".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><style>\
+             @font-face { font-family: \"warcfont\"; src: url(\"/assets/face.woff2\") format(\"woff2\"); }\
+             h1 { font-family: \"warcfont\"; }\
+             </style></head><body><h1>Pictured</h1><img src=\"/assets/logo.gif\" alt=\"logo\" width=\"1\" height=\"1\"></body></html>",
+        ),
+    );
+    routes.insert(
+        "/assets/logo.gif".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "image/gif".to_owned())],
+            body: GIF_1X1.to_vec(),
+        },
+    );
+    routes.insert(
+        "/assets/face.woff2".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "font/woff2".to_owned())],
+            body: b"wOF2".to_vec(),
+        },
+    );
+    LocalHttpSite::start(routes)
+}
+
+/// A browser-tier crawl with `warc.enabled: true` writes WARC 1.1 holding
+/// documents and subresources (images, fonts, scripts) and replays from its
+/// own WARC on the browser tier to visit the same pages and commit the exact
+/// same Records with zero requests reaching the Proving ground (ADRs 0105,
+/// 0122; spec #582, #1037).
+///
+/// Covers: story:6-302, setting:warc.enabled, setting:warc.content,
+/// setting:fetch.tier, operation:crawl.start, operation:run.records
+#[test]
+fn browser_crawl_writes_warc_1_1_with_subresources_and_replays_with_zero_proving_ground_requests() {
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-browser");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let proving_ground = ProvingGround::start(&env, 1037).expect("Proving ground starts");
+    let seeds: Vec<Value> = ["/scroll/1", "/blog/1", "/pictured/1", "/products/1"]
+        .into_iter()
+        .map(|path| seed(&proving_ground.url("tiers.test", path)))
+        .collect();
+
+    let mut engine = crate::fetch_tiers::engine(&env);
+    let live_settings = crate::fetch_tiers::settings(
+        &proving_ground,
+        &json!({
+            "fetch": { "tier": "browser" },
+            "consent": { "handling": "off" },
+            "politeness": { "domain": { "delay": 0 } },
+            "crawl": { "retry": { "max": 0 } },
+            "warc": { "enabled": true, "content": "all", "compression": "gzip" },
+        }),
+    );
+    let (live_report, live_records) = run_code_free(
+        &mut engine,
+        "warc-browser-live",
+        &seeds,
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert_eq!(live_records.len(), 4, "expected 4 live browser pages");
+
+    let (warc_path, recorded_uris) = warc_response_uris(&warc_dir);
+    for expected in [
+        "/scroll/1",
+        "/blog/1",
+        "/pictured/1",
+        "/products/1",
+        "/images/1.gif",
+    ] {
+        assert!(
+            recorded_uris.iter().any(|uri| uri.ends_with(expected)),
+            "browser WARC must record {expected}; saw {recorded_uris:?}"
+        );
+    }
+    assert!(
+        recorded_uris.iter().any(|uri| uri.contains("/api/")),
+        "browser WARC must record subresource API call for /scroll/1; saw {recorded_uris:?}"
+    );
+
+    let before_replay = proving_ground.received_requests().unwrap().every().count();
+    assert!(
+        before_replay > 0,
+        "live crawl must have reached Proving ground"
+    );
+
+    let replay_settings = json!({
+        "fetch": { "tier": "browser" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "warc": { "enabled": false },
+    });
+    let recording = json!({ "mode": "replay", "path": warc_path.display().to_string() });
+    let (replay_report, replay_records) = run_code_free(
+        &mut engine,
+        "warc-browser-replay",
+        &seeds,
+        &replay_settings,
+        Some(&recording),
+    );
+    let _ = engine.finish();
+
+    let after_replay = proving_ground.received_requests().unwrap().every().count();
+    let _ = proving_ground.stop();
+
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "{replay_report}"
+    );
+    assert_eq!(
+        after_replay, before_replay,
+        "replaying a browser-tier crawl from its WARC must send zero requests to the Proving ground"
+    );
+    assert_eq!(
+        canonical_pages(&replay_records),
+        canonical_pages(&live_records),
+        "replayed browser-tier crawl must commit the exact same Records as the live crawl"
+    );
+}
+
+/// On the browser tier, `warc.content: all` includes images and fonts (along
+/// with the document and its redirect hop), whereas `warc.content: documents`
+/// archives only the document and its redirect hop without images, fonts or
+/// `robots.txt` (ADRs 0105, 0122; spec #582, #1037).
+///
+/// Covers: story:6-302, setting:warc.content, setting:warc.enabled, setting:fetch.tier
+#[test]
+fn browser_warc_content_all_includes_images_and_fonts_while_documents_excludes_them() {
+    let env = TestEnv::new();
+    let site = pictured_redirect_site();
+    let resolve = LocalHttpSite::resolve_map();
+
+    let mut engine = crate::fetch_tiers::engine(&env);
+    for (run_id, content) in [
+        ("warc-browser-all", "all"),
+        ("warc-browser-docs", "documents"),
+    ] {
+        let settings = json!({
+            "fetch": { "tier": "browser" },
+            "network": { "resolve": resolve },
+            "egress": { "private_ranges": ["127.0.0.1/32"] },
+            "consent": { "handling": "off" },
+            "politeness": { "domain": { "delay": 0 } },
+            "crawl": { "retry": { "max": 0 } },
+            "warc": { "enabled": true, "content": content, "compression": "none" },
+        });
+        let (report, _) = run_code_free(
+            &mut engine,
+            run_id,
+            &[seed(&site.url("/old"))],
+            &settings,
+            None,
+        );
+        assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+    }
+    let _ = engine.finish();
+
+    let (_, all_uris) = warc_response_uris(
+        &HomeLayout::of(env.home())
+            .run_folder("warc-browser-all")
+            .join("warc"),
+    );
+    for expected in ["/old", "/page", "/assets/logo.gif", "/assets/face.woff2"] {
+        assert!(
+            all_uris.iter().any(|u| u.ends_with(expected)),
+            "warc.content=all on browser must include {expected}; got {all_uris:?}"
+        );
+    }
+
+    let (_, docs_uris) = warc_response_uris(
+        &HomeLayout::of(env.home())
+            .run_folder("warc-browser-docs")
+            .join("warc"),
+    );
+    for expected in ["/old", "/page"] {
+        assert!(
+            docs_uris.iter().any(|u| u.ends_with(expected)),
+            "warc.content=documents on browser must include {expected}; got {docs_uris:?}"
+        );
+    }
+    for excluded in ["/assets/logo.gif", "/assets/face.woff2", "/robots.txt"] {
+        assert!(
+            !docs_uris.iter().any(|u| u.ends_with(excluded)),
+            "warc.content=documents on browser must exclude {excluded}; got {docs_uris:?}"
+        );
+    }
 }

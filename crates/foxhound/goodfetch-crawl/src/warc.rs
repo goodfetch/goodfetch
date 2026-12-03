@@ -153,3 +153,6 @@ pub(crate) fn record_committed(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

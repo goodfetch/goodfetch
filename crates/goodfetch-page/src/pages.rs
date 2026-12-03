@@ -1495,8 +1495,12 @@ impl BrowserPages for Opener {
     }
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
-        self.pages.sessions.close_page_detached(page_id);
-        Box::pin(std::future::ready(()))
+        Box::pin(async move {
+            if let Ok(events) = self.pages.events(page_id) {
+                events.flush_observer().await;
+            }
+            self.pages.sessions.close_page_detached(page_id);
+        })
     }
 
     fn release<'a>(
@@ -1504,8 +1508,12 @@ impl BrowserPages for Opener {
         page_id: &'a PageId,
         options: crate::page_value::ReleaseOptions,
     ) -> Opening<'a, ()> {
-        self.pages.sessions.release_pool_page(page_id, options);
-        Box::pin(std::future::ready(()))
+        Box::pin(async move {
+            if let Ok(events) = self.pages.events(page_id) {
+                events.flush_observer().await;
+            }
+            self.pages.sessions.release_pool_page(page_id, options);
+        })
     }
 
     fn document_request<'a>(

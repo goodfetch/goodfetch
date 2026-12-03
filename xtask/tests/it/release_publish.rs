@@ -189,7 +189,7 @@ impl Published {
     }
 
     /// Each OCI repository's tags of the stable `version`, `latest` moved to
-    /// each image's `version`.
+    /// each image's and Helm chart's `version`.
     fn oci_release(&mut self, version: &str) {
         for repository in oci_repositories() {
             let variants = if IMAGES.contains(&repository.as_str()) {
@@ -203,6 +203,11 @@ impl Published {
         }
         for image in IMAGES {
             self.oci_moved(image, "latest", version);
+            self.oci_moved(
+                &image.replace("goodfetch/", "goodfetch/charts/"),
+                "latest",
+                version,
+            );
         }
     }
 
@@ -776,8 +781,8 @@ fn plan_leaves_nothing_to_do_once_the_release_is_published() {
         .filter(|(_, state)| !matches!(**state, "published" | "uploaded" | "pushed"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    // Each image's six tags and its chart, and the Plugin.
-    let oci = 2 * (6 + 1) + 1;
+    // Each image's six tags and its chart's two tags, and the Plugin.
+    let oci = 2 * (6 + 2) + 1;
     let assets = release_files().len();
     assert_eq!(
         states.len(),

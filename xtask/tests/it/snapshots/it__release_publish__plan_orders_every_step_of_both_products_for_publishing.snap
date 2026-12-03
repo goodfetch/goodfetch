@@ -69,6 +69,7 @@ oci goodfetch/collie 1.4.0-node: publish
 oci goodfetch/collie 1.4.0-python: publish
 oci goodfetch/collie latest: publish
 oci goodfetch/charts/collie 1.4.0: publish
+oci goodfetch/charts/collie latest: publish
 oci goodfetch/foxhound 1.4.0: publish
 oci goodfetch/foxhound 1.4.0-slim: publish
 oci goodfetch/foxhound 1.4.0-full: publish
@@ -76,6 +77,7 @@ oci goodfetch/foxhound 1.4.0-node: publish
 oci goodfetch/foxhound 1.4.0-python: publish
 oci goodfetch/foxhound latest: publish
 oci goodfetch/charts/foxhound 1.4.0: publish
+oci goodfetch/charts/foxhound latest: publish
 oci goodfetch/goodfetch-plugin-archive 1.4.0: publish
 github release v1.4.0: held
 homebrew goodfetch/tap/goodfetch-collie 1.4.0: held

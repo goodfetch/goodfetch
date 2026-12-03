@@ -10,13 +10,15 @@
 // another Plan file or Response recording is `run_conflict` naming each.
 // The Rust client crate's `start_options.rs` and Python's
 // `test_start_options.py` are its twins.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { Collie, RunConflictError, SettingInvalidError } from "@goodfetch/collie";
 import {
+  REPLAY_WARC,
   failure,
   recordingLogger,
+  replayWarcScript,
   scriptedEngineClientMethods,
   scriptedEngineEnv,
   test,
@@ -25,40 +27,6 @@ import { describe, expect, vi } from "vitest";
 
 /** How long the test waits for the engine to read a message. */
 const READ_DEADLINE_MS = 10_000;
-
-/** Minimal WARC header bytes written to the temp replay file and sent as Base64. */
-const REPLAY_WARC = "WARC/1.1\r\n";
-const REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg==";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function scriptWithReplayWarc(folder: string, script: string, replayPath: string): string {
-  const source = new URL(
-    `../../../../test-support/fixtures/engine-scripts/${script}`,
-    import.meta.url,
-  );
-  const parsed: unknown = JSON.parse(readFileSync(source, "utf8"));
-  if (!isRecord(parsed) || !Array.isArray(parsed.steps)) {
-    throw new Error(`unexpected script structure in ${script}`);
-  }
-  const step: unknown = parsed.steps[2];
-  if (
-    !isRecord(step) ||
-    !isRecord(step.expect) ||
-    !isRecord(step.expect.params) ||
-    !isRecord(step.expect.params.recording)
-  ) {
-    throw new Error(`expected replay recording at steps[2] in ${script}`);
-  }
-  step.expect.params.recording.path = replayPath;
-  step.expect.params.recording_bytes = REPLAY_WARC_BASE64;
-  const file = path.join(folder, "recording-scripts", script);
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(parsed));
-  return file;
-}
 
 /** A zero `timeout`, refused from the argument with the fix naming its null form. */
 const ZERO_TIMEOUT = {
@@ -85,8 +53,8 @@ describe(
       async ({ testEnv, clientCase }) => {
         const replayPath = path.resolve(path.join(testEnv.folder, "nightly.warc"));
         writeFileSync(replayPath, REPLAY_WARC);
-        const scriptPath = scriptWithReplayWarc(
-          testEnv.folder,
+        const scriptPath = replayWarcScript(
+          testEnv,
           "run/start-takes-every-option.json",
           replayPath,
         );

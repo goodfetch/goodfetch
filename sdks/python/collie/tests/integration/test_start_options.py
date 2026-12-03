@@ -13,7 +13,6 @@ of its Run ID resumes it, and another Plan file or Response recording is
 Rust client crate's `start_options.rs` are its twins.
 """
 
-import json
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -31,9 +30,11 @@ from goodfetch_collie import (
     SettingsLayer,
 )
 from goodfetch_test_support import (
+    REPLAY_WARC,
     ClientCaseRecord,
     TestEnv,
     Way,
+    replay_warc_script,
     scripted_engine_client_methods,
     scripted_engine_env,
     three_ways,
@@ -43,24 +44,6 @@ from goodfetch_test_support import Product as ToolProduct
 
 SCRIPT = "sdk-python/run/start-takes-every-option.json"
 """The script the Attached engine plays."""
-
-CORPUS = (
-    Path(__file__).resolve().parents[5] / "test-support" / "fixtures" / "engine-scripts"
-)
-REPLAY_WARC = b"WARC/1.1\r\n"
-REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg=="
-
-
-def _script_with_replay_warc(test_env: TestEnv, script: str, replay_path: Path) -> str:
-    parsed = json.loads((CORPUS / script).read_text("utf-8"))
-    params = parsed["steps"][2]["expect"]["params"]
-    params["recording"]["path"] = str(replay_path)
-    params["recording_bytes"] = REPLAY_WARC_BASE64
-    target = test_env.folder / "recording-scripts" / replay_path.stem / script
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(parsed), "utf-8")
-    return str(target)
-
 
 ZERO_TIMEOUT = ("timeout.run", 0, SettingsLayer.run, RunOrigin.argument)
 """The limit a zero `timeout` names: the Run's timeout, from the argument."""
@@ -101,7 +84,7 @@ async def test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel(
     """Every option and a null timeout are sent; a zero timeout is not."""
     replay_path = (test_env.folder / f"{way.value}-nightly.warc").resolve()
     replay_path.write_bytes(REPLAY_WARC)
-    script = _script_with_replay_warc(test_env, SCRIPT, replay_path)
+    script = replay_warc_script(test_env, SCRIPT, replay_path)
     env = scripted_engine_env(test_env, product, script)
     collie = await open_collie(way, env)
     try:

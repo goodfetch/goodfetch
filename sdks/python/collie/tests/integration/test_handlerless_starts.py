@@ -15,11 +15,9 @@ may send, to an Attached engine and to the Daemon of the executable of the
 same commit. TypeScript's `handlerless-starts.test.ts` is its twin.
 """
 
-import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 from collie_calls import (
@@ -42,9 +40,11 @@ from goodfetch_collie import (
     StartedAs,
 )
 from goodfetch_test_support import (
+    REPLAY_WARC,
     ClientCaseRecord,
     TestEnv,
     Way,
+    replay_warc_script,
     scripted_engine_env,
     start_scripted_daemon,
     three_ways,
@@ -56,23 +56,6 @@ PRODUCTS = ExtractTarget(
     schema={"type": "object", "properties": {"productName": {"type": "string"}}},
 )
 """The Extraction both scripts start, its instruction aside."""
-
-CORPUS = (
-    Path(__file__).resolve().parents[5] / "test-support" / "fixtures" / "engine-scripts"
-)
-REPLAY_WARC = b"WARC/1.1\r\n"
-REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg=="
-
-
-def _script_with_replay_warc(test_env: TestEnv, script: str, replay_path: Path) -> str:
-    parsed = json.loads((CORPUS / script).read_text("utf-8"))
-    params = parsed["steps"][2]["expect"]["params"]
-    params["recording"]["path"] = str(replay_path)
-    params["recording_bytes"] = REPLAY_WARC_BASE64
-    target = test_env.folder / "recording-scripts" / replay_path.stem / script
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(parsed), "utf-8")
-    return str(target)
 
 
 def resumed_and_ended(resumed: str, ended: str) -> list[tuple[int, str, str, str]]:
@@ -109,7 +92,7 @@ async def test_a_handlerless_start_takes_every_option_and_leaves_its_detached_ru
     caplog.set_level(logging.INFO, logger=START_LOGGER)
     replay_path = (test_env.folder / f"{way.value}-detached-shop.warc").resolve()
     replay_path.write_bytes(REPLAY_WARC)
-    script = _script_with_replay_warc(
+    script = replay_warc_script(
         test_env, "sdk-python/run/detached-starts-from-a-daemon.json", replay_path
     )
     daemon = start_scripted_daemon(test_env, script, "socket")
@@ -174,10 +157,12 @@ async def test_a_handlerless_start_takes_every_option_and_leaves_its_detached_ru
         collie = None
         completed = True
     finally:
-        if collie is not None:
-            await collie.close()
-        if not completed:
-            daemon.kill()
+        try:
+            if collie is not None:
+                await collie.close()
+        finally:
+            if not completed:
+                daemon.kill()
     code = await exit_code(daemon.wait)
 
     with client_case.check("each start answers its Run as the engine started it"):
@@ -222,7 +207,7 @@ async def test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_clos
     caplog.set_level(logging.INFO, logger=START_LOGGER)
     replay_path = (test_env.folder / f"{way.value}-attached-shop.warc").resolve()
     replay_path.write_bytes(REPLAY_WARC)
-    script = _script_with_replay_warc(
+    script = replay_warc_script(
         test_env, "sdk-python/run/handlerless-starts.json", replay_path
     )
     env = scripted_engine_env(test_env, product, script)

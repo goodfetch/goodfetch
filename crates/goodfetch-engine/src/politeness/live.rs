@@ -233,9 +233,8 @@ struct Opening {
     /// The Politeness of its own that its admission comes to hold.
     own: crate::sync::AsyncMutex<OwnHolding>,
     /// Whether this Run's waiters and Delegations have already been withdrawn
-    /// (for example by `Admission::close`, or because its `OwnPoliteness` is
-    /// owned directly by `Admission`), so Run end does not send a duplicate
-    /// `STOP_WAITING` transaction.
+    /// (for example by `Admission::close`), so Run end does not send a
+    /// duplicate `STOP_WAITING` transaction.
     stopped: crate::sync::AtomicBool,
     run_id: String,
     epoch: u64,
@@ -366,8 +365,7 @@ impl RunPoliteness {
     }
 
     /// Marks this Run's Politeness waiters and Delegations as already
-    /// withdrawn or owned directly by its admission, so [`Self::stop_waiting`]
-    /// at Run end is a no-op.
+    /// withdrawn, so [`Self::stop_waiting`] at Run end is a no-op.
     pub(crate) fn mark_stopped(&self) {
         self.0.stopped.store(true, crate::sync::Ordering::Release);
     }
@@ -376,8 +374,11 @@ impl RunPoliteness {
     /// holds on the shared Politeness, if this Run opened one and has not
     /// already withdrawn them (ADR 0142).
     ///
-    /// A Run that never opened Politeness does nothing, opening no file and
-    /// committing no transaction.
+    /// A Run that never opened Politeness, or that opened an in-memory
+    /// per-Run Politeness (`politeness.sharing = "run"`), does nothing: an
+    /// in-memory instance has no shared Delegations or cross-Run waiters, and
+    /// its `OwnPoliteness` receiver may still be held unpolled in
+    /// `OwnHolding::Waiting` if the Run ended before opening `Admission`.
     ///
     /// # Cancel safety
     ///
@@ -387,6 +388,9 @@ impl RunPoliteness {
         let Some(politeness) = self.0.opened.get() else {
             return;
         };
+        if politeness.held_in_memory() {
+            return;
+        }
         if self.0.stopped.swap(true, crate::sync::Ordering::AcqRel) {
             return;
         }
@@ -403,5 +407,115 @@ impl RunPoliteness {
                 "a stopped Run's Politeness waiters and Delegations were not withdrawn"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests use deterministic Clock::paused and Entropy::seeded (ADR 0059)"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::json;
+
+    use super::{
+        PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::entropy::Entropy;
+    use crate::home::Home;
+    use crate::secrets::{Carried, Keychain, Secrets};
+    use crate::settings::{Layers, Values, resolve};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    fn run_sharing_settings() -> crate::settings::Resolved {
+        let serde_json::Value::Object(set) = json!({ "politeness": { "sharing": "run" } }) else {
+            unreachable!("object literal")
+        };
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                &set,
+                Product::Collie,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        resolve(&layers, Product::Collie, Product::Collie).unwrap()
+    }
+
+    /// A Run with `admits: true` and `politeness.sharing = "run"` that opens
+    /// Politeness (leaving `OwnHolding::Waiting`) and ends before
+    /// `held_by_admission` hands the `OwnPoliteness` to `Admission` must not
+    /// deadlock in `stop_waiting` and must charge no round trips.
+    #[test]
+    fn stop_waiting_returns_immediately_for_unhanded_in_memory_own_politeness() {
+        let env = TestEnv::new();
+        let settings = run_sharing_settings();
+        let work = CountedWork::default();
+        let home = Home::new(env.home().to_path_buf());
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(env.start_time());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let secrets = Secrets::new(
+                Carried {
+                    environment: BTreeMap::new(),
+                    keychain: Keychain::absent(),
+                    home: home.clone(),
+                    entropy: Entropy::seeded(env.seed()),
+                },
+                Arc::new(AuditLog::of(&home, None, Arc::clone(&owner))),
+                Arc::clone(&owner),
+                clock,
+            );
+            let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+                path: home.politeness_file(),
+                options: PolitenessOptions {
+                    work: work.clone(),
+                    ..PolitenessOptions::default()
+                },
+                tables: Vec::new(),
+                holder_gone: |_, _| false,
+                engine: "test-engine".to_owned(),
+                clock,
+                secrets,
+                owner: owner.part("Politeness store"),
+            }));
+            let run_politeness = RunPoliteness::new(RunPolitenessParts {
+                shared,
+                run_id: "r-unhanded".to_owned(),
+                epoch: 1,
+                folder: env.home().join("run"),
+                admits: true,
+                on_storage_failures: Box::new(|_, _| {}),
+                on_store_degraded: None,
+                owner: owner.state_owner(),
+            });
+
+            let (politeness, _holder) = run_politeness.open(&settings).await.unwrap();
+            assert!(politeness.held_in_memory());
+
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                run_politeness.stop_waiting(env.start_time()),
+            )
+            .await
+            .expect("stop_waiting must return immediately for in-memory RunPoliteness");
+
+            owner.stop().await;
+        });
+
+        assert_eq!(work.read(Row::PolitenessReadRoundTrips), 0);
     }
 }

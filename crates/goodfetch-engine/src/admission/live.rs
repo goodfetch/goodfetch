@@ -73,11 +73,6 @@ pub async fn of_run(
     // The one Politeness the Run shares, its proxies' limits included.
     let (shared, holder) = politeness.open(settings).await?;
     let own = politeness.held_by_admission().await;
-    if own.is_some() {
-        // Admission now owns the in-memory `OwnPoliteness` directly; Run end
-        // must not send `stop_waiting` after admission drops it.
-        politeness.mark_stopped();
-    }
     Ok(Some(
         admission
             .sharing((shared, own), holder, clock, settings)

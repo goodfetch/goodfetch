@@ -1,6 +1,6 @@
 //! The stress run before merge (ADR 0064): each new or changed test of a
 //! pull request runs 20 times, and a test it takes off the quarantine list
-//! 200 times. `xtask stress select` compares each runner's listing of the
+//! 50 times (lightweight) or 20 times (heavy). `xtask stress select` compares each runner's listing of the
 //! fixture workspace at its head with the listing at the base; the runners
 //! list the tests for real.
 //! This spec's stories stay outside the Feature inventory (#325, Out of
@@ -13,7 +13,7 @@ use rstest::rstest;
 use crate::workspace::{Workspace, finding};
 
 /// How many times a new or changed test runs, and a test taken off the
-/// quarantine list (ADR 0064, amended 2026-12-02 in `#4368`: 10x changed,
+/// quarantine list (ADR 0064, amended 2026-12-02 in `#4368`: 20x changed,
 /// 50x lightweight / 20x heavy quarantine exit).
 const CHANGED: &str = "20";
 const UNQUARANTINED: &str = "50";
@@ -1454,8 +1454,8 @@ fn repeat_runs_every_run_past_a_red_one() {
 /// 2026-11-30; spec #4186, #4205) selects strictly new/changed lightweight
 /// (`hermetic`) tests in the current PR diff, excludes heavy E2E/Playwright
 /// tests (deferring them to asynchronous `T3`), ignores unrelated earlier
-/// merged commits on `main`, and applies stratified quarantine exit (`200x`
-/// lightweight / `50x` heavy in `T3`).
+/// merged commits on `main`, and applies stratified quarantine exit (`50x`
+/// lightweight / `20x` heavy in `T3`).
 #[test]
 fn t2_stress_selects_only_lightweight_pr_diff_tests_and_defers_heavy_to_t3() {
     let (workspace, _earlier_commit) = base();

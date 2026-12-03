@@ -122,28 +122,12 @@ fn open_fd_limit() -> libc::c_int {
 #[cfg(unix)]
 #[expect(
     unsafe_code,
-    reason = "syscall(SYS_close_range) and fcntl(F_GETFD/F_SETFD) are async-signal-safe C calls needed to mark inherited FDs close-on-exec before exec (STYLE.md, `unsafe`)"
+    reason = "fcntl(F_GETFD/F_SETFD) is an async-signal-safe C call needed to mark inherited FDs close-on-exec before exec on non-Linux Unix and older kernels (STYLE.md, `unsafe`)"
 )]
 fn mark_fds_cloexec(max_fd: libc::c_int) {
     #[cfg(target_os = "linux")]
-    {
-        // Linux `CLOSE_RANGE_CLOEXEC` (`1 << 2`, since Linux 5.11): defined
-        // explicitly so both glibc and musl builds compile cleanly.
-        const FIRST_FD: libc::c_uint = 3;
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
-        // SAFETY: `SYS_close_range` takes integer descriptor bounds and a flag,
-        // reads no memory, and is async-signal-safe.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                FIRST_FD,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            )
-        };
-        if result == 0 {
-            return;
-        }
+    if goodfetch_confinement::linux::close_beyond_stdio().is_ok() {
+        return;
     }
     for fd in 3..max_fd {
         // SAFETY: `fcntl(fd, F_GETFD)` is async-signal-safe and returns `-1`

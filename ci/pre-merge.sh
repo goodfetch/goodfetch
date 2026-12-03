@@ -44,34 +44,9 @@ timed() {
 
 orig_args=("$@")
 gate_xtask_bin=""
-skip_stress=""
-if [[ ${GOODFETCH_GATE_SKIP_STRESS:-0} == 1 ]]; then
-  skip_stress=1
-fi
-all=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --xtask)
-      gate_xtask_bin=${2:?usage: ci/pre-merge.sh [--xtask <path>] [--skip-stress] [all|t2|quick|batch|docs|preflight]}
-      shift 2
-      ;;
-    --skip-stress)
-      skip_stress=1
-      shift
-      ;;
-    all | t2 | quick | batch | docs | preflight)
-      if [[ -n $all ]]; then
-        echo "error: duplicate gate form argument: $1" >&2
-        exit 2
-      fi
-      all=$1
-      shift
-      ;;
-    *)
-      echo "error: the argument is \`all\`, \`t2\`, \`quick\`, \`batch\`, \`docs\`, \`preflight\` or \`--skip-stress\`, not $1" >&2
-      exit 2
-      ;;
-  esac
+while [[ ${1:-} == --xtask ]]; do
+  gate_xtask_bin=${2:?usage: ci/pre-merge.sh [--xtask <path>] [all|t2|quick|batch|docs|preflight]}
+  shift 2
 done
 if [[ -n $gate_xtask_bin ]]; then
   # Pass the resolved xtask binary path explicitly into every `just` recipe
@@ -80,6 +55,14 @@ if [[ -n $gate_xtask_bin ]]; then
     command just xtask_bin="$gate_xtask_bin" "$@"
   }
 fi
+all=${1:-}
+case "$all" in
+  all | t2 | quick | batch | docs | preflight | "") ;;
+  *)
+    echo "error: the argument is \`all\`, \`t2\`, \`quick\`, \`batch\`, \`docs\` or \`preflight\`, not $all" >&2
+    exit 2
+    ;;
+esac
 form=${all:-changed}
 # The forms the plan reads and the record keeps: the full gate's,
 # preflight's units of it, `t2` (no-new-red ratchet mode, D2), `quick`,
@@ -199,7 +182,6 @@ build_dag_args() {
   )
   [[ -z $records ]] || dag_args+=(--records "$records")
   [[ ${GOODFETCH_OBSERVE_T2:-0} != 1 ]] || dag_args+=(--observe-t2)
-  [[ -z $skip_stress ]] || dag_args+=(--skip-stress)
   [[ -z ${GOODFETCH_GATE_ONLY:-} ]] || dag_args+=(--only "$GOODFETCH_GATE_ONLY")
   [[ -z ${GOODFETCH_GATE_TIMING_FILE:-} ]] || dag_args+=(--timing-file "$GOODFETCH_GATE_TIMING_FILE")
   [[ ! -f $run_tmp/plan ]] || dag_args+=(--plan-file "$run_tmp/plan")
@@ -259,9 +241,7 @@ if [[ -n $planning ]]; then
     fi
   fi
   plan_started=$(date -u +%s)
-  plan_extra_args=()
-  [[ -z $skip_stress ]] || plan_extra_args+=(--skip-stress)
-  gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" ${plan_extra_args[@]+"${plan_extra_args[@]}"} 8>&- >"$run_tmp/plan"
+  gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" 8>&- >"$run_tmp/plan"
   plan_ended=$(date -u +%s)
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
     printf 'lead_in\tgate-plan\t%s\t0\t%s\t%s\n' "$((plan_ended - plan_started))" "$plan_started" "$plan_ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true

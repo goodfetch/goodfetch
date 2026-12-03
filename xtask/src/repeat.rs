@@ -1,7 +1,7 @@
 //! Running chosen tests a set number of times, whatever each run's result
 //! (ADR 0064): the diagnostic run's 20 runs of a failed test, the daily
 //! test-health job's 50 runs of each of the 10 oldest quarantined tests, and
-//! the stress run's 10 runs of each new or changed test. This is no retry:
+//! the stress run's 20 runs of each new or changed test. This is no retry:
 //! every run counts, and a pass changes no verdict. Each runner gets the
 //! arguments that select the tests and repeat them; the `justfile`'s
 //! `repeat` recipe appends them to the runner's command:

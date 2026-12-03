@@ -1120,7 +1120,7 @@ _repeat count *selection:
     exit "$status"
 
 # The stress run before merge (ADR 0064): each lightweight test the change since
-# `base` (the merge base with `origin/main` by default) adds or changes runs 10
+# `base` (the merge base with `origin/main` by default) adds or changes runs 20
 # times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
 # quarantine list runs 50 times (lightweight) or 20 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
@@ -1143,7 +1143,7 @@ _repeat count *selection:
 # Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30 and
 # 2026-12-02; spec #4186/#4205, #4367/#4368): defaults to `--tier t2`
 # (lightweight hermetic tests of the current PR diff against `git merge-base
-# origin/main HEAD`, 10x `--until-red`), deferring heavy browser/container/E2E/
+# origin/main HEAD`, 20x `--until-red`), deferring heavy browser/container/E2E/
 # Valgrind/harness tests to asynchronous `T3` (`GOODFETCH_STRESS_TIER=t3`).
 # Cumulative `stress.base` walkback is retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.

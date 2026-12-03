@@ -336,6 +336,9 @@ fn a_replacement_on_the_browser_tier_reaches_the_site_from_the_pools_unblocked_a
         json!({ "url": proving_ground.url("access.test", "/corpus/article?n=1"), "label": "browser" }),
     ];
     let mut settings = settings(&proving_ground, &["127.0.0.2", "127.0.0.5"]);
+    // Skip ADR 0048's forced-tier browser consent probe (issue 1638) so the
+    // forced `http` seed draws only its own HTTP Session from the pool.
+    settings["consent"] = json!({ "handling": "off" });
     settings["fetch"] = json!({});
     settings["session"] = json!({ "pool": { "max_size": 1 } });
 

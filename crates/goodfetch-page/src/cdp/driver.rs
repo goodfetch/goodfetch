@@ -60,7 +60,7 @@ use goodfetch_cdp::generated::{
     browser, emulation as cdp_emulation, fetch, network, page, runtime, storage, target,
 };
 use goodfetch_cdp::{
-    Command, Connection, Failure, RawEvent, SessionId as TargetSession, Subscription,
+    Command, Connection, Failure, RawEvent, Refusal, SessionId as TargetSession, Subscription,
     SubscriptionEnd,
 };
 use goodfetch_counted_work::{CountedWork, Row};
@@ -639,7 +639,11 @@ impl Browser {
     }
 
     /// Sends `params` on `session`, waiting for its answer at most `limit`,
-    /// answering the failure itself.
+    /// answering the failure itself. When Chromium refuses a page-session
+    /// command with [`Refusal::PageNotActive`] ("Not attached to an active
+    /// page") while a navigation's document commits, waits for the navigation
+    /// to finish via a round trip into the renderer (`Runtime.getIsolateId`)
+    /// and retries up to 5 times (issue #2328).
     async fn try_send_within<C: Command>(
         &self,
         session: Option<&TargetSession>,
@@ -648,7 +652,73 @@ impl Browser {
     ) -> Result<C::Returns, Failure> {
         self.leased::<C>()?;
         self.counted();
-        self.connection.send(session, params, limit).await
+        match self.connection.send(session, params, limit).await {
+            Err(
+                failure @ Failure::Refused {
+                    refusal: Refusal::PageNotActive,
+                    ..
+                },
+            ) => match session {
+                Some(target) => {
+                    Box::pin(self.retry_when_active(target, params, limit, failure)).await
+                }
+                None => Err(failure),
+            },
+            outcome => outcome,
+        }
+    }
+
+    /// Cold retry path for [`Self::try_send_within`]: boxed at the call site
+    /// so every `try_send_within` caller's future stays small (`large_futures`).
+    async fn retry_when_active<C: Command>(
+        &self,
+        target: &TargetSession,
+        params: &C,
+        limit: Duration,
+        initial: Failure,
+    ) -> Result<C::Returns, Failure> {
+        /// Maximum retries after waiting out a navigation transition.
+        const MAX_PAGE_NOT_ACTIVE_RETRIES: usize = 5;
+
+        let wait_limit = limit.min(self.deadlines.navigation.duration());
+        let mut last = initial;
+        for _ in 0..MAX_PAGE_NOT_ACTIVE_RETRIES {
+            if self.closing.is_cancelled() {
+                return Err(last);
+            }
+            self.leased::<C>()?;
+            // DevTools holds back commands routed to the renderer from a
+            // navigation's start until the browser finishes making the new
+            // document active, so one round trip answers once the page is
+            // active again (or fails if the target/renderer really died).
+            if let Err(wait_failure) = self
+                .connection
+                .send(Some(target), &runtime::GetIsolateIdParams {}, wait_limit)
+                .await
+                && matches!(
+                    wait_failure,
+                    Failure::Disconnected
+                        | Failure::TimedOut { .. }
+                        | Failure::Refused {
+                            refusal: Refusal::TargetGone,
+                            ..
+                        }
+                )
+            {
+                return Err(wait_failure);
+            }
+            self.leased::<C>()?;
+            match self.connection.send(Some(target), params, limit).await {
+                Err(
+                    failure @ Failure::Refused {
+                        refusal: Refusal::PageNotActive,
+                        ..
+                    },
+                ) => last = failure,
+                outcome => return outcome,
+            }
+        }
+        Err(last)
     }
 
     /// Sends `commands` on `session` as one burst

@@ -154,6 +154,27 @@ fn action() -> Call {
 /// Covers: error:deadline_exceeded
 #[case::action_timeout(action(), Browser::Silent, "deadline_exceeded")]
 #[case::browser_lost_under_an_action(action(), Browser::Exits, "page_crashed")]
+/// Covers: error:navigation_interrupted
+#[case::not_attached_under_a_navigation(
+    navigation(),
+    Browser::Refuses("Not attached to an active page"),
+    "navigation_interrupted"
+)]
+#[case::not_attached_under_a_history_read(
+    Call::History,
+    Browser::Refuses("Not attached to an active page"),
+    "navigation_interrupted"
+)]
+#[case::not_attached_under_a_document_read(
+    document(),
+    Browser::Refuses("Not attached to an active page"),
+    "navigation_interrupted"
+)]
+#[case::not_attached_under_an_action(
+    action(),
+    Browser::Refuses("Not attached to an active page"),
+    "navigation_interrupted"
+)]
 fn each_cdp_failure_raises_the_code_of_the_call_that_met_it(
     #[case] call: Call,
     #[case] browser: Browser,

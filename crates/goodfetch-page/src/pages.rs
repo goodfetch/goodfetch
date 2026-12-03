@@ -248,6 +248,17 @@ pub(super) fn check_chromium_family(
     Ok(())
 }
 
+/// Ensures the work item lease of `page`, if any, still holds before running
+/// `method` (ADRs 0003 and 0089).
+pub(super) fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError> {
+    if let Some(lease) = page.lease()
+        && let Err(ended) = lease.check()
+    {
+        return Err(page.life.withheld(lease.withheld(ended, method)));
+    }
+    Ok(())
+}
+
 /// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
 struct PageRuns {
     sessions: Sessions,

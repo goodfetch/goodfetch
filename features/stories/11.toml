@@ -2668,6 +2668,33 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1038
+title = "As a developer, I want a handler's navigation that Site preferences refuse (`robots_txt`, `crawl_delay`, `use_signals`) to raise `SitePreferencesRefusedError` with `{ url, reason }`, ending the request `skipped` with that reason when it escapes, and a refusal inside `page.agent` to be a failed action given to the model, so that politeness holds for what a handler does as well as what the crawl fetches (ADRs 0086, 0093, 0100; P12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1039
+title = "As a developer, I want `ctx.page.lend()` to be bound to the lease and the navigation gate to keep gating the lent page, and a discarded attempt's model calls to count in Usage, so that handing the page to Playwright or Browser Use leaves the crawl's Politeness and Limits intact (ADRs 0089, 0093; P20)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1040
+title = "As a developer, I want `CrawlContext.page`'s doc to open with its navigation rule and a permit's wait to count against neither `timeout.navigation` nor `timeout.handler`, the live status naming the wait and its setting, so that a slow crawl explains itself (ADRs 0080, 0093, 0117; P08)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

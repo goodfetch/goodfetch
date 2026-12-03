@@ -120,7 +120,7 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
-use goodfetch_protocol::foxhound::progress::InFlightPhase;
+use goodfetch_protocol::foxhound::progress::{InFlightPhase, InFlightWait};
 use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, TierProvenance,
 };
@@ -625,6 +625,29 @@ impl std::fmt::Debug for HandlerLease {
     }
 }
 
+impl HandlerLease {
+    fn spawn_permit_wait(&self, wait: Option<InFlightWait>) -> PermitWait {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let waiting = self.clone();
+        self.run.browser.identity.spawn(self.watch.over(async move {
+            let id = &waiting.request_id;
+            let run = &waiting.run;
+            let wait_id = waiting
+                .in_flight
+                .lock()
+                .await
+                .permit_wait_began(run, id, wait);
+            waiting.lease.held_through_permit_wait(stopped).await;
+            waiting
+                .in_flight
+                .lock()
+                .await
+                .permit_wait_ended(run, id, wait_id);
+        }));
+        PermitWait::holding(stop)
+    }
+}
+
 impl LeaseCheck for HandlerLease {
     fn check(&self) -> Result<(), LeaseEnded> {
         self.lease.check()
@@ -635,16 +658,23 @@ impl LeaseCheck for HandlerLease {
     }
 
     fn permit_wait(&self, _url: &str) -> PermitWait {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let waiting = self.clone();
-        self.run.browser.identity.spawn(self.watch.over(async move {
-            let id = &waiting.request_id;
-            let run = &waiting.run;
-            waiting.in_flight.lock().await.permit_wait_began(run, id);
-            waiting.lease.held_through_permit_wait(stopped).await;
-            waiting.in_flight.lock().await.permit_wait_ended(run, id);
-        }));
-        PermitWait::holding(stop)
+        self.spawn_permit_wait(None)
+    }
+
+    fn permit_wait_for(
+        &self,
+        _url: &str,
+        reason: &'static str,
+        setting_key: Option<&'static str>,
+    ) -> PermitWait {
+        let setting = setting_key.and_then(|key| {
+            let settings = self.run.browser.identity.settings()?;
+            crate::progress::setting_for_key(settings.resolved(), key)
+        });
+        self.spawn_permit_wait(Some(InFlightWait {
+            reason: reason.to_owned(),
+            setting,
+        }))
     }
 
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {

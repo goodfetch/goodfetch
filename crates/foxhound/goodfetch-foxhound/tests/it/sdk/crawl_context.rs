@@ -33,25 +33,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use goodfetch_collie::Page as ColliePage;
+use goodfetch_collie::{Collie, Page as ColliePage};
 use goodfetch_foxhound::settings::crawl::handler;
 use goodfetch_foxhound::settings::{
     Settings, crawl as crawl_settings, fetch, politeness, site_preferences, timeout,
 };
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
-    ErrorCode, FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed, SkipReason,
-    error_code,
+    ErrorCode, FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed,
+    SettingsLayer, SkipReason, error_code,
 };
 use goodfetch_protocol::connection::DaemonEndpoint;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
 use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
 use goodfetch_protocol::foxhound::outcomes::{Ending, ResponseUnavailableDetails};
+use goodfetch_protocol::foxhound::progress::InFlightPhase;
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{
-    BlockedDetails, RedirectLimit, ResponseTruncatedDetails, TooManyRedirectsDetails,
+    BlockedDetails, RedirectLimit, ResponseTruncatedDetails, SitePreference,
+    SitePreferencesRefusedDetails, TooManyRedirectsDetails,
 };
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::HOME_VARIABLE;
@@ -2205,4 +2207,629 @@ fn status_rules_redirects_truncated_and_bad_encoding_reach_handler_honestly() {
         blocked_details.retry_after,
         Some(SystemTime::UNIX_EPOCH + Duration::from_hours(498_680))
     );
+}
+
+/// Minimal loopback RFC 6455 text-frame WebSocket client for verifying
+/// `ctx.page().lend()` without adding test-only crate dependencies.
+struct LoopbackWs {
+    stream: std::net::TcpStream,
+}
+
+impl LoopbackWs {
+    fn connect(ws_url: &str, auth_header: &str) -> std::io::Result<Self> {
+        use std::io::{Read as _, Write as _};
+
+        let parsed = url::Url::parse(ws_url)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port().unwrap_or(80);
+        let path = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        };
+        let mut stream = std::net::TcpStream::connect((host, port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let handshake = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host}:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Authorization: {auth_header}\r\n\r\n"
+        );
+        stream.write_all(handshake.as_bytes())?;
+        let mut response = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            response.push(byte[0]);
+        }
+        let header = String::from_utf8_lossy(&response);
+        if !header.starts_with("HTTP/1.1 101") {
+            return Err(std::io::Error::other(format!(
+                "WebSocket handshake failed: {header}"
+            )));
+        }
+        Ok(Self { stream })
+    }
+
+    fn send_text(&mut self, text: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let payload = text.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81); // FIN + text opcode
+        let mask_key = [0x12_u8, 0x34, 0x56, 0x78];
+        if payload.len() < 126 {
+            frame.push(0x80 | u8::try_from(payload.len()).expect("len < 126"));
+        } else if payload.len() < 65_536 {
+            frame.push(0x80 | 0x7e);
+            frame.extend_from_slice(
+                &u16::try_from(payload.len())
+                    .expect("len < 65536")
+                    .to_be_bytes(),
+            );
+        } else {
+            frame.push(0x80 | 0x7f);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask_key);
+        for (index, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask_key[index % 4]);
+        }
+        self.stream.write_all(&frame)
+    }
+
+    fn read_text(&mut self) -> std::io::Result<String> {
+        use std::io::Read as _;
+
+        loop {
+            let mut head = [0_u8; 2];
+            self.stream.read_exact(&mut head)?;
+            let opcode = head[0] & 0x0f;
+            let masked = (head[1] & 0x80) != 0;
+            let len_code = head[1] & 0x7f;
+            let len = match len_code {
+                0..=125 => usize::from(len_code),
+                126 => {
+                    let mut buf = [0_u8; 2];
+                    self.stream.read_exact(&mut buf)?;
+                    usize::from(u16::from_be_bytes(buf))
+                }
+                127 => {
+                    let mut buf = [0_u8; 8];
+                    self.stream.read_exact(&mut buf)?;
+                    usize::try_from(u64::from_be_bytes(buf))
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
+                }
+                _ => unreachable!("7-bit length"),
+            };
+            let mask = if masked {
+                let mut buf = [0_u8; 4];
+                self.stream.read_exact(&mut buf)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let mut payload = vec![0_u8; len];
+            self.stream.read_exact(&mut payload)?;
+            if let Some(mask_key) = mask {
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask_key[index % 4];
+                }
+            }
+            match opcode {
+                0x1 => {
+                    return String::from_utf8(payload)
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+                }
+                0x8 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "WebSocket closed by server",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn cdp_call(
+        &mut self,
+        id: u64,
+        session_id: Option<&str>,
+        method: &str,
+        params: &Value,
+    ) -> std::io::Result<Value> {
+        let mut frame = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            frame["sessionId"] = Value::String(sid.to_owned());
+        }
+        self.send_text(&frame.to_string())?;
+        loop {
+            let text = self.read_text()?;
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(parsed);
+            }
+        }
+    }
+}
+
+/// Verifies that a Collie program's own navigation to `url` is never refused
+/// by `robots.txt` and returns HTTP 200.
+async fn collie_goto_status(env: &TestEnv, url: &str) -> u16 {
+    browser_cache_in_home(env).unwrap();
+    let collie = Collie::connect(super::collie_options(env)).await.unwrap();
+    let collie_run = collie.start().await.unwrap();
+    let collie_page = collie_run.new_page().await.unwrap();
+    let resp = collie_page.goto(url).await.unwrap();
+    let status = resp.expect("Collie goto returns response").status();
+    collie_run.finish().await.unwrap();
+    collie.close().await.unwrap();
+    status
+}
+
+/// Drives a lent page's CDP WebSocket: attaches to its target, attempts a
+/// navigation to `disallowed` (must be aborted by the gate), and navigates to
+/// `allowed` (must succeed while the lease holds).
+fn drive_lent_ws(
+    ws_url: &str,
+    auth: &str,
+    disallowed: &str,
+    allowed: &str,
+) -> (LoopbackWs, String, Option<String>, bool) {
+    let mut ws = LoopbackWs::connect(ws_url, auth).unwrap();
+    let targets = ws
+        .cdp_call(1, None, "Target.getTargets", &json!({}))
+        .unwrap();
+    let target_id = targets["result"]["targetInfos"]
+        .as_array()
+        .and_then(|infos| infos.first())
+        .and_then(|info| info["targetId"].as_str())
+        .unwrap_or_else(|| panic!("expected lent target in Target.getTargets: {targets}"))
+        .to_owned();
+    let attached = ws
+        .cdp_call(
+            2,
+            None,
+            "Target.attachToTarget",
+            &json!({ "targetId": target_id, "flatten": true }),
+        )
+        .unwrap();
+    let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+    let refused = ws
+        .cdp_call(
+            3,
+            Some(&sid),
+            "Page.navigate",
+            &json!({ "url": disallowed }),
+        )
+        .unwrap();
+    let nav_err = refused["result"]["errorText"]
+        .as_str()
+        .map(ToOwned::to_owned);
+    let ok_nav = ws
+        .cdp_call(4, Some(&sid), "Page.navigate", &json!({ "url": allowed }))
+        .unwrap();
+    let allowed_ok = ok_nav["result"]["errorText"].is_null() && ok_nav["error"].is_null();
+    (ws, sid, nav_err, allowed_ok)
+}
+
+#[derive(Default)]
+struct LentOutcome {
+    held_ws: Option<(LoopbackWs, String)>,
+    nav_error: Option<String>,
+    allowed_ok: bool,
+    post_lease_stopped: bool,
+}
+
+/// Verifies a CDP call on a lent WebSocket fails or closes once its attempt's
+/// lease has ended.
+fn lent_ws_stopped(mut ws: LoopbackWs, sid: &str) -> bool {
+    match ws.cdp_call(
+        5,
+        Some(sid),
+        "Runtime.evaluate",
+        &json!({ "expression": "1 + 1" }),
+    ) {
+        Err(_) => true,
+        Ok(reply) => reply.get("error").is_some(),
+    }
+}
+
+/// Checks that `CrawlContext.page`'s doc comment opens with its navigation
+/// rule in all three SDKs (Rust async/blocking, TypeScript, Python).
+fn assert_crawl_context_page_doc_rule() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let rule = "Already navigated. The handler runs once the request's navigation has happened, so a route set on this page applies from its next navigation.";
+    for rel in [
+        "crates/foxhound/goodfetch-foxhound/src/crawl/context.rs",
+        "crates/foxhound/goodfetch-foxhound/src/blocking/crawl.rs",
+        "sdks/typescript/foxhound/src/crawl.ts",
+        "sdks/python/foxhound/src/goodfetch_foxhound/crawl.py",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        let normalized: String = src
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .trim_start_matches("///")
+                    .trim_start_matches('*')
+                    .trim_start_matches("\"\"\"")
+                    .trim()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            collapsed.contains(rule),
+            "{rel} must open CrawlContext.page doc with the navigation rule"
+        );
+    }
+}
+
+/// Site preferences inside a handler vs Collie (ADR 0086, ADR 0093; #1479):
+/// - A handler navigating to a `robots.txt`-disallowed Proving Ground URL
+///   raises `site_preferences_refused` with `{ url, reason: robots_txt }`;
+/// - Letting `site_preferences_refused` escape ends the request `skipped` with
+///   `robots_txt`;
+/// - Navigating to the exact same URL from a Collie program is never refused.
+///
+/// Covers: story:11-1038
+#[test]
+fn handler_site_preferences_refusal_escapes_to_skipped_while_collie_is_not_refused() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+
+    let robots_host = "1.access-policy.test";
+    let seed_catch = site.url(robots_host, "/catalog/1");
+    let seed_escape = site.url(robots_host, "/catalog/2");
+    let disallowed_url = site.url(robots_host, "/private/catalog/2");
+
+    let caught_details: Arc<Mutex<Option<SitePreferencesRefusedDetails>>> =
+        Arc::new(Mutex::new(None));
+
+    let (outcomes, collie_status) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(
+            super::options(&env).settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(politeness::domain::DELAY, Some(Duration::ZERO))
+                    .set(politeness::domain::CONCURRENCY, 2_u64),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let seed_catch_for_handler = seed_catch.clone();
+        let disallowed_for_handler = disallowed_url.clone();
+        let caught_slot = Arc::clone(&caught_details);
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let seed_catch = seed_catch_for_handler.clone();
+                let disallowed = disallowed_for_handler.clone();
+                let caught_slot = Arc::clone(&caught_slot);
+                async move {
+                    if ctx.url() == seed_catch {
+                        let err = ctx
+                            .page()?
+                            .goto(&disallowed)
+                            .await
+                            .expect_err("robots.txt-disallowed URL must be refused in handler");
+                        assert_eq!(err.code(), ErrorCode::SITE_PREFERENCES_REFUSED);
+                        assert!(!err.retryable());
+                        let details: SitePreferencesRefusedDetails =
+                            err.details().expect("typed SitePreferencesRefusedDetails");
+                        *caught_slot.lock().unwrap() = Some(details);
+                        return Ok(());
+                    }
+                    // Uncaught refusal escapes the handler -> request ends `skipped`.
+                    ctx.page()?.goto(&disallowed).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(&seed_catch, &page, ()),
+                    Seed::new(&seed_escape, &page, ()),
+                ],
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+
+        let mut by_url = BTreeMap::new();
+        let mut stream = run.outcomes();
+        while let Some(item) = stream.next().await {
+            let outcome = item.unwrap();
+            by_url.insert(outcome.request.url.clone(), outcome);
+        }
+        foxhound.close().await.unwrap();
+
+        // The exact same URL from a Collie program is never refused by robots.txt.
+        let status = collie_goto_status(&env, &disallowed_url).await;
+
+        (by_url, status)
+    });
+
+    let caught = caught_details
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handler caught SitePreferencesRefusedError");
+    assert_eq!(caught.url, disallowed_url);
+    assert_eq!(caught.reason, SitePreference::RobotsTxt);
+
+    assert!(
+        matches!(outcomes[&seed_catch].ending, Ending::Succeeded { .. }),
+        "caught refusal lets handler succeed: {:?}",
+        outcomes[&seed_catch]
+    );
+    assert!(
+        matches!(
+            outcomes[&seed_escape].ending,
+            Ending::Skipped {
+                reason: SkipReason::RobotsTxt,
+                ..
+            }
+        ),
+        "uncaught site_preferences_refused ends request skipped with robots_txt: {:?}",
+        outcomes[&seed_escape]
+    );
+    assert_eq!(
+        collie_status, 200,
+        "Collie program navigation to robots.txt-disallowed URL must not be refused"
+    );
+}
+
+async fn handle_lent_attempt(
+    ctx: CrawlContext<()>,
+    disallowed: String,
+    allowed: String,
+    state: Arc<Mutex<LentOutcome>>,
+) -> Result<(), goodfetch_foxhound::BoxError> {
+    if ctx.attempt() == 1 {
+        let opened = ctx.page()?.lend().await?;
+        let auth = opened
+            .headers
+            .get("Authorization")
+            .or_else(|| opened.headers.get("authorization"))
+            .cloned()
+            .expect("lend Authorization header");
+        let ws_url = opened.url.clone();
+        let (ws, sid, nav_err, allowed_ok) = tokio::task::spawn_blocking(move || {
+            drive_lent_ws(&ws_url, &auth, &disallowed, &allowed)
+        })
+        .await
+        .unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.nav_error = nav_err;
+            guard.allowed_ok = allowed_ok;
+            guard.held_ws = Some((ws, sid));
+        }
+        return Err(ctx.retry("discard after lend"));
+    }
+    let taken = state.lock().unwrap().held_ws.take();
+    if let Some((ws, sid)) = taken {
+        let stopped = tokio::task::spawn_blocking(move || lent_ws_stopped(ws, &sid))
+            .await
+            .unwrap();
+        state.lock().unwrap().post_lease_stopped = stopped;
+    }
+    Ok(())
+}
+
+/// Lending a page inside a crawl handler (`ctx.page().lend()`, ADRs 0089 and
+/// 0093; #1479):
+/// - The lent page's CDP client cannot navigate to a `robots.txt`-disallowed
+///   URL (the navigation gate refuses it before it leaves);
+/// - Calls on the lent page stop once the attempt's lease ends;
+/// - A discarded attempt's Usage (`requests`) is counted in the Run report.
+///
+/// Covers: story:11-1039
+#[test]
+fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!(
+        "{}\ngovernor.http.floor = 16\ngovernor.browser_page.floor = 16\n",
+        site.description().reaching()
+    ));
+
+    let robots_host = "1.access-policy.test";
+    let seed_url = site.url(robots_host, "/catalog/1");
+    let disallowed_url = site.url(robots_host, "/private/catalog/2");
+    let allowed_url = site.url(robots_host, "/catalog/3");
+
+    let state: Arc<Mutex<LentOutcome>> = Arc::new(Mutex::new(LentOutcome::default()));
+
+    let report = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(
+            super::options(&env).settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Browser)
+                    .set(politeness::domain::DELAY, Some(Duration::ZERO))
+                    .set(politeness::domain::CONCURRENCY, 2_u64)
+                    .set(crawl_settings::retry::MAX, 1_u64),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let disallowed = disallowed_url.clone();
+        let allowed = allowed_url.clone();
+        let state_h = Arc::clone(&state);
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                handle_lent_attempt(
+                    ctx,
+                    disallowed.clone(),
+                    allowed.clone(),
+                    Arc::clone(&state_h),
+                )
+            })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&seed_url, &page, ())])
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        foxhound.close().await.unwrap();
+        report
+    });
+
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+    let outcome = state.lock().unwrap();
+    assert_eq!(
+        outcome.nav_error.as_deref(),
+        Some("net::ERR_ABORTED"),
+        "lent page navigation to robots.txt-disallowed URL must be aborted by the gate"
+    );
+    let private_hits = site
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|req| req.target.starts_with("/private/"))
+        .count();
+    assert_eq!(
+        private_hits, 0,
+        "robots.txt-disallowed URL navigated via lent page must never reach the site"
+    );
+    assert!(
+        outcome.allowed_ok,
+        "lent page navigation to allowed URL must succeed while lease holds"
+    );
+    assert!(
+        outcome.post_lease_stopped,
+        "calls on the lent page must stop once its attempt's lease ends"
+    );
+    assert!(
+        report.report.usage.requests >= 2,
+        "discarded attempt's requests must be counted in report.usage: {:?}",
+        report.report.usage
+    );
+}
+
+/// A permit's wait counts against neither `timeout.navigation` nor
+/// `timeout.handler`, `progress()` names both the wait (`waiting_for_permit` /
+/// `domain_delay`) and the setting behind it (`politeness.domain.delay`), and
+/// `CrawlContext.page`'s doc comment opens with its navigation rule in every
+/// SDK (ADRs 0080, 0093, 0102 and 0117; #1479).
+///
+/// Covers: story:11-1040
+#[test]
+fn permit_wait_is_not_counted_against_timeouts_and_progress_names_wait_and_setting() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+
+    let host = "1.access-policy.test";
+    let first_url = site.url(host, "/catalog/1");
+    let second_url = site.url(host, "/catalog/3");
+
+    let second_status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+
+    let (report, observed_wait) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(
+            super::options(&env).settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(site_preferences::RESPECT_ROBOTS_TXT, false)
+                    .set(timeout::NAVIGATION, Duration::from_millis(1_500))
+                    .set(timeout::HANDLER, Duration::from_millis(1_500))
+                    .set(
+                        politeness::domain::DELAY,
+                        Some(Duration::from_millis(3_500)),
+                    ),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let second = second_url.clone();
+        let status_slot = Arc::clone(&second_status);
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let second = second.clone();
+                let status_slot = Arc::clone(&status_slot);
+                async move {
+                    let response = ctx.page()?.goto(&second).await?;
+                    *status_slot.lock().unwrap() = response.map(|r| r.status());
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&first_url, &page, ())])
+            .await
+            .unwrap();
+
+        let (served, wait_seen) = tokio::join!(crawl.serve(&run), async {
+            let mut stream = run.progress();
+            let mut matched = None;
+            while let Some(step) = stream.next().await {
+                let step = step.unwrap();
+                if let Some(in_flight) = &step.in_flight {
+                    for req in in_flight {
+                        if req.phase == InFlightPhase::WaitingForPermit
+                            && let Some(waiting) = &req.waiting
+                            && waiting.reason == "domain_delay"
+                            && let Some(setting) = &waiting.setting
+                            && setting.key == "politeness.domain.delay"
+                        {
+                            matched = Some((waiting.reason.clone(), setting.clone()));
+                        }
+                    }
+                }
+                if step.progress.last {
+                    break;
+                }
+            }
+            matched
+        });
+
+        foxhound.close().await.unwrap();
+        (served.unwrap(), wait_seen)
+    });
+
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+    assert_eq!(
+        *second_status.lock().unwrap(),
+        Some(200),
+        "permit wait (3.5s) must not trigger timeout.navigation (1.5s) or timeout.handler (1.5s)"
+    );
+    let (reason, setting) = observed_wait
+        .expect("progress() in_flight must name waiting_for_permit reason and setting");
+    assert_eq!(reason, "domain_delay");
+    assert_eq!(setting.key, "politeness.domain.delay");
+    assert_eq!(setting.layer, SettingsLayer::Run);
+
+    assert_crawl_context_page_doc_rule();
 }

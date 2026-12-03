@@ -1363,25 +1363,28 @@ class InFlightPhase(StrEnum):
     """
 
 
-class InFlightRequest(BaseModel):
-    """A request being fetched or handled (ADR 0102)."""
+class InFlightWait(BaseModel):
+    """
+    Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):
+    the reason and the setting behind it, as a [`WaitGroup`] carries them.
+    """
 
     model_config = ConfigDict(
         extra="allow",
         arbitrary_types_allowed=True,
     )
-    attempt: Annotated[int, Field(ge=0)]
-    """Its attempt, from 1."""
-    phase: InFlightPhase
-    """Where it is."""
-    request_id: str
-    """The request's ID."""
-    started_at: PointInTime
-    """When the attempt began."""
-    tier: str | None = None
-    """The fetch tier that fetches its document, when one does."""
-    url: str
-    """Its URL."""
+    reason: str
+    """
+    The reason, such as [`DOMAIN_DELAY`], [`CRAWL_DELAY`],
+    [`DOMAIN_CONCURRENCY`], [`BACKOFF`], [`ROBOTS_TXT`] or
+    [`POLITENESS_FILE`]; a reason a newer engine sends is kept as it came.
+    """
+    setting: SettingLimit | None = None
+    """
+    The setting behind the wait, with its value and the layer that set
+    it, as a [`WaitGroup`]'s `setting` names one; none when no setting
+    sets it.
+    """
 
 
 class LabelDeclaration(BaseModel):
@@ -3460,77 +3463,6 @@ class CrawlRequestOutcomes(BaseModel):
     """The outcomes that match, in commit order."""
 
 
-class CrawlRunProgress(RunProgress):
-    """
-    A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part
-    no area supplied being absent.
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-        arbitrary_types_allowed=True,
-    )
-    at: PointInTime
-    """When the engine read it."""
-    checkpoint_at: PointInTime | None = None
-    """When its last Checkpoint was written, once one was."""
-    concurrency: CrawlConcurrency | None = None
-    """Its handlers running and the Resource governor's level."""
-    epoch: Annotated[int, Field(ge=0)]
-    """Its run epoch (ADR 0003), which a resume or a migration advances."""
-    idle: bool | None = None
-    """
-    Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
-    with an empty Frontier and nothing in flight, until new work or a due
-    revisit arrives.
-    """
-    in_flight: list[InFlightRequest] | None = None
-    """Each request being fetched or handled."""
-    last: bool
-    """
-    Whether it is the sequence's last value: the Run ended, or no
-    engine this one reaches works it, so nothing more comes until a
-    start with its Run ID resumes it.
-    """
-    lifecycle: Lifecycle
-    """Where the Run is."""
-    message: ProgressMessage | None = None
-    """The program's own status line, once it set one."""
-    next_due_at: PointInTime | None = None
-    """When a Continuous crawl's next revisit is due while idle (ADR 0139)."""
-    pauses: list[HumanPause]
-    """Each Human pause waiting (ADR 0092)."""
-    position: Annotated[int, Field(ge=0)]
-    """
-    Its place among the Run's progress values, which only goes up:
-    `run.progress`'s `after` takes it.
-    """
-    requests: RequestProgress | None = None
-    """Its requests by state."""
-    run_id: RunId
-    """The Run's ID."""
-    sitemaps: list[SitemapReport] | None = None
-    """Each sitemap seed's sitemaps."""
-    sources: list[SourceReport] | None = None
-    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
-    stop_reason: StopReason | None = None
-    """Why it stopped, once it did."""
-    storage: RunStorage | None = None
-    """
-    The worst storage level among the filesystems the Run writes to,
-    once one is above `normal` (ADR 0122).
-    """
-    waiting: list[WaitGroup] | None = None
-    """Why its due requests wait, one group per reason."""
-    warning: RunWarning | None = None
-    """
-    Current non-fatal warning on the Run, such as `lead_unreachable` when a
-    Daemon group's Lead Daemon cannot be reached (ADR 0055).
-    """
-    writer: RunWriter
-    """Whether an engine works it."""
-
-
 class CrawlStarted(BaseModel):
     """
     What `crawl.start` answers: the Run it started or reopened, and each
@@ -3779,6 +3711,33 @@ class FreshnessReport(BaseModel):
     """Hosts whose sitemap `<lastmod>` claims are currently trusted, sorted."""
     unchanged: Annotated[int, Field(ge=0)]
     """How many revisits ended `unchanged`."""
+
+
+class InFlightRequest(BaseModel):
+    """A request being fetched or handled (ADR 0102)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    attempt: Annotated[int, Field(ge=0)]
+    """Its attempt, from 1."""
+    phase: InFlightPhase
+    """Where it is."""
+    request_id: str
+    """The request's ID."""
+    started_at: PointInTime
+    """When the attempt began."""
+    tier: str | None = None
+    """The fetch tier that fetches its document, when one does."""
+    url: str
+    """Its URL."""
+    waiting: InFlightWait | None = None
+    """
+    While the request waits for a navigation gate's permit, why it waits
+    and the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093
+    and 0102).
+    """
 
 
 class InvalidRecord(BaseModel):
@@ -4222,6 +4181,77 @@ class CrawlHookHandleParams(BaseModel):
     """
     stage: CrawlHookStage
     """The stage it runs at."""
+
+
+class CrawlRunProgress(RunProgress):
+    """
+    A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part
+    no area supplied being absent.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    at: PointInTime
+    """When the engine read it."""
+    checkpoint_at: PointInTime | None = None
+    """When its last Checkpoint was written, once one was."""
+    concurrency: CrawlConcurrency | None = None
+    """Its handlers running and the Resource governor's level."""
+    epoch: Annotated[int, Field(ge=0)]
+    """Its run epoch (ADR 0003), which a resume or a migration advances."""
+    idle: bool | None = None
+    """
+    Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
+    with an empty Frontier and nothing in flight, until new work or a due
+    revisit arrives.
+    """
+    in_flight: list[InFlightRequest] | None = None
+    """Each request being fetched or handled."""
+    last: bool
+    """
+    Whether it is the sequence's last value: the Run ended, or no
+    engine this one reaches works it, so nothing more comes until a
+    start with its Run ID resumes it.
+    """
+    lifecycle: Lifecycle
+    """Where the Run is."""
+    message: ProgressMessage | None = None
+    """The program's own status line, once it set one."""
+    next_due_at: PointInTime | None = None
+    """When a Continuous crawl's next revisit is due while idle (ADR 0139)."""
+    pauses: list[HumanPause]
+    """Each Human pause waiting (ADR 0092)."""
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place among the Run's progress values, which only goes up:
+    `run.progress`'s `after` takes it.
+    """
+    requests: RequestProgress | None = None
+    """Its requests by state."""
+    run_id: RunId
+    """The Run's ID."""
+    sitemaps: list[SitemapReport] | None = None
+    """Each sitemap seed's sitemaps."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
+    stop_reason: StopReason | None = None
+    """Why it stopped, once it did."""
+    storage: RunStorage | None = None
+    """
+    The worst storage level among the filesystems the Run writes to,
+    once one is above `normal` (ADR 0122).
+    """
+    waiting: list[WaitGroup] | None = None
+    """Why its due requests wait, one group per reason."""
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
+    """
+    writer: RunWriter
+    """Whether an engine works it."""
 
 
 class CrawlRunReport(RunReport):

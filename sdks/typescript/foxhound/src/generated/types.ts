@@ -2114,6 +2114,33 @@ export interface InFlightRequest {
    * Its URL.
    */
   url: string;
+  /**
+   * While the request waits for a navigation gate's permit, why it waits
+   * and the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093
+   * and 0102).
+   */
+  waiting?: InFlightWait | null;
+}
+/**
+ * Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):
+ * the reason and the setting behind it, as a [`WaitGroup`] carries them.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "InFlightWait".
+ */
+export interface InFlightWait {
+  /**
+   * The reason, such as [`DOMAIN_DELAY`], [`CRAWL_DELAY`],
+   * [`DOMAIN_CONCURRENCY`], [`BACKOFF`], [`ROBOTS_TXT`] or
+   * [`POLITENESS_FILE`]; a reason a newer engine sends is kept as it came.
+   */
+  reason: string;
+  /**
+   * The setting behind the wait, with its value and the layer that set
+   * it, as a [`WaitGroup`]'s `setting` names one; none when no setting
+   * sets it.
+   */
+  setting?: SettingLimit | null;
 }
 /**
  * A crawl's requests by state (ADR 0102).

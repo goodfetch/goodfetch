@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use goodfetch_engine::admission::{PermitAnswer, Wakes};
 use goodfetch_engine::lease::PermitWait;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
+use goodfetch_protocol::foxhound::progress::DOMAIN_DELAY;
+use goodfetch_protocol::foxhound::settings::POLITENESS_DOMAIN_DELAY;
 use goodfetch_protocol::governor::WorkKind;
 
 use super::super::failure::unsent;
@@ -84,7 +86,11 @@ impl On<'_> {
                 Err(_) => return Some(Answer::LeaseEnded),
             };
             if waiting.is_none() {
-                waiting = Some(self.hand_over.lease.permit_wait(&leased.crawl_request.url));
+                waiting = Some(self.hand_over.lease.permit_wait_for(
+                    &leased.crawl_request.url,
+                    DOMAIN_DELAY,
+                    Some(POLITENESS_DOMAIN_DELAY.name),
+                ));
             }
             tokio::select! {
                 biased;

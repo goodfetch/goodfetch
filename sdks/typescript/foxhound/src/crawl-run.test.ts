@@ -12,6 +12,7 @@ import {
   ResponseNotDocumentError,
   ResponsesNotKeptError,
   RetryRequestedError,
+  SitePreferencesRefusedError,
   seed,
   type CrawlContext,
   type CrawlRun,
@@ -19,6 +20,7 @@ import {
   type CrawlRunReport,
   type ResponseUnavailableError,
 } from "./index.ts";
+import type { InFlightWait } from "./generated/types.ts";
 import { z } from "zod";
 import { connectOver } from "./testing.ts";
 
@@ -872,7 +874,11 @@ describe("a crawl's Run", () => {
                 }
                 // Deliberately hold reply until aborted by handler return to test
                 // un-awaited `ctx.enqueue(...)` failing with `attempt_ended`.
-              } else if (method === "run.close" || method === "connection.close") {
+              } else if (
+                method === "run.close" ||
+                method === "run.abort" ||
+                method === "connection.close"
+              ) {
                 send({ jsonrpc: "2.0", id, result: {} });
               }
             } else if (typeof id === "string") {
@@ -1010,11 +1016,9 @@ describe("a crawl's Run", () => {
         error: {
           data: {
             code: "handler_failed",
-            details: {
-              exception_type: "TypeError",
-              exception_message: "missing sku",
-              exception_stack: expect.stringContaining("shop.ts:12:5"),
-            },
+            exception_type: "TypeError",
+            exception_message: "missing sku",
+            exception_stack: expect.stringContaining("shop.ts:12:5"),
           },
         },
       });
@@ -1026,6 +1030,212 @@ describe("a crawl's Run", () => {
           },
         },
       });
+    },
+  );
+
+  test(
+    "forwards escaped SitePreferencesRefusedError with { url, reason }, exposes page.lend() and types inFlight waiting",
+    { tags: ["story:11-1038", "story:11-1039", "story:11-1040"] },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let emit: ((chunk: Uint8Array) => void) | undefined;
+      let closeReadable: (() => void) | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          emit = (chunk) => controller.enqueue(chunk);
+          closeReadable = () => controller.close();
+        },
+      });
+      const send = (message: Record<string, unknown>): void => {
+        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+      const replies = new Map<string, Record<string, unknown>>();
+      let resolveHandled: (() => void) | undefined;
+      const handled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline === -1) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            const id = parsed.id;
+            const method = parsed.method;
+            if (typeof method === "string" && id !== undefined) {
+              if (method === "hello") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocol_version: "0.1",
+                    product: "foxhound",
+                    product_version: "0.1.0",
+                    engine_instance: "01J0000000000000000000000",
+                    resolved_settings: [],
+                  },
+                });
+              } else if (method === "crawl.start") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1479",
+                    lifecycle: "running",
+                    started_as: "new",
+                    needs: "foxhound",
+                    seeds: [
+                      { added: true, id: "1", url: "https://1.access-policy.test/catalog/1" },
+                    ],
+                  },
+                });
+                send({
+                  jsonrpc: "2.0",
+                  id: "srv-refused",
+                  method: "crawl_request.handle",
+                  params: {
+                    run_id: "run-1479",
+                    crawl_request: {
+                      id: "req-refused",
+                      url: "https://1.access-policy.test/catalog/1",
+                      label: "page",
+                      method: "GET",
+                      depth: 0,
+                    },
+                    attempt: 1,
+                    lease_epoch: 1,
+                    tier: "http",
+                    page_id: "page-1",
+                    session: { id: "s1", pool: "run" },
+                    response: {
+                      url: "https://1.access-policy.test/catalog/1",
+                      status: 200,
+                      headers: [],
+                      body_id: "body-1",
+                      redirect_chain: [],
+                    },
+                  },
+                });
+              } else if (method === "page.goto") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32004,
+                    message: "disallowed by robots.txt",
+                    data: {
+                      code: "site_preferences_refused",
+                      retryable: false,
+                      url: "https://1.access-policy.test/private/catalog/2",
+                      reason: "robots_txt",
+                    },
+                  },
+                });
+              } else if (method === "run.progress") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1479",
+                    lifecycle: "running",
+                    at: "2026-01-01T00:00:02Z",
+                    epoch: 1,
+                    pauses: [],
+                    position: 1,
+                    writer: "live",
+                    in_flight: [
+                      {
+                        request_id: "req-refused",
+                        url: "https://1.access-policy.test/catalog/1",
+                        phase: "waiting_for_permit",
+                        tier: "http",
+                        attempt: 1,
+                        started_at: "2026-01-01T00:00:01Z",
+                        waiting: {
+                          reason: "domain_delay",
+                          setting: {
+                            key: "politeness.domain.delay",
+                            value: 3500,
+                            layer: "run",
+                          },
+                        },
+                      },
+                    ],
+                    last: true,
+                  },
+                });
+              } else if (
+                method === "run.close" ||
+                method === "run.abort" ||
+                method === "connection.close"
+              ) {
+                send({ jsonrpc: "2.0", id, result: {} });
+              } else {
+                send({ jsonrpc: "2.0", id, result: {} });
+              }
+            } else if (typeof id === "string" && id === "srv-refused") {
+              replies.set(id, parsed);
+              resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const c = new Crawl();
+      const page = c.label("page");
+      let sawLend = false;
+      c.handle(page, async (ctx) => {
+        sawLend = typeof ctx.page.lend === "function";
+        await ctx.page.goto("https://1.access-policy.test/private/catalog/2");
+      });
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://1.access-policy.test/catalog/1", page)],
+        runId: "run-1479",
+      });
+      await handled;
+      let observedWait: InFlightWait | null | undefined;
+      for await (const step of run.progress()) {
+        observedWait = step.inFlight?.[0]?.waiting;
+        break;
+      }
+      await run.close();
+      await foxhound.close();
+
+      expect(sawLend).toBe(true);
+      expect(replies.get("srv-refused")).toMatchObject({
+        error: {
+          data: {
+            code: "site_preferences_refused",
+            retryable: false,
+            url: "https://1.access-policy.test/private/catalog/2",
+            reason: "robots_txt",
+          },
+        },
+      });
+      expect(observedWait).toEqual({
+        reason: "domain_delay",
+        setting: {
+          key: "politeness.domain.delay",
+          value: 3500,
+          layer: "run",
+        },
+      });
+      expectTypeOf<CrawlContext<unknown>["page"]["lend"]>().toBeFunction();
+      expectTypeOf(
+        new SitePreferencesRefusedError("refused"),
+      ).toEqualTypeOf<SitePreferencesRefusedError>();
     },
   );
 });

@@ -20,6 +20,10 @@ use goodfetch_fetch_tier::{
 use goodfetch_frontier::SharedRobotsTxt;
 use goodfetch_frontier::Url;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::foxhound::progress::{CRAWL_DELAY, DOMAIN_DELAY};
+use goodfetch_protocol::foxhound::settings::{
+    POLITENESS_DOMAIN_DELAY, SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
+};
 use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SitePreference};
 use serde_json::{Map, Value};
 
@@ -139,7 +143,17 @@ impl On<'_> {
                 .await
             && let Ok(wait) = start.duration_since(run.browser.identity.clock().wall())
         {
-            let _waiting = self.hand_over.lease.permit_wait(&leased.crawl_request.url);
+            let (reason, setting_key) =
+                if allowed.crawl_delay.unwrap_or_default() > of_run.domain_delay {
+                    (CRAWL_DELAY, Some(SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name))
+                } else {
+                    (DOMAIN_DELAY, Some(POLITENESS_DOMAIN_DELAY.name))
+                };
+            let _waiting = self.hand_over.lease.permit_wait_for(
+                &leased.crawl_request.url,
+                reason,
+                setting_key,
+            );
             run.browser.identity.clock().sleep(wait).await;
         }
         Ok(reading)

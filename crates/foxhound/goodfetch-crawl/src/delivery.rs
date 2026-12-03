@@ -2471,6 +2471,7 @@ fn in_flight_request(
         tier: fetches.map(|tier| tier.as_str().to_owned()),
         attempt: leased.attempt,
         started_at,
+        waiting: None,
     }
 }
 

@@ -36,13 +36,13 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::progress::{
     ANALYSIS_PENDING_BYTES, BACKOFF, CrawlConcurrency, DOMAIN_CONCURRENCY, DOMAIN_DELAY, GOVERNOR,
-    HANDLER_CONCURRENCY, HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE,
-    RATE_CAP, RequestProgress, SESSION, WaitGroup,
+    HANDLER_CONCURRENCY, HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, InFlightWait,
+    POLITENESS_FILE, RATE_CAP, RequestProgress, SESSION, WaitGroup,
 };
 use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::foxhound::settings::{
     POLITENESS_BACKOFF_MAX, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
-    POLITENESS_RETRY_AFTER_MAX,
+    POLITENESS_RETRY_AFTER_MAX, SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
 };
 use goodfetch_protocol::run::{RunKind, RunProgress};
 use goodfetch_protocol::settings::{ADMISSION_MAX_REQUESTS_PER_MINUTE, SettingLimit};
@@ -271,6 +271,25 @@ fn setting(resolved: &Resolved, setting: &Setting) -> Option<SettingLimit> {
     })
 }
 
+/// The setting named `key` for an in-flight permit wait (ADR 0102).
+pub(crate) fn setting_for_key(resolved: &Resolved, key: &str) -> Option<SettingLimit> {
+    let known = match key {
+        name if name == POLITENESS_DOMAIN_DELAY.name => &POLITENESS_DOMAIN_DELAY,
+        name if name == POLITENESS_DOMAIN_CONCURRENCY.name => &POLITENESS_DOMAIN_CONCURRENCY,
+        name if name == POLITENESS_BACKOFF_MAX.name => &POLITENESS_BACKOFF_MAX,
+        name if name == POLITENESS_RETRY_AFTER_MAX.name => &POLITENESS_RETRY_AFTER_MAX,
+        name if name == SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name => {
+            &SITE_PREFERENCES_RESPECT_ROBOTS_TXT
+        }
+        name if name == ADMISSION_MAX_REQUESTS_PER_MINUTE.name => {
+            &ADMISSION_MAX_REQUESTS_PER_MINUTE
+        }
+        name if name == CRAWL_HANDLER_CONCURRENCY.name => &CRAWL_HANDLER_CONCURRENCY,
+        _ => return None,
+    };
+    setting(resolved, known)
+}
+
 /// The setting behind a backoff that holds its domain until `until`:
 /// `politeness.retry_after.max` when the wait is longer than any backoff,
 /// so a site's `Retry-After` set it, else `politeness.backoff.max` (ADR
@@ -345,9 +364,11 @@ pub(crate) fn show_concurrency(
 pub(crate) struct InFlight {
     /// Each shared with the values of the Run's progress that show it.
     requests: BTreeMap<String, Arc<InFlightRequest>>,
-    /// How many waits for a navigation gate's permit each request's
-    /// handler pages have under way.
-    permit_waits: BTreeMap<String, usize>,
+    /// Active waits for a navigation gate's permit per request, keyed by
+    /// monotonic wait ID with their optional reason and setting (ADR 0102).
+    permit_waits: BTreeMap<String, BTreeMap<u64, Option<InFlightWait>>>,
+    /// Monotonic wait ID counter for [`Self::permit_waits`].
+    next_wait_id: u64,
     /// How many waits for the Resource governor's admission each request's
     /// handler pages have under way, with the kind of work waited for
     /// (ADR 0040).
@@ -396,26 +417,61 @@ impl InFlight {
     }
 
     /// A page of the request `id`'s handler began to wait for a navigation
-    /// gate's permit: the request waits for one until every such wait ended.
-    pub(crate) fn permit_wait_began(&mut self, run: &CrawlRun, id: &str) {
-        *self.permit_waits.entry(id.to_owned()).or_default() += 1;
-        self.went_on(run, id, InFlightPhase::WaitingForPermit);
+    /// gate's permit, optionally naming `wait` (reason and setting): returns
+    /// the wait ID to pass back to [`Self::permit_wait_ended`].
+    pub(crate) fn permit_wait_began(
+        &mut self,
+        run: &CrawlRun,
+        id: &str,
+        wait: Option<InFlightWait>,
+    ) -> u64 {
+        self.next_wait_id = self.next_wait_id.wrapping_add(1);
+        let wait_id = self.next_wait_id;
+        self.permit_waits
+            .entry(id.to_owned())
+            .or_default()
+            .insert(wait_id, wait);
+        self.sync_permit_wait(run, id);
+        wait_id
     }
 
     /// A wait [`InFlight::permit_wait_began`] counted ended.
-    pub(crate) fn permit_wait_ended(&mut self, run: &CrawlRun, id: &str) {
-        let left = self.permit_waits.get_mut(id).map(|waits| {
-            *waits = waits.saturating_sub(1);
-            *waits
+    pub(crate) fn permit_wait_ended(&mut self, run: &CrawlRun, id: &str, wait_id: u64) {
+        let empty = self.permit_waits.get_mut(id).is_some_and(|waits| {
+            waits.remove(&wait_id);
+            waits.is_empty()
         });
-        if left == Some(0) {
+        if empty {
             self.permit_waits.remove(id);
-            let next = if self.admission_waits.contains_key(id) {
-                InFlightPhase::WaitingForAdmission
-            } else {
-                InFlightPhase::Handling
-            };
-            self.went_on(run, id, next);
+        }
+        self.sync_permit_wait(run, id);
+    }
+
+    /// Updates `id`'s phase and `waiting` reason/setting from its active
+    /// permit waits, publishing only when either field changed.
+    fn sync_permit_wait(&mut self, run: &CrawlRun, id: &str) {
+        let (phase, waiting) = match self.permit_waits.get(id) {
+            Some(waits) if !waits.is_empty() => {
+                let detail = waits.values().rev().find_map(Clone::clone);
+                (InFlightPhase::WaitingForPermit, detail)
+            }
+            _ => {
+                let next = if self.admission_waits.contains_key(id) {
+                    InFlightPhase::WaitingForAdmission
+                } else {
+                    InFlightPhase::Handling
+                };
+                (next, None)
+            }
+        };
+        let Some(request) = self.requests.get_mut(id) else {
+            return;
+        };
+        if request.phase != phase || request.waiting != waiting {
+            let entry = Arc::make_mut(request);
+            entry.phase = phase;
+            entry.waiting = waiting;
+            self.show(run);
         }
     }
 

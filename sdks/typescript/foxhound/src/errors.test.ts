@@ -3,12 +3,14 @@
 // `retryAfter` as a `Date` on `BlockedError` and `ResponseUnavailableError`.
 // Python's `test_response_unavailable.py` is its twin.
 //
-// Covers: story:11-1036, story:11-1037
+// Covers: story:11-1036, story:11-1037, story:11-1038
 import {
   BlockedError,
   NavigationFailedError,
   PageError,
+  RefusedError,
   ResponseTruncatedError,
+  SitePreferencesRefusedError,
   TooManyRedirectsError,
 } from "@goodfetch/collie-client";
 import { errorOfReply } from "@goodfetch/collie-client/browser";
@@ -198,5 +200,28 @@ describe("status rules and Fetch edge-case errors", () => {
     expect(badEncoding).toBeInstanceOf(PageError);
     expect(badEncoding.retryable).toBe(true);
     expect(badEncoding.details?.["error"]).toBe("net::ERR_CONTENT_DECODING_FAILED");
+
+    for (const reason of ["robots_txt", "crawl_delay", "use_signals"] as const) {
+      const refused = asInstance(
+        errorOfReply(
+          {
+            code: -32004,
+            message: `refused by ${reason}`,
+            data: {
+              code: "site_preferences_refused",
+              retryable: false,
+              url: "https://1.access-policy.test/private/catalog/2",
+              reason,
+            },
+          },
+          foxhound.errorClasses,
+        ),
+        SitePreferencesRefusedError,
+      );
+      expect(refused).toBeInstanceOf(RefusedError);
+      expect(refused.retryable).toBe(false);
+      expect(refused.url).toBe("https://1.access-policy.test/private/catalog/2");
+      expect(refused.typedDetails).toEqual({ reason });
+    }
   });
 });

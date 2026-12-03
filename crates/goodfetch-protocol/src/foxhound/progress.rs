@@ -219,6 +219,23 @@ pub struct HeldDomain {
     pub next_admitted_at: Option<SystemTime>,
 }
 
+/// Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):
+/// the reason and the setting behind it, as a [`WaitGroup`] carries them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InFlightWait {
+    /// The reason, such as [`DOMAIN_DELAY`], [`CRAWL_DELAY`],
+    /// [`DOMAIN_CONCURRENCY`], [`BACKOFF`], [`ROBOTS_TXT`] or
+    /// [`POLITENESS_FILE`]; a reason a newer engine sends is kept as it came.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: String,
+    /// The setting behind the wait, with its value and the layer that set
+    /// it, as a [`WaitGroup`]'s `setting` names one; none when no setting
+    /// sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub setting: Option<SettingLimit>,
+}
+
 /// A request being fetched or handled (ADR 0102).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InFlightRequest {
@@ -242,6 +259,12 @@ pub struct InFlightRequest {
     #[serde(with = "crate::point_in_time")]
     #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
     pub started_at: SystemTime,
+    /// While the request waits for a navigation gate's permit, why it waits
+    /// and the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093
+    /// and 0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub waiting: Option<InFlightWait>,
 }
 
 /// Where a request in flight is.

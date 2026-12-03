@@ -2097,3 +2097,79 @@ def test_sync_attempt_endings_stale_context_skip_retry_and_handler_failed() -> N
     assert isinstance(gf_retry_err, dict)
     assert gf_retry_err["data"]["code"] == "navigation_failed"
     assert gf_retry_err["data"]["retryable"] is True
+
+
+@pytest.mark.covers("story:11-1038", "story:11-1039", "story:11-1040")
+def test_site_preferences_refused_in_flight_waiting_and_page_doc_rule() -> None:
+    """SitePreferencesRefusedError, InFlightWait, page.lend, and doc rule."""
+    from goodfetch_collie_client.generated.errors import (
+        RefusedError,
+        SitePreferencesRefusedError,
+    )
+    from goodfetch_foxhound.crawl import AsyncCrawlContext, CrawlContext
+    from goodfetch_foxhound.generated.models import (
+        CrawlRunProgress,
+        InFlightPhase,
+        InFlightWait,
+    )
+
+    for reason in ("robots_txt", "crawl_delay", "use_signals"):
+        err = SitePreferencesRefusedError(
+            f"refused by {reason}",
+            url="https://1.access-policy.test/private/catalog/2",
+            details={"reason": reason},
+        )
+        assert isinstance(err, RefusedError)
+        assert err.code == "site_preferences_refused"
+        assert err.retryable is False
+        assert err.url == "https://1.access-policy.test/private/catalog/2"
+        assert err.typed_details is not None
+        assert err.typed_details.reason == reason
+
+    progress = CrawlRunProgress.model_validate(
+        {
+            "run_id": "run-1479",
+            "lifecycle": "running",
+            "at": "2026-01-01T00:00:02Z",
+            "epoch": 1,
+            "pauses": [],
+            "position": 1,
+            "writer": "live",
+            "in_flight": [
+                {
+                    "request_id": "req-1",
+                    "url": "https://1.access-policy.test/catalog/1",
+                    "phase": "waiting_for_permit",
+                    "tier": "http",
+                    "attempt": 1,
+                    "started_at": "2026-01-01T00:00:01Z",
+                    "waiting": {
+                        "reason": "domain_delay",
+                        "setting": {
+                            "key": "politeness.domain.delay",
+                            "value": 3500,
+                            "layer": "run",
+                        },
+                    },
+                }
+            ],
+            "last": False,
+        }
+    )
+    assert progress.in_flight is not None
+    req = progress.in_flight[0]
+    assert req.phase == InFlightPhase.waiting_for_permit
+    assert isinstance(req.waiting, InFlightWait)
+    assert req.waiting.reason == "domain_delay"
+    assert req.waiting.setting is not None
+    assert req.waiting.setting.key == "politeness.domain.delay"
+    assert req.waiting.setting.layer == "run"
+
+    rule = (
+        "Already navigated. The handler runs once the request's navigation has "
+        "happened, so a route set on this page applies from its next navigation."
+    )
+    for cls in (AsyncCrawlContext, CrawlContext):
+        doc = cls.page.__doc__
+        collapsed = " ".join((doc or "").split())
+        assert collapsed.startswith(rule), f"{cls.__name__}.page doc: {collapsed!r}"

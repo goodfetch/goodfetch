@@ -15,7 +15,7 @@ use goodfetch_protocol::page::lend::{
 };
 use serde_json::json;
 
-use super::{Pages, check_chromium_family, in_call};
+use super::{Pages, check_chromium_family, check_lease, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, LendEndpoint, LendStart};
@@ -109,6 +109,7 @@ impl Pages {
             "lending a page (`page.lend()`) is only available on Chromium, not Firefox or WebKit (ADR 0089)",
             "use a Chromium browser to lend a page",
         )?;
+        check_lease(&page, PAGE_LEND.name)?;
 
         // Effect window counts bodies as sent from the start of page.lend and
         // for any Effect opened while lent (ADR 0106, #749).

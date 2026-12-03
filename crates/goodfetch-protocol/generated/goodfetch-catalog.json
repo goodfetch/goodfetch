@@ -11334,6 +11334,18 @@
           "arrived_in": "0.1",
           "description": "Its URL.",
           "type": "string"
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InFlightWait"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "While the request waits for a navigation gate's permit, why it waits\nand the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093\nand 0102)."
         }
       },
       "required": [
@@ -11342,6 +11354,32 @@
         "phase",
         "attempt",
         "started_at"
+      ],
+      "type": "object"
+    },
+    "InFlightWait": {
+      "description": "Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):\nthe reason and the setting behind it, as a [`WaitGroup`] carries them.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "The reason, such as [`DOMAIN_DELAY`], [`CRAWL_DELAY`],\n[`DOMAIN_CONCURRENCY`], [`BACKOFF`], [`ROBOTS_TXT`] or\n[`POLITENESS_FILE`]; a reason a newer engine sends is kept as it came.",
+          "type": "string"
+        },
+        "setting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The setting behind the wait, with its value and the layer that set\nit, as a [`WaitGroup`]'s `setting` names one; none when no setting\nsets it."
+        }
+      },
+      "required": [
+        "reason"
       ],
       "type": "object"
     },

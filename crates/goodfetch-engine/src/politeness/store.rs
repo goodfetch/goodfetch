@@ -280,40 +280,66 @@ pub struct HeartbeatAck {
     pub live_engines: u64,
 }
 
+/// One Lua script with its static source kept for key-routed `EVAL` fallback
+/// when a server answers `NOSCRIPT`.
+#[derive(Clone)]
+struct LuaScript {
+    source: &'static str,
+    script: Script,
+}
+
+impl LuaScript {
+    fn new(source: &'static str) -> Self {
+        Self {
+            source,
+            script: Script::new(source),
+        }
+    }
+
+    fn hash(&self) -> &str {
+        self.script.get_hash()
+    }
+
+    async fn load(&self, connection: &mut StoreConnection) -> Result<(), StoreError> {
+        self.script.prepare_invoke().load_async(connection).await?;
+        Ok(())
+    }
+}
+
 /// The scripts, each loaded once per store.
 #[derive(Clone)]
 struct Scripts {
-    take: Script,
-    renew: Script,
-    give_back: Script,
-    pace: Script,
-    delegate: Script,
-    renew_delegation: Script,
-    release_delegation: Script,
-    peek_shared: Script,
-    take_shared: Script,
-    give_back_shared: Script,
-    save_state: Script,
-    heartbeat: Script,
-    leave_engine: Script,
+    take: LuaScript,
+    renew: LuaScript,
+    give_back: LuaScript,
+    pace: LuaScript,
+    delegate: LuaScript,
+    renew_delegation: LuaScript,
+    release_delegation: LuaScript,
+    peek_shared: LuaScript,
+    take_shared: LuaScript,
+    give_back_shared: LuaScript,
+    save_state: LuaScript,
+    heartbeat: LuaScript,
+    leave_engine: LuaScript,
 }
 
 impl Scripts {
     fn new() -> Self {
         Self {
-            take: Script::new(include_str!("store/take.lua")),
-            renew: Script::new(include_str!("store/renew.lua")),
-            give_back: Script::new(include_str!("store/give_back.lua")),
-            pace: Script::new(include_str!("store/pace.lua")),
-            delegate: Script::new(include_str!("store/delegate.lua")),
-            renew_delegation: Script::new(include_str!("store/renew_delegation.lua")),
-            release_delegation: Script::new(include_str!("store/release_delegation.lua")),
-            peek_shared: Script::new(include_str!("store/peek_shared.lua")),
-            take_shared: Script::new(include_str!("store/take_shared.lua")),
-            give_back_shared: Script::new(include_str!("store/give_back_shared.lua")),
-            save_state: Script::new(include_str!("store/save_state.lua")),
-            heartbeat: Script::new(include_str!("store/heartbeat.lua")),
-            leave_engine: Script::new(include_str!("store/leave_engine.lua")),
+            take: LuaScript::new(include_str!("store/take.lua")),
+            renew: LuaScript::new(include_str!("store/renew.lua")),
+            give_back: LuaScript::new(include_str!("store/give_back.lua")),
+            pace: LuaScript::new(include_str!("store/pace.lua")),
+            delegate: LuaScript::new(include_str!("store/delegate.lua")),
+            renew_delegation: LuaScript::new(include_str!("store/renew_delegation.lua")),
+            release_delegation: LuaScript::new(include_str!("store/release_delegation.lua")),
+            peek_shared: LuaScript::new(include_str!("store/peek_shared.lua")),
+            take_shared: LuaScript::new(include_str!("store/take_shared.lua")),
+            give_back_shared: LuaScript::new(include_str!("store/give_back_shared.lua")),
+            save_state: LuaScript::new(include_str!("store/save_state.lua")),
+            heartbeat: LuaScript::new(include_str!("store/heartbeat.lua")),
+            leave_engine: LuaScript::new(include_str!("store/leave_engine.lua")),
         }
     }
 
@@ -334,7 +360,7 @@ impl Scripts {
             &self.heartbeat,
             &self.leave_engine,
         ] {
-            script.prepare_invoke().load_async(connection).await?;
+            script.load(connection).await?;
         }
         Ok(())
     }
@@ -406,6 +432,34 @@ enum ScriptArg<'a> {
     U64(u64),
     U32(u32),
     Usize(usize),
+}
+
+fn script_command(verb: &str, head: &str, keys: &[String], args: &[ScriptArg<'_>]) -> redis::Cmd {
+    let mut cmd = redis::cmd(verb);
+    cmd.arg(head).arg(keys.len());
+    for key in keys {
+        cmd.arg(key);
+    }
+    for arg in args {
+        match arg {
+            ScriptArg::Str(s) => {
+                cmd.arg(*s);
+            }
+            ScriptArg::Bytes(b) => {
+                cmd.arg(*b);
+            }
+            ScriptArg::U64(n) => {
+                cmd.arg(*n);
+            }
+            ScriptArg::U32(n) => {
+                cmd.arg(*n);
+            }
+            ScriptArg::Usize(n) => {
+                cmd.arg(*n);
+            }
+        }
+    }
+    cmd
 }
 
 impl fmt::Debug for PolitenessStore {
@@ -546,39 +600,27 @@ impl PolitenessStore {
             .map_err(StoreError::from)
     }
 
-    /// Runs `script` by `EVALSHA`, reloading it once and counting
-    /// [`Row::PolitenessScriptSends`] if the server answers `NOSCRIPT`
+    /// Runs `script` by `EVALSHA`, falling back to key-routed `EVAL` and
+    /// counting [`Row::PolitenessScriptSends`] if the server answers `NOSCRIPT`
     /// (ADR 0140 `E6.script_sends`).
+    ///
+    /// Falling back to `EVAL` rather than `SCRIPT LOAD` + `EVALSHA` keeps the
+    /// fallback routed by `keys[0]` (so Valkey Cluster follows `MOVED`/`ASK`
+    /// redirects to the exact slot primary even if that node was omitted from
+    /// the client's cached `slot_map` during `AllNodes` fan-out), executes in
+    /// one round trip, and atomically populates that primary's script cache
+    /// for subsequent `EVALSHA` calls.
     async fn invoke_evalsha<T: redis::FromRedisValue>(
         &self,
-        script: &Script,
+        script: &LuaScript,
         keys: &[String],
         args: &[ScriptArg<'_>],
     ) -> Result<T, StoreError> {
-        let mut cmd = redis::cmd("EVALSHA");
-        cmd.arg(script.get_hash()).arg(keys.len());
-        for key in keys {
-            cmd.arg(key);
-        }
-        for arg in args {
-            match arg {
-                ScriptArg::Str(s) => {
-                    cmd.arg(*s);
-                }
-                ScriptArg::Bytes(b) => {
-                    cmd.arg(*b);
-                }
-                ScriptArg::U64(n) => {
-                    cmd.arg(*n);
-                }
-                ScriptArg::U32(n) => {
-                    cmd.arg(*n);
-                }
-                ScriptArg::Usize(n) => {
-                    cmd.arg(*n);
-                }
-            }
-        }
+        debug_assert!(
+            !keys.is_empty(),
+            "every Politeness script must pass at least one key for Cluster slot routing"
+        );
+        let cmd = script_command("EVALSHA", script.hash(), keys, args);
         let mut connection = self.connection.clone();
         match tokio::time::timeout(self.command_timeout, cmd.query_async::<T>(&mut connection))
             .await
@@ -586,9 +628,8 @@ impl PolitenessStore {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if error.code() == Some("NOSCRIPT") => {
                 self.work.count(Row::PolitenessScriptSends);
-                self.timed(script.prepare_invoke().load_async(&mut connection))
-                    .await?;
-                self.timed(cmd.query_async::<T>(&mut connection)).await
+                let eval_cmd = script_command("EVAL", script.source, keys, args);
+                self.timed(eval_cmd.query_async::<T>(&mut connection)).await
             }
             Ok(Err(error)) => Err(StoreError::from(error)),
             Err(_) => Err(timeout_error()),

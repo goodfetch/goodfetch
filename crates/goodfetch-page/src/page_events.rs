@@ -1127,6 +1127,52 @@ impl PageEvents {
         }
     }
 
+    /// The browser's ID of `request_id` (matching the main frame document's
+    /// loader ID).
+    pub(crate) fn loader_of(request_id: &str) -> &str {
+        browser_id(request_id)
+    }
+
+    /// Waits until the main frame commits a document whose loader differs from
+    /// `after_loader` and reaches `state`, answering `(loader, response,
+    /// received)`. Returns `None` if the page's event stream closes first.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting with no side effects.
+    pub(crate) async fn wait_for_new_document(
+        &self,
+        after_loader: &str,
+        state: goodfetch_protocol::page::waits::LoadState,
+    ) -> Option<(String, PageResponse, SystemTime)> {
+        let mut doc = self.shared.document.subscribe();
+        loop {
+            let reached = {
+                let current = doc.borrow_and_update();
+                current
+                    .loader()
+                    .filter(|loader| loader.as_str() != after_loader)
+                    .filter(|_| current.reached(state))
+                    .cloned()
+            };
+            if let Some(loader) = reached {
+                let response = {
+                    let guard = lock(&self.shared.state);
+                    guard
+                        .requests
+                        .get(&loader)
+                        .and_then(|tracked| tracked.response.clone().zip(tracked.answered_at))
+                };
+                if let Some((response, received)) = response {
+                    return Some((loader, response, received));
+                }
+            }
+            if doc.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
     /// Snapshots the current main-frame document generation so a later
     /// [`Self::wait_for_document_change_since`] catches any commit that
     /// occurred in between (ADR 0143).

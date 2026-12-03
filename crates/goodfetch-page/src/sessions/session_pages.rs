@@ -206,6 +206,7 @@ impl TakenIn {
                     init_scripts,
                     interception,
                     recovery: crate::page_owner::PageRecovery::default(),
+                    challenge: crate::page_owner::PageChallenge::default(),
                     wall_ask: crate::wall_state::WallAskSlot::default(),
                 },
                 tasks: self.tasks.clone(),

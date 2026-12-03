@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 
 use goodfetch_collie::settings::{Settings, browser, network, proxy};
 use goodfetch_collie::{
-    Collie, Error, ErrorCode, FieldLocator, FieldTransform, PageField, Response, UnreadField,
-    UnreadReason, ValueField, blocking,
+    AriaRole, Collie, Error, ErrorCode, FieldLocator, FieldTransform, PageField, Response,
+    RoleOptions, TextMatch, TextOptions, UnreadField, UnreadReason, ValueField, blocking,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
+use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::emulation::{
     DeviceScaleFactor, Geolocation, NetworkThrottle, Viewport,
 };
@@ -911,4 +912,114 @@ fn session_browser_setup_is_observed_on_a_proving_ground_page() {
     case.check("network.throttle offline prevents navigation", || {
         assert!(offline_failed, "offline navigation must fail");
     });
+}
+
+fn select_value(value: &str) -> SelectOption {
+    SelectOption {
+        value: Some(value.to_owned()),
+        label: None,
+        index: None,
+    }
+}
+
+/// Dependent-fields form (`quotes/1`) filled and read through semantic
+/// locators without a sleep, judged by the Proving ground's oracle (ADR 0085).
+/// Covers: story:11-78, story:11-79, story:11-80, operation:locator.select_option, operation:locator.fill, operation:locator.click, operation:locator.count
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#[test]
+fn dependent_fields_quotes_form_is_filled_without_sleep_and_verified_by_oracle() {
+    let env = TestEnv::new();
+    let proving_ground = proving_ground(&env);
+    let search = proving_ground.start_url("quotes/1").unwrap();
+    let (count, items_len, records) = real_time_runtime().block_on(async {
+        let collie = Collie::connect(options(&env)).await.unwrap();
+        let run = collie.start().await.unwrap();
+        let page = run.new_page().await.unwrap();
+        page.goto(&search).await.unwrap();
+
+        page.get_by_label("Author", TextOptions::default())
+            .select_option(vec![select_value("Cleo Marsh")])
+            .await
+            .unwrap();
+        page.get_by_label("Tag", TextOptions::default().exact(true))
+            .select_option(vec![select_value("inspirational")])
+            .await
+            .unwrap();
+        page.get_by_label("Confirm the tag", TextOptions::default())
+            .fill("inspirational")
+            .await
+            .unwrap();
+        page.get_by_role(AriaRole::Button, RoleOptions::default().name("Search"))
+            .click()
+            .await
+            .unwrap();
+
+        let alert = page.get_by_role(AriaRole::Alert, RoleOptions::default());
+        alert.wait_for().await.unwrap();
+        let alert_text = alert
+            .evaluate_all("(els) => els[0]?.textContent?.trim() ?? ''")
+            .await
+            .unwrap()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .expect("alert text");
+        let code = alert_text
+            .strip_prefix("Type ")
+            .and_then(|rest| rest.strip_suffix(" to confirm the tag."))
+            .unwrap_or_else(|| panic!("unexpected alert text: {alert_text}"));
+
+        page.get_by_label("Confirm the tag", TextOptions::default())
+            .fill(code)
+            .await
+            .unwrap();
+        page.get_by_role(AriaRole::Button, RoleOptions::default().name("Search"))
+            .click()
+            .await
+            .unwrap();
+
+        page.get_by_role(
+            AriaRole::Heading,
+            RoleOptions::default().name(TextMatch::regex("Quotes by Cleo Marsh")),
+        )
+        .wait_for()
+        .await
+        .unwrap();
+
+        let quotes = page.locator("ul.quotes li.quote");
+        let count = quotes.count().await.unwrap();
+        let items_len = quotes.all().await.unwrap().len();
+        let records_value = quotes
+            .evaluate_all(
+                "(els) => els.map((el) => ({ \
+                    id: el.dataset.id, \
+                    text: el.querySelector('.text')?.textContent ?? '', \
+                    author: el.querySelector('.author')?.textContent ?? '', \
+                    tag: el.querySelector('.tag')?.textContent ?? '' \
+                }))",
+            )
+            .await
+            .unwrap()
+            .expect("quote records");
+        let records = records_value
+            .as_array()
+            .cloned()
+            .expect("quote records array");
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        (count, items_len, records)
+    });
+
+    assert!(count >= 1, "expected at least one quote");
+    assert_eq!(
+        u64::try_from(items_len).unwrap(),
+        count,
+        "`all()` returns one locator per `count()` match"
+    );
+    let answer = proving_ground
+        .judge_records("quotes/1", ToolStatus::Success, &records)
+        .unwrap();
+    assert_eq!(answer["outcome"], "verified", "{answer}");
 }

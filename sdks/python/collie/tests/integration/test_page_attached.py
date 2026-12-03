@@ -9,6 +9,7 @@ ground (`with_browser`). `goto`, `reload`, `go_back`, `go_forward` and
 `page.test.ts` are its twins.
 """
 
+import re
 from collections.abc import Mapping
 from typing import cast
 from urllib.parse import urljoin
@@ -24,7 +25,11 @@ from goodfetch_collie import (
     SettingInvalidError,
     TooManyRedirectsError,
 )
-from goodfetch_collie_client.generated.models import FormatsRequest, PageField
+from goodfetch_collie_client.generated.models import (
+    FormatsRequest,
+    PageField,
+    SelectOption,
+)
 from goodfetch_test_support import ClientCaseRecord, ProvingGround, Way, three_ways
 
 FETCH_EDGE = "fetch-edge.test"
@@ -503,3 +508,76 @@ async def test_page_request_follows_its_max_redirects_and_refuses_a_count_above_
             3,
             {"kind": "option", "name": "max_redirects", "count": 3},
         )
+
+
+@pytest.mark.covers(
+    "story:11-78",
+    "story:11-79",
+    "story:11-80",
+    "operation:locator.select_option",
+    "operation:locator.fill",
+    "operation:locator.click",
+    "operation:locator.count",
+)
+@three_ways
+async def test_dependent_fields_quotes_form_is_filled_without_sleep_and_verified(
+    way: Way,
+    env: Mapping[str, str],
+    proving_ground: ProvingGround,
+) -> None:
+    """Dependent-fields `quotes/1` form filled without sleep and verified by oracle."""
+    search = await start_url(proving_ground, "quotes/1")
+    collie = await open_collie(way, env)
+    run = await collie.start()
+    page = await run.new_page()
+    await page.goto(search)
+
+    author = page.get_by_label("Author")
+    await way.api(author, author).select_option([SelectOption(value="Cleo Marsh")])
+    tag = page.get_by_label("Tag", exact=True)
+    await way.api(tag, tag).select_option([SelectOption(value="inspirational")])
+    confirm = page.get_by_label("Confirm the tag")
+    await way.api(confirm, confirm).fill("inspirational")
+    submit = page.get_by_role("button", name="Search")
+    await way.api(submit, submit).click()
+
+    alert = page.get_by_role("alert")
+    alert_api = way.api(alert, alert)
+    await alert_api.wait_for()
+    alert_text = await alert_api.evaluate_all(
+        "(els) => els[0]?.textContent?.trim() ?? ''"
+    )
+    assert isinstance(alert_text, str)
+    match = re.fullmatch(r"Type (.+) to confirm the tag\.", alert_text)
+    assert match is not None, f"unexpected alert text: {alert_text!r}"
+
+    await way.api(confirm, confirm).fill(match.group(1))
+    await way.api(submit, submit).click()
+
+    heading = page.get_by_role("heading", name=re.compile(r"Quotes by Cleo Marsh"))
+    await way.api(heading, heading).wait_for()
+
+    quotes = locator_on(way, page, "ul.quotes li.quote")
+    count = await quotes.count()
+    items = await quotes.all()
+    assert count >= 1
+    assert len(items) == count
+
+    evaluated = await quotes.evaluate_all(
+        "(els) => els.map((el) => ({ "
+        "id: el.dataset.id, "
+        "text: el.querySelector('.text')?.textContent ?? '', "
+        "author: el.querySelector('.author')?.textContent ?? '', "
+        "tag: el.querySelector('.tag')?.textContent ?? '' "
+        "}))"
+    )
+    assert isinstance(evaluated, list)
+    records = cast("list[dict[str, object]]", evaluated)
+    await run.finish()
+    await collie.close()
+
+    answer = await anyio.to_thread.run_sync(
+        proving_ground.judge,
+        {"task": "quotes/1", "status": "success", "records": records},
+    )
+    assert answer.outcome == "verified", answer

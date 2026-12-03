@@ -246,30 +246,94 @@ fn stale_commit_settle_clears_in_flight_and_updates_whole(
 }
 
 /// A stale `gone` still removes the item from `Whole` without re-inserting a
-/// `Gone` overlay entry, and a stale `added` does not re-insert into `known`.
+/// `Gone` overlay entry.
 #[test]
-fn stale_commit_gone_and_added_update_whole_without_polluting_known() {
+fn stale_commit_gone_updates_whole_without_polluting_known() {
     let mut kept = kept(BUDGET);
-    let first = leased(0, 1);
-    let first_id = first.crawl_request.id.clone();
-    kept.added(first, 1, || 0);
+    let item = leased(0, 1);
+    let id = item.crawl_request.id.clone();
+    kept.added(item, 1, || 0);
     kept.seen(5);
 
-    kept.gone(first_id.clone(), 2);
-    assert!(!kept.holds(&first_id));
+    kept.gone(id.clone(), 2);
+
+    assert!(!kept.holds(&id));
     assert!(
         kept.whole(|| 0)
             .is_some_and(|whole| whole.pending(10).is_empty()),
         "stale gone must still remove the item from Whole"
     );
+}
 
-    let second = leased(1, 1);
-    let second_id = second.crawl_request.id.clone();
-    kept.added(second, 3, || 0);
+/// A stale `added` still inserts into `Whole` without re-inserting into `known`.
+#[test]
+fn stale_commit_added_updates_whole_without_polluting_known() {
+    let mut kept = kept(BUDGET);
+    let item = leased(1, 1);
+    let id = item.crawl_request.id.clone();
+    kept.seen(5);
+
+    kept.added(item, 3, || 0);
+
     assert_eq!(kept.pending(None).count(), 0);
     assert!(
         kept.whole(|| 0)
-            .is_some_and(|whole| whole.pending(10) == vec![second_id]),
+            .is_some_and(|whole| whole.pending(10) == vec![id]),
         "stale added must still insert into Whole"
     );
+}
+
+/// A `gone` stamped with an earlier commit (e.g. from `Teacher::teach` inside
+/// the same transaction that committed the barrier admission) must clear a
+/// `Pending` entry stamped with the post-commit count instead of leaving it
+/// leasable.
+#[test]
+fn stale_commit_gone_clears_newer_pending_without_polluting_known() {
+    let mut kept = kept(BUDGET);
+    let item = leased(0, 1);
+    let id = item.crawl_request.id.clone();
+    kept.added(item, 6, || 0);
+
+    kept.gone(id.clone(), 5);
+
+    assert!(!kept.holds(&id));
+    assert_eq!(kept.pending(None).count(), 0);
+    assert!(matches!(kept.leasing(&id), Leasing::Unknown));
+    assert!(
+        kept.whole(|| 0)
+            .is_some_and(|whole| whole.pending(10).is_empty()),
+        "stale gone must also remove the item from Whole"
+    );
+}
+
+/// A stale `gone` must preserve an `InFlight` claim so the running attempt's
+/// settlement remains authoritative.
+#[test]
+fn stale_commit_gone_preserves_in_flight_claim() {
+    let mut kept = kept(BUDGET);
+    let item = leased(0, 1);
+    let id = item.crawl_request.id.clone();
+    kept.added(item, 6, || 0);
+    kept.claimed(id.clone());
+
+    kept.gone(id.clone(), 5);
+
+    assert!(kept.holds(&id));
+    assert_eq!(kept.held(), 1);
+    assert!(matches!(kept.leasing(&id), Leasing::Unleasable));
+}
+
+/// A stale `settled` must not delete a newer `Pending` entry in `known`
+/// (e.g. when a readmission or give-back overtook an older settlement).
+#[test]
+fn stale_commit_settled_preserves_newer_pending_entry() {
+    let mut kept = kept(BUDGET);
+    let item = leased(0, 1);
+    let id = item.crawl_request.id.clone();
+    kept.added(item.clone(), 6, || 0);
+
+    kept.settled(item, Again::Not, 5, || 0);
+
+    assert_eq!(kept.pending(None).count(), 1);
+    assert!(matches!(kept.leasing(&id), Leasing::Kept(_)));
 }

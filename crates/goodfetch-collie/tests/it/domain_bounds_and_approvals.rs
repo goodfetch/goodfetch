@@ -952,3 +952,162 @@ fn model_and_recipe_login_actions_and_unlisted_navigations_wait_for_person_appro
 
     chrome.stop();
 }
+
+/// `identity.import` fails closed with `setting_invalid` when machine settings
+/// cannot be resolved instead of falling back to an unrestricted source policy
+/// (F-08).
+///
+/// Covers: operation:identity.import, error:setting_invalid
+#[test]
+fn identity_import_fails_closed_when_machine_settings_are_corrupt() {
+    let env = TestEnv::new();
+    env.user_configuration("not valid toml = [[\n");
+    let cache = browser_cache(&env).unwrap();
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+
+    let reply = program.call(
+        "identity.import",
+        &json!({
+            "name": "corrupt-settings-import",
+            "source": {
+                "kind": "cookie_header",
+                "header": "sid=abc123",
+                "domain": SITE,
+            }
+        }),
+    );
+    assert_eq!(
+        error_code(&reply),
+        "setting_invalid",
+        "corrupt machine settings must fail closed on identity.import: {reply}"
+    );
+    let _ = program.engine.finish();
+}
+
+/// Direct person overwrites of an existing Saved identity with wider domains
+/// through either `identity.import` or `session.save_identity` are recorded as
+/// `session_source_domains_widened` in the Audit log (F-15).
+///
+/// Covers: story:5-72, operation:identity.import, operation:session.save_identity, operation:audit.export
+#[test]
+fn direct_person_import_and_save_identity_widening_are_audited() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = Site::start();
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+
+    // 1. Direct person `identity.import` overwriting an existing Saved identity
+    //    with an additional domain (`OTHER`) writes `session_source_domains_widened`.
+    let first_import = program.call(
+        "identity.import",
+        &json!({
+            "name": "person-widened-import",
+            "source": {
+                "kind": "cookie_header",
+                "header": "sid=one",
+                "domain": SITE,
+            }
+        }),
+    );
+    assert!(first_import.get("result").is_some(), "{first_import}");
+
+    let widened_state_path = env.folder().join("widened-state.json");
+    std::fs::write(
+        &widened_state_path,
+        json!({
+            "cookies": [
+                { "name": "sid", "value": "one", "domain": SITE, "path": "/" },
+                { "name": "other_sid", "value": "two", "domain": OTHER, "path": "/" }
+            ],
+            "origins": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let second_import = program.call(
+        "identity.import",
+        &json!({
+            "name": "person-widened-import",
+            "source": {
+                "kind": "state_file",
+                "path": widened_state_path.display().to_string(),
+            }
+        }),
+    );
+    assert!(second_import.get("result").is_some(), "{second_import}");
+
+    // 2. Direct person `session.save_identity` overwriting an existing Saved
+    //    identity with an additional domain (`OTHER`) also writes
+    //    `session_source_domains_widened`.
+    let started = program.call(
+        "run.start",
+        &json!({
+            "run_id": "person-widening",
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "network": {
+                    "resolve": {
+                        SITE: ["127.0.0.1"],
+                        OTHER: ["127.0.0.1"],
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let created = program.call("run.new_page", &json!({ "run_id": "person-widening" }));
+    let session_id = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let page_id = created["result"]["page_id"].as_str().unwrap().to_owned();
+
+    let nav1 = program.call(
+        "page.goto",
+        &json!({ "page_id": page_id, "url": site.url(SITE, "/") }),
+    );
+    assert_eq!(nav1["result"]["response"]["status"], json!(200), "{nav1}");
+    let _ = program.call(
+        "page.evaluate",
+        &json!({ "page_id": page_id, "function": "() => { document.cookie = 'a=1; path=/'; }" }),
+    );
+    let save1 = program.call(
+        "session.save_identity",
+        &json!({ "session_id": session_id, "name": "person-widened-save" }),
+    );
+    assert!(save1.get("result").is_some(), "{save1}");
+
+    let nav2 = program.call(
+        "page.goto",
+        &json!({ "page_id": page_id, "url": site.url(OTHER, "/") }),
+    );
+    assert_eq!(nav2["result"]["response"]["status"], json!(200), "{nav2}");
+    let _ = program.call(
+        "page.evaluate",
+        &json!({ "page_id": page_id, "function": "() => { document.cookie = 'b=2; path=/'; }" }),
+    );
+    let save2 = program.call(
+        "session.save_identity",
+        &json!({ "session_id": session_id, "name": "person-widened-save" }),
+    );
+    assert!(save2.get("result").is_some(), "{save2}");
+
+    let exported = program.call("audit.export", &json!({}));
+    let entries = exported["result"]["entries"].as_array().unwrap();
+    for identity_name in ["person-widened-import", "person-widened-save"] {
+        let entry = entries
+            .iter()
+            .find(|e| {
+                e["kind"] == json!("session_source_domains_widened")
+                    && e["details"]["scope"] == json!("saved_identity")
+                    && e["details"]["identity_name"] == json!(identity_name)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected session_source_domains_widened for `{identity_name}` in Audit log: {entries:#?}"
+                )
+            });
+        assert_eq!(entry["actor"]["kind"], json!("person"), "{entry}");
+        assert_eq!(entry["details"]["added"], json!([OTHER]), "{entry}");
+        assert_eq!(entry["details"]["before"], json!([SITE]), "{entry}");
+    }
+
+    program.finish("person-widening");
+}

@@ -338,6 +338,68 @@ impl Drop for FixtureServer {
     }
 }
 
+fn wait_until_eval(
+    client: &mut DaemonClient,
+    page: &str,
+    poll_id: &mut i64,
+    function: &str,
+    label: &str,
+    predicate: impl Fn(&Value) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        *poll_id += 1;
+        let reply = client.call(
+            *poll_id,
+            "page.evaluate",
+            &json!({ "page_id": page, "function": function }),
+        );
+        if predicate(&reply["result"]["value"]) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}: {reply}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_person_consent_audit(client: &mut DaemonClient, poll_id: &mut i64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        *poll_id += 1;
+        let audit_check = client.call(*poll_id, "audit.export", &json!({}));
+        let recorded = audit_check["result"]["entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["kind"] == json!("consent_wall_accepted")
+                        && entry["details"]["answer"] == json!("accepted_by_person")
+                })
+            });
+        if recorded {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for consent_wall_accepted audit entry: {audit_check}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn assert_human_pause_still_waiting(client: &mut DaemonClient, pause_done: &AtomicBool) {
+    let listed = client.call(100, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+    let still_paused = listed["result"]["items"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    assert!(
+        still_paused && !pause_done.load(Ordering::Acquire),
+        "page.pause() must not resume when Page check still fails on hand_back: {listed}"
+    );
+}
+
 /// Taking control of a login Human pause through the Live view channel:
 /// - handing back while the Session's declared Page check still fails returns
 ///   control to `waiting` without resuming `page.pause()`;
@@ -424,17 +486,21 @@ fn taking_control_of_a_login_pause_logs_in_hands_back_and_resolves_by_until() {
     // control returns to `waiting`, and `page.pause()` keeps waiting.
     take_control(&mut viewer);
     hand_back_expecting(&mut viewer, "waiting");
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        !pause_done.load(Ordering::Acquire),
-        "page.pause() must not resume when Page check still fails on hand_back"
-    );
+    assert_human_pause_still_waiting(&mut client, &pause_done);
 
     // Take control again, click Sign in via Live view input -> navigates to /dashboard.
     take_control(&mut viewer);
     click_at(&mut viewer, 100.0, 44.0);
     wait_for_count(&server.dashboard_hits, 1, "dashboard login hit");
-    std::thread::sleep(Duration::from_millis(150));
+    let mut poll_id: i64 = 101;
+    wait_until_eval(
+        &mut client,
+        &page,
+        &mut poll_id,
+        "() => location.pathname",
+        "/dashboard navigation to commit",
+        |v| *v == json!("/dashboard"),
+    );
 
     // Hand back now that Page check passes -> automation resumes and page.pause() returns!
     hand_back_expecting(&mut viewer, "automation");
@@ -609,7 +675,15 @@ fn person_consent_answer_during_control_stops_runner_and_records_for_session_onl
     // Click the link to /consent via Live view input while in control.
     click_at(&mut viewer, 100.0, 44.0);
     wait_for_count(&server.consent_hits, 1, "consent page hit");
-    std::thread::sleep(Duration::from_millis(600));
+    let mut poll_id: i64 = 100;
+    wait_until_eval(
+        &mut client,
+        &page,
+        &mut poll_id,
+        "async () => { if (document.readyState !== 'complete' || !document.getElementById('banner')) return false; await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))); return true; }",
+        "/consent banner to render",
+        |v| *v == json!(true),
+    );
 
     let before_click = client.call(
         4,
@@ -634,31 +708,21 @@ fn person_consent_answer_during_control_stops_runner_and_records_for_session_onl
 
     // Person clicks "Accept all" via Live view input.
     click_at(&mut viewer, 100.0, 164.0);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = client.call(
-            5,
-            "page.evaluate",
-            &json!({
-                "page_id": page,
-                "function": "() => ({ banner: document.getElementById('banner') !== null, cookie: document.cookie })"
-            }),
-        );
-        if state["result"]["value"]["banner"] == json!(false)
-            && state["result"]["value"]["cookie"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("consent_choice=accepted")
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "person's Accept all click did not take effect: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(250));
+    wait_until_eval(
+        &mut client,
+        &page,
+        &mut poll_id,
+        "() => ({ banner: document.getElementById('banner') !== null, cookie: document.cookie })",
+        "person's Accept all click to take effect",
+        |v| {
+            v["banner"] == json!(false)
+                && v["cookie"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("consent_choice=accepted")
+        },
+    );
+    wait_for_person_consent_audit(&mut client, &mut poll_id);
 
     hand_back_expecting(&mut viewer, "automation");
     drop(viewer);

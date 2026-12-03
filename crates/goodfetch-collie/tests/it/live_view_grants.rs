@@ -479,6 +479,14 @@ impl GrantConsentServer {
                                     r#"<!doctype html><html><body style="margin:0"><main><button id="finish" type="button" style="position:fixed;left:20px;top:20px;width:160px;height:48px" onclick="const d=document.createElement('div'); d.id='done-marker'; d.textContent='Finished'; document.body.appendChild(d);">Complete login</button></main><div id="banner" role="dialog" aria-modal="true" style="position:fixed;inset:0;background:#fff;padding:20px;z-index:9999"><p>We use cookies and similar technologies to improve your experience, personalize content, and analyze site traffic. Please accept or reject cookies.</p><button id="accept" type="button" style="position:fixed;left:20px;top:140px;width:160px;height:48px" onclick="document.cookie='consent_choice=accepted; path=/'; document.getElementById('banner').remove();">Accept all</button><button id="reject" type="button" style="position:fixed;left:220px;top:140px;width:160px;height:48px" onclick="document.cookie='consent_choice=rejected; path=/'; document.getElementById('banner').remove();">Reject all</button></div></body></html>"#,
                                 )
                             }
+                            "/login" => (
+                                "200 OK",
+                                r#"<!doctype html><html><body style="margin:0"><a id="sign-in" href="/dashboard" style="position:fixed;left:20px;top:20px;width:160px;height:48px;display:block;background:#eee">Sign in</a></body></html>"#,
+                            ),
+                            "/dashboard" => (
+                                "200 OK",
+                                r#"<!doctype html><html><body style="margin:0"><h1>Dashboard</h1></body></html>"#,
+                            ),
                             _ => ("404 Not Found", "not found"),
                         };
                         let response = format!(
@@ -510,9 +518,67 @@ impl Drop for GrantConsentServer {
     }
 }
 
+fn wait_until_eval(
+    client: &mut goodfetch_test_client::DaemonClient,
+    page: &str,
+    poll_id: &mut i64,
+    function: &str,
+    label: &str,
+    predicate: impl Fn(&Value) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        *poll_id += 1;
+        let reply = client.call(
+            *poll_id,
+            "page.evaluate",
+            &json!({ "page_id": page, "function": function }),
+        );
+        if predicate(&reply["result"]["value"]) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}: {reply}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_grant_consent_audit(
+    client: &mut goodfetch_test_client::DaemonClient,
+    poll_id: &mut i64,
+    grant_id: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        *poll_id += 1;
+        let audit = client.call(*poll_id, "audit.export", &json!({}));
+        let recorded = audit["result"]["entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    e["kind"] == json!("consent_wall_accepted")
+                        && e["details"]["grant_id"] == json!(grant_id)
+                })
+            });
+        if recorded {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for consent_wall_accepted under grant `{grant_id}`: {audit}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn drive_control_grant_through_pause_and_consent(
     ws: &mut WebSocket<TcpStream>,
+    client: &mut goodfetch_test_client::DaemonClient,
     session: &str,
+    page: &str,
+    grant_id: &str,
     pause_thread: &std::thread::JoinHandle<Value>,
     server: &GrantConsentServer,
 ) {
@@ -567,11 +633,34 @@ fn drive_control_grant_through_pause_and_consent(
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    std::thread::sleep(Duration::from_millis(400));
+
+    let mut poll_id: i64 = 100;
+    wait_until_eval(
+        client,
+        page,
+        &mut poll_id,
+        "() => document.readyState === 'complete' && document.getElementById('accept') !== null",
+        "consent banner button to render",
+        |v| *v == json!(true),
+    );
 
     // Click "Accept all" on consent dialog while holding grant control.
     click_at(ws, 100.0, 164.0);
-    std::thread::sleep(Duration::from_millis(500));
+    wait_until_eval(
+        client,
+        page,
+        &mut poll_id,
+        "() => ({ banner: document.getElementById('banner') !== null, cookie: document.cookie })",
+        "Accept all click to dismiss banner and set cookie",
+        |v| {
+            v["banner"] == json!(false)
+                && v["cookie"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("consent_choice=accepted")
+        },
+    );
+    wait_for_grant_consent_audit(client, &mut poll_id, grant_id);
 
     // Click "Complete login" to insert `#done-marker` so `until` holds.
     click_at(ws, 100.0, 44.0);
@@ -686,7 +775,15 @@ fn control_grant_resolves_pause_only_through_until_and_audits_consent() {
         &grant_token,
         &session,
     );
-    drive_control_grant_through_pause_and_consent(&mut ws, &session, &pause_thread, &server);
+    drive_control_grant_through_pause_and_consent(
+        &mut ws,
+        &mut client,
+        &session,
+        &page,
+        &grant_id,
+        &pause_thread,
+        &server,
+    );
 
     let pause_result = pause_thread.join().unwrap();
     assert_eq!(
@@ -844,4 +941,257 @@ fn session_live_cli_runs_in_pty_and_refuses_json_and_pipe() {
 
     let _ = client.call(4, "run.finish", &json!({ "run_id": "cli-live" }));
     drop(client);
+}
+
+fn take_control_grant(ws: &mut WebSocket<TcpStream>) {
+    send_json(ws, &json!({ "kind": "control", "act": "take" }));
+    assert_eq!(
+        await_kind(ws, "control_result")["outcome"]["status"],
+        json!("granted")
+    );
+    assert_eq!(await_kind(ws, "control")["holder"], json!("you"));
+}
+
+fn spawn_grant_pause(
+    endpoint: &DaemonEndpoint,
+    auth_token: &str,
+    page: &str,
+    reason: &str,
+) -> std::thread::JoinHandle<Value> {
+    let bg_endpoint = endpoint.clone();
+    let bg_page = page.to_owned();
+    let bg_token = auth_token.to_owned();
+    let bg_reason = reason.to_owned();
+    std::thread::spawn(move || {
+        let mut c = goodfetch_test_client::DaemonClient::opened(
+            &bg_endpoint,
+            &crate::daemon_hello(&bg_token),
+        );
+        c.call(
+            1,
+            "page.pause",
+            &json!({ "page_id": bg_page, "reason": bg_reason }),
+        )
+    })
+}
+
+fn assert_control_grant_resolves_page_check_pause(
+    client: &mut goodfetch_test_client::DaemonClient,
+    endpoint: &DaemonEndpoint,
+    address: SocketAddr,
+    auth_token: &str,
+    server: &GrantConsentServer,
+) {
+    let run_id = "grant-page-check";
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "session": {
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login" },
+                        "expected_page": { "kind": "glob", "pattern": "**/dashboard" }
+                    },
+                    "recovery": { "human_pause": false, "agent": false }
+                }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let created = client.call(2, "run.new_page", &json!({ "run_id": run_id }));
+    let session = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let page = created["result"]["page_id"].as_str().unwrap().to_owned();
+
+    let goto_login = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page, "url": format!("{}/login", server.base_url) }),
+    );
+    assert_eq!(
+        goto_login["error"]["data"]["code"],
+        json!("logged_out"),
+        "{goto_login}"
+    );
+
+    let grant = client.call(
+        4,
+        "session.grant_live_view",
+        &json!({
+            "session_id": session,
+            "mode": "control",
+            "ttl": 60_000,
+            "origins": ["http://127.0.0.1:4321"],
+        }),
+    );
+    assert!(grant.get("result").is_some(), "{grant}");
+    let grant_token = grant["result"]["token"].as_str().unwrap().to_owned();
+
+    let pause_thread = spawn_grant_pause(endpoint, auth_token, &page, "Sign in via grant");
+
+    let mut ws = open_grant_channel(
+        address,
+        Some("http://127.0.0.1:4321"),
+        &grant_token,
+        &session,
+    );
+    assert_eq!(await_kind(&mut ws, "opened")["session"], json!(session));
+    assert!(await_kind(&mut ws, "pause")["pause"].is_string());
+
+    // Hand back before logging in -> Page check still fails -> stays `waiting`.
+    take_control_grant(&mut ws);
+    send_json(&mut ws, &json!({ "kind": "control", "act": "hand_back" }));
+    assert_eq!(await_kind(&mut ws, "control")["holder"], json!("waiting"));
+    let listed = client.call(5, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+    assert!(
+        listed["result"]["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "pause must remain listed while Page check fails: {listed}"
+    );
+    assert!(!pause_thread.is_finished());
+
+    // Take control, click Sign in -> /dashboard, then hand back -> resolves!
+    take_control_grant(&mut ws);
+    click_at(&mut ws, 100.0, 44.0);
+    let mut poll_id: i64 = 100;
+    wait_until_eval(
+        client,
+        &page,
+        &mut poll_id,
+        "() => location.pathname",
+        "/dashboard navigation",
+        |v| *v == json!("/dashboard"),
+    );
+
+    send_json(&mut ws, &json!({ "kind": "control", "act": "hand_back" }));
+    assert_eq!(
+        await_kind(&mut ws, "control")["holder"],
+        json!("automation")
+    );
+    let pause_result = pause_thread.join().unwrap();
+    assert_eq!(
+        pause_result["result"]["resolved_by"],
+        json!("person"),
+        "control grant hand_back must resolve pause when active session.page_check passes: {pause_result}"
+    );
+    drop(ws);
+    let _ = client.call(6, "run.finish", &json!({ "run_id": run_id }));
+}
+
+fn assert_control_grant_keeps_bare_pause_waiting(
+    client: &mut goodfetch_test_client::DaemonClient,
+    endpoint: &DaemonEndpoint,
+    address: SocketAddr,
+    auth_token: &str,
+    server: &GrantConsentServer,
+) {
+    let run_id = "grant-bare-pause";
+    let started = client.call(
+        7,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": { "egress": { "private_ranges": ["127.0.0.0/8"] } }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let created = client.call(8, "run.new_page", &json!({ "run_id": run_id }));
+    let session = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let page = created["result"]["page_id"].as_str().unwrap().to_owned();
+    let goto_start = client.call(
+        9,
+        "page.goto",
+        &json!({ "page_id": page, "url": format!("{}/start", server.base_url) }),
+    );
+    assert!(goto_start.get("result").is_some(), "{goto_start}");
+
+    let grant = client.call(
+        10,
+        "session.grant_live_view",
+        &json!({
+            "session_id": session,
+            "mode": "control",
+            "ttl": 60_000,
+            "origins": ["http://127.0.0.1:4321"],
+        }),
+    );
+    assert!(grant.get("result").is_some(), "{grant}");
+    let grant_token = grant["result"]["token"].as_str().unwrap().to_owned();
+
+    let pause_thread = spawn_grant_pause(endpoint, auth_token, &page, "Bare pause");
+
+    let mut ws = open_grant_channel(
+        address,
+        Some("http://127.0.0.1:4321"),
+        &grant_token,
+        &session,
+    );
+    assert_eq!(await_kind(&mut ws, "opened")["session"], json!(session));
+    assert!(await_kind(&mut ws, "pause")["pause"].is_string());
+
+    send_json(&mut ws, &json!({ "kind": "control", "act": "take" }));
+    assert_eq!(
+        await_kind(&mut ws, "control_result")["outcome"]["status"],
+        json!("granted")
+    );
+    assert_eq!(await_kind(&mut ws, "control")["holder"], json!("you"));
+    send_json(&mut ws, &json!({ "kind": "control", "act": "hand_back" }));
+    assert_eq!(
+        await_kind(&mut ws, "control")["holder"],
+        json!("waiting"),
+        "control grant hand_back must keep a bare pause waiting"
+    );
+    let listed = client.call(11, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+    assert!(
+        listed["result"]["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "bare pause must remain listed after control grant hand_back: {listed}"
+    );
+    assert!(!pause_thread.is_finished());
+
+    drop(ws);
+    let _ = client.call(12, "run.stop", &json!({ "run_id": run_id }));
+    let _ = pause_thread.join().unwrap();
+}
+
+/// Covers: story:12-62, operation:session.grant_live_view
+#[test]
+fn control_grant_resolves_page_check_pause_on_hand_back_and_keeps_bare_pause_waiting() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let server = GrantConsentServer::start();
+    let cache = browser_cache(&env).unwrap();
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("`daemon run` listens on TCP");
+    };
+    let mut client = opened(&env, &endpoint);
+    let auth_token = crate::daemon_run::token(&env);
+
+    assert_control_grant_resolves_page_check_pause(
+        &mut client,
+        &endpoint,
+        address,
+        &auth_token,
+        &server,
+    );
+    assert_control_grant_keeps_bare_pause_waiting(
+        &mut client,
+        &endpoint,
+        address,
+        &auth_token,
+        &server,
+    );
+
+    drop(client);
+    assert!(daemon.terminate());
 }

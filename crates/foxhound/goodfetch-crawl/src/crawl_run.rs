@@ -144,7 +144,7 @@ impl CrawlRun {
     /// The record of the Run whose `parts` the registry handed the crawl
     /// in `context`, delivering to the Sinks of `sinks` its `settings`
     /// name, which [`CrawlRun::started`] starts.
-    fn of(
+    pub(crate) fn of(
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),

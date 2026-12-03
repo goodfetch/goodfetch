@@ -580,6 +580,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let sinks = runtime.sinks;
     let starting = tiers.clone();
     let serving = crawls.clone();
+    let run_handler_crawls = crawls.clone();
     let enqueuing = crawls.clone();
     let pushing = crawls.clone();
     let retrying = crawls.clone();
@@ -614,6 +615,10 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
+        .with_handler(crate::run_handler::handler(
+            run_handler_crawls,
+            tiers.clone(),
+        ))
         .with_handler(enqueue::handler(enqueuing, tiers.clone()))
         .with_handler(push::handler(pushing))
         .with_handler(read_links)

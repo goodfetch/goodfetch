@@ -673,6 +673,194 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttemptEffect": {
+      "description": "One declared Effect observed during a `crawl.run_handler` attempt\n(ADRs 0105 and 0106).",
+      "properties": {
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Effect key.",
+          "type": "string"
+        },
+        "output": {
+          "arrived_in": "0.1",
+          "description": "Its committed output, when in `journal`."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Its uncertainty reason, when `uncertain`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "arrived_in": "0.1",
+          "description": "Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,\netc.).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "state"
+      ],
+      "type": "object"
+    },
+    "AttemptEnd": {
+      "description": "How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).",
+      "oneOf": [
+        {
+          "description": "The handler returned normally.",
+          "properties": {
+            "kind": {
+              "const": "returned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt ended skipped (by handler or site rule).",
+          "properties": {
+            "kind": {
+              "const": "skipped",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The handler's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/SkipReason",
+              "arrived_in": "0.1",
+              "description": "Why it was skipped."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The handler requested a retry via `ctx.retry(...)`.",
+          "properties": {
+            "kind": {
+              "const": "retry_requested",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The handler's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A browser-only call escalated the attempt under `fetch.tier: auto`.",
+          "properties": {
+            "call": {
+              "arrived_in": "0.1",
+              "description": "The call name that triggered escalation (e.g. `screenshot`).",
+              "type": "string"
+            },
+            "kind": {
+              "const": "escalated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "call"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The document or handler ended blocked with a Block cause.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/BlockCause",
+              "arrived_in": "0.1",
+              "description": "Why the site refused it."
+            },
+            "kind": {
+              "const": "blocked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt failed with a typed error.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/AttemptEndError",
+              "arrived_in": "0.1",
+              "description": "The failure details."
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "open": true
+    },
+    "AttemptEndError": {
+      "description": "The error carried by [`AttemptEnd::Failed`] (ADR 0105).",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The Error code (`handler_failed`, `response_not_ok`,\n`response_unavailable`, `browser_required`, `record_invalid`, etc.).",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The error's typed details map.",
+          "type": "object"
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "The human-readable error message.",
+          "type": "string"
+        },
+        "retryable": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Whether the error is retryable.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
     "AttemptEndedDetails": {
       "description": "What `attempt_ended` details: why the attempt ended (ADR 0093).",
       "properties": {
@@ -4921,6 +5109,196 @@
         "id",
         "url",
         "label"
+      ],
+      "type": "object"
+    },
+    "CrawlRunHandlerParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.run_handler` takes (ADR 0105).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "attempt": {
+          "arrived_in": "0.1",
+          "description": "Which attempt number this is (1 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "datasets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DatasetDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Datasets, by name.",
+          "type": "object"
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Request depth (0 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "effects": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PriorEffectAnswer"
+          },
+          "arrived_in": "0.1",
+          "description": "Prior Effect answers by Effect key (ADR 0106).",
+          "type": "object"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The target Label whose handler runs.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Labels, by name.",
+          "type": "object"
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "The request Payload, required when the Label declares a payload schema\nand forbidden when it does not."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional Response recording replayed for any further requests the\nhandler makes, and for the document when `response` is absent."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64 bytes of `recording` read on the program's machine (or empty\nstring for an empty replay recording).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Inline saved document response; when absent, the document is looked up\nin `recording`."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Optional Run settings layered beneath Label settings.",
+          "type": "object"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The fetch tier to serve the document on (`http` by default, or the\nLabel's forced `fetch.tier`)."
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The request URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlRunHandlerResult": {
+      "description": "What `crawl.run_handler` answers (ADR 0105).",
+      "properties": {
+        "effects": {
+          "arrived_in": "0.1",
+          "description": "Every Effect declared during the attempt.",
+          "items": {
+            "$ref": "#/$defs/AttemptEffect"
+          },
+          "type": "array"
+        },
+        "ended": {
+          "$ref": "#/$defs/AttemptEnd",
+          "arrived_in": "0.1",
+          "description": "How the attempt ended."
+        },
+        "enqueued": {
+          "arrived_in": "0.1",
+          "description": "Every enqueue and `enqueueLinks` answer recorded during the attempt.",
+          "items": {
+            "$ref": "#/$defs/StagedEnqueue"
+          },
+          "type": "array"
+        },
+        "key_value_writes": {
+          "arrived_in": "0.1",
+          "description": "Every Key-value store write staged during the attempt.",
+          "items": {
+            "$ref": "#/$defs/StagedKeyValueWrite"
+          },
+          "type": "array"
+        },
+        "records": {
+          "additionalProperties": {
+            "items": true,
+            "type": "array"
+          },
+          "arrived_in": "0.1",
+          "description": "Every Record staged by `ctx.push`, grouped by Dataset name, kept even\nwhen the attempt ended early.",
+          "type": "object"
+        },
+        "seeds": {
+          "arrived_in": "0.1",
+          "description": "Every live seed (`addSeed` / `addSeeds`) answer recorded during the\nattempt.",
+          "items": {
+            "$ref": "#/$defs/StagedSeed"
+          },
+          "type": "array"
+        },
+        "tier": {
+          "$ref": "#/$defs/FetchTier",
+          "arrived_in": "0.1",
+          "description": "The fetch tier the attempt ran on."
+        },
+        "usage": {
+          "$ref": "#/$defs/RunUsage",
+          "arrived_in": "0.1",
+          "description": "Resource and model usage of the attempt's Run."
+        }
+      },
+      "required": [
+        "ended",
+        "tier",
+        "usage"
       ],
       "type": "object"
     },
@@ -20136,6 +20514,61 @@
       ],
       "type": "object"
     },
+    "PriorEffectAnswer": {
+      "description": "A prior Effect journal answer seeded before a `crawl.run_handler` attempt\nruns (ADRs 0105 and 0106).",
+      "oneOf": [
+        {
+          "description": "Previously committed output from the Effect journal.",
+          "properties": {
+            "kind": {
+              "const": "journal",
+              "type": "string"
+            },
+            "output": {
+              "arrived_in": "0.1",
+              "description": "The committed JSON output."
+            }
+          },
+          "required": [
+            "kind",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Previously reconciled by a person as having happened.",
+          "properties": {
+            "kind": {
+              "const": "reconciled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Previously left uncertain.",
+          "properties": {
+            "kind": {
+              "const": "uncertain",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why it is uncertain (`failed_after_send`, `interrupted`, or\n`journal_incomplete`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "PrivateEndpoint": {
       "additionalProperties": false,
       "description": "An Attached engine's private endpoint (ADRs 0024 and 0031): where it\nlistens, a `0600` Unix socket on macOS and Linux or loopback TCP on\nWindows, and the `0600` file holding the token that each Connection's\n`hello` there carries, as a Daemon's does.",
@@ -26092,6 +26525,54 @@
       ],
       "type": "object"
     },
+    "SavedResponse": {
+      "additionalProperties": false,
+      "description": "A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),\nshaped like `route.fulfill`: no request leaves the engine.",
+      "properties": {
+        "body": {
+          "arrived_in": "0.1",
+          "description": "UTF-8 response body text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_base64": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded raw response body bytes (used for binary or file reads).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Convenience `Content-Type` header value when not already in `headers`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Response headers as name-value pairs.",
+          "type": "object"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "default": 200,
+          "description": "The HTTP status code; 200 when omitted.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ScheduleCapExceededDetails": {
       "description": "What `schedule_cap_exceeded` details: which Operator policy cap was\nexceeded and which Operator policy setting (and version, when present)\nimposed it.",
       "properties": {
@@ -29931,6 +30412,265 @@
       "required": [
         "max_per_call"
       ],
+      "type": "object"
+    },
+    "StagedEnqueue": {
+      "description": "One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`\nattempt (ADR 0105).",
+      "oneOf": [
+        {
+          "description": "The Frontier admitted its link as a crawl request.",
+          "properties": {
+            "id": {
+              "arrived_in": "0.1",
+              "description": "The crawl request's ID within the Run.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "added",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as parsed and resolved, the URL its handler receives.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Frontier did not admit its link.",
+          "properties": {
+            "kind": {
+              "const": "not_added",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why."
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its `href`, as written.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The element has no `href`.",
+          "properties": {
+            "kind": {
+              "const": "no_link",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The program's Payload function skipped it, returning `null`.",
+          "properties": {
+            "kind": {
+              "const": "skipped_by_payload",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its `href`, as written.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Target Label name, when given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "HTTP method when specified (e.g. `POST`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Target Payload JSON value, when given."
+        }
+      },
+      "type": "object"
+    },
+    "StagedKeyValueWrite": {
+      "description": "One Key-value store write staged during a `crawl.run_handler` attempt\n(ADR 0105).",
+      "oneOf": [
+        {
+          "description": "A JSON value write (`set`).",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "set",
+              "type": "string"
+            },
+            "value": {
+              "arrived_in": "0.1",
+              "description": "The JSON value written."
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A raw byte write (`setBytes`).",
+          "properties": {
+            "content_base64": {
+              "arrived_in": "0.1",
+              "description": "Base64-encoded bytes.",
+              "type": "string"
+            },
+            "content_type": {
+              "arrived_in": "0.1",
+              "description": "Its content type.",
+              "type": "string"
+            },
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "set_bytes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "content_type",
+            "content_base64"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A deletion (`delete`).",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StagedSeed": {
+      "description": "One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`\nattempt (ADR 0105).",
+      "oneOf": [
+        {
+          "description": "The Frontier admitted it as a crawl request.",
+          "properties": {
+            "id": {
+              "arrived_in": "0.1",
+              "description": "The crawl request's ID within the Run.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "added",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as the WHATWG URL Standard parsed it, resolved against\nits base: the URL its handler receives.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Frontier did not admit it.",
+          "properties": {
+            "kind": {
+              "const": "not_added",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why."
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as it was given.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "url"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Target Label name, when given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Target Payload JSON value, when given."
+        }
+      },
       "type": "object"
     },
     "StagingFullDetails": {
@@ -37298,6 +38038,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/LogLevelSet"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Runs one Label's handler as the crawl wired it on one saved document or Response recording, in a Run of its own with one attempt, no Frontier, no Hooks, no commit and no fetch (ADR 0105). Applies ADR 0093's status rules and Label tier rules, serves `crawl_request.handle` to the calling Connection, and returns how the attempt ended together with every Record, enqueue, seed, Key-value store write, Effect and Usage the attempt staged, kept even when it ended early.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.run_handler",
+      "params": {
+        "$ref": "#/$defs/CrawlRunHandlerParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CrawlRunHandlerResult"
       },
       "stability": "experimental"
     },

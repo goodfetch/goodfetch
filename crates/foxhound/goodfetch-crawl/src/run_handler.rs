@@ -1,0 +1,1291 @@
+//! Single-handler test execution (`crawl.run_handler`, ADR 0105): runs one
+//! Label's handler as the crawl wired it on a saved document or Response
+//! recording in a Run of its own, with one attempt, no Frontier, no Hooks, no
+//! commit, and no fetch (so neither robots.txt nor Politeness applies, while
+//! ADR 0093's status rules and Label tier rules do), and returns how the
+//! attempt ended together with every Record, enqueue, seed, Key-value store
+//! write, Effect and Usage it staged, kept even when it ended early.
+//!
+//! Size: one concern, executing a single `crawl.run_handler` test attempt
+//! end-to-end (validation, ephemeral Run setup, document serving, handler/ask
+//! driving, staged output collection, and cleanup) in one cohesive module.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use data_encoding::BASE64;
+use goodfetch_dataset::Datasets;
+use goodfetch_engine::client::{ClientRequestError, Sent};
+use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
+use goodfetch_engine::response_recording::Replayed;
+use goodfetch_engine::run::{run_layer, settings_error, start_error};
+use goodfetch_engine::runs::{EndedBy, Ending, RunParts, Start, Started};
+use goodfetch_engine::settings::{Opening, RunSettings};
+use goodfetch_engine::staging::StagedWrite;
+use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_fetch_tier::{
+    AttemptBytes, BrowserChain, BrowserStop, Choosing, ContentTypes, FetchAdmission, FetchTiers,
+    HandOver, HeldPlace, LabelSettings, PooledSession, ReservedSend, Stop, TierChoice,
+    UntouchedDemand, UntouchedReaders,
+};
+use goodfetch_frontier::payload::Payload;
+use goodfetch_frontier::{Scope, Url};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::effect::EffectAttempt;
+use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::crawl::{
+    ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_REQUEST_HANDLE, CrawlRequest,
+    CrawlRequestHandleParams, CrawlRequestHandled, HANDLER_FAILED, LABEL_UNKNOWN,
+    LabelUnknownDetails, Seed,
+};
+use goodfetch_protocol::foxhound::fetch::{FETCH_ENCODING, FETCH_TIER, FetchTier};
+use goodfetch_protocol::foxhound::frontier::{
+    Enqueued, EnqueuedLink, HttpMethod, PAYLOAD_INVALID, PayloadInvalidDetails,
+};
+use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
+use goodfetch_protocol::foxhound::run_handler::{
+    AttemptEffect, AttemptEnd, AttemptEndError, CRAWL_RUN_HANDLER, CrawlRunHandlerParams,
+    CrawlRunHandlerResult, PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedKeyValueWrite,
+    StagedSeed,
+};
+use goodfetch_protocol::foxhound::session_pool::{ProxyTier, ServingSession};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::{PageResponse, SITE_PREFERENCES_REFUSED, SessionId};
+use goodfetch_protocol::point_in_time::to_rfc3339;
+use goodfetch_protocol::run::{CrawlRequestRef, RunKind, RunUsage, Tags};
+use goodfetch_protocol::settings::{
+    RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
+};
+use goodfetch_sink::Sinks;
+use rusqlite::Connection;
+use serde_json::{Map, Value};
+
+use crate::crawl_run::CrawlRun;
+use crate::delivery;
+use crate::invariants::Invariants;
+use crate::labels;
+use crate::policy::domain_policy;
+use crate::run_state::admission::{self, Enqueue, Link};
+use crate::run_state::{Ask, Message, Question};
+use crate::serving::{Crawls, Opened};
+
+const SYNTHETIC_REQUEST_ID: &str = "run-handler-1";
+const SYNTHETIC_LEASE_EPOCH: u64 = 1;
+
+/// The handler of `crawl.run_handler`.
+pub(crate) fn handler(crawls: Crawls, tiers: FetchTiers) -> Handler {
+    Handler::new(&CRAWL_RUN_HANDLER, move |params, context| {
+        run_handler(params, context, crawls.clone(), tiers.clone())
+    })
+}
+
+async fn run_handler(
+    params: CrawlRunHandlerParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+) -> Result<CrawlRunHandlerResult, CallError> {
+    let label_decl = params.labels.get(&params.label).ok_or_else(|| {
+        CallError::new(
+            &LABEL_UNKNOWN,
+            format!("The crawl declares no Label `{}`.", params.label),
+            &LabelUnknownDetails {
+                label: params.label.clone(),
+                declared: params.labels.keys().cloned().collect(),
+            },
+        )
+    })?;
+
+    let parsed_url = Url::parse(&params.url).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "`url` `{}` is not a valid absolute URL: {error}",
+                params.url
+            ),
+        )
+    })?;
+
+    // Validate payload presence against Label declaration: passing a payload
+    // for a Label that declares none is `payload_invalid` (ADR 0105, #1501).
+    if label_decl.payload.is_none() && params.payload.is_some() {
+        return Err(CallError::new(
+            &PAYLOAD_INVALID,
+            format!(
+                "The Label `{}` declares no Payload, so passing a payload is invalid.",
+                params.label
+            ),
+            &PayloadInvalidDetails {
+                label: params.label.clone(),
+                issues: Vec::new(),
+                limit: None,
+                size: None,
+                max_size: None,
+            },
+        ));
+    }
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Foxhound),
+            project: None,
+            recipe: None,
+            settings: run_layer(&params.settings, &context)?,
+            origin: Some(RunOrigin::Settings),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, &context))?;
+
+    let work = context.runs().metrics().counted_work().clone();
+    let label_settings = LabelSettings::of(&params.labels)?;
+    FetchTiers::check(settings.resolved(), &label_settings, &context)?;
+    let dataset_list: Vec<_> = params.datasets.values().cloned().collect();
+    let datasets = Datasets::declare(&dataset_list)?;
+    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
+    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
+    let invariants = Invariants::of_settings(
+        settings.resolved(),
+        &params.labels,
+        fragments,
+        avoid_trap_links,
+    )?;
+
+    let checked_payload = params
+        .payload
+        .as_ref()
+        .map(|value| Payload::of(value.clone(), &work));
+    invariants
+        .payloads()
+        .check(&params.label, checked_payload.as_ref(), &work)?;
+
+    // Resolve tier: default is `http`, or the Label's forced `fetch.tier`.
+    // Passing a `tier` other than a forced one fails `setting_invalid` naming
+    // `fetch.tier` (ADR 0105, #1501).
+    let run_tier = FetchTiers::run_tier(settings.resolved());
+    let (effective_tier, choice) = match label_settings.choose(&params.label, run_tier) {
+        Choosing::Forced(forced_choice) => {
+            if let Some(requested) = &params.tier
+                && requested != &forced_choice.tier
+            {
+                return Err(CallError::new(
+                    &SETTING_INVALID,
+                    format!(
+                        "Label `{}` forces `fetch.tier` to `{}`, so `tier: {}` cannot be used.",
+                        params.label,
+                        forced_choice.tier.as_str(),
+                        requested.as_str()
+                    ),
+                    &SettingInvalidDetails {
+                        key: FETCH_TIER.name.to_owned(),
+                        layer: Some(SettingsLayer::Run),
+                        reason: format!(
+                            "tier `{}` conflicts with forced `fetch.tier` `{}`",
+                            requested.as_str(),
+                            forced_choice.tier.as_str()
+                        ),
+                        limit: None,
+                        fix: Some(format!(
+                            "Omit `tier` or pass `tier: {}` to match the Label's forced `fetch.tier`.",
+                            forced_choice.tier.as_str()
+                        )),
+                    },
+                ));
+            }
+            (forced_choice.tier.clone(), forced_choice)
+        }
+        Choosing::Engine => {
+            let tier = params.tier.clone().unwrap_or(FetchTier::Http);
+            let choice = TierChoice {
+                tier: tier.clone(),
+                forced: None,
+            };
+            (tier, choice)
+        }
+    };
+
+    // Open the Response recording (or an empty replay recording so no
+    // secondary request reaches the network).
+    let base_replayed = open_handler_replay(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        settings.resolved(),
+        &context,
+    )
+    .await?;
+
+    // Resolve the document: inline `SavedResponse` or looked up from the
+    // recording (throwing `response_not_recorded` if absent).
+    let (doc_status, doc_headers, doc_body, doc_origin, browser_replayed) = if let Some(saved) =
+        &params.response
+    {
+        let (status, headers, body) = decode_saved_response(saved)?;
+        let overlay =
+            base_replayed.with_saved_document(&parsed_url, status, headers.clone(), body.clone());
+        (status, headers, body, None, overlay)
+    } else {
+        let (served, recorded_at) = base_replayed.lookup("GET", &parsed_url)?;
+        let origin =
+            recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
+        (
+            served.head.status,
+            served.head.headers.clone(),
+            served.body.clone(),
+            origin,
+            base_replayed.clone(),
+        )
+    };
+
+    // Start an ephemeral Run of its own with the crawl's Datasets, Labels,
+    // scope widened for the input URL, synthetic leased work item, and seeded
+    // prior Effect answers.
+    let attempt_num = params.attempt.unwrap_or(1).max(1);
+    let depth = params.depth.unwrap_or(0);
+    let request_ref = CrawlRequestRef {
+        id: SYNTHETIC_REQUEST_ID.to_owned(),
+        url: params.url.clone(),
+        label: params.label.clone(),
+    };
+    let egress = domain_policy(settings.resolved())?;
+    let init_labels = params.labels.clone();
+    let init_datasets = datasets.clone();
+    let init_invariants = invariants.clone();
+    let init_url = params.url.clone();
+    let init_parsed_url = parsed_url.clone();
+    let init_label = params.label.clone();
+    let init_effects = params.effects.clone();
+    let init_now = context.engine().clock().wall();
+
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: None,
+            tags: Tags::default(),
+            kind: RunKind::Crawl,
+            needs: Product::Foxhound,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Driver,
+            initialize: Some(Box::new(move |connection| {
+                init_invariants.record(connection)?;
+                Scope::widen(connection, &init_parsed_url)?;
+                labels::record(connection, &init_labels)?;
+                init_datasets.record(connection)?;
+                seed_synthetic_work_item(
+                    connection,
+                    SYNTHETIC_REQUEST_ID,
+                    &init_url,
+                    &init_label,
+                    depth,
+                    attempt_num,
+                    SYNTHETIC_LEASE_EPOCH,
+                )?;
+                seed_prior_effects(
+                    connection,
+                    SYNTHETIC_REQUEST_ID,
+                    &init_url,
+                    &init_label,
+                    &init_effects,
+                    init_now,
+                )?;
+                Ok(())
+            })),
+            policy_version: settings.resolved().policy_version().map(str::to_owned),
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings.clone()),
+            detached: false,
+        })
+        .await
+        .map_err(start_error)?;
+
+    let parts: RunParts = match started {
+        Started::New(parts) => parts,
+        Started::Interrupted(_) | Started::Ended(_) => {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "crawl.run_handler unexpectedly opened a non-new Run",
+            ));
+        }
+    };
+    let run_id = parts.identity.id().clone();
+    let attached_replay = if effective_tier == FetchTier::Browser {
+        browser_replayed
+    } else {
+        base_replayed
+    };
+    context
+        .engine()
+        .recordings()
+        .attach(run_id.clone(), attached_replay);
+
+    let run = CrawlRun::of(
+        &parts,
+        &context,
+        (Sinks::new(), settings.resolved()),
+        None,
+        &BTreeSet::new(),
+    );
+    let mut opened = crawls
+        .open(&run, egress, invariants.clone(), datasets.clone())
+        .await;
+    opened.staging.open(request_ref, SYNTHETIC_LEASE_EPOCH);
+
+    let attempt_outcome = execute_attempt(
+        &run,
+        &context,
+        &tiers,
+        &mut opened,
+        &settings,
+        &label_settings,
+        &params,
+        parsed_url,
+        (effective_tier, choice),
+        (doc_status, doc_headers, doc_body, doc_origin),
+        (attempt_num, depth),
+    )
+    .await;
+
+    // Close crawl registration and end the ephemeral Run cleanly (never
+    // committing staged records/enqueues/KV writes to Datasets or Frontier).
+    crawls.close(&run_id).await;
+    let _ = context.engine().recordings().take_report_of(&run_id);
+    run.end(Ending::Finished(Vec::new())).await;
+
+    let mut result = attempt_outcome?;
+    if let Ok(report) = context.runs().report(run_id).await {
+        result.usage = report.usage;
+    }
+    Ok(result)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal attempt runner keeping run_handler cleanup guaranteed in one place"
+)]
+async fn execute_attempt(
+    run: &Arc<CrawlRun>,
+    context: &CallContext,
+    tiers: &FetchTiers,
+    opened: &mut Opened,
+    settings: &RunSettings,
+    label_settings: &LabelSettings,
+    params: &CrawlRunHandlerParams,
+    parsed_url: Url,
+    (effective_tier, choice): (FetchTier, TierChoice),
+    (doc_status, doc_headers, doc_body, doc_origin): (
+        u16,
+        Vec<(String, String)>,
+        Bytes,
+        Option<ResponseOrigin>,
+    ),
+    (attempt_num, depth): (u32, u32),
+) -> Result<CrawlRunHandlerResult, CallError> {
+    let run_id = run.browser.identity.id().clone();
+    let label = params.label.as_str();
+    let session_id = SessionId("run-handler-session".to_owned());
+    let session = ServingSession {
+        id: session_id.clone(),
+        proxy_tier: ProxyTier::None,
+        revalidate: false,
+    };
+    let crawl_request = CrawlRequest {
+        id: SYNTHETIC_REQUEST_ID.to_owned(),
+        url: params.url.clone(),
+        label: params.label.clone(),
+        payload: params.payload.clone(),
+        depth,
+        method: HttpMethod::default(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+
+    let http_tier = tiers
+        .built(&run.browser, context, settings.resolved(), None)
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("crawl.run_handler failed to build HTTP tier: {error:?}"),
+            )
+        })?;
+
+    let of_run = delivery::run_hand_over(
+        run,
+        settings.resolved(),
+        Some(&http_tier),
+        (&opened.egress, Arc::new(opened.asking.clone())),
+    )
+    .await;
+
+    let run_encoding = settings.resolved().get::<Option<&str>>(&FETCH_ENCODING);
+    let run_content_types =
+        ContentTypes::of(settings.resolved().value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
+    let handle_statuses = label_settings.handle_statuses(label, &of_run.following.handled);
+    let attempt_bytes = AttemptBytes::default();
+    let second_copies = run
+        .admission(settings.resolved())
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("crawl.run_handler failed to build admission: {error}"),
+            )
+        })?
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "crawl.run_handler: Run closed before admission opened",
+            )
+        })?
+        .second_copies();
+    let lease_check = Arc::new(StaticLeaseCheck {
+        request_id: SYNTHETIC_REQUEST_ID.to_owned(),
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        run_id: run_id.clone(),
+    });
+    let work = run.browser.identity.metrics().counted_work();
+
+    let hand_over = Arc::new(HandOver {
+        of_run: Arc::clone(&of_run),
+        crawl_request: SYNTHETIC_REQUEST_ID.to_owned(),
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        domain_key: parsed_url.host_str().unwrap_or_default().to_owned(),
+        second_copies,
+        lease: lease_check,
+        fetch_admission: FetchAdmission::default(),
+        reserved_send: ReservedSend::default(),
+        page_check: label_settings.page_check(label).cloned(),
+        extractor: label_settings.extractor(label),
+        encoding: label_settings.encoding(label, run_encoding),
+        content_types: label_settings.content_types(label, &run_content_types),
+        handle_statuses: handle_statuses.clone(),
+        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
+        capture: None,
+        kept_config: None,
+        kept_responses: None,
+        site_files: None,
+        conditional_revisit: None,
+        label_settings: label_settings.session_values(label),
+        secret_headers: BTreeMap::new(),
+        browser_stop: BrowserStop::default(),
+        browser_chain: BrowserChain::default(),
+        attempt_bytes,
+        navigation_cancelled: None,
+    });
+
+    let (page_id, response, is_browser) = if effective_tier == FetchTier::Browser {
+        let pooled = PooledSession {
+            id: session_id.clone(),
+            source: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: HeldPlace::default(),
+            local_cdp: None,
+        };
+        let (page_id, navigated) = tiers
+            .browser(&hand_over, &pooled, &crawl_request, context)
+            .await?;
+        (page_id, navigated.response, true)
+    } else {
+        let page_id = match tiers
+            .serve_saved(
+                &http_tier,
+                &run.browser,
+                &choice,
+                &hand_over,
+                parsed_url,
+                doc_status,
+                doc_headers,
+                doc_body,
+                doc_origin,
+            )
+            .await
+        {
+            Ok(page_id) => page_id,
+            Err(stop) => {
+                let ended = stop_to_attempt_end(stop);
+                return Ok(CrawlRunHandlerResult {
+                    ended,
+                    tier: effective_tier,
+                    records: BTreeMap::new(),
+                    enqueued: Vec::new(),
+                    seeds: Vec::new(),
+                    key_value_writes: Vec::new(),
+                    effects: Vec::new(),
+                    usage: RunUsage::default(),
+                });
+            }
+        };
+        let facts = tiers.facts(&page_id);
+        let response = facts.and_then(|f| f.response);
+        (page_id, response, false)
+    };
+
+    opened.staging.set_active_page(
+        SYNTHETIC_REQUEST_ID,
+        SYNTHETIC_LEASE_EPOCH,
+        page_id.clone(),
+        effective_tier.clone(),
+        params.label.clone(),
+        false,
+    );
+
+    let mut enqueued_log: Vec<StagedEnqueue> = Vec::new();
+    let mut seeds_log: Vec<StagedSeed> = Vec::new();
+
+    // Apply ADR 0093 block classification & status rules BEFORE calling the handler.
+    let early_end = check_document_before_handler(
+        run,
+        tiers,
+        &page_id,
+        response.as_ref(),
+        &handle_statuses,
+        is_browser,
+    )
+    .await;
+
+    let ended = if let Some(early) = early_end {
+        early
+    } else {
+        let handle_params = CrawlRequestHandleParams {
+            run_id: run_id.clone(),
+            crawl_request,
+            attempt: attempt_num,
+            lease_epoch: SYNTHETIC_LEASE_EPOCH,
+            session,
+            tier: effective_tier.clone(),
+            page_id: page_id.clone(),
+            response,
+        };
+        let sent = context
+            .client()
+            .send_noted::<CrawlRequestHandled>(&CRAWL_REQUEST_HANDLE, &handle_params, |_| {})
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("crawl.run_handler failed to send crawl_request.handle: {error}"),
+                )
+            })?;
+        let answer =
+            drive_handler_and_asks(run, opened, sent, &mut enqueued_log, &mut seeds_log).await;
+        let facts = if is_browser {
+            None
+        } else {
+            tiers.facts(&page_id)
+        };
+        let escalated = facts.and_then(|f| f.escalated);
+        classify_handler_answer(answer, escalated)
+    };
+
+    // Close the page.
+    opened
+        .staging
+        .clear_active_page(SYNTHETIC_REQUEST_ID, SYNTHETIC_LEASE_EPOCH);
+    if is_browser {
+        let _ = tiers.retire_browser(&run_id, &session_id, context).await;
+    } else {
+        let _ = tiers.close(&page_id);
+    }
+
+    // Collect everything the attempt staged, EVEN WHEN IT ENDED EARLY.
+    let staged = opened
+        .staging
+        .take(SYNTHETIC_REQUEST_ID, SYNTHETIC_LEASE_EPOCH);
+    let mut records: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for pushed in staged.pushed_records() {
+        let value = serde_json::to_value(&pushed.data).unwrap_or(Value::Null);
+        records
+            .entry(pushed.dataset.clone())
+            .or_default()
+            .push(value);
+    }
+    let key_value_writes = staged
+        .staged_writes()
+        .iter()
+        .map(convert_staged_write)
+        .collect();
+    let effects = read_attempt_effects(&run.browser.state, SYNTHETIC_REQUEST_ID).await;
+
+    Ok(CrawlRunHandlerResult {
+        ended,
+        tier: effective_tier,
+        records,
+        enqueued: enqueued_log,
+        seeds: seeds_log,
+        key_value_writes,
+        effects,
+        usage: RunUsage::default(),
+    })
+}
+
+fn stop_to_attempt_end(stop: Stop) -> AttemptEnd {
+    match stop {
+        Stop::Failed(failure) => {
+            let error = failure.into_error();
+            AttemptEnd::Failed {
+                error: AttemptEndError {
+                    code: error.code().to_owned(),
+                    message: error.message().to_owned(),
+                    retryable: error.retryable(),
+                    details: error.details().cloned().unwrap_or_default(),
+                },
+            }
+        }
+        Stop::Skipped(skip) => AttemptEnd::Skipped {
+            reason: skip.reason,
+            message: None,
+        },
+        Stop::RobotsTxtUnreachable { message, .. } => AttemptEnd::Skipped {
+            reason: SkipReason::RobotsTxt,
+            message: Some(message),
+        },
+        _ => AttemptEnd::Returned,
+    }
+}
+
+async fn check_document_before_handler(
+    run: &Arc<CrawlRun>,
+    tiers: &FetchTiers,
+    page_id: &goodfetch_protocol::page::PageId,
+    response: Option<&PageResponse>,
+    handle_statuses: &BTreeSet<u16>,
+    is_browser: bool,
+) -> Option<AttemptEnd> {
+    if !is_browser && let Some((block, _error)) = tiers.block(page_id).await {
+        return Some(AttemptEnd::Blocked {
+            cause: BlockCause::from(block.cause),
+        });
+    }
+    if let Some(response) = response {
+        if is_browser && !handle_statuses.contains(&response.status) && response.status == 429 {
+            return Some(AttemptEnd::Blocked {
+                cause: BlockCause::RateLimit,
+            });
+        }
+        let wall = run.browser.identity.clock().wall();
+        if let Some(failure) = delivery::status_failure(response, false, handle_statuses, wall) {
+            return Some(AttemptEnd::Failed {
+                error: AttemptEndError {
+                    code: failure.code,
+                    message: failure.message,
+                    retryable: failure.retryable,
+                    details: failure.details,
+                },
+            });
+        }
+    }
+    None
+}
+
+async fn drive_handler_and_asks(
+    run: &Arc<CrawlRun>,
+    opened: &mut Opened,
+    mut sent: Sent<CrawlRequestHandled>,
+    enqueued_log: &mut Vec<StagedEnqueue>,
+    seeds_log: &mut Vec<StagedSeed>,
+) -> Result<CrawlRequestHandled, ClientRequestError> {
+    let mut answer_fut = std::pin::pin!(sent.answer());
+    loop {
+        tokio::select! {
+            biased;
+            answer = &mut answer_fut => {
+                return answer;
+            }
+            maybe_msg = opened.asked.next() => {
+                let Some(msg) = maybe_msg else {
+                    return answer_fut.await;
+                };
+                handle_ask(run, opened, msg, enqueued_log, seeds_log).await;
+            }
+        }
+    }
+}
+
+async fn handle_ask(
+    run: &Arc<CrawlRun>,
+    opened: &Opened,
+    message: Message,
+    enqueued_log: &mut Vec<StagedEnqueue>,
+    seeds_log: &mut Vec<StagedSeed>,
+) {
+    let Message::Question(Question::Stored(ask)) = message else {
+        return;
+    };
+    let state = &run.browser.state;
+    let work = run.browser.identity.metrics().counted_work().clone();
+    let egress = Arc::clone(&opened.egress);
+    let invariants = opened.invariants.clone();
+    let staging = opened.staging.clone();
+
+    match *ask {
+        Ask::Enqueue { enqueue, answer } => {
+            let label = enqueue.request.label.clone();
+            let payload_val = enqueue.payload.as_ref().map(|p| p.value().clone());
+            let method_str = enqueue.request.method.as_str().to_owned();
+            let Enqueue {
+                request,
+                payload,
+                document,
+            } = enqueue;
+            let res = state
+                .write(move |conn| {
+                    staging.admit(
+                        conn,
+                        &request.crawl_request_id,
+                        request.lease_epoch,
+                        |conn, positions| {
+                            admission::enqueue(
+                                conn,
+                                positions,
+                                (&egress, &invariants),
+                                (&request, payload.as_ref()),
+                                document.as_ref(),
+                                &work,
+                            )
+                        },
+                    )
+                })
+                .await
+                .map_err(crate::run_state::StateError::from);
+            if let Ok(Some(Ok(ref enqueued))) = res {
+                enqueued_log.push(StagedEnqueue {
+                    answer: enqueued_to_link(enqueued),
+                    label: Some(label),
+                    payload: payload_val,
+                    method: Some(method_str),
+                });
+            }
+            let _ = answer.send(Box::pin(std::future::ready(res)));
+        }
+        Ask::Links { links, answer } => {
+            let label = links.request.label.clone();
+            let per_payloads: Vec<Option<Value>> = links
+                .links
+                .iter()
+                .map(|link| match link {
+                    Link::Keyed { payload, .. } => payload.as_ref().map(|p| p.value().clone()),
+                    Link::NoHref | Link::Trap { .. } | Link::Skipped { .. } => None,
+                })
+                .collect();
+            let res = state
+                .write(move |conn| {
+                    let req_id = links.request.crawl_request_id.clone();
+                    let epoch = links.request.lease_epoch;
+                    staging.admit(conn, &req_id, epoch, |conn, positions| {
+                        admission::links(conn, positions, &links)
+                    })
+                })
+                .await
+                .map_err(crate::run_state::StateError::from);
+            let mapped = res.map(|opt| opt.map(|inner| inner.map(|admitted| admitted.links)));
+            if let Ok(Some(Ok(ref linked))) = mapped {
+                for (idx, link) in linked.links.iter().enumerate() {
+                    let payload = per_payloads.get(idx).cloned().flatten();
+                    enqueued_log.push(StagedEnqueue {
+                        answer: link.clone(),
+                        label: Some(label.clone()),
+                        payload,
+                        method: None,
+                    });
+                }
+            }
+            let _ = answer.send(Box::pin(std::future::ready(mapped)));
+        }
+        Ask::StagedSeed {
+            seed,
+            attempt,
+            answer,
+        } => {
+            let (label, payload) = seed_meta(&seed);
+            let res = state
+                .write(move |conn| {
+                    staging.admit(
+                        conn,
+                        &attempt.crawl_request_id,
+                        attempt.lease_epoch,
+                        |conn, positions| {
+                            admission::seed(
+                                conn,
+                                positions,
+                                (&egress, &invariants, &work),
+                                &seed,
+                                Some(&attempt),
+                            )
+                        },
+                    )
+                })
+                .await
+                .map_err(crate::run_state::StateError::from)
+                .map(Some);
+            if let Ok(Some(Some(Ok(ref enqueued)))) = res {
+                seeds_log.push(StagedSeed {
+                    answer: enqueued.clone(),
+                    label,
+                    payload,
+                });
+            }
+            let _ = answer.send(Box::pin(std::future::ready(res)));
+        }
+        Ask::StagedSeeds {
+            seeds,
+            attempt,
+            answer,
+        } => {
+            let metas: Vec<(Option<String>, Option<Value>)> = seeds.iter().map(seed_meta).collect();
+            let res = state
+                .write(move |conn| {
+                    staging.admit(
+                        conn,
+                        &attempt.crawl_request_id,
+                        attempt.lease_epoch,
+                        |conn, positions| {
+                            admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
+                                .map(Some)
+                        },
+                    )
+                })
+                .await
+                .map_err(crate::run_state::StateError::from)
+                .map(Some);
+            if let Ok(Some(Some(Ok(ref list)))) = res {
+                for (enqueued, (label, payload)) in list.iter().zip(metas) {
+                    seeds_log.push(StagedSeed {
+                        answer: enqueued.clone(),
+                        label,
+                        payload,
+                    });
+                }
+            }
+            let _ = answer.send(Box::pin(std::future::ready(res)));
+        }
+        Ask::Seed { seed, answer } => {
+            let (label, payload) = seed_meta(&seed);
+            let res = state
+                .write(move |conn| {
+                    staging.admit(
+                        conn,
+                        SYNTHETIC_REQUEST_ID,
+                        SYNTHETIC_LEASE_EPOCH,
+                        |conn, positions| {
+                            admission::seed(
+                                conn,
+                                positions,
+                                (&egress, &invariants, &work),
+                                &seed,
+                                None,
+                            )
+                        },
+                    )
+                })
+                .await
+                .map_err(crate::run_state::StateError::from);
+            if let Ok(Some(Ok(ref enqueued))) = res {
+                seeds_log.push(StagedSeed {
+                    answer: enqueued.clone(),
+                    label,
+                    payload,
+                });
+            }
+            let _ = answer.send(res);
+        }
+        Ask::Seeds { seeds, answer } => {
+            let metas: Vec<(Option<String>, Option<Value>)> = seeds.iter().map(seed_meta).collect();
+            let res = state
+                .write(move |conn| {
+                    staging.admit(
+                        conn,
+                        SYNTHETIC_REQUEST_ID,
+                        SYNTHETIC_LEASE_EPOCH,
+                        |conn, positions| {
+                            admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
+                                .map(Some)
+                        },
+                    )
+                })
+                .await
+                .map_err(crate::run_state::StateError::from);
+            if let Ok(Some(Ok(ref list))) = res {
+                for (enqueued, (label, payload)) in list.iter().zip(metas) {
+                    seeds_log.push(StagedSeed {
+                        answer: enqueued.clone(),
+                        label,
+                        payload,
+                    });
+                }
+            }
+            let _ = answer.send(res);
+        }
+        Ask::Readmit { answer, .. } => {
+            let _ = answer.send(Ok(None));
+        }
+        Ask::Hop { answer, .. } => {
+            let _ = answer.send(Box::pin(std::future::ready(Ok(
+                goodfetch_frontier::Hop::Follow,
+            ))));
+        }
+    }
+}
+
+fn classify_handler_answer(
+    answer: Result<CrawlRequestHandled, ClientRequestError>,
+    escalated: Option<&'static str>,
+) -> AttemptEnd {
+    match answer {
+        Ok(CrawlRequestHandled { skipped: None, .. }) => {
+            if let Some(call) = escalated {
+                AttemptEnd::Escalated {
+                    call: short_call_name(call),
+                }
+            } else {
+                AttemptEnd::Returned
+            }
+        }
+        Ok(CrawlRequestHandled {
+            skipped: Some(skip),
+            ..
+        }) => AttemptEnd::Skipped {
+            reason: SkipReason::Handler,
+            message: Some(skip.message),
+        },
+        Err(ClientRequestError::Failed {
+            code,
+            retryable,
+            message,
+            details,
+        }) => {
+            if let Some(call) = escalated {
+                return AttemptEnd::Escalated {
+                    call: short_call_name(call),
+                };
+            }
+            if code == "retry_requested" {
+                return AttemptEnd::RetryRequested {
+                    message: Some(message),
+                };
+            }
+            if code == goodfetch_protocol::page::BLOCKED.name {
+                let cause = details
+                    .get("cause")
+                    .and_then(|v| serde_json::from_value::<BlockCause>(v.clone()).ok())
+                    .unwrap_or(BlockCause::Challenge);
+                return AttemptEnd::Blocked { cause };
+            }
+            if code == SITE_PREFERENCES_REFUSED.name {
+                let reason = details
+                    .get("by")
+                    .and_then(Value::as_str)
+                    .map(|by| match by {
+                        "robots_txt" => SkipReason::RobotsTxt,
+                        _ => SkipReason::UseSignals,
+                    })
+                    .unwrap_or(SkipReason::UseSignals);
+                return AttemptEnd::Skipped {
+                    reason,
+                    message: Some(message),
+                };
+            }
+            AttemptEnd::Failed {
+                error: AttemptEndError {
+                    code,
+                    message,
+                    retryable,
+                    details,
+                },
+            }
+        }
+        Err(ClientRequestError::Malformed(message)) => AttemptEnd::Failed {
+            error: AttemptEndError {
+                code: HANDLER_FAILED.name.to_owned(),
+                message,
+                retryable: false,
+                details: Map::new(),
+            },
+        },
+        Err(other) => AttemptEnd::Failed {
+            error: AttemptEndError {
+                code: HANDLER_FAILED.name.to_owned(),
+                message: other.to_string(),
+                retryable: false,
+                details: Map::new(),
+            },
+        },
+    }
+}
+
+/// Renders an internal operation name like `"page.screenshot"` as `"screenshot"`
+/// (ADR 0079 / ADR 0105).
+fn short_call_name(operation: &str) -> String {
+    operation
+        .split_once('.')
+        .map_or_else(|| operation.to_owned(), |(_, member)| member.to_owned())
+}
+
+fn enqueued_to_link(enqueued: &Enqueued) -> EnqueuedLink {
+    match enqueued {
+        Enqueued::Added { id, url } => EnqueuedLink::Added {
+            id: id.clone(),
+            url: url.clone(),
+        },
+        Enqueued::NotAdded { reason, url } => EnqueuedLink::NotAdded {
+            reason: reason.clone(),
+            url: url.clone(),
+        },
+    }
+}
+
+fn seed_meta(seed: &Seed) -> (Option<String>, Option<Value>) {
+    match seed {
+        Seed::Request(req) => (Some(req.label.clone()), req.payload.clone()),
+        Seed::Sitemap(_) | Seed::Syndication(_) => (None, None),
+    }
+}
+
+fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
+    match write {
+        StagedWrite::Set { key, value } => StagedKeyValueWrite::Set {
+            key: key.clone(),
+            value: value.clone(),
+        },
+        StagedWrite::SetBytes {
+            key,
+            bytes,
+            content_type,
+        } => StagedKeyValueWrite::SetBytes {
+            key: key.clone(),
+            content_type: content_type.clone(),
+            content_base64: BASE64.encode(bytes),
+        },
+        StagedWrite::Delete { key } => StagedKeyValueWrite::Delete { key: key.clone() },
+    }
+}
+
+fn decode_saved_response(
+    saved: &SavedResponse,
+) -> Result<(u16, Vec<(String, String)>, Bytes), CallError> {
+    let body = if let Some(b64) = &saved.body_base64 {
+        let decoded = BASE64.decode(b64.as_bytes()).map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("`response.body_base64` is not valid Base64: {error}"),
+            )
+        })?;
+        Bytes::from(decoded)
+    } else if let Some(text) = &saved.body {
+        Bytes::from(text.as_bytes().to_vec())
+    } else {
+        Bytes::new()
+    };
+    let mut headers: Vec<(String, String)> = saved
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    if let Some(ct) = &saved.content_type
+        && !headers.iter().any(|(k, _)| k == "content-type")
+    {
+        headers.push(("content-type".to_owned(), ct.clone()));
+    }
+    Ok((saved.status, headers, body))
+}
+
+async fn open_handler_replay(
+    recording: Option<&goodfetch_protocol::run::Recording>,
+    recording_bytes: Option<&str>,
+    settings: &goodfetch_engine::settings::Resolved,
+    context: &CallContext,
+) -> Result<Replayed, CallError> {
+    if let Some(b64) = recording_bytes {
+        if b64.is_empty() {
+            return Ok(context.engine().empty_replay());
+        }
+        let bytes = BASE64.decode(b64.as_bytes()).map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("`recording_bytes` is not valid Base64: {error}"),
+            )
+        })?;
+        let display = recording.map_or("", |r| r.path.as_str());
+        return context
+            .engine()
+            .open_replay_bytes(display, Bytes::from(bytes), settings)
+            .await;
+    }
+    if let Some(rec) = recording {
+        return context.engine().open_replay(&rec.path, settings).await;
+    }
+    Ok(context.engine().empty_replay())
+}
+
+fn seed_synthetic_work_item(
+    connection: &Connection,
+    id: &str,
+    url: &str,
+    label: &str,
+    depth: u32,
+    attempt: u32,
+    lease_epoch: u64,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO work_items \
+         (id, position, url, method, label, depth, status, attempts, retried_from, lease_epoch, priority) \
+         VALUES (?1, 1, ?2, 'GET', ?3, ?4, 'leased', ?5, 0, ?6, 0)",
+        (
+            id,
+            url,
+            label,
+            i64::from(depth),
+            i64::from(attempt),
+            i64::try_from(lease_epoch).unwrap_or(1),
+        ),
+    )?;
+    Ok(())
+}
+
+fn format_point_in_time(time: SystemTime) -> String {
+    to_rfc3339(time).unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+fn seed_prior_effects(
+    connection: &Connection,
+    namespace: &str,
+    url: &str,
+    label: &str,
+    effects: &BTreeMap<String, PriorEffectAnswer>,
+    now: SystemTime,
+) -> rusqlite::Result<()> {
+    let now_str = format_point_in_time(now);
+    for (key, answer) in effects {
+        match answer {
+            PriorEffectAnswer::Journal { output } => {
+                let output_json =
+                    serde_json::to_string(output).unwrap_or_else(|_| "null".to_owned());
+                connection.execute(
+                    "INSERT INTO effect_journal \
+                     (namespace, request_url, request_label, key, repeatable, state, output, performed_at) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 'done', ?5, ?6)",
+                    (namespace, url, label, key, output_json, &now_str),
+                )?;
+            }
+            PriorEffectAnswer::Reconciled => {
+                connection.execute(
+                    "INSERT INTO effect_journal \
+                     (namespace, request_url, request_label, key, repeatable, state, reconciled_by, reconciled_at) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 'reconciled', 'test-engine', ?5)",
+                    (namespace, url, label, key, &now_str),
+                )?;
+            }
+            PriorEffectAnswer::Uncertain { reason } => {
+                connection.execute(
+                    "INSERT INTO effect_journal \
+                     (namespace, request_url, request_label, key, repeatable, state, reason, since) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 'uncertain', ?5, ?6)",
+                    (namespace, url, label, key, reason, &now_str),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_attempt_effects(
+    state: &goodfetch_engine::run_state::RunState,
+    namespace: &str,
+) -> Vec<AttemptEffect> {
+    let ns = namespace.to_owned();
+    state
+        .read(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, state, output, reason FROM effect_journal \
+                 WHERE namespace = ?1 OR namespace = '' ORDER BY entry",
+            )?;
+            let rows = stmt
+                .query_map([ns], |row| {
+                    let key: String = row.get(0)?;
+                    let raw_state: String = row.get(1)?;
+                    let output_str: Option<String> = row.get(2)?;
+                    let reason: Option<String> = row.get(3)?;
+                    let state = if raw_state == "done" {
+                        "journal".to_owned()
+                    } else {
+                        raw_state
+                    };
+                    let output = output_str
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    Ok(AttemptEffect {
+                        key,
+                        state,
+                        output,
+                        reason,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap_or_default()
+}
+
+struct StaticLeaseCheck {
+    request_id: String,
+    lease_epoch: u64,
+    run_id: goodfetch_protocol::run::RunId,
+}
+
+impl std::fmt::Debug for StaticLeaseCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticLeaseCheck")
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+impl LeaseCheck for StaticLeaseCheck {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        Ok(())
+    }
+
+    fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+        CallError::new(
+            &ATTEMPT_ENDED,
+            format!(
+                "Attempt {} of crawl request `{}` of `{}` already ended.",
+                self.lease_epoch, self.request_id, self.run_id
+            ),
+            &serde_json::json!({
+                "crawl_request_id": &self.request_id,
+                "reason": "ended",
+            }),
+        )
+    }
+
+    fn permit_wait(&self, _url: &str) -> PermitWait {
+        PermitWait::none()
+    }
+
+    fn admission_wait(&self, _kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
+        PermitWait::none()
+    }
+
+    fn enclosing(&self) -> Option<goodfetch_engine::deadline::Enclosing> {
+        None
+    }
+
+    fn effect_attempt(&self) -> Option<EffectAttempt> {
+        Some(EffectAttempt {
+            crawl_request_id: self.request_id.clone(),
+            lease_epoch: self.lease_epoch,
+        })
+    }
+}

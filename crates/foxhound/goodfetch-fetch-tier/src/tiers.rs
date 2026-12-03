@@ -555,6 +555,69 @@ impl FetchTiers {
         .map_err(Unfollowed::from)
     }
 
+    /// Serves a saved document response directly on a document tier without
+    /// fetching from the network, robots.txt or Politeness (ADR 0105,
+    /// `crawl.run_handler`). Opens a served page through [`Self::open_served`]
+    /// so document parsing, encoding, block classification and served-call
+    /// escalation behave identically to a live crawl.
+    ///
+    /// # Errors
+    ///
+    /// `browser_required` under a forced tier when the document's encoding
+    /// requires a guess (ADR 0119).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::open_served`]'s.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `open_served`'s inputs without inventing a single-use parameter bag"
+    )]
+    pub async fn serve_saved(
+        &self,
+        tier: &HttpTier,
+        run: &Arc<BrowserRun>,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+        url: Url,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    ) -> Result<PageId, Stop> {
+        let ahead = self.read_ahead(run, hand_over).await;
+        let fetched = crate::driver::Fetched {
+            url,
+            status,
+            headers: crate::headers::Headers::from_pairs(headers),
+            body,
+            unaccepted: None,
+            certificate_exception: None,
+            origin,
+            forwarded: false,
+            text: None,
+            pass: None,
+        };
+        self.open_served(
+            tier,
+            run,
+            choice,
+            Followed {
+                fetched,
+                read: None,
+                redirects: Vec::new(),
+                body_guard: None,
+            },
+            (
+                hand_over,
+                hand_over.encoding,
+                ahead,
+                cached::DeferredStores::default(),
+            ),
+        )
+        .await
+    }
+
     /// What the hand-off of each document a crawl request of `run` ends on
     /// reads beside its untouched readers (issue 2189): a code-free crawl's
     /// formats, which the hand-over's readers name, read with its

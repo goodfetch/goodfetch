@@ -206,7 +206,7 @@ pub(crate) fn admit_seeds(
 pub(crate) struct LinksRequest {
     pub(crate) crawl_request_id: String,
     pub(crate) lease_epoch: u64,
-    label: String,
+    pub(crate) label: String,
     limit: Option<u64>,
     priority: i64,
 }

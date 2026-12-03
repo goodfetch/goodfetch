@@ -3343,6 +3343,10 @@ reason = "Operator Sink operations (issues 1128, 1146 and 1149); CLI and SDK vie
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
 
+[[unreached]]
+entries = ["crawl.run_handler"]
+reason = "Engine operation for testing a single handler (ADR 0105); Foxhound's Rust testing kit exposes `TestEngine::run_handler` in the follow-up commit of issue 1501."
+
 [[target]]
 crate = "goodfetch-collie-client"
 name = "goodfetch::client"

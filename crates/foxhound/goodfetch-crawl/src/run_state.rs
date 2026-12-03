@@ -92,7 +92,7 @@ mod tally;
 pub(crate) mod teacher;
 
 pub(crate) use asks::{
-    Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
+    Ask, Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
 use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};

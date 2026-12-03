@@ -13,8 +13,8 @@
     }
   },
   "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py": {
-    "input": "23d623cd1ca65efdfe1e81c97590ffdd2362aa9282d0fe207d2d7297c45022cf",
-    "output": "7ff21d91fa7c4627894a4606ff5c4bfd53ebaa788d6ccdeab2eb4778d52840e3",
+    "input": "be871e947a752aa490381a8d4d698dca005191d1f2ebabf77564faf4f0e34795",
+    "output": "e48f4402dc09f9e6c8e0d238c608baf35aa36a747318fc19ab141f7ad2899595",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
@@ -28,8 +28,8 @@
     }
   },
   "sdks/typescript/foxhound/src/generated/types.ts": {
-    "input": "223b3e2ea2e4e9ae723c51f808028755ac8e2543732e03ed7dfcb5e9a5190792",
-    "output": "7004aee4649363a540a4a41aa4e4c03ff84cff2ba87e15b61b2d55fb9cf88554",
+    "input": "c2f19371925bd9e47407f22f15ae87c65aa2dc1972a6a17730ce0df07959182a",
+    "output": "4aefb318d407d54794b446aa216c1196d3bc1afbf8dfbffe1cfb16e744a72061",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }

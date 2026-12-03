@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
+data-encoding.workspace = true
 # `join_all`: the delivery settles the attempts that ended together, so
 # their run-state writes queue as one group. `catch_unwind` (`std`): an
 # attempt's watch ends the attempt that panicked (ADR 0148).

@@ -517,7 +517,7 @@ const BROWSER: TierChoice = TierChoice {
 /// Politeness it shares, `http`, the Run's HTTP tier, whose address check
 /// judges each redirect hop, `egress`, its domain policy, and `hops`, how each redirect hop
 /// asks the delivery loop of the visited set (ADR 0142).
-pub(super) async fn run_hand_over(
+pub(crate) async fn run_hand_over(
     run: &CrawlRun,
     settings: &Resolved,
     http: Option<&HttpTier>,
@@ -916,7 +916,7 @@ const UNAVAILABLE_FIX: &str = "The site is failing for now: re-admit the request
 
 /// The failure of a crawl request's own document response under the crawl's
 /// status rules (ADRs 0093 and 0118).
-fn status_failure(
+pub(crate) fn status_failure(
     response: &PageResponse,
     forwarded: bool,
     handled: &BTreeSet<u16>,

@@ -102,6 +102,115 @@ class AbortedDiscoveryRequest(RootModel[AbortedDiscoveryRequest1]):
     """
 
 
+class AttemptEffect(BaseModel):
+    """
+    One declared Effect observed during a `crawl.run_handler` attempt
+    (ADRs 0105 and 0106).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    key: str
+    """The Effect key."""
+    output: Any | None = None
+    """Its committed output, when in `journal`."""
+    reason: str | None = None
+    """Its uncertainty reason, when `uncertain`."""
+    state: str
+    """
+    Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,
+    etc.).
+    """
+
+
+class AttemptEnd1(BaseModel):
+    """The handler returned normally."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["returned"]
+
+
+class AttemptEnd2(BaseModel):
+    """The attempt ended skipped (by handler or site rule)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    kind: Literal["skipped"]
+    message: str | None = None
+    """The handler's own message, if any."""
+    reason: SkipReason
+    """Why it was skipped."""
+
+
+class AttemptEnd3(BaseModel):
+    """The handler requested a retry via `ctx.retry(...)`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["retry_requested"]
+    message: str | None = None
+    """The handler's own message, if any."""
+
+
+class AttemptEnd4(BaseModel):
+    """A browser-only call escalated the attempt under `fetch.tier: auto`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    call: str
+    """The call name that triggered escalation (e.g. `screenshot`)."""
+    kind: Literal["escalated"]
+
+
+class AttemptEnd5(BaseModel):
+    """The document or handler ended blocked with a Block cause."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    cause: BlockCause
+    """Why the site refused it."""
+    kind: Literal["blocked"]
+
+
+class AttemptEnd7(UnknownMember):
+    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["unknown"]
+    tag: str
+    """The tag the engine sent."""
+
+
+class AttemptEndError(BaseModel):
+    """The error carried by [`AttemptEnd::Failed`] (ADR 0105)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    The Error code (`handler_failed`, `response_not_ok`,
+    `response_unavailable`, `browser_required`, `record_invalid`, etc.).
+    """
+    details: dict[str, Any] | None = None
+    """The error's typed details map."""
+    message: str
+    """The human-readable error message."""
+    retryable: bool | None = False
+    """Whether the error is retryable."""
+
+
 class AttemptEndedDetails(BaseModel):
     """What `attempt_ended` details: why the attempt ended (ADR 0093)."""
 
@@ -1653,6 +1762,50 @@ class PaymentMark(BaseModel):
     """The payment scheme the site asked through."""
 
 
+class PriorEffectAnswer1(BaseModel):
+    """Previously committed output from the Effect journal."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["journal"]
+    output: Any
+    """The committed JSON output."""
+
+
+class PriorEffectAnswer2(BaseModel):
+    """Previously reconciled by a person as having happened."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["reconciled"]
+
+
+class PriorEffectAnswer3(BaseModel):
+    """Previously left uncertain."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["uncertain"]
+    reason: str
+    """
+    Why it is uncertain (`failed_after_send`, `interrupted`, or
+    `journal_incomplete`).
+    """
+
+
+class PriorEffectAnswer(
+    RootModel[PriorEffectAnswer1 | PriorEffectAnswer2 | PriorEffectAnswer3]
+):
+    root: PriorEffectAnswer1 | PriorEffectAnswer2 | PriorEffectAnswer3
+    """
+    A prior Effect journal answer seeded before a `crawl.run_handler` attempt
+    runs (ADRs 0105 and 0106).
+    """
+
+
 class ProxyTier(StrEnum):
     """
     A proxy tier of ADR 0021's ladder, from the cheapest up: a Session
@@ -2289,6 +2442,27 @@ class SamplePageFilterAdmitResult(BaseModel):
     """Whether the sample crawl visits the page."""
 
 
+class SavedResponse(BaseModel):
+    """
+    A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),
+    shaped like `route.fulfill`: no request leaves the engine.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: str | None = None
+    """UTF-8 response body text."""
+    body_base64: str | None = None
+    """Base64-encoded raw response body bytes (used for binary or file reads)."""
+    content_type: str | None = None
+    """Convenience `Content-Type` header value when not already in `headers`."""
+    headers: dict[str, str] | None = None
+    """Response headers as name-value pairs."""
+    status: Annotated[int | None, Field(ge=0, le=65535)] = 200
+    """The HTTP status code; 200 when omitted."""
+
+
 class SeedAttempt(BaseModel):
     """
     The attempt a seed is added from: a handler's `ctx.run`, which is bound
@@ -2813,6 +2987,182 @@ class SourceReport(BaseModel):
     """The URL of the syndication feed."""
 
 
+class StagedEnqueue1(BaseModel):
+    """The Frontier admitted its link as a crawl request."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    method: str | None = None
+    """HTTP method when specified (e.g. `POST`)."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    id: str
+    """The crawl request's ID within the Run."""
+    kind: Literal["added"]
+    url: str
+    """Its URL as parsed and resolved, the URL its handler receives."""
+
+
+class StagedEnqueue2(BaseModel):
+    """The Frontier did not admit its link."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    method: str | None = None
+    """HTTP method when specified (e.g. `POST`)."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    kind: Literal["not_added"]
+    reason: NotAddedReason
+    """Why."""
+    url: str
+    """Its `href`, as written."""
+
+
+class StagedEnqueue3(BaseModel):
+    """The element has no `href`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    method: str | None = None
+    """HTTP method when specified (e.g. `POST`)."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    kind: Literal["no_link"]
+
+
+class StagedEnqueue4(BaseModel):
+    """The program's Payload function skipped it, returning `null`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    method: str | None = None
+    """HTTP method when specified (e.g. `POST`)."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    kind: Literal["skipped_by_payload"]
+    url: str
+    """Its `href`, as written."""
+
+
+class StagedEnqueue(
+    RootModel[StagedEnqueue1 | StagedEnqueue2 | StagedEnqueue3 | StagedEnqueue4]
+):
+    root: StagedEnqueue1 | StagedEnqueue2 | StagedEnqueue3 | StagedEnqueue4
+    """
+    One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`
+    attempt (ADR 0105).
+    """
+
+
+class StagedKeyValueWrite1(BaseModel):
+    """A JSON value write (`set`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    key: str
+    """The key."""
+    kind: Literal["set"]
+    value: Any
+    """The JSON value written."""
+
+
+class StagedKeyValueWrite2(BaseModel):
+    """A raw byte write (`setBytes`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_base64: str
+    """Base64-encoded bytes."""
+    content_type: str
+    """Its content type."""
+    key: str
+    """The key."""
+    kind: Literal["set_bytes"]
+
+
+class StagedKeyValueWrite3(BaseModel):
+    """A deletion (`delete`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    key: str
+    """The key."""
+    kind: Literal["delete"]
+
+
+class StagedKeyValueWrite(
+    RootModel[StagedKeyValueWrite1 | StagedKeyValueWrite2 | StagedKeyValueWrite3]
+):
+    root: StagedKeyValueWrite1 | StagedKeyValueWrite2 | StagedKeyValueWrite3
+    """
+    One Key-value store write staged during a `crawl.run_handler` attempt
+    (ADR 0105).
+    """
+
+
+class StagedSeed1(BaseModel):
+    """The Frontier admitted it as a crawl request."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    id: str
+    """The crawl request's ID within the Run."""
+    kind: Literal["added"]
+    url: str
+    """
+    Its URL as the WHATWG URL Standard parsed it, resolved against
+    its base: the URL its handler receives.
+    """
+
+
+class StagedSeed2(BaseModel):
+    """The Frontier did not admit it."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    label: str | None = None
+    """Target Label name, when given."""
+    payload: Any | None = None
+    """Target Payload JSON value, when given."""
+    kind: Literal["not_added"]
+    reason: NotAddedReason
+    """Why."""
+    url: str
+    """Its URL as it was given."""
+
+
+class StagedSeed(RootModel[StagedSeed1 | StagedSeed2]):
+    root: StagedSeed1 | StagedSeed2
+    """
+    One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`
+    attempt (ADR 0105).
+    """
+
+
 class StagingFullDetails(BaseModel):
     """
     What `staging_full` names: the setting that bounds an attempt's staged
@@ -3017,6 +3367,40 @@ class WriteMode(StrEnum):
     """The Records are written apart, then swapped in at once."""
     history = "history"
     """Each Record of a key is kept as a version, valid from and to."""
+
+
+class AttemptEnd6(BaseModel):
+    """The attempt failed with a typed error."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    error: AttemptEndError
+    """The failure details."""
+    kind: Literal["failed"]
+
+
+class AttemptEnd(
+    RootModel[
+        AttemptEnd1
+        | AttemptEnd2
+        | AttemptEnd3
+        | AttemptEnd4
+        | AttemptEnd5
+        | AttemptEnd6
+        | AttemptEnd7
+    ]
+):
+    root: (
+        AttemptEnd1
+        | AttemptEnd2
+        | AttemptEnd3
+        | AttemptEnd4
+        | AttemptEnd5
+        | AttemptEnd6
+        | AttemptEnd7
+    )
+    """How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105)."""
 
 
 class CrawlExtraction(BaseModel):
@@ -3458,6 +3842,87 @@ class CrawlRequestOutcomes(BaseModel):
     """The position the next page starts after."""
     outcomes: list[CrawlRequestOutcome]
     """The outcomes that match, in commit order."""
+
+
+class CrawlRunHandlerParams(BaseModel):
+    """What `crawl.run_handler` takes (ADR 0105)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    attempt: Annotated[int | None, Field(ge=0)] = None
+    """Which attempt number this is (1 by default)."""
+    datasets: dict[str, DatasetDeclaration] | None = None
+    """The crawl's declared Datasets, by name."""
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Request depth (0 by default)."""
+    effects: dict[str, PriorEffectAnswer] | None = None
+    """Prior Effect answers by Effect key (ADR 0106)."""
+    label: str
+    """The target Label whose handler runs."""
+    labels: dict[str, LabelDeclaration] | None = None
+    """The crawl's declared Labels, by name."""
+    payload: Any | None = None
+    """
+    The request Payload, required when the Label declares a payload schema
+    and forbidden when it does not.
+    """
+    recording: Recording | None = None
+    """
+    Optional Response recording replayed for any further requests the
+    handler makes, and for the document when `response` is absent.
+    """
+    recording_bytes: str | None = None
+    """
+    Base64 bytes of `recording` read on the program's machine (or empty
+    string for an empty replay recording).
+    """
+    response: SavedResponse | None = None
+    """
+    Inline saved document response; when absent, the document is looked up
+    in `recording`.
+    """
+    settings: dict[str, Any] | None = None
+    """Optional Run settings layered beneath Label settings."""
+    tier: FetchTier | None = None
+    """
+    The fetch tier to serve the document on (`http` by default, or the
+    Label's forced `fetch.tier`).
+    """
+    url: str
+    """The request URL."""
+
+
+class CrawlRunHandlerResult(BaseModel):
+    """What `crawl.run_handler` answers (ADR 0105)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    effects: list[AttemptEffect] | None = None
+    """Every Effect declared during the attempt."""
+    ended: AttemptEnd
+    """How the attempt ended."""
+    enqueued: list[StagedEnqueue] | None = None
+    """Every enqueue and `enqueueLinks` answer recorded during the attempt."""
+    key_value_writes: list[StagedKeyValueWrite] | None = None
+    """Every Key-value store write staged during the attempt."""
+    records: dict[str, list[Any]] | None = None
+    """
+    Every Record staged by `ctx.push`, grouped by Dataset name, kept even
+    when the attempt ended early.
+    """
+    seeds: list[StagedSeed] | None = None
+    """
+    Every live seed (`addSeed` / `addSeeds`) answer recorded during the
+    attempt.
+    """
+    tier: FetchTier
+    """The fetch tier the attempt ran on."""
+    usage: RunUsage
+    """Resource and model usage of the attempt's Run."""
 
 
 class CrawlRunProgress(RunProgress):

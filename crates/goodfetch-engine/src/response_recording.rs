@@ -18,6 +18,11 @@
 //! [`Answer::Cut`], which replays as `response_truncated` (ADR 0118). A
 //! `revisit` record is answered with the payload of the record it refers
 //! to.
+//!
+//! Size: one concern, indexing and serving a Response recording in replay mode
+//! (WARC indexing, lookup, miss reporting, init-script generation, and saved
+//! document overlay), kept together because every method shares `Replay`'s
+//! internal index and usage state.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -131,7 +136,7 @@ pub struct Report {
 }
 
 /// A recorded response and what it answers.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     /// The recorded request's method.
     method: String,
@@ -464,6 +469,112 @@ pub struct Replayed {
 }
 
 impl Replayed {
+    /// An empty replay recording that refuses every request with
+    /// `response_not_recorded` (ADR 0105).
+    #[must_use]
+    pub fn empty(masks: Masks) -> Self {
+        Self {
+            path: String::new(),
+            replay: Arc::new(Replay {
+                masks,
+                entries: HashMap::new(),
+                places: HashMap::new(),
+                warcinfo_id: String::new(),
+                written_by: None,
+                used: Mutex::new(Used::default()),
+            }),
+        }
+    }
+
+    /// Looks up `method` + `url` in this recording without sending any network
+    /// request, failing with `response_not_recorded` on a miss or
+    /// `response_truncated` on a truncated record (ADR 0105).
+    ///
+    /// # Errors
+    ///
+    /// `response_not_recorded` when the recording lacks a matching response, or
+    /// `response_truncated` when the recorded response was cut short.
+    pub fn lookup(
+        &self,
+        method: &str,
+        url: &url::Url,
+    ) -> Result<(Arc<Served>, Option<SystemTime>), CallError> {
+        let request = CacheRequest::new(method, url, &[], Bytes::new());
+        match self.replay.answer(&request) {
+            Answer::Answered {
+                served,
+                recorded_at,
+            } => Ok((served, recorded_at)),
+            Answer::Cut(_) => Err(CallError::new(
+                &goodfetch_protocol::page::RESPONSE_TRUNCATED,
+                format!(
+                    "The recorded response for {method} {url} in `{}` was truncated.",
+                    self.path
+                ),
+                &serde_json::json!({ "url": url.as_str() }),
+            )),
+            Answer::Missed(miss) => Err(not_recorded_error(&NotRecorded {
+                method: miss.method,
+                url: miss.url,
+                recording: self.path.clone(),
+                nearest: miss.nearest,
+            })),
+        }
+    }
+
+    /// Returns a copy of this replay recording with a saved `GET` response
+    /// prepended for `url`, used when `crawl.run_handler` renders a
+    /// `SavedResponse` on the browser tier without reaching the network
+    /// (ADR 0105).
+    #[must_use]
+    pub fn with_saved_document(
+        &self,
+        url: &url::Url,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Self {
+        let mut clean = url.clone();
+        clean.set_fragment(None);
+        let url_str = String::from(clean.clone());
+        let mut entries = self.replay.entries.clone();
+        let mut places = self.replay.places.clone();
+        let count: usize = entries.values().map(Vec::len).sum();
+        let recorded_at = http_date_from_headers(&headers);
+        let entry = Entry {
+            method: "GET".to_owned(),
+            body_key: body_sha256(None, b""),
+            vary: Vec::new(),
+            served: Arc::new(Served {
+                head: ResponseHead { status, headers },
+                body,
+            }),
+            recorded_at,
+            cut: false,
+            index: count,
+        };
+        let urls = places.entry(place(&clean)).or_default();
+        if !urls.contains(&url_str) {
+            urls.insert(0, url_str.clone());
+        }
+        entries.entry(url_str).or_default().insert(0, entry);
+        let used = Used {
+            answered: vec![false; count + 1],
+            misses: Vec::new(),
+        };
+        Self {
+            path: self.path.clone(),
+            replay: Arc::new(Replay {
+                masks: self.replay.masks.clone(),
+                entries,
+                places,
+                warcinfo_id: self.replay.warcinfo_id.clone(),
+                written_by: self.replay.written_by.clone(),
+                used: Mutex::new(used),
+            }),
+        }
+    }
+
     /// Its path, as the Run's start named it.
     pub fn path(&self) -> &str {
         &self.path

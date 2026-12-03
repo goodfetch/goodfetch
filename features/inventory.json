@@ -5674,6 +5674,16 @@
       ]
     },
     {
+      "id": "operation:crawl.run_handler",
+      "kind": "operation",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:crawl.serve",
       "kind": "operation",
       "area": 3,

@@ -4612,3 +4612,7 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
+
+[[unreached]]
+entries = ["crawl.run_handler"]
+reason = "Engine operation for testing a single handler (ADR 0105); Foxhound's TypeScript testing kit exposes `TestEngine.runHandler` in the follow-up commit of issue 1501."

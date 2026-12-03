@@ -14,7 +14,7 @@ async function served(): Promise<StaticServer> {
   return server;
 }
 
-describe("serveStatic", () => {
+describe("serveStatic", { tags: ["hermetic"] }, () => {
   test.for([
     [
       "the home page",

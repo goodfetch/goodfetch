@@ -129,12 +129,12 @@ pub fn event(event: &Event) -> Named<'static> {
 }
 
 /// Whether `text` holds a mark.
-pub(crate) fn marked(text: &str) -> bool {
+pub(super) fn marked(text: &str) -> bool {
     text.contains(OPEN)
 }
 
 /// Whether a string of `value` holds a mark.
-pub(crate) fn marked_value(value: &Value) -> bool {
+pub(super) fn marked_value(value: &Value) -> bool {
     match value {
         Value::String(text) => marked(text),
         Value::Array(values) => values.iter().any(marked_value),
@@ -167,7 +167,7 @@ pub(crate) fn render(text: &str, form: Form) -> Cow<'_, str> {
 }
 
 /// `value` with each of its strings rendered in `form`.
-pub(crate) fn render_value(value: &Value, form: Form) -> Value {
+pub(super) fn render_value(value: &Value, form: Form) -> Value {
     match value {
         Value::String(text) => Value::String(render(text, form).into_owned()),
         Value::Array(values) => Value::Array(

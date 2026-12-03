@@ -66,8 +66,8 @@ pub(crate) async fn follow(
     if !cdp.attaches_children() {
         return Ok(());
     }
-    let page = cdp.session().clone();
-    let told = told_by(page.clone(), cdp.child_events(&page));
+    let (page, events) = cdp.main_child_events();
+    let told = told_by(page, events);
     tasks.spawn(
         following(cdp.clone(), told, handlers.into(), tasks.child_token()).instrument(span.clone()),
     );

@@ -218,8 +218,8 @@ pkg-fmt = "txz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
-# The dev-dependency on itself only turns its executable on for its tests.
-ignored = ["goodfetch-collie"]
+# Included via `include!()` or starter templates not linked into the crate graph.
+ignored-paths = ["generated/*.rs", "starters/**/*.rs"]
 
 [[bin]]
 name = "goodfetch-collie"
@@ -231,10 +231,17 @@ required-features = ["executable"]
 name = "startup"
 harness = false
 
-# Its tests start the Proving ground through the test tool manifest, so a
-# change to it runs them (TESTING.md, Commands).
+# Its tests start the Proving ground through the test tool manifest and read
+# TypeScript/Python SDK and MCP conformance package files, so a change to any
+# runs them (TESTING.md, Commands; #4299).
 [package.metadata.goodfetch]
 runs = ["goodfetch-proving-ground"]
+reads = [
+  "conformance/mcp",
+  "sdks/python/collie",
+  "sdks/python/collie-client",
+  "sdks/typescript/collie",
+]
 
 [lints]
 workspace = true

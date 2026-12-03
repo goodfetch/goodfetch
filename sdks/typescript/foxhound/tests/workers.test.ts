@@ -51,7 +51,7 @@ function fastSettings(provingGround: {
   };
 }
 
-describe("workers: one crawl across Node processes", () => {
+describe("workers: one crawl across Node processes", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1467);
   test.override("withBrowser", false);

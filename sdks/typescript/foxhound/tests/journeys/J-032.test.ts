@@ -175,7 +175,15 @@ async function acceptCertInTerminal(
 test(
   "J-032@sdk-typescript",
   {
-    tags: ["J-032", "sdk-typescript", "story:4-35", "story:4-36", "story:4-104", "row:SC-06"],
+    tags: [
+      "hermetic",
+      "J-032",
+      "sdk-typescript",
+      "story:4-35",
+      "story:4-36",
+      "story:4-104",
+      "row:SC-06",
+    ],
   },
   journey(async (run) => {
     const provingGround = run.provingGround;

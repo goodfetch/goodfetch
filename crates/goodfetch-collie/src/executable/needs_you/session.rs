@@ -154,10 +154,8 @@ impl<'a> Session<'a> {
                 output::line("Nothing waits for a person.");
                 return Ok(ExitCode::from(exit_codes::SUCCESS));
             }
-            for row in self.list.rows() {
-                for line in row.lines(self.kinds) {
-                    output::line(&line);
-                }
+            for line in self.list.all_lines(self.kinds) {
+                output::line(&line);
             }
             let which = "Which item? Its number, or Enter to end:";
             let text = match self.ask(which, |list| !list.is_empty()).await? {
@@ -192,10 +190,8 @@ impl<'a> Session<'a> {
             );
             return Ok(refused());
         };
-        for row in self.list.rows().iter().filter(|row| row.item.id == id) {
-            for line in row.lines(self.kinds) {
-                output::line(&line);
-            }
+        for line in self.list.lines_for(id, self.kinds) {
+            output::line(&line);
         }
         if self.kinds.answers(&item).is_empty() {
             return Ok(ExitCode::from(exit_codes::SUCCESS));

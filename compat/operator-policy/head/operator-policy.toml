@@ -504,6 +504,10 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.analysis]
+max_pending_bytes = 4
+budget_scope = "waiting"
+
 [settings.crawl.browser]
 page_reuse = true
 spare_page = "live"
@@ -1137,6 +1141,10 @@ engine_panicked = true
 [lock.crawl.handler]
 concurrency = 4
 
+[lock.crawl.analysis]
+max_pending_bytes = 4
+budget_scope = "waiting"
+
 [lock.crawl.browser]
 page_reuse = true
 spare_page = "live"
@@ -1448,6 +1456,9 @@ max = 4
 
 [cap.crawl.handler]
 concurrency = 4
+
+[cap.crawl.analysis]
+max_pending_bytes = 4
 
 [cap.crawl.browser]
 spare_page_idle = 30000

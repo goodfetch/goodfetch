@@ -42,9 +42,9 @@ use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use tokio::sync::oneshot;
 use url::Url;
 
-use super::super::{Replayed, Served, ServedPage, Waiter, lock};
-use super::{encoded, page_response, ready, sent};
-use crate::discovered_api::Replay;
+use super::super::provenance::page_response;
+use super::super::served::{CursorNext, ReplayCursor, Replayed, Served, ServedPage};
+use super::{encoded, ready, sent};
 use crate::kept_responses::KeptResponses;
 
 /// Which shape an armed `page.wait_for_*` call returns when answered.
@@ -55,48 +55,6 @@ pub(in crate::tiers) enum WaitKind {
     /// `page.wait_for_response` and `page.wait_for_request_finished`: return
     /// [`PageExchange`].
     Exchange,
-}
-
-/// Serialized progress of replaying a `discovered_api` page's current document.
-pub(in crate::tiers) struct ReplayCursor {
-    state: CursorState,
-}
-
-enum CursorState {
-    Active {
-        replay: Box<Replay>,
-        /// The call already pulled from `replay.next_call()` whose fetch or
-        /// delivery has not completed yet. Kept on the cursor so dropping
-        /// `step_one` mid-await leaves it available for the next read to retry
-        /// without advancing `replay` into `end_series()`.
-        in_flight: Option<Url>,
-    },
-    Exhausted,
-    Broken,
-    Failed(CallError),
-}
-
-impl ReplayCursor {
-    /// Starts a cursor for `initial` (`None` when the document URL did not
-    /// parse, treated as exhausted).
-    pub(in crate::tiers) fn new(initial: Option<Replay>) -> Self {
-        Self {
-            state: match initial {
-                Some(replay) => CursorState::Active {
-                    replay: Box::new(replay),
-                    in_flight: None,
-                },
-                None => CursorState::Exhausted,
-            },
-        }
-    }
-
-    fn reset(&mut self, replay: Replay) {
-        self.state = CursorState::Active {
-            replay: Box::new(replay),
-            in_flight: None,
-        };
-    }
 }
 
 /// Outcome of advancing [`ReplayCursor`] by one call.
@@ -140,19 +98,19 @@ pub(in crate::tiers) fn arm(
         Err(unsupported) => return ready(Err(unsupported.into())),
     };
     let (answer, answered) = oneshot::channel();
-    if !tiers.arm_waiter(page_id, Waiter { pattern, answer }) {
+    if !tiers.arm_waiter(page_id, pattern, answer) {
         return ready(Err(tiers.unserved(page_id, operation, true)));
     }
     let deadline = match timeout {
         Some(timeout) => timeout.map(Duration::from_millis),
         None => page
-            .document
+            .document()
             .run
             .identity
             .settings()
             .map(|settings| settings.resolved().get::<Duration>(&TIMEOUT_WAIT)),
     };
-    let clock = page.document.run.identity.clock();
+    let clock = page.document().run.identity.clock();
     let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
@@ -182,19 +140,7 @@ pub(in crate::tiers) fn arm(
 /// document it reached at `document`, while a wait is armed; the waits none
 /// answers are told so, and escalate.
 pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
-    let Some((plan, kept, cursor)) = lock(&tiers.pages).replays.get(page_id).map(|replaying| {
-        (
-            replaying.plan.clone(),
-            replaying.kept.clone(),
-            Arc::clone(&replaying.cursor),
-        )
-    }) else {
-        return;
-    };
-    let Some(run) = tiers
-        .served_page(page_id)
-        .map(|page| Arc::clone(&page.document.run))
-    else {
+    let Some((plan, kept, cursor, run)) = tiers.navigation_replay(page_id) else {
         return;
     };
     let limits = Limits::of_run(run.identity.settings());
@@ -283,27 +229,8 @@ fn resolve_kept_replay(
     page_id: &PageId,
     operation: &'static str,
 ) -> Result<KeptReplay, CallError> {
-    let resolved = {
-        let pages = lock(&tiers.pages);
-        let page = pages.open.get(page_id);
-        match page {
-            Some(page) if page.escalated.is_some() => Err(page.escalated),
-            Some(page) => match pages.replays.get(page_id) {
-                Some(replaying) => match &replaying.kept {
-                    Some(kept) => Ok(KeptReplay {
-                        kept: kept.clone(),
-                        cursor: Arc::clone(&replaying.cursor),
-                        run: Arc::clone(&page.document.run),
-                    }),
-                    None => Err(None),
-                },
-                None => Err(None),
-            },
-            None => Err(None),
-        }
-    };
-    match resolved {
-        Ok(found) => Ok(found),
+    match tiers.resolve_kept_replay(page_id) {
+        Ok((kept, cursor, run)) => Ok(KeptReplay { kept, cursor, run }),
         Err(Some(call)) => Err(tiers.unserved(page_id, call, false)),
         Err(None) => Err(tiers.unserved(page_id, operation, true)),
     }
@@ -319,21 +246,11 @@ async fn step_one(
     kept: Option<&KeptResponses>,
     cursor: &mut ReplayCursor,
 ) -> Step {
-    let call = match &mut cursor.state {
-        CursorState::Active { replay, in_flight } => {
-            if let Some(call) = in_flight.clone() {
-                call
-            } else if let Some(call) = replay.next_call() {
-                *in_flight = Some(call.clone());
-                call
-            } else {
-                cursor.state = CursorState::Exhausted;
-                return Step::Done;
-            }
-        }
-        CursorState::Exhausted => return Step::Done,
-        CursorState::Broken => return Step::Broken,
-        CursorState::Failed(error) => return Step::Failed(error.clone()),
+    let call = match cursor.next_call() {
+        CursorNext::Call(call) => call,
+        CursorNext::Exhausted => return Step::Done,
+        CursorNext::Broken => return Step::Broken,
+        CursorNext::Failed(error) => return Step::Failed(error),
     };
     let params = PageRequestParams {
         page_id: page_id.clone(),
@@ -356,7 +273,7 @@ async fn step_one(
             // An egress refusal ends the replay without answering any wait or
             // escalating past the policy.
             tiers.tell_waiters(page_id, None, &Replayed::Refused(error.clone()));
-            cursor.state = CursorState::Failed(error.clone());
+            cursor.mark_failed(error.clone());
             return Step::Failed(error);
         }
         Err(_) => return finish_call_failure(cursor),
@@ -372,7 +289,7 @@ async fn step_one(
                     &Replayed::PastALimit(limit.clone()),
                 );
                 let error = limit.error();
-                cursor.state = CursorState::Failed(error.clone());
+                cursor.mark_failed(error.clone());
                 return Step::Failed(error);
             }
             Err(JsonFailure::Malformed(_)) => None,
@@ -392,26 +309,19 @@ async fn step_one(
         return finish_call_failure(cursor);
     };
     if !deliver_replayed(tiers, page_id, run, kept, fetched).await {
-        cursor.state = CursorState::Broken;
+        cursor.mark_broken();
         return Step::Broken;
     }
-    if let CursorState::Active { replay, in_flight } = &mut cursor.state {
-        *in_flight = None;
-        replay.answered(&json);
-    }
+    cursor.mark_answered(&json);
     Step::Continued
 }
 
 fn finish_call_failure(cursor: &mut ReplayCursor) -> Step {
-    if let CursorState::Active { replay, in_flight } = &mut cursor.state
-        && replay.can_end_on_failure()
-    {
-        *in_flight = None;
-        replay.failed();
-        return Step::Continued;
+    if cursor.mark_call_failure() {
+        Step::Continued
+    } else {
+        Step::Broken
     }
-    cursor.state = CursorState::Broken;
-    Step::Broken
 }
 
 /// Records `fetched` on `kept` (when set), stores its body in `page.bodies`

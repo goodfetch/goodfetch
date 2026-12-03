@@ -92,6 +92,23 @@ use crate::proving_ground::{
 /// A method no Product carries, which every target must refuse.
 const UNKNOWN_METHOD: &str = "conformance.unknown_method";
 
+/// The Response cache's host.
+pub(crate) const CACHE_HOST: &str = "cache.test";
+
+/// The Clean-up host the pages are served on.
+pub(crate) const CLEAN_UP_HOST: &str = "clean-up.test";
+
+/// The `/ads` page's tracker (EasyPrivacy), the site's own script.
+pub(crate) const CLEAN_UP_TRACKER: &str = "/js/adobe-analytics.js";
+
+/// How many requests to `host` for `target` the Proving ground received.
+pub(crate) fn received(site: &Site, host: &str, target: &str) -> usize {
+    site.received_requests()
+        .of_the_case()
+        .filter(|request| request.host == host && request.target == target)
+        .count()
+}
+
 /// The settings a Site with blocking off overrides in each Run's, each
 /// with its value that blocks nothing: every Filter list the Clean-up rules
 /// hold off, and no extra one. The second run of gate mode (ADR 0047).
@@ -614,14 +631,14 @@ const NAMED_HOSTS: [&str; 20] = [
     delivery::PLAIN_HOST,
     "fetch-edge.test",
     fetch_edge::HTTP2_HOST,
-    fetch_tiers::cached::HOST,
+    CACHE_HOST,
     fetch_tiers::recording::SITEMAP_HOST,
     "scope.test",
     "shop.scope.test",
     "scope-sister.test",
     "not-scope.test",
     "elsewhere.test",
-    clean_up::HOST,
+    CLEAN_UP_HOST,
     clean_up::FRAME_HOST,
     clean_up::PAYMENT_HOST,
     consent::HOST,

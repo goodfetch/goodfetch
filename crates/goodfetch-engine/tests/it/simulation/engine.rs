@@ -592,6 +592,16 @@ fn run_engine(
     folder: &Path,
     injections: Vec<Injection>,
 ) -> Result<EngineRun, String> {
+    run_engine_with_swarm(seed, start, folder, injections, false)
+}
+
+fn run_engine_with_swarm(
+    seed: u64,
+    start: SystemTime,
+    folder: &Path,
+    injections: Vec<Injection>,
+    swarm: bool,
+) -> Result<EngineRun, String> {
     let home = tempfile::tempdir_in(folder).map_err(|error| error.to_string())?;
     let world = World {
         seed,
@@ -605,7 +615,11 @@ fn run_engine(
     let subscriber = tracing_subscriber::registry().with(capture.clone());
 
     let outcome = tracing::subscriber::with_default(subscriber, || {
-        let mut simulation = Simulation::new(seed, start);
+        let mut simulation = if swarm {
+            Simulation::new_swarm(seed, start)
+        } else {
+            Simulation::new(seed, start)
+        };
         let daemon_world = world.clone();
         simulation.host(DAEMON, move |host| serve_daemon(host, daemon_world.clone()));
         let client_world = world.clone();
@@ -805,9 +819,17 @@ fn the_engine_simulation_is_deterministic() {
 #[test]
 fn engine_crashes_and_lost_connections_fault_plans() {
     let env = TestEnv::new();
+    let swarm = env.swarm_t3();
 
     let checked = generator(&env).check::<EngineAndConnectionFaults, _>(1..6, |plan| {
-        run_engine(plan.seed, env.start_time(), env.folder(), injections(plan)?).map(drop)
+        run_engine_with_swarm(
+            plan.seed,
+            env.start_time(),
+            env.folder(),
+            injections(plan)?,
+            swarm,
+        )
+        .map(drop)
     });
 
     if let Err(failure) = checked {

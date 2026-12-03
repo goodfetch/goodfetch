@@ -589,13 +589,11 @@ impl Staging {
         if !matches!(answered, Some(Ok(_))) {
             return Ok(answered);
         }
-        positions.reserve(connection)?;
+        let (decided, positions, now) = positions.finish_staging(connection)?;
         let admitted = Admitted {
-            at_commit: AtCommit::Apply(positions.decided()),
-            positions: positions.taken(),
+            at_commit: AtCommit::Apply(decided),
+            positions,
         };
-        // Its `earlier` goes with it, so the entry's own is the one left.
-        let now = positions.staged();
         match self.entries().get_mut(&key) {
             Some(entry) if entry.effects > 0 => {
                 return Ok(Some(Err(refused_in_effect(key.borrowed()))));

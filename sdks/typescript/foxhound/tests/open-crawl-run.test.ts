@@ -53,7 +53,7 @@ function siteSettings(provingGround: {
   };
 }
 
-describe("Foxhound.openCrawlRun and CrawlRunView", () => {
+describe("Foxhound.openCrawlRun and CrawlRunView", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1489);
   test.override("withBrowser", false);

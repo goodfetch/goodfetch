@@ -42,8 +42,8 @@ use goodfetch_engine::run_identity::RunIdentity;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use super::identity::{Emulated, metadata};
 use super::{Browser, PageDriver};
-use crate::cdp::{CdpPage, Emulated};
 
 /// The target type of a service worker.
 const SERVICE_WORKER: &str = "service_worker";
@@ -122,6 +122,30 @@ impl ServiceWorkerChoices {
         let masks = lock(&self.masks).remove(context);
         drop((forgotten, shared, masks));
     }
+
+    fn record_context(&self, context: &browser::BrowserContextID, choice: ServiceWorkers) {
+        lock(&self.contexts)
+            .entry(context.clone())
+            .or_insert(choice);
+    }
+
+    fn record_shared(&self, context: &browser::BrowserContextID, handler: OnWorker) {
+        lock(&self.shared).entry(context.clone()).or_insert(handler);
+    }
+
+    fn record_mask(&self, context: &browser::BrowserContextID, values: Emulated) {
+        lock(&self.masks).entry(context.clone()).or_insert(values);
+    }
+
+    fn attach_worker(&self, session: TargetSession, gone: CancellationToken) {
+        lock(&self.attached).insert(session, gone);
+    }
+
+    fn detach_worker(&self, session: &TargetSession) {
+        if let Some(gone) = lock(&self.attached).remove(session) {
+            gone.cancel();
+        }
+    }
 }
 
 impl PageDriver {
@@ -180,9 +204,10 @@ impl PageDriver {
         {
             browser.enable_worker_scripts(&browser.opening()).await?;
         }
-        lock(&browser.state.service_workers.contexts)
-            .entry(self.context.clone())
-            .or_insert(choice);
+        browser
+            .state
+            .service_workers
+            .record_context(&self.context, choice);
         Ok(())
     }
 
@@ -190,18 +215,20 @@ impl PageDriver {
     /// its sites to `handler` before they run; a later handler for the same
     /// context changes nothing.
     pub(crate) fn shared_workers(&self, handler: OnWorker) {
-        lock(&self.browser.state.service_workers.shared)
-            .entry(self.context.clone())
-            .or_insert(handler);
+        self.browser
+            .state
+            .service_workers
+            .record_shared(&self.context, handler);
     }
 
     /// Has, once for the page's browser context, each of its service and
     /// shared workers show those of `values` a worker reads before it runs;
     /// later values for the same context change nothing.
     pub(crate) fn emulate_in_context_workers(&self, values: Emulated) {
-        lock(&self.browser.state.service_workers.masks)
-            .entry(self.context.clone())
-            .or_insert(values);
+        self.browser
+            .state
+            .service_workers
+            .record_mask(&self.context, values);
     }
 }
 
@@ -340,9 +367,7 @@ fn take_in(event: &RawEvent, browser: &Browser, tasks: &RunIdentity) {
     } else if let Some(detached) = event.read::<target::DetachedFromTargetEvent>() {
         let detached = TargetSession(detached.session_id);
         browser.state.popups.forget(&detached);
-        if let Some(gone) = lock(&browser.state.service_workers.attached).remove(&detached) {
-            gone.cancel();
-        }
+        browser.state.service_workers.detach_worker(&detached);
     } else if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
         tasks.spawn(script_fetch(browser.clone(), paused));
     }
@@ -379,7 +404,10 @@ async fn hold_then_run(
     let held = match (choice, info.browser_context_id.clone()) {
         (Some(ServiceWorkers::Allow(handle)), Some(context)) => {
             let gone = tasks.owner().child_token();
-            lock(&browser.state.service_workers.attached).insert(session.clone(), gone.clone());
+            browser
+                .state
+                .service_workers
+                .attach_worker(session.clone(), gone.clone());
             let driver = PageDriver::service_worker(
                 browser.clone(),
                 session.clone(),
@@ -421,7 +449,7 @@ async fn hold_then_run(
     {
         let driver =
             PageDriver::service_worker(browser.clone(), session.clone(), context, info.target_id);
-        if let Err(error) = CdpPage::of(&driver).emulate_worker_opening(&mask).await {
+        if let Err(error) = driver.emulate_worker_opening(&mask).await {
             tracing::debug!(%error, "a worker went before it took its Session's Fingerprint method's values");
         }
     }
@@ -528,10 +556,7 @@ impl ServiceWorkerChoices {
         let masked = self.mask_of(context).and_then(|mask| mask.user_agent);
         match masked {
             Some(agent) => Some(Shown {
-                hints: agent
-                    .client_hints
-                    .as_ref()
-                    .map(crate::cdp::masking::metadata),
+                hints: agent.client_hints.as_ref().map(metadata),
                 user_agent: agent.user_agent,
                 accept_language: agent.accept_language,
             }),

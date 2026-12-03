@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { scriptedEngineClientMethods, scriptedEngineEnv, test } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 
-describe("startCrawl on an edge runtime", () => {
+describe("startCrawl on an edge runtime", { tags: ["hermetic"] }, () => {
   test(
     "fails with `edge_handlers_unsupported` before sending anything, naming a Recipe on the Daemon",
     // It declares the story alone: its record shows `hello` dispatched, so

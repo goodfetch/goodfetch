@@ -26,6 +26,11 @@ pub(crate) enum Step {
     Notices,
     Perf,
     Counts,
+    /// Fast deterministic in-memory `CountedWork` and `CountingVfs` invariants
+    /// (`just counts --fast`, zero Valgrind, zero `--prove`; ADR 0140, spec
+    /// `#4187` / `#4211`, `D8`): runs in `T1` (`quick`) and `T2`, covered by
+    /// `Counts` (`counted-rows`) in full gates.
+    CountsFast,
     Linux,
     Visual,
     Tlc,
@@ -40,10 +45,16 @@ pub(crate) enum Step {
     /// Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles
     /// every workspace test binary (`tests/it/` included) without running
     /// tests, checks benchmark targets, and runs `cargo check` for Windows and
-    /// Linux musl targets. Runs in the full forms (`all`, `changed`); moved out
-    /// of `quick` until M1 finishes (owner decision, 2026-11-30 18:30Z).
+    /// Linux musl targets so cross-platform and integration-test compile
+    /// errors can never merge silently on the quick gate (restored to
+    /// `Form::Quick`/`Form::Batch` on 2026-11-30 23:45Z as M1 Phase 1 completed).
     CrossCompile,
     Lint,
+    /// Document lints (`just lint-documents`): the docs-gate subset of `Lint`
+    /// covering formatting, spelling, register, features, wording, nextest
+    /// parity, journeys, docs-samples manifest, and repository files. Covered
+    /// by `Lint` in non-docs forms (`N5`, spec `#4339` / `#4344`).
+    LintDocuments,
     FeatureCombinations,
     /// cargo-semver-checks on the Rust crates under semver against the
     /// previous release (ADR 0030, issue 148): minutes of rustdoc builds of
@@ -58,8 +69,44 @@ pub(crate) enum Step {
     Proofs,
     Msrv,
     Quick,
+    /// Dedicated deterministic Docusaurus docs-site build, docs-samples
+    /// extraction, and language-check parity verification (ADR 0135, spec
+    /// `#4339` / `#4340`, `N3`): builds `target/docs-site/build` once before
+    /// docs-site Playwright tests run so Playwright consumes the prebuilt site
+    /// without rebuilding inside setup.
+    DocsSiteBuild,
+    /// Offline internal link and `#fragment` verification over the built docs
+    /// site via pinned `lychee` (`just docs-site-links`; ADR 0135, spec
+    /// `#4339` / `#4344`, `N5`): decoupled from unrelated browser suites so
+    /// `docs` and `quick` gates verify links without running full browser
+    /// projects, while `T2` and `All` pass `GOODFETCH_DOCS_LINKS_SEPARATE=1`
+    /// to avoid running `lychee` twice.
+    DocsSiteLinks,
+    /// Docs-site Playwright `axe` WCAG 2.2 AA accessibility sweep across all
+    /// 32 shards (16 light + 16 dark), keyed by the deterministic built site
+    /// and accessibility audit inputs with an HMAC-SHA256 signed content-keyed
+    /// ledger and content-key-derived shuffle seed (ADR 0135, ADR 0073, spec
+    /// `#4339` / `#4340`, `N3` / `P9`).
+    DocsSiteAxe,
+    /// Changed runnable `docs-samples` execution (`just docs-samples-changed`;
+    /// ADR 0135, spec `#4339` / `#4344`, `N5`): diffs extracted runnable docs
+    /// samples against the change base and runs only newly added or modified
+    /// samples through their respective language runners (invoking zero runners
+    /// on prose-only or `no_run` edits). Covered by `PreMerge` in full/batch
+    /// gates.
+    DocsSamplesChanged,
     PreMerge,
+    /// Calibrated `T2` integration suite (`just _suite t2 all`, spec `#4187` /
+    /// `#4212`): runs nextest `[profile.t2]` (in-process unit tests plus all
+    /// `hermetic` `tests/it/` modules) and all non-Rust surfaces (TypeScript,
+    /// Python, conformance, docs) under no-new-red ratchet mode. Covered by
+    /// `PreMerge` so `Form::All` never reuses a partial `T2` pass.
+    T2Suite,
     Stress,
+    /// The 8-Journey E2E Smoke Core (`just journeys --smoke`; spec `#4187`,
+    /// `#4209` / `#4212`): runs in `Form::T2` to verify CLI, Daemon, real
+    /// Chromium, egress confinement, Audit log, and SDKs end-to-end.
+    SmokeJourneys,
     JourneysTasks,
     FeaturesTests,
     Kennel,
@@ -72,14 +119,15 @@ pub(crate) enum Step {
     CodegenTests,
 }
 
-/// Explicit ordered execution stages of `just pre-merge` (spec #4186, #4202):
-/// any failure in an earlier stage halts execution before starting heavier
-/// stages (while keeping full keep-going within `pre-filter` and
-/// `quick-and-lint`, and `fail-fast = false` in `T3`).
+/// Explicit ordered execution stages of `just pre-merge` (spec #4186, #4202;
+/// P8, spec #4312 / #4332): any failure in an earlier stage halts execution
+/// before starting heavier stages (while keeping full keep-going within
+/// `pre-filter` and the merged `quick-and-lint` stage containing
+/// `cross-compile`, `lint`, and its quick-stage siblings, and
+/// `fail-fast = false` in `T3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
     PreFilter,
-    CrossCompile,
     QuickAndLint,
     T2Integration,
 }
@@ -88,7 +136,6 @@ impl Stage {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::PreFilter => "pre-filter",
-            Self::CrossCompile => "cross-compile",
             Self::QuickAndLint => "quick-and-lint",
             Self::T2Integration => "t2-integration",
         }
@@ -118,9 +165,12 @@ pub(crate) enum Reach {
 
 impl Step {
     /// Every step, in strict ordered stage sequence (`pre-filter` ->
-    /// `cross-compile` -> `quick-and-lint` -> `t2-integration`; spec #4186,
-    /// #4202).
-    pub(crate) const ALL: [Self; 30] = [
+    /// `quick-and-lint` [merged keep-going `cross-compile` + `lint` and
+    /// quick-stage siblings] -> `t2-integration`; spec #4186, #4202; P8,
+    /// #4332). Local Wine execution (`Windows`) stays in full gates until
+    /// native `windows-x64` Release suite certification passes green (`D6`,
+    /// `#4210`).
+    pub(crate) const ALL: [Self; 38] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -128,10 +178,10 @@ impl Step {
         Self::CommitLeaks,
         Self::Audit,
         Self::Notices,
-        // Stage 2: cross-compile
+        // Stage 2: quick-and-lint (merged keep-going cross-compile + lint & siblings; P8, #4332)
         Self::CrossCompile,
-        // Stage 3: quick-and-lint
         Self::Lint,
+        Self::LintDocuments,
         Self::FeatureCombinations,
         Self::SemverChecks,
         Self::DeslopPlease,
@@ -139,10 +189,11 @@ impl Step {
         Self::Proofs,
         Self::Msrv,
         Self::Quick,
+        Self::CountsFast,
         Self::JourneysTasks,
         Self::FeaturesTests,
         Self::CodegenTests,
-        // Stage 4: t2-integration
+        // Stage 3: t2-integration
         Self::Perf,
         Self::Counts,
         Self::Linux,
@@ -151,13 +202,19 @@ impl Step {
         Self::Miri,
         Self::Loom,
         Self::Simulation,
+        Self::DocsSiteBuild,
+        Self::DocsSiteLinks,
+        Self::DocsSiteAxe,
+        Self::DocsSamplesChanged,
         Self::PreMerge,
+        Self::T2Suite,
         Self::Stress,
+        Self::SmokeJourneys,
         Self::Kennel,
         Self::Windows,
     ];
 
-    /// The ordered gate stage this step belongs to (#4202).
+    /// The ordered gate stage this step belongs to (#4202; P8, #4332).
     pub(crate) const fn stage(self) -> Stage {
         match self {
             Self::Dco
@@ -166,8 +223,9 @@ impl Step {
             | Self::CommitLeaks
             | Self::Audit
             | Self::Notices => Stage::PreFilter,
-            Self::CrossCompile => Stage::CrossCompile,
-            Self::Lint
+            Self::CrossCompile
+            | Self::Lint
+            | Self::LintDocuments
             | Self::FeatureCombinations
             | Self::SemverChecks
             | Self::DeslopPlease
@@ -175,6 +233,7 @@ impl Step {
             | Self::Proofs
             | Self::Msrv
             | Self::Quick
+            | Self::CountsFast
             | Self::JourneysTasks
             | Self::FeaturesTests
             | Self::CodegenTests => Stage::QuickAndLint,
@@ -186,11 +245,26 @@ impl Step {
             | Self::Miri
             | Self::Loom
             | Self::Simulation
+            | Self::DocsSiteBuild
+            | Self::DocsSiteLinks
+            | Self::DocsSiteAxe
+            | Self::DocsSamplesChanged
             | Self::PreMerge
+            | Self::T2Suite
             | Self::Stress
+            | Self::SmokeJourneys
             | Self::Kennel
             | Self::Windows => Stage::T2Integration,
         }
+    }
+
+    /// Whether a step's JUnit-only unlisted failures may be recorded and
+    /// accepted as `waived` under an explicit `--observe-t2` merge (`E7`,
+    /// ADR 0135 `P1`/`P2`). `stress`, formal checks (`tlc`, `miri`, `loom`),
+    /// `pre-filter`, `cross-compile`, and `quick-and-lint` steps are never
+    /// waivable.
+    pub(crate) const fn is_t2_waivable(self) -> bool {
+        matches!(self, Self::T2Suite | Self::SmokeJourneys)
     }
 
     /// The step's name in the plan, the record and `ci/pre-merge.sh`.
@@ -201,6 +275,7 @@ impl Step {
             Self::FloorGuard => "floor-guard",
             Self::CrossCompile => "cross-compile",
             Self::Lint => "lint",
+            Self::LintDocuments => "lint-documents",
             Self::FeatureCombinations => "feature-combinations",
             Self::SemverChecks => "semver-checks",
             Self::DeslopPlease => "deslop-please",
@@ -213,11 +288,18 @@ impl Step {
             Self::Notices => "notices",
             Self::Perf => "perf",
             Self::Counts => "counts",
+            Self::CountsFast => "counts-fast",
             Self::Linux => "linux",
             Self::Visual => "visual",
             Self::Quick => "quick",
+            Self::DocsSiteBuild => "docs-site-build",
+            Self::DocsSiteLinks => "docs-site-links",
+            Self::DocsSiteAxe => "docs-site-axe",
+            Self::DocsSamplesChanged => "docs-samples-changed",
             Self::PreMerge => "pre-merge",
+            Self::T2Suite => "t2-suite",
             Self::Stress => "stress",
+            Self::SmokeJourneys => "smoke-journeys",
             Self::Tlc => "tlc",
             Self::Msrv => "msrv",
             Self::Miri => "miri",
@@ -245,6 +327,7 @@ impl Step {
             // the Feature and case-list checks from the listings of the
             // tree's tests, and the codegen tests from the tree and its base.
             Self::Lint
+            | Self::LintDocuments
             | Self::FeaturesTests
             | Self::FeatureCombinations
             | Self::SemverChecks
@@ -255,20 +338,21 @@ impl Step {
             | Self::CodegenTests => Reach::Tree,
             // The counted rows read the benchmarks perf reads, and judge them
             // against the register's limits, never against the base.
-            Self::Perf | Self::Counts => Reach::Job(Job::Perf),
+            Self::Perf | Self::Counts | Self::CountsFast => Reach::Job(Job::Perf),
             // On a Linux host the Pre-merge suite runs these tests itself;
             // elsewhere they are a slice of it, in a container.
-            Self::Linux => Reach::Job(Job::PreMerge),
+            Self::Linux | Self::SmokeJourneys => Reach::Job(Job::PreMerge),
             Self::Visual => Reach::Job(Job::Visual),
+            Self::DocsSiteBuild
+            | Self::DocsSiteLinks
+            | Self::DocsSiteAxe
+            | Self::DocsSamplesChanged => Reach::Job(Job::Docs),
             Self::Tlc => Reach::Job(Job::Tlc),
+            Self::Miri => Reach::Job(Job::Miri),
+            Self::Loom => Reach::Job(Job::Loom),
             Self::Kennel => Reach::Job(Job::Kennel),
-            Self::CrossCompile
-            | Self::Msrv
-            | Self::Miri
-            | Self::Loom
-            | Self::Simulation
-            | Self::Windows => Reach::Crates,
-            Self::Quick | Self::PreMerge | Self::Stress => Reach::Members,
+            Self::CrossCompile | Self::Msrv | Self::Simulation | Self::Windows => Reach::Crates,
+            Self::Quick | Self::PreMerge | Self::T2Suite | Self::Stress => Reach::Members,
         }
     }
 
@@ -342,7 +426,13 @@ impl Step {
     /// so they are covered alike.
     pub(crate) const fn covered_by(self) -> Option<Self> {
         match self {
-            Self::Quick | Self::CodegenTests => Some(Self::PreMerge),
+            Self::Quick
+            | Self::T2Suite
+            | Self::SmokeJourneys
+            | Self::CodegenTests
+            | Self::DocsSamplesChanged => Some(Self::PreMerge),
+            Self::CountsFast => Some(Self::Counts),
+            Self::LintDocuments => Some(Self::Lint),
             _ => None,
         }
     }
@@ -355,7 +445,10 @@ impl Step {
     /// Whether the step runs Vitest, Playwright and pytest, which order
     /// their tests by the head's seed (TESTING.md, Before merge).
     pub(crate) const fn orders_by_the_head(self) -> bool {
-        matches!(self, Self::Quick | Self::PreMerge | Self::Stress)
+        matches!(
+            self,
+            Self::Quick | Self::PreMerge | Self::T2Suite | Self::Stress
+        )
     }
 
     /// Whether the step asks each test for a count of clean passes, which a
@@ -366,9 +459,12 @@ impl Step {
 
     /// Whether the step compares the head with the change's base (the merge
     /// base with `origin/main`), so its result holds only for that base. The
-    /// codegen tests run only when the change since the base reaches them.
+    /// codegen tests and changed docs-samples run only against the change base.
     pub(crate) const fn reads_the_base(self) -> bool {
-        matches!(self, Self::Perf | Self::Stress | Self::CodegenTests)
+        matches!(
+            self,
+            Self::Perf | Self::Stress | Self::CodegenTests | Self::DocsSamplesChanged
+        )
     }
 }
 
@@ -379,8 +475,14 @@ pub(crate) enum Form {
     All,
     /// The full gate's steps over what changed: `just pre-merge` alone.
     Changed,
-    /// The gate of a change no test reads: the checks every change needs.
+    /// The gate of a change no test reads: the checks every change needs (`T1`).
     Quick,
+    /// Calibrated `T2` merge gate in no-new-red ratchet mode (`D2`, spec `#4187`
+    /// / `#4212`): `T1` checks plus affected `hermetic` Rust `tests/it/`,
+    /// affected non-Rust surfaces (TypeScript, Python, conformance, website/docs),
+    /// path-triggered `loom`/`Miri`/`TLC`, PR-scoped lightweight stress, and the
+    /// 8-Journey E2E Smoke Core (`just journeys --smoke`).
+    T2,
     /// A batch's: the quick form's steps and the Pre-merge suite over the
     /// whole workspace (ADR 0135's note of 2026-11-21), which the hosted
     /// tier runs for a batch's pull request, each member's Pre-merge unit
@@ -395,6 +497,21 @@ pub(crate) enum Form {
     Preflight,
 }
 
+impl Form {
+    /// Stable lowercase identifier for this gate form (matches CLI value).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Changed => "changed",
+            Self::Quick => "quick",
+            Self::T2 => "t2",
+            Self::Batch => "batch",
+            Self::Docs => "docs",
+            Self::Preflight => "preflight",
+        }
+    }
+}
+
 /// How the gate runs an entry of its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -407,8 +524,6 @@ pub(crate) enum Kind {
     /// recorded, the steps beside the host's with them, so it runs alone
     /// ([`Step::after`]).
     After,
-    /// A command on the host that is no step of the record.
-    Command,
 }
 
 impl Kind {
@@ -417,7 +532,6 @@ impl Kind {
             Self::Step => "step",
             Self::Beside => "beside",
             Self::After => "after",
-            Self::Command => "command",
         }
     }
 }
@@ -467,6 +581,13 @@ impl Owner {
             || matches!(
                 step,
                 Step::CrossCompile
+                    | Step::CountsFast
+                    | Step::DocsSiteBuild
+                    | Step::DocsSiteLinks
+                    | Step::DocsSiteAxe
+                    | Step::DocsSamplesChanged
+                    | Step::T2Suite
+                    | Step::SmokeJourneys
                     | Step::Linux
                     | Step::Windows
                     | Step::Tlc
@@ -499,22 +620,25 @@ pub(crate) struct Entry {
     pub(crate) just: Vec<&'static str>,
 }
 
-/// The checks of `just lint` that read documents: the docs form's only
-/// lint.
-const LINT_DOCUMENTS: &str = "lint-documents";
+/// The workspace version while the repository is `pre-release 0.0.0`, during
+/// which `cargo-semver-checks` is restricted strictly to `T4` release
+/// certification (`D7`, spec `#4187` / `#4210`).
+pub(crate) const PRE_RELEASE_ZERO: &str = "0.0.0";
 
-/// The entries `form` runs, in their order.
+/// The entries `form` runs, in their order, for the current `pre-release 0.0.0`
+/// default (use [`entries_for_version`] when reading the workspace's version).
+#[cfg(test)]
 pub(crate) fn entries(form: Form) -> Vec<Entry> {
-    // A command is part of a hosted step: the documents' lint is lint's.
-    let command = |name, stage| Entry {
-        name,
-        kind: Kind::Command,
-        stage,
-        owner: Owner::Hosted,
-        just: vec![name],
-    };
+    entries_for_version(form, PRE_RELEASE_ZERO)
+}
+
+/// The entries `form` runs, in their order, given the workspace's `product_version`.
+pub(crate) fn entries_for_version(form: Form, product_version: &str) -> Vec<Entry> {
     let mut entries = Vec::new();
-    for step in Step::ALL.into_iter().filter(|step| runs_in(*step, form)) {
+    for step in Step::ALL
+        .into_iter()
+        .filter(|step| runs_in_version(*step, form, product_version))
+    {
         entries.push(Entry {
             name: step.name(),
             kind: if step.beside() {
@@ -529,41 +653,108 @@ pub(crate) fn entries(form: Form) -> Vec<Entry> {
             just: just(step, form),
         });
     }
-    if form == Form::Docs {
-        entries.push(command(LINT_DOCUMENTS, Stage::QuickAndLint));
-    }
     entries
 }
 
-/// Whether `form` runs `step`. The full forms run no step another one's
-/// units cover ([`Step::covered_by`]): the Pre-merge suite holds every
-/// Quick test and xtask's codegen tests, so those two run only in the quick
-/// and batch forms, where the plan covers each member's that a Pre-merge
-/// unit holds.
+/// Whether `form` runs `step` at the current `pre-release 0.0.0` default.
 pub(crate) const fn runs_in(step: Step, form: Form) -> bool {
+    if matches!(step, Step::SemverChecks) {
+        return false;
+    }
+    runs_in_unfiltered(step, form)
+}
+
+/// Whether `form` runs `step` for `product_version`: while the workspace
+/// version is `0.0.0`, `Step::SemverChecks` is restricted to `T4` release
+/// certification and excluded from `T1`–`T3` (`D7`, spec `#4187` / `#4210`).
+pub(crate) fn runs_in_version(step: Step, form: Form, product_version: &str) -> bool {
+    if step == Step::SemverChecks && product_version == PRE_RELEASE_ZERO {
+        return false;
+    }
+    runs_in_unfiltered(step, form)
+}
+
+const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
     match form {
         Form::All | Form::Changed => step.covered_by().is_none(),
         Form::Quick => in_the_quick_form(step),
+        Form::T2 => in_the_t2_form(step),
         Form::Batch => in_the_quick_form(step) || matches!(step, Step::PreMerge),
-        Form::Docs => step.reads_the_commits(),
+        Form::Docs => in_the_docs_form(step),
         Form::Preflight => matches!(step, Step::Counts | Step::Stress),
     }
 }
 
-/// The quick form's steps: the checks that judge the whole change, lint,
-/// the Quick suite, the Journey task lists and xtask's codegen tests.
+/// The planned, recording `docs` merge-gate form (`N5`, spec `#4339` / `#4344`,
+/// owner decision `P10`): commit checks, document lints, and (when the change
+/// selects `Job::Docs`) docs-site build, offline `lychee` link check,
+/// incremental `N4` per-page accessibility audit, and changed `docs-samples`
+/// execution.
+const fn in_the_docs_form(step: Step) -> bool {
+    step.reads_the_commits()
+        || matches!(
+            step,
+            Step::LintDocuments
+                | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
+                | Step::DocsSiteAxe
+                | Step::DocsSamplesChanged
+        )
+}
+
+/// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`):
+/// `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
+/// `codegen-tests`, path-triggered formal checks (`tlc`, `miri`, `loom`),
+/// docs-site build/links/axe, affected `t2` suite (hermetic Rust `tests/it/` +
+/// non-Rust TS/Python/conformance/docs), PR-scoped lightweight stress, and the
+/// 8-Journey E2E Smoke Core.
+const fn in_the_t2_form(step: Step) -> bool {
+    step.judges_the_whole_change()
+        || matches!(
+            step,
+            Step::CrossCompile
+                | Step::Lint
+                | Step::CountsFast
+                | Step::JourneysTasks
+                | Step::CodegenTests
+                | Step::Tlc
+                | Step::Miri
+                | Step::Loom
+                | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
+                | Step::DocsSiteAxe
+                | Step::T2Suite
+                | Step::Stress
+                | Step::SmokeJourneys
+        )
+}
+
+/// The quick form's steps: the checks that judge the whole change, early
+/// cross-compile, lint, the Quick suite, fast counts, the Journey task lists,
+/// xtask's codegen tests, and (when `Job::Docs` is selected) docs-site build,
+/// offline links, incremental `N4` accessibility check, and changed
+/// `docs-samples` execution (`N5`, spec `#4339` / `#4344`).
 const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
             step,
-            Step::Lint | Step::Quick | Step::JourneysTasks | Step::CodegenTests
+            Step::CrossCompile
+                | Step::Lint
+                | Step::Quick
+                | Step::CountsFast
+                | Step::JourneysTasks
+                | Step::CodegenTests
+                | Step::DocsSiteBuild
+                | Step::DocsSiteLinks
+                | Step::DocsSiteAxe
+                | Step::DocsSamplesChanged
         )
 }
 
 /// The `just` arguments `step` runs in `form`. A step whose recipe runs
 /// over the whole workspace or over what changed takes `all` for the
 /// first, nothing for the second.
-fn just(step: Step, form: Form) -> Vec<&'static str> {
+pub(crate) fn just(step: Step, form: Form) -> Vec<&'static str> {
     let mut arguments = match step {
         Step::JourneysTasks => return vec!["journeys-tasks", "--check"],
         // It reads the change itself, and runs no test when the change
@@ -573,14 +764,18 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
         Step::FeaturesTests => return vec!["features-tests", "clients-tests"],
         Step::Quick => vec!["_suite", "quick"],
         Step::PreMerge => vec!["_suite", "pre-merge"],
+        Step::T2Suite => vec!["_suite", "t2"],
+        Step::SmokeJourneys => return vec!["journeys", "--smoke", "--junit", "target/smoke-junit"],
         Step::Tlc => vec!["_tlc"],
         Step::Kennel => vec!["_kennel"],
         // The counted rows are a recipe of their own, apart from `just
         // perf`, so `just preflight` runs them without the bench build.
         Step::Counts => return vec!["counted-rows"],
+        // Fast Valgrind-free, --prove-free invariants for T1 (`quick`) / T2 (#4211).
+        Step::CountsFast => return vec!["counts", "--fast"],
         other => return vec![other.name()],
     };
-    if matches!(form, Form::All | Form::Quick | Form::Batch) {
+    if matches!(form, Form::All | Form::Quick | Form::T2 | Form::Batch) {
         arguments.push("all");
     }
     arguments
@@ -589,10 +784,15 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
 /// The list as `ci/pre-merge.sh` reads it, through `ci/output-value.sh`:
 /// a `steps=` line of the entries' names in order, then each entry's
 /// `<name>.kind=` (`step`, `beside`, `after` or `command`), `<name>.stage=`
-/// (`pre-filter`, `cross-compile`, `quick-and-lint` or `t2-integration`),
+/// (`pre-filter`, `quick-and-lint` or `t2-integration`),
 /// `<name>.owner=` (`local`, `hosted` or `gate-host`) and `<name>.just=` lines.
+#[cfg(test)]
 pub(crate) fn render(form: Form) -> String {
-    let entries = entries(form);
+    render_for_version(form, PRE_RELEASE_ZERO)
+}
+
+pub(crate) fn render_for_version(form: Form, product_version: &str) -> String {
+    let entries = entries_for_version(form, product_version);
     let names: Vec<&str> = entries.iter().map(|entry| entry.name).collect();
     let mut text = format!("steps={}\n", names.join(" "));
     for entry in &entries {

@@ -477,7 +477,7 @@ async def _running_daemon(
     Raises:
         DaemonUnreachableError: The runtime file cannot be read.
     """
-    file = os.path.join(home, _line_of(PRODUCT_VERSION), "daemon.json")
+    file = os.path.join(home, line_of(PRODUCT_VERSION), "daemon.json")
     try:
         text = await anyio.Path(file).read_text("utf-8")
     except FileNotFoundError:
@@ -651,7 +651,7 @@ def _user_home() -> str | None:
     return home or None
 
 
-def _line_of(version: str) -> str:
+def line_of(version: str) -> str:
     """The per-major folder's name of `version` (ADR 0030).
 
     Its major, or `0.y` during previews.

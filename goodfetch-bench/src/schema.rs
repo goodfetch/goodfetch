@@ -1,0 +1,452 @@
+//! Shared Layer 1–3 benchmark trial record schema and typed microbenchmark
+//! errors (ADRs 0025, 0071, 0087; spec #4142).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::HostIdentity;
+use crate::types::{ExecutionClass, HostError, MemoryBreakdown};
+
+/// Version identifier stamped on every trial artifact produced across Layers 1–3.
+pub const TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.trial.v1";
+
+/// Benchmark layer that produced a [`TrialArtifact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BenchmarkLayer {
+    /// Layer 1 individually targetable atomic microbenchmarks.
+    Layer1Micro,
+    /// Layer 2 feature ablation and open-loop latency workloads.
+    Layer2Ablation,
+    /// Layer 3 end-to-end competitive comparison harness.
+    Layer3Competitive,
+}
+
+/// Requested measurement mode for a microbenchmark invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum MeasurementMode {
+    /// Deterministic structural counters (`CountedWork`, `CountingVfs`) plus
+    /// Callgrind/DHAT in the unified `bench` Cargo profile with `0 s` quiet wait.
+    Counted,
+    /// Wall-clock and process-tree resource accounting (`release` profile, no PGO)
+    /// through `HostBackend` with sync-vs-async attribution and Tokio `RuntimeMetrics`.
+    Wall,
+    /// Run both `counted` and `wall` modes in sequence and record both trials.
+    Both,
+}
+
+impl MeasurementMode {
+    /// Stable kebab-case label used in reports and logs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Counted => "counted",
+            Self::Wall => "wall",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Mode of a single recorded trial entry inside [`TrialArtifact::trials`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrialMode {
+    /// Deterministic counted trial.
+    Counted,
+    /// Timed wall-clock trial.
+    Wall,
+}
+
+/// Self-describing metadata for the workload driving a benchmark invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadDescriptor {
+    /// Deterministic generator seed (strictly disjoint from Layer 3 seeds).
+    pub seed: u64,
+    /// Workload namespace (for example `l1-micro-dev`).
+    pub namespace: String,
+    /// URL template used by the workload (disjoint from Layer 3 hosts/paths).
+    pub url_template: String,
+    /// Page structure template identifier (disjoint from Layer 3 page structures).
+    pub page_template: String,
+    /// Primary scale parameter (pages, URLs, frames, or messages).
+    pub scale_units: u64,
+    /// Additional deterministic workload parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// Cross-platform SQLite/file sync and open counters (`CountingVfs` contract).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountingVfsMetrics {
+    /// Total file/WAL sync calls observed (`xSync` / `sync_data` / `sync_all`).
+    pub syncs: u64,
+    /// Total database or storage file open calls observed (`xOpen` / `File::open`).
+    pub opens: u64,
+}
+
+/// Aggregation policy used for Callgrind instruction counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallgrindAggregation {
+    /// Single deterministic Callgrind measurement.
+    Single,
+    /// Median of 3 Callgrind runs (used for third-party `adblock` hash-seeded bricks).
+    MedianOf3,
+}
+
+/// Deterministic Callgrind instruction-count readings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallgrindMetrics {
+    /// Final instruction-read count (`Ir`), after aggregation.
+    pub ir: u64,
+    /// Number of Callgrind runs executed (`1` or `3`).
+    pub runs: u32,
+    /// Aggregation method applied across runs.
+    pub aggregation: CallgrindAggregation,
+    /// Individual `Ir` samples collected (length equals `runs`).
+    pub raw_ir_samples: Vec<u64>,
+    /// Cargo build profile of the binary profiled under Callgrind (`bench`).
+    pub build_profile: String,
+}
+
+/// Deterministic DHAT heap-allocation readings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DhatMetrics {
+    /// Total heap allocation blocks (`total_blocks`).
+    pub allocs: u64,
+    /// Total heap bytes allocated over the run (`total_bytes`).
+    pub total_bytes: u64,
+    /// Peak live heap bytes (`max_bytes`).
+    pub peak_bytes: u64,
+    /// Average allocated bytes per completed workload unit.
+    pub bytes_per_unit: f64,
+}
+
+/// Availability and routing status of Valgrind Callgrind/DHAT on this host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ValgrindStatus {
+    /// Native Linux `valgrind` executed directly on this host.
+    NativeLinux {
+        /// Version banner reported by `valgrind --version`.
+        version: String,
+    },
+    /// Transparent Linux container fallback executed `valgrind` off Linux.
+    ContainerLinux {
+        /// Container runtime used (`docker` or `podman`).
+        runtime: String,
+        /// Container image used to execute Linux Valgrind.
+        image: String,
+    },
+    /// Valgrind is unsupported or unavailable on this OS/host (non-fatal unless `--require-valgrind`).
+    UnsupportedOnOs {
+        /// Active operating system name.
+        os: String,
+        /// Actionable explanation of why Valgrind did not run.
+        reason: String,
+    },
+    /// Valgrind was explicitly skipped for this invocation.
+    Skipped {
+        /// Reason Valgrind was skipped.
+        reason: String,
+    },
+}
+
+/// All deterministic metrics collected during a `--mode counted` trial.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CountedMetrics {
+    /// Quiet-host sleep performed before this trial (must be `0` for counted runs).
+    pub quiet_wait_seconds: u64,
+    /// Non-zero `CountedWork` counters emitted by the workload (sorted by row name).
+    pub counted_work: BTreeMap<String, u64>,
+    /// Deterministic file/WAL sync and open counts (`CountingVfs`).
+    pub counting_vfs: CountingVfsMetrics,
+    /// Callgrind instruction count readings when Valgrind ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callgrind: Option<CallgrindMetrics>,
+    /// DHAT allocation pressure readings when Valgrind ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhat: Option<DhatMetrics>,
+    /// Valgrind routing/availability status.
+    pub valgrind_status: ValgrindStatus,
+}
+
+/// Stable Tokio `RuntimeMetrics` delta captured across a brick run (ADR 0134;
+/// zero `tokio-console` dependency).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokioRuntimeMetrics {
+    /// Number of Tokio worker threads in the measured runtime.
+    pub num_workers: usize,
+    /// Cumulative worker busy time in nanoseconds across all workers.
+    pub worker_busy_duration_ns: u64,
+    /// Cumulative worker park events observed across all workers.
+    pub worker_park_count: u64,
+    /// Point-in-time global injection queue depth observed at completion.
+    pub global_queue_depth: usize,
+    /// Observed blocking thread-pool queued-before-start depth when instrumented
+    /// (`None` on stable Tokio 1.53 where `RuntimeMetrics::blocking_queue_depth`
+    /// requires `tokio_unstable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_queue_depth: Option<usize>,
+    /// Point-in-time alive task count observed at completion.
+    pub num_alive_tasks: usize,
+}
+
+/// Closed status for an optional on-demand Flame Graph / profiler capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProfileStatus {
+    /// Profile was written to a persistent artifact path on disk.
+    Captured {
+        /// Persistent output path of the captured profile/Flame Graph artifact.
+        path: String,
+    },
+    /// Profiler was unavailable on this host or denied by the OS kernel.
+    Unavailable {
+        /// Diagnostic detail explaining why capture did not succeed.
+        detail: String,
+    },
+}
+
+/// Optional on-demand Flame Graph / profiler capture artifact (`--profile`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileArtifact {
+    /// Profiler backend (`samply`, `perf`, or `xctrace`).
+    pub profiler: String,
+    /// Closed capture status (`captured` with persistent `path`, or `unavailable` with `detail`).
+    #[serde(flatten)]
+    pub outcome: ProfileStatus,
+}
+
+/// All timed wall-clock, sync-vs-async, memory, and Tokio metrics collected
+/// during a `--mode wall` trial.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallMetrics {
+    /// Elapsed wall-clock duration in nanoseconds.
+    pub wall_ns: u64,
+    /// Whole-process-tree user-space CPU time in nanoseconds.
+    pub cpu_user_ns: u64,
+    /// Whole-process-tree kernel/system CPU time in nanoseconds.
+    pub cpu_sys_ns: u64,
+    /// Total whole-process-tree CPU time (`cpu_user_ns + cpu_sys_ns`).
+    pub cpu_total_ns: u64,
+    /// Derived off-CPU waiting time in nanoseconds (`wall_ns.saturating_sub(cpu_total_ns)`).
+    pub off_cpu_ns: u64,
+    /// Fraction of wall-clock time spent on-CPU (`cpu_total_ns / wall_ns`, clamped to `0.0..=1.0`).
+    pub on_cpu_share: f64,
+    /// Peak resident/physical memory across the process tree in bytes (`memory.peak`).
+    pub memory_peak_bytes: u64,
+    /// Time-integrated memory consumption in decimal gigabyte-seconds (`RAM·GB·s`).
+    pub ram_gb_seconds: f64,
+    /// Periodic memory samples collected during execution.
+    pub memory_samples: u64,
+    /// OS-native resident/private memory breakdown (`PSS`/`USS`/`RssAnon`, `ri_phys_footprint`, or Win32 private working set).
+    pub memory_breakdown: MemoryBreakdown,
+    /// Maximum number of concurrent/observed processes in the tree.
+    pub processes_observed: u32,
+    /// Stable Tokio `RuntimeMetrics` captured inside the worker runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokio_runtime: Option<TokioRuntimeMetrics>,
+    /// Optional Flame Graph artifact captured when `--profile` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_artifact: Option<ProfileArtifact>,
+}
+
+/// One measured trial of a single Layer 1 brick case.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrickTrialRecord {
+    /// Brick family name (for example `http-fetch`, `parse-extract`, `browser-cdp`).
+    pub family: String,
+    /// Specific case name within the family (for example `h1-reuse`, `adblock-cleanup`).
+    pub case: String,
+    /// Mode under which this trial ran (`counted` or `wall`).
+    pub mode: TrialMode,
+    /// Number of workload units completed.
+    pub units_completed: u64,
+    /// Human-readable label for one workload unit (for example `pages`, `urls`, `frames`).
+    pub unit_label: String,
+    /// Counted metrics when `mode == TrialMode::Counted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<CountedMetrics>,
+    /// Wall-clock and sync-vs-async metrics when `mode == TrialMode::Wall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<WallMetrics>,
+    /// Existing workspace crate bench/example target reused or referenced, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_target: Option<String>,
+    /// Additional brick-specific structured measurements.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Top-level JSON artifact emitted by `goodfetch-bench` across Layers 1–3.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrialArtifact {
+    /// Shared trial schema version (`goodfetch-bench.trial.v1`).
+    pub schema_version: String,
+    /// Benchmark layer (`layer1-micro`, `layer2-ablation`, or `layer3-competitive`).
+    pub layer: BenchmarkLayer,
+    /// Requested measurement mode (`counted`, `wall`, or `both`).
+    pub mode: MeasurementMode,
+    /// Requested target selector (`<family>` or `<family>/<case>`).
+    pub target: String,
+    /// Complete Spec 1 host identity card.
+    pub host_identity: HostIdentity,
+    /// Active execution class (`strict-exclusive` or `dev-isolated`).
+    pub execution_class: ExecutionClass,
+    /// Publishability coupled strictly to `host_identity.is_publishable()`.
+    pub publishable: bool,
+    /// Non-empty when the quiet-host gate detected breaches during a dev-isolated run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_warnings: Vec<String>,
+    /// Workload descriptor with seed, templates, and scale parameters.
+    pub workload: WorkloadDescriptor,
+    /// Recorded trial entries (one per brick case and active mode).
+    pub trials: Vec<BrickTrialRecord>,
+}
+
+impl TrialArtifact {
+    /// Validates internal schema invariants (version, non-empty trials, and
+    /// strict `publishable` agreement with `host_identity` and `execution_class`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::InvalidArtifact`] when any invariant is violated.
+    pub fn validate(&self) -> Result<(), MicroError> {
+        if self.schema_version != TRIAL_SCHEMA_VERSION {
+            return Err(MicroError::InvalidArtifact(format!(
+                "unexpected schema_version `{}` (expected `{TRIAL_SCHEMA_VERSION}`)",
+                self.schema_version
+            )));
+        }
+        self.host_identity.validate().map_err(MicroError::Host)?;
+        self.host_identity
+            .verify_artifact_agreement(self.execution_class, self.publishable)
+            .map_err(MicroError::InvalidArtifact)?;
+        if self.trials.is_empty() {
+            return Err(MicroError::InvalidArtifact(
+                "trial artifact must contain at least one trial record".to_owned(),
+            ));
+        }
+        for (index, trial) in self.trials.iter().enumerate() {
+            trial.validate().map_err(|reason| {
+                MicroError::InvalidArtifact(format!(
+                    "trial[{index}] ({}/{}): {reason}",
+                    trial.family, trial.case
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl BrickTrialRecord {
+    /// Validates that `mode` agrees strictly with `counted` and `wall` payloads
+    /// and that required labels are non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when any invariant is violated.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.family.is_empty() || self.case.is_empty() || self.unit_label.is_empty() {
+            return Err("family, case, and unit_label must be non-empty".to_owned());
+        }
+        match self.mode {
+            TrialMode::Counted => {
+                if self.counted.is_none() || self.wall.is_some() {
+                    return Err("counted trial must populate `counted` and omit `wall`".to_owned());
+                }
+                if let Some(counted) = &self.counted
+                    && counted.quiet_wait_seconds != 0
+                {
+                    return Err(format!(
+                        "counted trial must have quiet_wait_seconds=0, got {}",
+                        counted.quiet_wait_seconds
+                    ));
+                }
+            }
+            TrialMode::Wall => {
+                if self.wall.is_none() || self.counted.is_some() {
+                    return Err("wall trial must populate `wall` and omit `counted`".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Internal JSON payload written by `goodfetch-bench __worker` and consumed by
+/// the parent orchestrator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerOutput {
+    /// Brick family name.
+    pub family: String,
+    /// Brick case name.
+    pub case: String,
+    /// Workload units completed.
+    pub units_completed: u64,
+    /// Label for one workload unit.
+    pub unit_label: String,
+    /// Non-zero `CountedWork` counters observed.
+    pub counted_work: BTreeMap<String, u64>,
+    /// Deterministic file/WAL sync and open counts observed.
+    pub counting_vfs: CountingVfsMetrics,
+    /// Stable Tokio `RuntimeMetrics` delta, when the brick executed on a Tokio runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokio_runtime: Option<TokioRuntimeMetrics>,
+    /// Additional brick-specific structured measurements.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Typed errors returned by the `goodfetch-bench` microbenchmark runner.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum MicroError {
+    /// Host backend, lock, capability, or quiet-host gate failure.
+    #[error(transparent)]
+    Host(#[from] HostError),
+    /// Requested family or `family/case` selector is unknown.
+    #[error(
+        "unknown microbenchmark target `{target}` (pass `--list` to inspect available targets)"
+    )]
+    UnknownTarget {
+        /// Target string passed on the CLI.
+        target: String,
+    },
+    /// Invalid CLI flag combination or parameter value.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// Worker subprocess exited abnormally or failed to write telemetry output.
+    #[error("brick worker `{brick}` failed: {detail}")]
+    WorkerFailed {
+        /// Full `family/case` identifier.
+        brick: String,
+        /// Failure details.
+        detail: String,
+    },
+    /// Artifact failed schema or publishability validation.
+    #[error("invalid trial artifact: {0}")]
+    InvalidArtifact(String),
+    /// Filesystem I/O failure.
+    #[error("{context}: {source}")]
+    Io {
+        /// Operation description.
+        context: String,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// JSON serialization or deserialization failure.
+    #[error("{context}: {source}")]
+    Json {
+        /// Operation description.
+        context: String,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+}

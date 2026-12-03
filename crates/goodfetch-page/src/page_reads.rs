@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
+use crate::cdp::{CdpPage, KeyPress, NotTaken, SerializedDocument, TargetSession};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
@@ -68,13 +68,12 @@ impl Reads {
         argument: A,
     ) -> Result<Option<R>, NotTaken> {
         let work = self.cdp.work();
-        let session = self.cdp.session().0.as_str();
         let worlds = self.cdp.worlds();
 
         let mut last_gone = None;
         for _ in 0..2 {
             let (context, already_created) = worlds
-                .get_or_create_guard(session, frame, || async {
+                .get_or_create_main_guard(frame, || async {
                     work.count(Row::PageReadCommands);
                     work.count(Row::PageReadDocumentWorlds);
                     self.cdp.guard_world(frame).await
@@ -91,7 +90,7 @@ impl Reads {
             {
                 Ok(value) => return Ok(value.unwrap_or(None)),
                 Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_guard(session, frame, context);
+                    worlds.forget_main_guard(frame, context);
                     last_gone = Some(not_taken);
                 }
                 Err(not_taken) => return Err(not_taken),
@@ -166,7 +165,6 @@ impl Reads {
         operation: &'static str,
     ) -> Result<Option<R>, CallError> {
         let work = self.cdp.work();
-        let session = self.cdp.session().0.as_str();
         let frame = self.cdp.main_frame();
         let worlds = self.cdp.worlds();
 
@@ -186,7 +184,7 @@ impl Reads {
             {
                 Ok(value) => return Ok(value.unwrap_or(None)),
                 Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_guard(session, frame, context);
+                    worlds.forget_main_guard(frame, context);
                     if attempt == 0 {
                         continue;
                     }
@@ -212,15 +210,14 @@ impl Reads {
         operation: &'static str,
     ) -> Result<Option<(i64, Arc<str>)>, CallError> {
         let work = self.cdp.work();
-        let session = self.cdp.session().0.as_str();
         let frame = self.cdp.main_frame();
         let worlds = self.cdp.worlds();
-        let (kept_context, mut kept_bundle, mut generation) = worlds.guard_bundle(session, frame);
+        let (kept_context, mut kept_bundle, mut generation) = worlds.main_guard_bundle(frame);
         let context = if let Some(context) = kept_context {
             context
         } else {
             match worlds
-                .get_or_create_guard(session, frame, || {
+                .get_or_create_main_guard(frame, || {
                     work.count(Row::PageReadCommands);
                     work.count(Row::PageReadDocumentWorlds);
                     self.cdp.guard_world(frame)
@@ -231,7 +228,7 @@ impl Reads {
                     if already_created {
                         work.count(Row::PageReadWorldCreations);
                     }
-                    let (_, bundle, next_generation) = worlds.guard_bundle(session, frame);
+                    let (_, bundle, next_generation) = worlds.main_guard_bundle(frame);
                     kept_bundle = bundle;
                     generation = next_generation;
                     made
@@ -252,13 +249,7 @@ impl Reads {
         match self.cdp.install_guard_bundle(context, installer).await {
             Ok(Ok(Some(object_id))) => {
                 let handle: Arc<str> = Arc::from(object_id);
-                if worlds.keep_guard_bundle(
-                    session,
-                    frame,
-                    context,
-                    Arc::clone(&handle),
-                    generation,
-                ) {
+                if worlds.keep_main_guard_bundle(frame, context, Arc::clone(&handle), generation) {
                     work.count(Row::ActionScriptSends);
                 }
                 Ok(Some((context, handle)))
@@ -275,7 +266,7 @@ impl Reads {
                 ),
             )),
             Err(not_taken) if not_taken.context_gone() => {
-                worlds.forget_guard(session, frame, context);
+                worlds.forget_main_guard(frame, context);
                 Ok(None)
             }
             Err(not_taken) => Err(self
@@ -373,12 +364,11 @@ async fn evaluate_isolated(
     call: &Call,
 ) -> Result<Returned, CallError> {
     let work = cdp.work();
-    let session = cdp.session().0.as_str();
     let frame = cdp.main_frame();
     let worlds = cdp.worlds();
 
     for attempt in 0..2 {
-        let (kept_context, kept_walker, generation) = worlds.page_function(session, frame);
+        let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
         let context = if let Some(context) = kept_context {
             context
         } else {
@@ -389,7 +379,7 @@ async fn evaluate_isolated(
                 Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
                 Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
             };
-            if worlds.keep_page_function_world(session, frame, made, generation) {
+            if worlds.keep_main_page_function_world(frame, made, generation) {
                 work.count(Row::PageReadWorldCreations);
             }
             made
@@ -404,8 +394,7 @@ async fn evaluate_isolated(
             {
                 Ok(Ok(Some(object_id))) => {
                     let handle: Arc<str> = Arc::from(object_id);
-                    worlds.keep_page_function_walker(
-                        session,
+                    worlds.keep_main_page_function_walker(
                         frame,
                         context,
                         Arc::clone(&handle),
@@ -429,7 +418,7 @@ async fn evaluate_isolated(
                     ));
                 }
                 Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_page_function(session, frame, context);
+                    worlds.forget_main_page_function(frame, context);
                     if attempt == 0 {
                         continue;
                     }
@@ -442,7 +431,7 @@ async fn evaluate_isolated(
         match cdp.call_page_function(&walker, call_on_handle).await {
             Ok(returned) => return Ok(returned),
             Err(not_taken) if not_taken.context_gone() => {
-                worlds.forget_page_function(session, frame, context);
+                worlds.forget_main_page_function(frame, context);
                 if attempt == 0 {
                     continue;
                 }
@@ -456,15 +445,30 @@ async fn evaluate_isolated(
 
 /// The document of the page `cdp` drives as the DOM holds it now,
 /// serialized once, with its URL and base URL: two commands, each counted
-/// on `C2.serialization_commands` (ADR 0140).
+/// on `C2.serialization_commands` (ADR 0140). Under
+/// `crawl.analysis.budget_scope: all_bodies`, judges the serialized HTML
+/// against `network.max_body_size` (#3250).
 ///
 /// # Errors
 ///
-/// The browser's failure as reading the document's code.
-pub(crate) async fn document(cdp: &CdpPage) -> Result<SerializedDocument, CallError> {
-    cdp.counting(Row::PageSerializationCommands)
+/// The browser's failure as reading the document's code, or
+/// `response_limit_exceeded` naming `network.max_body_size` when under
+/// `all_bodies` and the rendered document exceeds it.
+pub(crate) async fn document(
+    cdp: &CdpPage,
+    settings: Option<&goodfetch_engine::settings::RunSettings>,
+) -> Result<SerializedDocument, CallError> {
+    let document = cdp
+        .counting(Row::PageSerializationCommands)
         .serialized_document(&Call::Document)
-        .await
+        .await?;
+    goodfetch_engine::response_limits::Limits::judge_rendered_document(
+        settings.map(goodfetch_engine::settings::RunSettings::resolved),
+        &document.url,
+        u64::try_from(document.html.len()).unwrap_or(u64::MAX),
+    )
+    .map_err(|exceeded| exceeded.error())?;
+    Ok(document)
 }
 
 /// The URL of the document the main frame of the page `cdp` drives holds:
@@ -485,6 +489,11 @@ pub(crate) struct Turn {
     worlds: PageWorlds,
     granted: GestureTurn,
     call: Call,
+    /// When the guard's target matched inside a child frame or cross-origin
+    /// OOPIF, follow-up calls (`disarm`, `set_value`, `verify_fill`, `settled`,
+    /// `insert_text`) route to that frame's `(session, frame_id, context)`
+    /// instead of the main frame.
+    target_frame: Option<(TargetSession, String, i64)>,
 }
 
 impl Turn {
@@ -502,19 +511,63 @@ impl Turn {
             worlds,
             granted,
             call: Call::Action { operation },
+            target_frame: None,
         }
     }
 
+    /// Focuses follow-up calls on this turn onto the matched child frame
+    /// `(session, frame_id, context)` until the next [`Self::check`].
+    pub(crate) fn focus_child_frame(
+        &mut self,
+        session: TargetSession,
+        frame_id: String,
+        context: i64,
+    ) {
+        self.target_frame = Some((session, frame_id, context));
+    }
+
+    /// Returns the guard isolated world context of the page's main frame.
+    pub(crate) async fn main_guard_world(&self) -> Result<i64, Unanswered> {
+        self.guard_world().await
+    }
+
     /// Calls `function`, a JavaScript function's source, with `argument` in
-    /// the guard's isolated world of the page's main frame, made on first
-    /// use in each document, decoding its result straight into `R` from the
-    /// CDP frame's bytes (ADR 0140's C1), and answering `Ok(None)` when the
+    /// the guard's isolated world of the active target frame (or the page's
+    /// main frame), decoding its result straight into `R` from the CDP frame's
+    /// bytes (ADR 0140's C1).
+    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
+        &mut self,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
+        if let Some((session, frame_id, context)) = self.target_frame.clone() {
+            return self
+                .called_typed_in(
+                    Some(&session),
+                    &frame_id,
+                    context,
+                    function,
+                    argument,
+                    false,
+                )
+                .await;
+        }
+        let context = self.guard_world().await?;
+        self.called_typed(function, argument, context, false).await
+    }
+
+    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
     /// document answered a shape that does not decode as `R`.
     pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
+        if let Some((session, frame_id, context)) = self.target_frame.clone() {
+            return self
+                .called_typed_in(Some(&session), &frame_id, context, function, argument, true)
+                .await;
+        }
         let context = self.guard_world().await?;
         self.called_typed(function, argument, context, true).await
     }
@@ -530,15 +583,25 @@ impl Turn {
         call: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
+        self.target_frame = None;
         let (context, bundle) = self.guard_bundle(installer).await?;
         self.cdp.work().count(Row::ActionCheckCommands);
-        self.called_on_bundle(context, &bundle, call, argument, true)
-            .await
+        self.called_on_bundle(
+            None,
+            self.cdp.main_frame(),
+            context,
+            &bundle,
+            call,
+            argument,
+            true,
+        )
+        .await
     }
 
     /// Invokes a one-argument helper `call` on the kept guard helper bundle
-    /// (`installer`), evaluating the bundle once per guard world context
-    /// (case C3-5) and decoding its result straight into `R`.
+    /// (`installer`) of the active target frame (or the page's main frame),
+    /// evaluating the bundle once per guard world context (case C3-5) and
+    /// decoding its result straight into `R`.
     pub(crate) async fn call_guard<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         installer: &str,
@@ -546,40 +609,119 @@ impl Turn {
         argument: &A,
         await_promise: bool,
     ) -> Result<Option<R>, Unanswered> {
+        if let Some((session, frame_id, context)) = self.target_frame.clone() {
+            let bundle = self
+                .guard_bundle_in(Some(&session), &frame_id, context, installer)
+                .await?;
+            return self
+                .called_on_bundle(
+                    Some(&session),
+                    &frame_id,
+                    context,
+                    &bundle,
+                    call,
+                    argument,
+                    await_promise,
+                )
+                .await;
+        }
         let (context, bundle) = self.guard_bundle(installer).await?;
-        self.called_on_bundle(context, &bundle, call, argument, await_promise)
-            .await
+        self.called_on_bundle(
+            None,
+            self.cdp.main_frame(),
+            context,
+            &bundle,
+            call,
+            argument,
+            await_promise,
+        )
+        .await
     }
 
     /// Invokes a zero-argument helper `call` on the kept guard helper bundle
-    /// (`installer`), evaluating the bundle once per guard world context
-    /// (case C3-5: `disarm`, `settled`) and decoding its result straight into
-    /// `R`.
+    /// (`installer`) of the active target frame (or the page's main frame),
+    /// evaluating the bundle once per guard world context (case C3-5: `disarm`,
+    /// `settled`) and decoding its result straight into `R`.
     pub(crate) async fn call_guard_no_args<R: DeserializeOwned>(
         &mut self,
         installer: &str,
         call: &str,
         await_promise: bool,
     ) -> Result<Option<R>, Unanswered> {
-        let (context, bundle) = self.guard_bundle(installer).await?;
-        match self
-            .cdp
-            .call_on_handle_no_args::<R>(&bundle, call, await_promise)
-            .await
-        {
+        let target_frame = self.target_frame.clone();
+        let (target, frame, context, called) =
+            if let Some((session, frame_id, context)) = &target_frame {
+                let bundle = self
+                    .guard_bundle_in(Some(session), frame_id, *context, installer)
+                    .await?;
+                let called = self
+                    .cdp
+                    .call_on_handle_no_args_on::<R>(session, &bundle, call, await_promise)
+                    .await;
+                (Some(session), frame_id.as_str(), *context, called)
+            } else {
+                let (context, bundle) = self.guard_bundle(installer).await?;
+                let called = self
+                    .cdp
+                    .call_on_handle_no_args::<R>(&bundle, call, await_promise)
+                    .await;
+                (None, self.cdp.main_frame(), context, called)
+            };
+        match called {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
-            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+            Err(not_taken) => {
+                self.handle_not_taken(target, frame, &not_taken, context)
+                    .await
+            }
         }
     }
 
-    /// The call its commands are sent for, whose deadline bounds them and
-    /// whose codes their failures raise.
-    pub(crate) fn gesture_call(&self) -> &Call {
-        &self.call
+    /// Presses `press` on the page within this gesture's deadline.
+    pub(crate) async fn press_keys(&self, press: &KeyPress) -> Result<(), CallError> {
+        self.cdp.press_keys(press, &self.call).await
+    }
+
+    /// Clicks at `(x, y)` in the page's viewport within this gesture's deadline.
+    pub(crate) async fn pointer_click(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_click(x, y, &self.call).await
+    }
+
+    /// Moves the pointer to `(x, y)` in the page's viewport within this gesture's deadline.
+    pub(crate) async fn pointer_move_to(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_move_to(x, y, &self.call).await
+    }
+
+    /// Presses and releases the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_press_release(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_press_release(x, y, &self.call).await
+    }
+
+    /// Presses the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_down(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_down(x, y, &self.call).await
+    }
+
+    /// Moves the pointer to `(x, y)` while holding the primary button within this gesture's deadline.
+    pub(crate) async fn pointer_drag_to(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_drag_to(x, y, &self.call).await
+    }
+
+    /// Releases the primary button at `(x, y)` within this gesture's deadline.
+    pub(crate) async fn pointer_up(&self, x: f64, y: f64) -> Result<(), CallError> {
+        self.cdp.pointer_up(x, y, &self.call).await
+    }
+
+    /// Sends one wheel notch `delta` at `anchor` within this gesture's deadline.
+    pub(crate) async fn pointer_wheel(
+        &self,
+        anchor: (f64, f64),
+        delta: (f64, f64),
+    ) -> Result<(), CallError> {
+        self.cdp.pointer_wheel(anchor, delta, &self.call).await
     }
 
     /// The page's keyboard and mouse state held across gestures (ADR 0085).
@@ -604,17 +746,19 @@ impl Turn {
     ///
     /// The browser's failure as the Gesture's code.
     pub(crate) async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
+        if let Some((session, _, _)) = self.target_frame.clone() {
+            return self.cdp.insert_text_on(&session, text, &self.call).await;
+        }
         self.cdp.insert_text(text, &self.call).await
     }
 
     /// The context of the guard's world in the page's main frame, the one
     /// the Page keeps, or made and kept now, on first use in its document.
     async fn guard_world(&self) -> Result<i64, Unanswered> {
-        let session = self.cdp.session().0.as_str();
         let frame = self.cdp.main_frame();
         match self
             .worlds
-            .get_or_create_guard(session, frame, || self.cdp.guard_world(frame))
+            .get_or_create_main_guard(frame, || self.cdp.guard_world(frame))
             .await
         {
             Ok((context, _)) => Ok(context),
@@ -626,26 +770,60 @@ impl Turn {
     /// the page's main frame, making the world and evaluating `installer`
     /// once per document on first use.
     async fn guard_bundle(&self, installer: &str) -> Result<(i64, Arc<str>), Unanswered> {
-        let session = self.cdp.session().0.as_str();
-        let frame = self.cdp.main_frame();
         let context = self.guard_world().await?;
-        let (_, kept_bundle, generation) = self.worlds.guard_bundle(session, frame);
+        let handle = self
+            .guard_bundle_in(None, self.cdp.main_frame(), context, installer)
+            .await?;
+        Ok((context, handle))
+    }
+
+    /// The kept guard helper bundle handle for `(target, frame, context)` (the
+    /// main session when `target` is `None`), evaluating `installer` once per
+    /// document on first use.
+    async fn guard_bundle_in(
+        &self,
+        target: Option<&TargetSession>,
+        frame: &str,
+        context: i64,
+        installer: &str,
+    ) -> Result<Arc<str>, Unanswered> {
+        let (_, kept_bundle, generation) = match target {
+            Some(session) => self.worlds.guard_bundle(&session.0, frame),
+            None => self.worlds.main_guard_bundle(frame),
+        };
         if let Some(bundle) = kept_bundle {
-            return Ok((context, bundle));
+            return Ok(bundle);
         }
-        match self.cdp.install_guard_bundle(context, installer).await {
+        let outcome = match target {
+            Some(session) => {
+                self.cdp
+                    .install_guard_bundle_on(session, context, installer)
+                    .await
+            }
+            None => self.cdp.install_guard_bundle(context, installer).await,
+        };
+        match outcome {
             Ok(Ok(Some(object_id))) => {
                 let handle: Arc<str> = Arc::from(object_id);
-                if self.worlds.keep_guard_bundle(
-                    session,
-                    frame,
-                    context,
-                    Arc::clone(&handle),
-                    generation,
-                ) {
+                let already_installed = match target {
+                    Some(session) => self.worlds.keep_guard_bundle(
+                        &session.0,
+                        frame,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    ),
+                    None => self.worlds.keep_main_guard_bundle(
+                        frame,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    ),
+                };
+                if already_installed {
                     self.cdp.work().count(Row::ActionScriptSends);
                 }
-                Ok((context, handle))
+                Ok(handle)
             }
             Ok(Ok(None)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -658,38 +836,59 @@ impl Turn {
                     thrown.0
                 ),
             ))),
-            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+            Err(not_taken) => {
+                self.handle_not_taken(target, frame, &not_taken, context)
+                    .await
+            }
         }
     }
 
-    /// Invokes `call` on `bundle` with `argument`, decoding its answer straight
+    /// Invokes `call` on `bundle` with `argument` on `(target, frame)` (the
+    /// main session when `target` is `None`), decoding its answer straight
     /// into `R` and forgetting the guard world on `ContextGone`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper bundling target frame, kept handle, and call options"
+    )]
     async fn called_on_bundle<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
+        target: Option<&TargetSession>,
+        frame: &str,
         context: i64,
         bundle: &str,
         call: &str,
         argument: &A,
         await_promise: bool,
     ) -> Result<Option<R>, Unanswered> {
-        match self
-            .cdp
-            .call_on_handle::<A, R>(bundle, call, argument, await_promise)
-            .await
-        {
+        let called = match target {
+            Some(session) => {
+                self.cdp
+                    .call_on_handle_on::<A, R>(session, bundle, call, argument, await_promise)
+                    .await
+            }
+            None => {
+                self.cdp
+                    .call_on_handle::<A, R>(bundle, call, argument, await_promise)
+                    .await
+            }
+        };
+        match called {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
-            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+            Err(not_taken) => {
+                self.handle_not_taken(target, frame, &not_taken, context)
+                    .await
+            }
         }
     }
 
-    /// Calls `function` with `argument` in the guard's world, whose context
-    /// is `context`, decoding its answer straight into `R` from the CDP
-    /// frame's bytes; a lost document is [`Unanswered::WorldGone`], its world
-    /// no longer kept.
+    /// Calls `function` with `argument` in the guard's world of the main frame,
+    /// whose context is `context`, decoding its answer straight into `R` from
+    /// the CDP frame's bytes; a lost document is [`Unanswered::WorldGone`], its
+    /// world no longer kept.
     async fn called_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         function: &str,
@@ -697,34 +896,67 @@ impl Turn {
         context: i64,
         allow_unreadable: bool,
     ) -> Result<Option<R>, Unanswered> {
-        match self
-            .cdp
-            .call_in_world::<A, R>(context, function, argument)
-            .await
-        {
+        self.called_typed_in(
+            None,
+            self.cdp.main_frame(),
+            context,
+            function,
+            argument,
+            allow_unreadable,
+        )
+        .await
+    }
+
+    /// As [`called_typed`](Self::called_typed), targeting `(target, frame)`
+    /// (the main session when `target` is `None`).
+    async fn called_typed_in<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        target: Option<&TargetSession>,
+        frame: &str,
+        context: i64,
+        function: &str,
+        argument: &A,
+        allow_unreadable: bool,
+    ) -> Result<Option<R>, Unanswered> {
+        let called = match target {
+            Some(session) => {
+                self.cdp
+                    .call_in_world_on::<A, R>(session, context, function, argument)
+                    .await
+            }
+            None => {
+                self.cdp
+                    .call_in_world::<A, R>(context, function, argument)
+                    .await
+            }
+        };
+        match called {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
             Err(not_taken) if allow_unreadable && not_taken.is_unreadable() => Ok(None),
-            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+            Err(not_taken) => {
+                self.handle_not_taken(target, frame, &not_taken, context)
+                    .await
+            }
         }
     }
 
     async fn handle_not_taken<T>(
         &self,
+        target: Option<&TargetSession>,
+        frame: &str,
         not_taken: &NotTaken,
         context: i64,
     ) -> Result<T, Unanswered> {
         let unanswered = self.unanswered(not_taken).await;
         if matches!(unanswered, Unanswered::WorldGone) {
-            // Another command may have made the next document's.
-            self.worlds.forget_guard(
-                self.cdp.session().0.as_str(),
-                self.cdp.main_frame(),
-                context,
-            );
+            match target {
+                Some(session) => self.worlds.forget_guard(&session.0, frame, context),
+                None => self.worlds.forget_main_guard(frame, context),
+            }
         }
         Err(unanswered)
     }

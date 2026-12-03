@@ -139,5 +139,42 @@ fn a_tally_keeps_the_sitemap_reports_of_the_last_job_that_changed_them() {
         ..Changed::default()
     });
 
-    assert_eq!(tally.sitemaps(), [report]);
+    let (requests, sitemaps, sources) = tally.progress_snapshot(0);
+    assert_eq!(requests.pending, 1);
+    assert_eq!(sitemaps, [report]);
+    assert_eq!(sources, []);
+}
+
+/// `progress_snapshot` subtracts in-flight requests from `pending` and groups
+/// ended counts by outcome kind and detail code.
+#[test]
+fn progress_snapshot_projects_pending_and_ended_breakdowns() {
+    let mut tally = Tally::default();
+    tally.change(Changed {
+        added: 6,
+        ..Changed::default()
+    });
+    tally.change(Changed {
+        ended: vec![
+            succeeded(),
+            failed("timeout"),
+            failed("timeout"),
+            duplicate(),
+        ],
+        ..Changed::default()
+    });
+
+    let (requests, sitemaps, sources) = tally.progress_snapshot(1);
+    assert_eq!(requests.pending, 1);
+    assert_eq!(requests.succeeded, 1);
+    assert_eq!(requests.failed, 2);
+    assert_eq!(requests.skipped, 1);
+    assert_eq!(requests.by_error_code.len(), 1);
+    assert_eq!(requests.by_error_code[0].name, "timeout");
+    assert_eq!(requests.by_error_code[0].count, 2);
+    assert_eq!(requests.by_skip_reason.len(), 1);
+    assert_eq!(requests.by_skip_reason[0].name, "duplicate");
+    assert_eq!(requests.by_skip_reason[0].count, 1);
+    assert_eq!(sitemaps, []);
+    assert_eq!(sources, []);
 }

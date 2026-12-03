@@ -231,10 +231,12 @@ pub(crate) fn exclusions(root: &Path) -> Result<BTreeMap<&'static str, Vec<Strin
     // but the listed ones.
     let vitest = tests(Runner::Vitest);
     if !vitest.is_empty() {
-        let names = runners::alternation(vitest.iter().map(|test| test.as_str().to_owned()));
         push(
             Runner::Vitest,
-            format!("--testNamePattern=^(?!(?:{names})$)"),
+            format!(
+                "--testNamePattern={}",
+                runners::vitest_exclude_pattern(&vitest)
+            ),
         );
     }
 
@@ -292,6 +294,73 @@ pub(crate) enum Command {
         #[arg(long)]
         write: bool,
     },
+    /// Prints the stratified quarantine exit requirement (`200x` lightweight or
+    /// `50x` heavy inside a `T3` window; ADR 0064 / `#4214`) for a test.
+    ExitPlan {
+        /// Runner owning the test (`nextest`, `vitest`, `playwright`, `pytest`).
+        #[arg(long, value_enum)]
+        runner: Runner,
+        /// Test ID as the runner names it.
+        #[arg(long)]
+        id: String,
+        /// Optional relative source file path for cost-tier classification.
+        #[arg(long)]
+        file: Option<String>,
+        /// Optional declarative test tags (for example Vitest cost tags `hermetic`, `browser`, `container`, `registry`).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+}
+
+/// Stratified quarantine exit verification tier (ADR 0064, `#4214`):
+/// lightweight tests require `200` consecutive clean passes; heavy
+/// (`browser`/`container`/E2E) tests require `50` consecutive clean passes
+/// inside a `T3` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitTier {
+    Lightweight,
+    HeavyT3,
+}
+
+impl ExitTier {
+    /// Required consecutive passing runs to exit `quarantine.toml`.
+    pub(crate) const fn runs(self) -> u32 {
+        match self {
+            Self::Lightweight => 200,
+            Self::HeavyT3 => 50,
+        }
+    }
+
+    /// Gate window in which quarantine exit verification runs.
+    pub(crate) const fn window(self) -> &'static str {
+        match self {
+            Self::Lightweight => "t2",
+            Self::HeavyT3 => "t3",
+        }
+    }
+
+    /// Whether this tier belongs to heavy (`browser`/`container`/E2E) tests.
+    pub(crate) const fn is_heavy(self) -> bool {
+        matches!(self, Self::HeavyT3)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn exit_tier(runner: Runner, test: &TestId, test_file: Option<&str>) -> ExitTier {
+    exit_tier_with_tags(runner, test, test_file, &[])
+}
+
+pub(crate) fn exit_tier_with_tags(
+    runner: Runner,
+    test: &TestId,
+    test_file: Option<&str>,
+    tags: &[String],
+) -> ExitTier {
+    if crate::runners::is_heavy_test_with_tags(runner, test, test_file, tags) {
+        ExitTier::HeavyT3
+    } else {
+        ExitTier::Lightweight
+    }
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
@@ -335,6 +404,24 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             } else {
                 output::line(rendered.trim_end());
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ExitPlan {
+            runner,
+            id,
+            file,
+            tags,
+        } => {
+            let test = TestId::parse(runner, &id)?;
+            let tier = exit_tier_with_tags(runner, &test, file.as_deref(), &tags);
+            output::line(&format!(
+                "runner={}\nid={}\nheavy={}\nwindow={}\nrequired_runs={}",
+                runner.name(),
+                test.as_str(),
+                tier.is_heavy(),
+                tier.window(),
+                tier.runs()
+            ));
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -411,4 +498,42 @@ fn append_triage_entry(root: &Path, runner: Runner, id: &str, block: &str) -> Re
     parse(&updated).context("validating updated quarantine.toml")?;
     std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stratified_quarantine_exit_requires_200_lightweight_and_50_heavy_in_t3_window() {
+        let light = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-engine::it audit_chain::verifies_hashes",
+        )
+        .unwrap();
+        let light_tier = exit_tier(Runner::Nextest, &light, None);
+        assert_eq!(light_tier, ExitTier::Lightweight);
+        assert_eq!(light_tier.runs(), 200);
+        assert_eq!(light_tier.window(), "t2");
+        assert!(!light_tier.is_heavy());
+
+        let heavy_browser = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-collie::it browser_pool::restarts_dead_tab",
+        )
+        .unwrap();
+        let heavy_tier = exit_tier(Runner::Nextest, &heavy_browser, None);
+        assert_eq!(heavy_tier, ExitTier::HeavyT3);
+        assert_eq!(heavy_tier.runs(), 50);
+        assert_eq!(heavy_tier.window(), "t3");
+        assert!(heavy_tier.is_heavy());
+
+        let heavy_playwright =
+            TestId::parse(Runner::Playwright, "journeys/j003.spec.ts > crawls page").unwrap();
+        let pw_tier = exit_tier(Runner::Playwright, &heavy_playwright, None);
+        assert_eq!(pw_tier, ExitTier::HeavyT3);
+        assert_eq!(pw_tier.runs(), 50);
+        assert_eq!(pw_tier.window(), "t3");
+        assert!(pw_tier.is_heavy());
+    }
 }

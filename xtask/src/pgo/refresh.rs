@@ -18,8 +18,8 @@ use clap::Args;
 
 #[cfg(target_os = "linux")]
 use super::guided;
+use super::training::{self, Executables};
 use super::{ORDER, PROFILE, committed, order};
-use crate::compare::training::{self, Executables};
 use crate::environment::Environment;
 use crate::output;
 use crate::test_tools::{self, Tool, ToolManifest};
@@ -99,14 +99,12 @@ pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Resul
 
     output::line("pgo: mapping the pages a crawl touches");
     let proving_ground = ToolManifest::read(&proving_ground)?;
-    let browser = training::browser()?;
-    let driver = training::collie_driver(&environment.root)?;
+    let browser = training::browser();
     let touched = super::touch::touched_pages(&Executables {
         proving_ground: proving_ground.path(Tool::ProvingGround)?,
         foxhound,
         collie: guided_tools.path(Tool::Collie)?,
         browser: &browser,
-        collie_driver: &driver,
         goodfetch_variables: &environment.goodfetch_variables,
     })?;
     let order = order::order_file(
@@ -249,14 +247,12 @@ pub(crate) fn train(arguments: &TrainArguments, environment: &Environment) -> Re
     let instrumented = ToolManifest::read(&environment.path(&arguments.instrumented))?;
     let proving_ground = ToolManifest::read(&environment.path(&arguments.proving_ground))?;
     let raw = environment.path(&arguments.raw);
-    let browser = training::browser()?;
-    let driver = training::collie_driver(&environment.root)?;
+    let browser = training::browser();
     let executables = Executables {
         proving_ground: proving_ground.path(Tool::ProvingGround)?,
         foxhound: instrumented.path(Tool::Foxhound)?,
         collie: instrumented.path(Tool::Collie)?,
         browser: &browser,
-        collie_driver: &driver,
         goodfetch_variables: &environment.goodfetch_variables,
     };
     for workload in training::TRAINING {

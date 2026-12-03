@@ -352,10 +352,10 @@ pub fn seen_again(
         if !any_marked(connection)? {
             return Ok(());
         }
-        let Some((key, fixed)) = keyed.identity() else {
+        let Some(fixed) = keyed.identity() else {
             return Ok(());
         };
-        let identities = fixed.identities(connection, key, true, None)?;
+        let identities = fixed.identities(connection, true, None)?;
         // The run file only: a request an attempt staged holds no mark
         // until its commit, which admits this link again in order on the
         // run file.
@@ -369,10 +369,10 @@ pub fn seen_again(
     if !holding.marked_or(|| any_marked(connection))? {
         return Ok(());
     }
-    let Some((key, fixed)) = keyed.identity() else {
+    let Some(fixed) = keyed.identity() else {
         return Ok(());
     };
-    let identities = fixed.identities(connection, key, true, Some(&holding))?;
+    let identities = fixed.identities(connection, true, Some(&holding))?;
     // Memory holds the run file's visits as the writer sees them; a
     // request an attempt staged is not among them.
     let reached = seen(connection, &identities, None, Some(&holding))?;

@@ -364,3 +364,280 @@ fn select_with_listings_routes_mcp_skills_adapter_and_integration_surfaces() {
         outcome.stderr
     );
 }
+
+/// `--smoke` selects only Journeys marked `smoke = true`, and with `--listings`
+/// emits runner filters only for currently-implemented smoke variants (#4209).
+#[test]
+fn smoke_flag_selects_only_smoke_journeys_and_implemented_variants() {
+    let workspace = Workspace::from_fixture("journeys");
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write("listings/vitest.json", b"[]");
+    workspace.write("listings/playwright.json", br#"{"suites":[]}"#);
+    workspace.write("listings/pytest.json", br#"{"tests":[]}"#);
+
+    let without_listings = select(&workspace, &["--smoke"]);
+    assert_eq!(without_listings.code, 0, "{}", without_listings.stderr);
+    assert_eq!(
+        filters(&without_listings),
+        pairs(&[
+            (
+                "nextest",
+                format!("--filterset={J001_CLI} | {J001_FOXHOUND_CLI}"),
+            ),
+            ("vitest", J001_SDK_TYPESCRIPT.to_owned()),
+        ])
+    );
+
+    let with_listings = select(&workspace, &["--smoke", "--listings", "listings"]);
+    assert_eq!(with_listings.code, 0, "{}", with_listings.stderr);
+    assert_eq!(
+        filters(&with_listings),
+        pairs(&[("nextest", format!("--filterset={J001_CLI}"))])
+    );
+    assert!(
+        with_listings
+            .stderr
+            .contains("note[no-test] J-001@sdk-typescript"),
+        "{}",
+        with_listings.stderr
+    );
+}
+
+/// The real repository catalog marks the exact 8 Smoke journeys (`J-001`,
+/// `J-002`, `J-003`, `J-005`, `J-010`, `J-013`, `J-027`, `J-043`) with
+/// `smoke = true` and passes `xtask journeys check` against the regenerated
+/// schema (#4209).
+#[test]
+fn repository_smoke_core_resolves_exact_eight_journeys() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under workspace root");
+    let check = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args(["journeys", "check"])
+        .output()
+        .expect("running xtask journeys check");
+    assert!(
+        check.status.success(),
+        "xtask journeys check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let selected = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args(["journeys", "select", "--smoke"])
+        .output()
+        .expect("running xtask journeys select --smoke");
+    assert!(
+        selected.status.success(),
+        "xtask journeys select --smoke failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&selected.stdout);
+    let expected = [
+        "j001", "j002", "j003", "j005", "j010", "j013", "j027", "j043",
+    ];
+    for id in expected {
+        assert!(
+            stdout.contains(&format!("journeys::{id}::")),
+            "expected smoke journey `{id}` in:\n{stdout}"
+        );
+    }
+    // Ensure no other Journey ID slipped into the smoke core.
+    for token in stdout.split("journeys::").skip(1) {
+        let id = token.split("::").next().unwrap_or_default();
+        assert!(
+            expected.contains(&id),
+            "unexpected non-smoke journey `{id}` in:\n{stdout}"
+        );
+    }
+}
+
+/// Fixture workspace with one smoke Journey (`J-001`) implemented on `cli`,
+/// `sdk-typescript`, and `sdk-python` across nextest, Vitest, and pytest.
+fn smoke_dedup_workspace() -> (Workspace, String) {
+    let workspace = Workspace::from_fixture("journey-listings");
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.commit_all();
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write(
+        "listings/vitest.json",
+        br#"[
+            { "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript", "tags": ["J-001", "sdk-typescript"] }
+        ]"#,
+    );
+    workspace.write(
+        "listings/pytest.json",
+        br#"{ "tests": [
+            { "id": "sdks/python/collie/tests/journeys/test_j001.py::test_j001_sdk_python", "journey": [{ "id": "J-001", "surface": "sdk-python" }] }
+        ] }"#,
+    );
+    (workspace, head)
+}
+
+const PASSING_VITEST_SMOKE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0">
+  <testsuite name="sdks/typescript/collie/tests/journeys/J-001.test.ts" tests="1" failures="0">
+    <testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/>
+  </testsuite>
+</testsuites>
+"#;
+
+const PASSING_PYTEST_SMOKE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" failures="0">
+    <testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/>
+  </testsuite>
+</testsuites>
+"#;
+
+#[test]
+fn t2_evidence_skips_vitest_and_pytest_when_all_smoke_variants_passed_on_same_head() {
+    let (workspace, head) = smoke_dedup_workspace();
+    workspace.write(
+        "evidence/provenance.json",
+        format!(
+            r#"{{"head":"{head}","step":"t2-suite","status":"pass","waived":false,"inventory_fault":false}}"#
+        )
+        .as_bytes(),
+    );
+    workspace.write("evidence/vitest.xml", PASSING_VITEST_SMOKE_XML.as_bytes());
+    workspace.write("evidence/pytest.xml", PASSING_PYTEST_SMOKE_XML.as_bytes());
+
+    let outcome = select(
+        &workspace,
+        &[
+            "--smoke",
+            "--listings",
+            "listings",
+            "--t2-evidence",
+            "evidence",
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        filters(&outcome),
+        pairs(&[("nextest", format!("--filterset={J001_CLI}"))]),
+        "only nextest should remain when t2-suite proved all Vitest and pytest smoke variants:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("note[smoke-dedup] vitest:")
+            && outcome.stderr.contains("t2-suite")
+            && outcome.stderr.contains("J-001@sdk-typescript"),
+        "expected vitest dedup provenance note:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("note[smoke-dedup] pytest:")
+            && outcome.stderr.contains("t2-suite")
+            && outcome.stderr.contains("J-001@sdk-python"),
+        "expected pytest dedup provenance note:\n{}",
+        outcome.stderr
+    );
+}
+
+#[rstest]
+#[case::stale_head("0000000000000000000000000000000000000000", "pass", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
+#[case::waived_provenance("HEAD", "pass", true, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
+#[case::waived_status("HEAD", "waived", false, false, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
+#[case::inventory_fault("HEAD", "pass", false, true, Some(PASSING_VITEST_SMOKE_XML), Some(PASSING_PYTEST_SMOKE_XML), &["nextest", "vitest", "pytest"])]
+#[case::missing_pytest_xml("HEAD", "pass", false, false, Some(PASSING_VITEST_SMOKE_XML), None, &["nextest", "pytest"])]
+#[case::failing_vitest_junit(
+    "HEAD",
+    "pass",
+    false,
+    false,
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/><testcase classname="other.test.ts" name="other" time="0.1"><failure message="boom"/></testcase></testsuite></testsuites>"#),
+    Some(PASSING_PYTEST_SMOKE_XML),
+    &["nextest", "vitest"]
+)]
+#[case::omitted_pytest_smoke_variant(
+    "HEAD",
+    "pass",
+    false,
+    false,
+    Some(PASSING_VITEST_SMOKE_XML),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.test_other" name="test_unrelated" time="0.1"/></testsuite></testsuites>"#),
+    &["nextest", "pytest"]
+)]
+#[case::skipped_vitest_smoke_variant(
+    "HEAD",
+    "pass",
+    false,
+    false,
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"><skipped/></testcase></testsuite></testsuites>"#),
+    Some(PASSING_PYTEST_SMOKE_XML),
+    &["nextest", "vitest"]
+)]
+fn t2_evidence_fails_closed_per_runner_on_stale_waived_failing_or_incomplete_proof(
+    #[case] prov_head: &str,
+    #[case] status: &str,
+    #[case] waived: bool,
+    #[case] inventory_fault: bool,
+    #[case] vitest_xml: Option<&str>,
+    #[case] pytest_xml: Option<&str>,
+    #[case] expected_runners: &[&str],
+) {
+    let (workspace, head) = smoke_dedup_workspace();
+    let effective_head = if prov_head == "HEAD" {
+        &head
+    } else {
+        prov_head
+    };
+    workspace.write(
+        "evidence/provenance.json",
+        format!(
+            r#"{{"head":"{effective_head}","step":"t2-suite","status":"{status}","waived":{waived},"inventory_fault":{inventory_fault}}}"#
+        )
+        .as_bytes(),
+    );
+    if let Some(xml) = vitest_xml {
+        workspace.write("evidence/vitest.xml", xml.as_bytes());
+    }
+    if let Some(xml) = pytest_xml {
+        workspace.write("evidence/pytest.xml", xml.as_bytes());
+    }
+
+    let outcome = select(
+        &workspace,
+        &[
+            "--smoke",
+            "--listings",
+            "listings",
+            "--t2-evidence",
+            "evidence",
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let mut actual_runners: Vec<String> = filters(&outcome)
+        .into_iter()
+        .map(|(runner, _)| runner)
+        .collect();
+    actual_runners.dedup();
+    let expected: Vec<String> = expected_runners.iter().map(|r| (*r).to_owned()).collect();
+    assert_eq!(
+        actual_runners, expected,
+        "unexpected selected runners:\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+}

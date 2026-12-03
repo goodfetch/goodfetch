@@ -42,7 +42,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use crate::environment::Environment;
 use crate::output;
 use crate::quarantine;
-use crate::runners::{self, Runner, TestId, alternation};
+use crate::runners::{self, Runner, TestId};
 
 /// The tests to repeat: the given ones, or the oldest quarantined ones.
 pub(crate) enum Selection {
@@ -96,16 +96,14 @@ fn footprint(argument: &str) -> usize {
 }
 
 /// How a runner's arguments select its tests.
-enum Selecting<'a> {
+enum Selecting {
     /// Patterns, each `before`, the tests' alternatives joined by
-    /// `separator`, then `after`; a test runs when it matches one. A command
-    /// takes at most `per_command` of them (nextest takes several
-    /// filtersets, Vitest and Playwright one pattern).
+    /// `separator`, then `after`; a test runs when it matches one (nextest
+    /// takes several filtersets per command).
     Patterns {
-        before: &'a str,
+        before: &'static str,
         separator: &'static str,
         after: &'static str,
-        per_command: Option<usize>,
     },
     /// Each alternative is an argument (pytest's node IDs).
     Each,
@@ -148,33 +146,28 @@ fn patterns(
 fn batches(
     fixed: &[String],
     alternatives: Vec<String>,
-    selecting: &Selecting<'_>,
+    selecting: &Selecting,
     limits: Limits,
 ) -> Result<Vec<Vec<String>>> {
     let base: usize = fixed.iter().map(|argument| footprint(argument)).sum();
-    let (selecting_arguments, per_command) = match *selecting {
-        Selecting::Each => (alternatives, None),
+    let selecting_arguments = match *selecting {
+        Selecting::Each => alternatives,
         Selecting::Patterns {
             before,
             separator,
             after,
-            per_command,
         } => {
             let room = limits
                 .argument
                 .min(limits.command.saturating_sub(base + 1 + size_of::<usize>()));
-            (
-                patterns(alternatives, (before, separator, after), room)?,
-                per_command,
-            )
+            patterns(alternatives, (before, separator, after), room)?
         }
     };
     let mut commands = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut size = base;
     for argument in selecting_arguments {
-        let full = per_command.is_some_and(|most| current.len() == most);
-        if !current.is_empty() && (full || size + footprint(&argument) > limits.command) {
+        if !current.is_empty() && size + footprint(&argument) > limits.command {
             commands.push([fixed, &current].concat());
             current.clear();
             size = base;
@@ -187,6 +180,33 @@ fn batches(
     }
     if !current.is_empty() {
         commands.push([fixed, &current].concat());
+    }
+    Ok(commands)
+}
+
+/// Commands for a runner that takes one pattern flag (`flag_prefix<pattern>`)
+/// per command, with each pattern assembled within `limits`.
+fn single_pattern_commands(
+    fixed: &[String],
+    flag_prefix: &str,
+    limits: Limits,
+    build: impl FnOnce(usize) -> Result<Vec<String>>,
+) -> Result<Vec<Vec<String>>> {
+    let base: usize = fixed.iter().map(|argument| footprint(argument)).sum();
+    let room = limits
+        .argument
+        .min(limits.command.saturating_sub(base + 1 + size_of::<usize>()));
+    let pattern_room = room.saturating_sub(flag_prefix.len());
+    let patterns = build(pattern_room)?;
+    let mut commands = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let argument = format!("{flag_prefix}{pattern}");
+        if base + footprint(&argument) > limits.command {
+            bail!("`{argument}` alone passes what one command's arguments may take");
+        }
+        let mut command = fixed.to_vec();
+        command.push(argument);
+        commands.push(command);
     }
     Ok(commands)
 }
@@ -232,78 +252,75 @@ pub(crate) fn arguments(
             .map(|(_, test)| test)
             .collect()
     };
-    let (playwright_before, playwright_after) = runners::PLAYWRIGHT_AROUND;
-    let playwright_before = format!("--grep={playwright_before}");
-    let runners: [(&'static str, Vec<String>, Vec<String>, Selecting<'_>); 4] = [
-        (
-            "nextest",
-            nextest_fixed(&of(Runner::Nextest), count, iterations, lazyfs)?,
-            of(Runner::Nextest)
-                .iter()
-                .map(|test| {
-                    format!(
-                        "(binary_id(={}) & test(={}))",
-                        test.nextest_binary(),
-                        test.nextest_name()
-                    )
-                })
-                .collect(),
-            Selecting::Patterns {
+    let mut commands = BTreeMap::new();
+
+    let nextest_tests = of(Runner::Nextest);
+    let nextest_commands = if nextest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = nextest_fixed(&nextest_tests, count, iterations, lazyfs)?;
+        let alternatives = nextest_tests
+            .iter()
+            .map(|test| {
+                format!(
+                    "(binary_id(={}) & test(={}))",
+                    test.nextest_binary(),
+                    test.nextest_name()
+                )
+            })
+            .collect();
+        batches(
+            &fixed,
+            alternatives,
+            &Selecting::Patterns {
                 before: "--filterset=",
                 separator: " | ",
                 after: "",
-                per_command: None,
             },
-        ),
-        (
-            "vitest",
-            vec![format!("--repeats={}", count.get() - 1)],
-            of(Runner::Vitest)
-                .iter()
-                .map(|test| alternation(std::iter::once(test.as_str().to_owned())))
-                .collect(),
-            Selecting::Patterns {
-                before: "--testNamePattern=^(?:",
-                separator: "|",
-                after: ")$",
-                per_command: Some(1),
-            },
-        ),
-        (
-            "playwright",
-            vec![format!("--repeat-each={count}")],
-            of(Runner::Playwright)
-                .iter()
-                .map(|test| runners::playwright_alternative(test))
-                .collect(),
-            Selecting::Patterns {
-                before: &playwright_before,
-                separator: "|",
-                after: playwright_after,
-                per_command: Some(1),
-            },
-        ),
-        (
-            "pytest",
-            vec![format!("--count={count}")],
-            of(Runner::Pytest)
-                .iter()
-                .flat_map(|test| pytest_node_ids(test.as_str(), count))
-                .collect(),
-            Selecting::Each,
-        ),
-    ];
+            limits,
+        )
+        .context("dividing nextest's tests into commands")?
+    };
+    commands.insert("nextest", nextest_commands);
 
-    let mut commands = BTreeMap::new();
-    for (runner, fixed, alternatives, selecting) in runners {
-        let runner_commands = if alternatives.is_empty() {
-            Vec::new()
-        } else {
-            batches(&fixed, alternatives, &selecting, limits)
-                .with_context(|| format!("dividing {runner}'s tests into commands"))?
-        };
-        commands.insert(runner, runner_commands);
-    }
+    let vitest_tests = of(Runner::Vitest);
+    let vitest_commands = if vitest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--repeats={}", count.get() - 1)];
+        single_pattern_commands(&fixed, "--testNamePattern=", limits, |max_bytes| {
+            runners::vitest_patterns_within(&vitest_tests, max_bytes)
+        })
+        .context("dividing vitest's tests into commands")?
+    };
+    commands.insert("vitest", vitest_commands);
+
+    let playwright_tests = of(Runner::Playwright);
+    let playwright_commands = if playwright_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--repeat-each={count}")];
+        single_pattern_commands(&fixed, "--grep=", limits, |max_bytes| {
+            runners::playwright_patterns_within(&playwright_tests, max_bytes)
+        })
+        .context("dividing playwright's tests into commands")?
+    };
+    commands.insert("playwright", playwright_commands);
+
+    let pytest_tests = of(Runner::Pytest);
+    let pytest_commands = if pytest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--count={count}")];
+        let alternatives = pytest_tests
+            .iter()
+            .flat_map(|test| pytest_node_ids(test.as_str(), count))
+            .collect();
+        batches(&fixed, alternatives, &Selecting::Each, limits)
+            .context("dividing pytest's tests into commands")?
+    };
+    commands.insert("pytest", pytest_commands);
+
     Ok(commands)
 }
 

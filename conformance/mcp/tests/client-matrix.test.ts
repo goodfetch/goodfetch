@@ -41,7 +41,7 @@ function readTsMatrixCells(): readonly MatrixCell[] {
 
 const TS_CELLS: readonly MatrixCell[] = readTsMatrixCells();
 
-describe("MCP TypeScript client matrix (#416)", () => {
+describe("MCP TypeScript client matrix (#416)", { tags: ["hermetic"] }, () => {
   test.override("provingGroundSeed", MATRIX_SEED);
 
   for (const cell of TS_CELLS) {

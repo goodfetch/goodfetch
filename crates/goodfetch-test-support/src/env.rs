@@ -105,6 +105,8 @@ pub struct TestEnv {
     /// Whether a failed test removes its folder on teardown instead of keeping
     /// it (`GOODFETCH_TEST_DROP_KEPT_FOLDER`, set by `ci/mutants.sh`).
     drop_kept_folder: bool,
+    /// Whether `T3` Swarm Testing is active (`GOODFETCH_SWARM_T3=1`).
+    swarm_t3: bool,
     record: Option<ExerciseRecord>,
 }
 
@@ -269,6 +271,7 @@ impl TestEnv {
             processes: ProcessTracker::default(),
             checks_home: Cell::new(false),
             drop_kept_folder: variables.drop_kept_folder(),
+            swarm_t3: variables.swarm_t3(),
             record,
         })
     }
@@ -311,6 +314,12 @@ impl TestEnv {
     /// `<folder>/home`, the `GOODFETCH_HOME` of everything the test starts.
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// Whether `T3` Swarm Testing is enabled (`GOODFETCH_SWARM_T3=1`).
+    #[must_use]
+    pub fn swarm_t3(&self) -> bool {
+        self.swarm_t3
     }
 
     /// Makes its teardown also stop each process running from its home,

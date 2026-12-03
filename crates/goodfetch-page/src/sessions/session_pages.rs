@@ -16,8 +16,6 @@
 //! drop cleanup), popup hand-off, target watching, and `session.pages`/
 //! `page.close` share the Session's page-table and admission invariants.
 
-use std::collections::BTreeSet;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,7 +44,7 @@ use super::{
     OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
     interception_run, wait_deadline,
 };
-use crate::cdp::driver::{OnPopup, PageDriver, PopupHandler, SessionEgress};
+use crate::cdp::driver::{PageDriver, SessionEgress};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -112,7 +110,9 @@ impl Unadopted {
         }
     }
 
-    fn take(&mut self) -> (PageDriver, InBrowser) {
+    /// Consumes this guard, disarming its drop-close cleanup and returning the
+    /// opened `(PageDriver, InBrowser)` for immediate transfer into [`TakenIn`].
+    fn into_parts(mut self) -> (PageDriver, InBrowser) {
         self.page
             .take()
             .expect("invariant: unadopted page taken once")
@@ -263,52 +263,6 @@ impl PageListeners {
     }
 }
 
-/// On a Borrowed browser, the main frames of every page a Session held:
-/// only their popups are the Session's, since the person's own windows share
-/// its browser context (ADR 0056).
-#[derive(Clone, Default)]
-pub(super) struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
-
-/// What a Session does with the page targets its browser context's pages
-/// open: in a browser context of its own, each is its popup; on a Borrowed
-/// browser, only one a page it held opened.
-struct SessionPopups {
-    sessions: Sessions,
-    session: SessionId,
-    /// On a Borrowed browser, the frames it held.
-    held: Option<HeldFrames>,
-}
-
-impl PopupHandler for SessionPopups {
-    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let held = self.held.clone();
-        Box::pin(async move {
-            match held {
-                Some(held) => held.0.lock().await.contains(&opener),
-                None => true,
-            }
-        })
-    }
-
-    fn take_in(
-        &self,
-        driver: PageDriver,
-        opener: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
-    }
-
-    fn take_in_lent(
-        &self,
-        driver: PageDriver,
-        lent_page: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
-    }
-}
-
 /// One listener of a Session's `page` event, counted while it lives; not
 /// yet counted when its Session was not open as its call arrived.
 pub(crate) struct Listening(Option<PageListeners>);
@@ -402,7 +356,7 @@ impl Sessions {
     pub(super) async fn take_in(&self, adopting: Adopting) -> Result<Adopted, CallError> {
         let Adopting {
             open,
-            page: mut unadopted,
+            page: unadopted,
             admission,
             events: stream,
             observer,
@@ -413,7 +367,7 @@ impl Sessions {
         let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
         let page = self.next_page_id().await;
-        let (driver, in_browser) = unadopted.take();
+        let (driver, in_browser) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
         // them: their following ends with the page if the page is never
@@ -440,7 +394,7 @@ impl Sessions {
         let routed = self
             .hold(
                 (&mut taken_in, &session, (&tasks, &starting)),
-                (&driver, open.as_ref()),
+                (&driver, &open),
                 (refusals, in_frames, pointer),
             )
             .await?;
@@ -464,7 +418,7 @@ impl Sessions {
             run.identity.metrics(),
         );
         unkept.disarm();
-        self.page_owners.kept(page.clone(), owner.clone());
+        self.page_owners().kept(page.clone(), owner.clone());
         let test_id_attribute =
             super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
         let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
@@ -496,7 +450,7 @@ impl Sessions {
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
-            self.page_owners.close(std::slice::from_ref(&page));
+            self.page_owners().close(std::slice::from_ref(&page));
             return Err(self.closed_session(&session));
         }
         if !self.index.kept(&page, (&session, &open)) {
@@ -553,7 +507,7 @@ impl Sessions {
             &SessionId,
             (&TaskStarter, &RunIdentity),
         ),
-        (driver, open): (&PageDriver, &Session),
+        (driver, open): (&PageDriver, &Arc<Session>),
         (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
     ) -> Result<watch::Receiver<usize>, CallError> {
         let (run, settings) = (&open.run, &open.settings);
@@ -576,7 +530,7 @@ impl Sessions {
         // main frame receives, beside its navigation, never before it (ADR
         // 0086).
         let reader = robots_txt::Reader::of(
-            self,
+            Arc::downgrade(open),
             taken_in.served.subscribe(),
             session,
             &driver.value(),
@@ -586,8 +540,12 @@ impl Sessions {
         // A page with a document reader verifies chunked or coded documents on
         // the charset path with a single second GET (ADR 0118, D13, #1783).
         let refetch = driver.reader().is_some().then(|| {
-            Arc::new(charset_refetch::Refetcher::of(self, session, driver, run))
-                as Arc<dyn CharsetRefetch>
+            Arc::new(charset_refetch::Refetcher::of(
+                Arc::downgrade(open),
+                session,
+                driver,
+                run,
+            )) as Arc<dyn CharsetRefetch>
         });
         let bodies = taken_in
             .events
@@ -646,25 +604,21 @@ impl Sessions {
         // comes after the interception, which must hold its first request.
         let identity =
             fingerprint_method::children(open.fingerprint.as_ref(), &CdpPage::of(driver));
-        let mut handlers = vec![held.children, identity, consent];
+        let oopif_worlds = driver.worlds().clone();
+        let track_oopifs: page_children::OnChild = Arc::new(move |child| {
+            if child.kind == page_children::ChildKind::Frame {
+                oopif_worlds.register_oopif(
+                    child.session.0.clone(),
+                    child.parent.0.clone(),
+                    child.target.clone(),
+                );
+            }
+            Box::pin(async { true })
+        });
+        let mut handlers = vec![held.children, identity, consent, track_oopifs];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
         Ok(held.routed)
-    }
-
-    /// Hands the page targets the pages of `driver`'s browser context open
-    /// to the Session `session`, `open`, which on a Borrowed browser now
-    /// holds `driver`'s main frame too.
-    async fn follow_popups(&self, session: &SessionId, open: &Session, driver: &PageDriver) {
-        if let Some(held) = &open.held_frames {
-            held.0.lock().await.insert(driver.target());
-        }
-        let popups: OnPopup = Arc::new(SessionPopups {
-            sessions: self.clone(),
-            session: session.clone(),
-            held: open.held_frames.clone(),
-        });
-        driver.follow_popups(popups);
     }
 
     /// Takes in `driver`'s popup (or library-created tab on a Lent page when
@@ -673,7 +627,7 @@ impl Sessions {
     /// announces it on its opener when `announce_popup` is true: whether it
     /// did. A popup of a page the engine no longer holds, or of a Session
     /// gone, is not taken in.
-    async fn popup(
+    pub(super) async fn popup(
         &self,
         session: &SessionId,
         driver: PageDriver,
@@ -687,11 +641,11 @@ impl Sessions {
         else {
             return false;
         };
-        let Ok(opener_events) = self.page_owners.events(&opener_id) else {
+        let Ok(opener_events) = self.page_owners().events(&opener_id) else {
             return false;
         };
         let discovery = self
-            .page_owners
+            .page_owners()
             .get(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
@@ -710,7 +664,7 @@ impl Sessions {
         let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
-            .for_session(SessionEgress {
+            .with_egress(SessionEgress {
                 proxy: open.proxy.clone(),
                 relay: open.relay.clone(),
                 http_credentials: open.http_credentials.clone(),
@@ -736,7 +690,7 @@ impl Sessions {
             Ok(popup) => {
                 if let Some(discovery) = discovery {
                     discovery.popup_opened(popup.clone());
-                    if let Some(popup_owner) = self.page_owners.get(&popup) {
+                    if let Some(popup_owner) = self.page_owners().get(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
                         if let Err(error) = popup_owner.interception().ensure_fetch().await {
                             tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
@@ -892,7 +846,7 @@ impl Sessions {
         // other page call immediately raise `closed` while `Target.closeTarget`
         // runs in the background.
         if effect != PageEffect::Quit
-            && let Some(owner) = self.page_owners.get(page_id)
+            && let Some(owner) = self.page_owners().get(page_id)
         {
             owner.events().publish_end(
                 PageEventName::Close,
@@ -900,7 +854,7 @@ impl Sessions {
             );
         }
         let _ = self.index.remove_page(page_id);
-        self.page_owners.close(std::slice::from_ref(page_id));
+        self.page_owners().close(std::slice::from_ref(page_id));
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
         let page_id_owned = page_id.clone();
@@ -997,7 +951,7 @@ impl Sessions {
         if !self.index.renamed(page_id, next.clone(), renamed) {
             return Err(page_closed(page_id));
         }
-        self.page_owners.renamed(page_id, next.clone(), owner);
+        self.page_owners().renamed(page_id, next.clone(), owner);
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.

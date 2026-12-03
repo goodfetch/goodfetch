@@ -41,8 +41,8 @@ use goodfetch_protocol::page::functions::{
     PAGE_VALUE_INVALID, PageValueDirection, PageValueInvalidDetails, PageValueKind,
 };
 use goodfetch_protocol::page::route::{
-    AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, ROUTE_HANDLE,
-    RouteFetched, RouteHandleParams, RouteHandled, RouteId, RouteRequest,
+    AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, RouteFetched,
+    RouteHandled, RouteId, RouteRequest,
 };
 use goodfetch_protocol::page::{
     NAVIGATION_FAILED, NavigationFailedDetails, PageId, RequestFailed, ServiceWorkerRequest,
@@ -57,6 +57,7 @@ use super::answers::{Answer, Answers, Fulfillment, Reply, already_handled};
 use super::authentication;
 use super::hops;
 use super::lookups::Lookups;
+use super::navigations::Pending;
 use super::routes::Route;
 use super::steps::{self, Blocking, Overrides, Stopped, entries};
 use super::{CharsetVerification, PageState, RunPowers, is_safe_discovery_method, lock};
@@ -91,10 +92,12 @@ pub(crate) enum Sender {
     Frame(watch::Receiver<PageId>),
     /// A site's service worker's, which belongs to no page, of the Session
     /// `session`: each one is recorded in the Run trace's request `log`
-    /// (ADR 0121).
+    /// (ADR 0121) and checks the Session's `pending` navigations for carried
+    /// navigation permits.
     ServiceWorker {
         session: SessionId,
         log: Arc<RequestLog>,
+        pending: Arc<Pending>,
     },
     /// A shared worker's, which belongs to no page: each one refused is
     /// recorded in the Run trace at once.
@@ -337,106 +340,114 @@ impl PageContext {
             ..self
         }
     }
-}
 
-/// Reads the page's paused requests until its target goes or the owner its
-/// tasks start on is cancelled, each through the pipeline: one whose verdict
-/// waits, for a route's handler, the page's navigation gate or its proxy's
-/// Permit, as a task of its own, any other answered by the reader itself
-/// (#2269). A cancelled owner's reader answers nothing more: what it
-/// answers itself goes with it (ADR 0146).
-pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageContext>) {
-    let mut answering = Answering::new(&context);
-    let owner = context.run.identity().owner().clone();
-    loop {
-        let event = tokio::select! {
-            () = owner.cancelled() => return,
-            event = events.next() => event,
-            Some(()) = answering.answers.next(), if !answering.answers.is_empty() => continue,
-        };
-        let Some(event) = event else {
-            break;
-        };
-        match event {
-            InterceptionEvent::Loaded => {
-                if matches!(context.sender, Sender::Page(_)) {
-                    // The navigation's last hop ends with the page's `load`.
-                    drop(lock(&context.permit).take());
-                    drop(lock(&context.proxy_permit).take());
-                    context.clear_recorded_responses();
-                    lock(&context.in_flight_requests).clear();
-                    context.state.navigation.ended();
+    /// Reads the page's paused requests until its target goes or the owner its
+    /// tasks start on is cancelled, each through the pipeline: one whose verdict
+    /// waits, for a route's handler, the page's navigation gate or its proxy's
+    /// Permit, as a task of its own, any other answered by the reader itself
+    /// (#2269). A cancelled owner's reader answers nothing more: what it
+    /// answers itself goes with it (ADR 0146).
+    pub(super) async fn dispatch(self: Arc<Self>, mut events: InterceptionEvents) {
+        let mut answering = Answering::new(self.run.identity().clone());
+        let owner = self.run.identity().owner().clone();
+        loop {
+            let event = tokio::select! {
+                () = owner.cancelled() => return,
+                event = events.next() => event,
+                Some(()) = answering.next(), if !answering.is_empty() => continue,
+            };
+            let Some(event) = event else {
+                break;
+            };
+            match event {
+                InterceptionEvent::Loaded => self.on_loaded(),
+                InterceptionEvent::NavigationStarted {
+                    frame,
+                    url,
+                    same_document,
+                } => {
+                    if self.sender.is_pages()
+                        && frame == self.driver.main_frame().as_str()
+                        && !same_document
+                    {
+                        self.state.navigation.started(&url);
+                    }
                 }
-            }
-            InterceptionEvent::NavigationStarted {
-                frame,
-                url,
-                same_document,
-            } => {
-                if context.sender.is_pages()
-                    && frame == context.driver.main_frame().as_str()
-                    && !same_document
-                {
-                    context.state.navigation.started(&url);
+                // A navigation the page schedules to a scheme no request may use
+                // sends no request the interception pauses: it is refused here.
+                InterceptionEvent::NavigationScheduled { frame, url } => {
+                    self.scheduled(&frame, &url);
                 }
-            }
-            // A navigation the page schedules to a scheme no request may use
-            // sends no request the interception pauses: it is refused here.
-            InterceptionEvent::NavigationScheduled { frame, url } => {
-                context.scheduled(&frame, &url);
-            }
-            InterceptionEvent::RequestSent {
-                network_id,
-                url,
-                method,
-                frame,
-                document,
-                redirect,
-            } => {
-                context.request_sent(
+                InterceptionEvent::RequestSent {
                     network_id,
                     url,
                     method,
-                    frame.as_deref(),
+                    frame,
                     document,
                     redirect,
-                );
-            }
-            InterceptionEvent::LoadingFailed(failed) => {
-                context.loading_failed(&failed);
-                lock(&context.in_flight_requests).remove(failed.network_id());
-            }
-            InterceptionEvent::ResponseExtra {
-                network_id,
-                set_cookie,
-                redirect,
-            } => {
-                if !set_cookie.is_empty() {
-                    context
-                        .state
-                        .note_set_cookie(network_id.clone(), set_cookie);
+                } => {
+                    self.request_sent(
+                        network_id,
+                        url,
+                        method,
+                        frame.as_deref(),
+                        document,
+                        redirect,
+                    );
                 }
-                if let Some((status, location)) = redirect {
-                    context.response_redirect(&network_id, status, &location);
+                InterceptionEvent::LoadingFailed(failed) => self.loading_failed(&failed),
+                InterceptionEvent::ResponseExtra {
+                    network_id,
+                    set_cookie,
+                    redirect,
+                } => {
+                    if !set_cookie.is_empty() {
+                        self.state.note_set_cookie(network_id.clone(), set_cookie);
+                    }
+                    if let Some((status, location)) = redirect {
+                        self.response_redirect(&network_id, status, &location);
+                    }
                 }
+                InterceptionEvent::WebSocketCreated { url } => self.web_socket(&url),
+                InterceptionEvent::AuthRequired(required) => {
+                    let waits = self.authentication_waits(&required);
+                    let answered = Arc::clone(&self);
+                    answering.take(waits, async move { answered.authenticate(required).await });
+                }
+                InterceptionEvent::Paused(paused) => self.dispatch_paused(paused, &mut answering),
             }
-            InterceptionEvent::WebSocketCreated { url } => context.web_socket(&url),
-            InterceptionEvent::AuthRequired(required) => {
-                let waits = context.authentication_waits(&required);
-                let answered = Arc::clone(&context);
-                answering.take(waits, async move { answered.authenticate(required).await });
-            }
-            InterceptionEvent::Paused(paused) => dispatch_paused(&context, paused, &mut answering),
         }
+        // The target went: no `fetch` it sent on gets a response now, and what
+        // the reader answers itself ends as the browser fails its answers.
+        self.clear_on_close();
+        answering.drain().await;
     }
-    // The target went: no `fetch` it sent on gets a response now, and what
-    // the reader answers itself ends as the browser fails its answers.
-    lock(&context.responses).clear();
-    lock(&context.storing).clear();
-    lock(&context.sent_at).clear();
-    lock(&context.in_flight_requests).clear();
-    context.clear_recorded_responses();
-    while answering.answers.next().await.is_some() {}
+
+    /// Hands `paused` to the `fetch` that waits for its response, or runs it
+    /// through the pipeline.
+    fn dispatch_paused(self: &Arc<Self>, paused: PausedRequest, answering: &mut Answering) {
+        let at_response = paused.at_response();
+        self.received(&paused);
+        if at_response && let Some(waiting) = lock(&self.responses).remove(paused.id()) {
+            let _ = waiting.response.send(paused);
+            return;
+        }
+        let waits = if at_response {
+            self.response_waits(&paused)
+        } else {
+            self.request_waits(&paused)
+        };
+        let context = Arc::clone(self);
+        answering.take(waits, async move {
+            if at_response {
+                // A response no `fetch` waits for goes on as it came, once
+                // the navigation gate judged a document's.
+                context.responded(&paused).await;
+            } else {
+                context.intercept(paused).await;
+            }
+        });
+    }
 }
 
 /// The answers the Page's reader runs itself, for the paused requests whose
@@ -448,18 +459,38 @@ struct Answering {
 }
 
 impl Answering {
-    fn new(context: &PageContext) -> Self {
+    fn new(run: RunIdentity) -> Self {
         Self {
             answers: FuturesUnordered::new(),
-            run: context.run.identity().clone(),
+            run,
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.answers.is_empty()
+    }
+
+    async fn next(&mut self) -> Option<()> {
+        self.answers.next().await
+    }
+
+    async fn drain(&mut self) {
+        while self.answers.next().await.is_some() {}
+    }
+
     /// Runs `answer` as a task of the Run when it `waits`, or else on the
-    /// reader's task.
+    /// reader's task. A cancelled owner stops the spawned answer at once, as
+    /// `dispatch` drops `answers` on cancel (ADR 0146).
     fn take(&mut self, waits: bool, answer: impl Future<Output = ()> + Send + 'static) {
         if waits {
-            self.run.spawn(answer);
+            let stopping = self.run.owner().child_token();
+            self.run.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = answer => {}
+                }
+            });
         } else {
             let counted = self.run.metrics().counted_work().clone();
             self.answers.push(Box::pin(tasks::counting_starts(
@@ -469,32 +500,6 @@ impl Answering {
             )));
         }
     }
-}
-
-/// Hands `paused` to the `fetch` that waits for its response, or runs it
-/// through the pipeline.
-fn dispatch_paused(context: &Arc<PageContext>, paused: PausedRequest, answering: &mut Answering) {
-    let at_response = paused.at_response();
-    context.received(&paused);
-    if at_response && let Some(waiting) = lock(&context.responses).remove(paused.id()) {
-        let _ = waiting.response.send(paused);
-        return;
-    }
-    let waits = if at_response {
-        context.response_waits(&paused)
-    } else {
-        context.request_waits(&paused)
-    };
-    let context = Arc::clone(context);
-    answering.take(waits, async move {
-        if at_response {
-            // A response no `fetch` waits for goes on as it came, once
-            // the navigation gate judged a document's.
-            context.responded(&paused).await;
-        } else {
-            context.intercept(paused).await;
-        }
-    });
 }
 
 /// Outcome of Step 6 ([`PageContext::admit_gate`]) needed when sending the
@@ -665,8 +670,9 @@ impl PageContext {
         } else {
             AuthScope::Server
         };
+        let id = required.paused_id();
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(required.id(), scope)
+            lock(&self.authenticated).seen(&id, scope)
         })
         .await;
         let cancel_navigation = navigation
@@ -680,11 +686,11 @@ impl PageContext {
         }
         let credentials_given = challenged.credentials_given;
         if credentials_given && navigation && self.driver.value().gate().is_some() {
-            self.record_sent_at(required.id(), None);
+            self.record_sent_at(&id, None);
         }
         let answered = self
             .cdp
-            .continue_with_auth(required.id(), challenged.response)
+            .continue_with_auth(&required, challenged.response)
             .await;
         if cancel_navigation {
             // Under `chrome-headless-shell`, `CancelAuth` alone leaves a
@@ -882,15 +888,9 @@ impl PageContext {
     ) -> Routed {
         let (route_id, mut slot) = self.answers.open();
         let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
-        let params = RouteHandleParams {
-            id: route.call.clone(),
-            route_id: route_id.clone(),
-            page_id: self.sender.page_id(),
-            request: held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref()),
-        };
+        let request = held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref());
         let Ok(mut sent) = route
-            .client
-            .send::<RouteHandled>(&ROUTE_HANDLE, &params)
+            .send_handle(route_id.clone(), self.sender.page_id(), request)
             .await
         else {
             // Its Connection ended: no handler answers it any more.
@@ -1907,6 +1907,29 @@ impl PageContext {
         }
     }
 
+    /// Ends the current navigation hop on the page's `load` event: releases
+    /// navigation permits and clears per-load tracking.
+    fn on_loaded(&self) {
+        if matches!(self.sender, Sender::Page(_)) {
+            // The navigation's last hop ends with the page's `load`.
+            drop(lock(&self.permit).take());
+            drop(lock(&self.proxy_permit).take());
+            self.clear_recorded_responses();
+            lock(&self.in_flight_requests).clear();
+            self.state.navigation.ended();
+        }
+    }
+
+    /// Clears pending response, timing, and in-flight tracking once the target
+    /// has closed and no more interception events will arrive.
+    fn clear_on_close(&self) {
+        lock(&self.responses).clear();
+        lock(&self.storing).clear();
+        lock(&self.sent_at).clear();
+        lock(&self.in_flight_requests).clear();
+        self.clear_recorded_responses();
+    }
+
     /// Ends what waited on the request that `failed` failed: a `fetch` that
     /// sent it on gets no response, and the hop of the main frame's
     /// navigation gives its Permits back.
@@ -1933,6 +1956,7 @@ impl PageContext {
         drop(permit);
         self.proxy_hop_failed(failed);
         self.refused_by_relay(failed);
+        lock(&self.in_flight_requests).remove(failed.network_id());
     }
 
     /// Leaves for the waiting navigation, or the page's next call, the
@@ -2050,12 +2074,13 @@ impl PageContext {
         &self,
         held: &Held,
     ) -> Result<Option<Arc<PageState>>, (Refusal, Option<Arc<PageState>>)> {
-        if !matches!(self.sender, Sender::ServiceWorker { .. })
-            || self.driver.value().gate().is_none()
-        {
+        let Sender::ServiceWorker { pending, .. } = &self.sender else {
+            return Ok(None);
+        };
+        if self.driver.value().gate().is_none() {
             return Ok(None);
         }
-        let Some(carried) = self.state.pending.take(held.url()) else {
+        let Some(carried) = pending.take(held.url()) else {
             return Ok(None);
         };
         let driver = carried
@@ -2243,7 +2268,7 @@ impl PageContext {
         let navigation = self.main_document(paused);
         if self.sender.records_at_once() {
             self.record_refusal(paused.url(), paused.method(), refused.failure());
-        } else if let Sender::ServiceWorker { session, log } = &self.sender {
+        } else if let Sender::ServiceWorker { session, log, .. } = &self.sender {
             let failure = refused.failure();
             record_outcome(self.run.identity(), &failure.code);
             log.service_worker_request(&ServiceWorkerRequest {
@@ -2928,7 +2953,7 @@ impl PageContext {
     /// sent on or refused with `failure` (ADR 0121); a page's request is
     /// its page's events'.
     fn trace_service_worker(&self, held: &Held, failure: Option<RequestFailure>) {
-        let Sender::ServiceWorker { session, log } = &self.sender else {
+        let Sender::ServiceWorker { session, log, .. } = &self.sender else {
             return;
         };
         if let Some(error) = failure.as_ref().and_then(|failure| failure.error.as_ref()) {

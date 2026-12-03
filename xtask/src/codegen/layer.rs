@@ -240,12 +240,18 @@ pub(super) struct PluginMethod {
     pub(super) result: TypeName,
 }
 
+/// Whether a Plugin kind exposes a single handler method or a multi-method interface.
+pub(super) enum PluginKindShape<'a> {
+    Single(&'a PluginMethod),
+    Multi(&'a [PluginMethod]),
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct PluginKind {
     pub(super) name: String,
     pub(super) product: Product,
     pub(super) description: String,
-    pub(super) methods: Vec<PluginMethod>,
+    methods: Vec<PluginMethod>,
     #[serde(default)]
     pub(super) chosen_by: Option<String>,
     #[serde(default)]
@@ -262,6 +268,20 @@ pub(super) struct PluginKind {
 }
 
 impl PluginKind {
+    /// Whether this Plugin kind exposes a single handler method or a multi-method interface.
+    pub(super) fn shape(&self) -> PluginKindShape<'_> {
+        match self.methods.as_slice() {
+            [method] => PluginKindShape::Single(method),
+            methods => PluginKindShape::Multi(methods),
+        }
+    }
+
+    /// Every schema type name referenced as a parameter or result by this kind's methods.
+    pub(super) fn type_names(&self) -> impl Iterator<Item = &TypeName> {
+        self.methods
+            .iter()
+            .flat_map(|method| [&method.params, &method.result])
+    }
     /// The `snake_case` `connect()` option name for this kind (e.g.
     /// `browser_backends`, `extractors`, or `<name>s` by default).
     pub(super) fn option_snake(&self) -> String {
@@ -473,10 +493,10 @@ pub(super) struct Layer {
     pub(super) collie_types: BTreeSet<String>,
     /// The definitions of `collie_types`, which say where they hold points
     /// in time.
-    pub(super) collie_definitions: Map<String, Value>,
+    collie_definitions: Map<String, Value>,
     /// Each setting's default, by name, which the Python handles document
     /// a call's own `timeout` with (ADR 0080).
-    pub(super) setting_defaults: BTreeMap<String, Value>,
+    setting_defaults: BTreeMap<String, Value>,
     /// The settings this layer's Product honours, which its scopes'
     /// `settings` options are typed with.
     pub(super) settings: Vec<Setting>,
@@ -675,6 +695,11 @@ impl Layer {
             .or_else(|| self.collie_definitions.get(name))
     }
 
+    /// The catalog default of the setting `key`, if this layer defines one.
+    pub(super) fn setting_default(&self, key: &str) -> Option<&Value> {
+        self.setting_defaults.get(key)
+    }
+
     /// Every type the layer's entries reach: those it takes from Collie's
     /// client package, then its own, which win over Collie's of the same
     /// name, as [`Layer::definition`] answers.
@@ -761,8 +786,8 @@ fn roots(
         .map(reference);
     let methods = plugin_kinds
         .iter()
-        .flat_map(|kind| &kind.methods)
-        .flat_map(|method| [reference(&method.params), reference(&method.result)]);
+        .flat_map(PluginKind::type_names)
+        .map(reference);
     let handler_requests = handler_requests
         .iter()
         .flat_map(|request| [reference(&request.params), reference(&request.result)]);

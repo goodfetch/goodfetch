@@ -229,7 +229,7 @@ async function verify(played: Played, clientCase: ClientCaseRecord): Promise<voi
   );
 }
 
-describe("Declared Effects (run.effect)", () => {
+describe("Declared Effects (run.effect)", { tags: ["hermetic"] }, () => {
   test(
     "run once, replay from journal, handle uncertain/reconciled, repeatable, errors and cancellation (attached)",
     { tags: ["client_case/effects-declared-and-journalled", "attached", ...COVERS_TAGS] },

@@ -1,0 +1,60 @@
+name = "crawlee-py"
+display_name = "Crawlee (Python)"
+ecosystem = "python"
+tier = "core"
+version = "1.11.4"
+lockfile = "uv.lock"
+license = "Apache-2.0"
+homepage = "https://crawlee.dev/python"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler on matched concurrency and robots policy."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler tuned for matched guarantees."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Crawlee Python core HTTP adapter pins crawlee[beautifulsoup]; Playwright rendering runs in dedicated browser arms."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page CDP browser automation is benchmarked against Playwright and Puppeteer/Stagehand."

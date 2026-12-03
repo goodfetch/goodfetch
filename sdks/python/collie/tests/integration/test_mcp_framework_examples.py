@@ -13,7 +13,6 @@ import ast
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -111,28 +110,22 @@ def test_mcp_framework_example_runs_model_free_against_real_collie_mcp(
     env.pop("OPENAI_API_KEY", None)
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("GOOGLE_API_KEY", None)
+    env.pop("VIRTUAL_ENV", None)
 
     env_dir = GOOGLE_ADK_DIR if framework == "Google ADK" else MCP_FRAMEWORKS_DIR
-    env_python = (
-        env_dir
-        / ".venv"
-        / ("Scripts" if sys.platform == "win32" else "bin")
-        / ("python.exe" if sys.platform == "win32" else "python")
-    )
-    cmd = (
-        [str(env_python), str(script_path)]
-        if env_python.is_file()
-        else [
-            "uv",
-            "run",
-            "--frozen",
-            "--offline",
-            "--directory",
-            str(env_dir),
-            "python",
-            str(script_path),
-        ]
-    )
+    # Always invoke via `uv run --frozen --offline` so parallel pytest-xdist
+    # workers synchronize on uv's `.venv` lock instead of racing on a partially
+    # populated `.venv/bin/python`.
+    cmd = [
+        "uv",
+        "run",
+        "--frozen",
+        "--offline",
+        "--directory",
+        str(env_dir),
+        "python",
+        str(script_path),
+    ]
 
     result = subprocess.run(
         cmd,

@@ -48,7 +48,8 @@ impl Stored {
                         let unwritten = reading.invariants.frontier().unwritten().expect(
                             "invariant: a links batch looks its URLs up only beside the unwritten visits",
                         );
-                        goodfetch_frontier::read_lookup(connection, unwritten, &lookup)?;
+                        goodfetch_frontier::VisitedStore::new(connection)
+                            .read_lookup(unwritten, &lookup)?;
                         Ok(lookup)
                     })
                     .await?;

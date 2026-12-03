@@ -1,25 +1,12 @@
-// The docs build's remark plugins that fail what Docusaurus only warns about
-// (TESTING.md, Docs site and Docs code samples; ADR 0068):
-// - `fenceLanguage`, a fenced block with no language: `text` names output
-//   and prose;
+// The docs build's remark plugin that fails what Docusaurus only warns about
+// (TESTING.md, Docs site; ADR 0068):
 // - `directivesUsed`, a directive no plugin rendered, such as a mistyped
 //   admonition, which Docusaurus 3.10 logs and prints as text. It runs among
 //   the `remarkPlugins`, after the admonitions plugin.
 
-import {
-  createLanguageCheck,
-  visit,
-  where,
-  type MarkdownFile,
-  type MarkdownNode,
-} from "./language-check.ts";
+import { visit, where, type MarkdownFile, type MarkdownNode } from "./language-check.ts";
 
 type Transformer = (tree: MarkdownNode, file: MarkdownFile) => void;
-
-/** Throws on the first fenced block that names no language. */
-export function fenceLanguage(): Transformer {
-  return createLanguageCheck().remarkPlugin();
-}
 
 const markers: Record<string, string> = {
   containerDirective: ":::",

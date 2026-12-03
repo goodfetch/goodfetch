@@ -694,6 +694,6 @@ pub fn fuzz_viewer_message(data: &[u8]) {
         return;
     };
     let text = serde_json::to_vec(&message).expect("invariant: a read message encodes");
-    let again = read(&text).expect("a message read reads back once encoded");
+    let again = read(&text).expect("invariant: a message read reads back once encoded");
     assert_eq!(kind(&again), kind(&message), "a message keeps its kind");
 }

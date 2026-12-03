@@ -37,7 +37,7 @@ async function run(namespace: StrykerNamespace): Promise<void> {
   }
 }
 
-describe("reachMutationChild", () => {
+describe("reachMutationChild", { tags: ["hermetic"] }, () => {
   test("counts what a program covers for the test that started it", async () => {
     const namespace: StrykerNamespace = { currentTestId: "a.test.ts#starts a program" };
 

@@ -495,3 +495,75 @@ fn the_requests_of_the_case_refuse_a_request_naming_no_host() {
         (400, json!({ "error": "malformed_requests_of_the_case" }))
     );
 }
+
+/// `POST /observations/reset` and `DELETE /observations` clear per-attempt
+/// observations, effects, and connection records so attempt `t-1` can never
+/// validate attempt `t`.
+#[test]
+fn observations_reset_clears_previous_attempt_requests_and_effects() {
+    let proving_ground = ProvingGround::start(SEED);
+
+    // Attempt 1: send a request and record a catalog order effect.
+    let get = clients::raw(
+        proving_ground.address(),
+        b"GET /catalog/1 HTTP/1.1\r\nHost: 1.catalog.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(get.status(), 200);
+    let body = b"product=P-0001&quantity=1";
+    let post = clients::raw(
+        proving_ground.address(),
+        format!(
+            "POST /orders HTTP/1.1\r\nHost: 1.catalog.test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).expect("utf-8")
+        )
+        .as_bytes(),
+    );
+    assert_eq!(post.status(), 200);
+
+    let before = proving_ground.observations();
+    assert_ne!(before["requests"].as_array().expect("requests").len(), 0);
+    assert_ne!(before["effects"].as_array().expect("effects").len(), 0);
+
+    // Reset via POST /observations/reset.
+    let reset = clients::raw(
+        proving_ground.address(),
+        format!(
+            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(reset.status(), 204);
+
+    let after = proving_ground.observations();
+    assert_eq!(after["requests"], json!([]));
+    assert_eq!(after["effects"], json!([]));
+    assert_eq!(after["findings"], json!([]));
+    assert_eq!(after["hosts"], json!({}));
+
+    // Attempt 2: make another request and reset via DELETE /observations.
+    let get2 = clients::raw(
+        proving_ground.address(),
+        b"GET /catalog/1 HTTP/1.1\r\nHost: 1.catalog.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(get2.status(), 200);
+    assert_eq!(
+        proving_ground.control("/request-count").json(),
+        json!({ "requests": 1 })
+    );
+
+    let del = clients::raw(
+        proving_ground.address(),
+        format!(
+            "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(del.status(), 204);
+    assert_eq!(
+        proving_ground.control("/request-count").json(),
+        json!({ "requests": 0 })
+    );
+}

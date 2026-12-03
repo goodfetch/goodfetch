@@ -109,6 +109,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
@@ -119,6 +120,7 @@ use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
 use crate::driver::Hop;
 use crate::headers::Headers;
+use crate::pending_bytes::{AttemptBytes, PendingBytes, PendingBytesGuard};
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
@@ -164,6 +166,19 @@ pub struct ConditionalRevisit {
     pub etag: Option<String>,
     /// Stored `Last-Modified` validator from the previous visit.
     pub last_modified: Option<String>,
+}
+
+/// Handle to mark a tier-race navigation branch cancelled so late browser
+/// document reads do not charge bytes after the losing branch's reservation
+/// was released (spec #2194).
+#[derive(Clone, Debug)]
+pub struct NavigationCancel(Arc<crate::sync::AtomicBool>);
+
+impl NavigationCancel {
+    /// Marks the associated navigation branch cancelled.
+    pub fn cancel(&self) {
+        self.0.store(true, crate::sync::Ordering::SeqCst);
+    }
 }
 
 /// What a crawl's attempt hands over with its pages, built once per
@@ -246,6 +261,13 @@ pub struct HandOver {
     /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
     /// Frontier.
     pub browser_chain: BrowserChain,
+    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
+    /// (spec #2194).
+    pub attempt_bytes: AttemptBytes,
+    /// Per-navigation cancellation flag set when a tier-race navigation loses,
+    /// preventing late document reads from charging or recording bytes after
+    /// the losing branch's reservation was released (spec #2194).
+    pub navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -273,18 +295,18 @@ pub type HopAnswer<'a> = Gating<'a, Result<goodfetch_frontier::Hop, RunStateErro
 /// Run, in its [`RunHandOver`].
 pub trait HopChecks: Send + Sync {
     /// Where `hop` leads its request, as the Frontier judges a redirect
-    /// hop (`goodfetch_frontier::redirect_hop`): out of the scope, to a
+    /// hop (`goodfetch_frontier::VisitedStore::redirect_hop`): out of the scope, to a
     /// host the domain policy refuses, to a key another request holds, or
     /// on.
     fn check(&self, hop: ChainHop) -> HopAnswer<'_>;
 
     /// Where `hop` leads its request when rewritten by a route or Hook,
     /// judged against the Run's scope and domain policy without checking
-    /// duplicate visits (`goodfetch_frontier::rewrite`, ADR 0104).
+    /// duplicate visits (`goodfetch_frontier::VisitedStore::rewrite`, ADR 0104).
     fn rewrite(&self, hop: ChainHop) -> HopAnswer<'_>;
 
     /// Records `hop`'s URL, its chain's final one, under its key as
-    /// visited, as the Frontier does (`goodfetch_frontier::redirect_reached`):
+    /// visited, as the Frontier does (`goodfetch_frontier::VisitedStore::admit_reached`):
     /// `Duplicate` when another request holds the key by now, else
     /// `Follow`.
     fn reached(&self, hop: ChainHop) -> HopAnswer<'_>;
@@ -341,6 +363,8 @@ pub struct RunHandOver {
     /// Redirect and refresh-following settings compiled once at crawl start
     /// (ADRs 0118 and 0138).
     pub following: Following,
+    /// The Run's atomic counter of bytes waiting for analysis (spec #2194).
+    pub pending_bytes: PendingBytes,
 }
 
 /// Crawl-level stop reason recorded when the browser tier's navigation gate
@@ -515,10 +539,21 @@ impl FetchAdmission {
         Self(Arc::new(AdmissionCell::new(Some(admission))))
     }
 
-    /// Gives the admission back, if no clone did yet.
-    pub fn give_back(&self) {
+    /// Gives the admission back, if no clone did yet, returning whether a live
+    /// admission was released.
+    pub fn give_back(&self) -> bool {
         let admission = self.0.lock().take();
+        let released = admission.is_some();
         drop(admission);
+        released
+    }
+
+    /// Holds `admission` in place of any prior one, as when a redirect or
+    /// refresh hop takes a fresh HTTP admission after the previous hop gave
+    /// its own back before analysis (#3246).
+    pub fn replace(&self, admission: HttpAdmission) {
+        let previous = self.0.lock().replace(admission);
+        drop(previous);
     }
 }
 
@@ -581,6 +616,27 @@ impl HandOver {
             crawl_request_id: self.crawl_request.clone(),
             lease_epoch: self.lease_epoch,
         }
+    }
+
+    /// A copy of this hand-over bound to a per-navigation cancellation flag
+    /// (used by a tier race's browser branch so late document callbacks do not
+    /// charge bytes after the loser is cancelled).
+    #[must_use]
+    pub fn with_navigation_cancelled(&self) -> (Self, NavigationCancel) {
+        let flag = Arc::new(crate::sync::AtomicBool::new(false));
+        let hand_over = Self {
+            navigation_cancelled: Some(Arc::clone(&flag)),
+            ..self.clone()
+        };
+        (hand_over, NavigationCancel(flag))
+    }
+
+    /// Whether this hand-over belongs to a cancelled race navigation.
+    #[must_use]
+    pub fn is_navigation_cancelled(&self) -> bool {
+        self.navigation_cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(crate::sync::Ordering::SeqCst))
     }
 
     /// A copy of this hand-over carrying `secret_headers` from the attempt's
@@ -1686,6 +1742,32 @@ impl HopGate for ChainGate {
                     Ok(())
                 }
             }
+        })
+    }
+
+    fn body_waiting(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        self.hand_over.attempt_bytes.body_waiting(bytes)
+    }
+
+    fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        Some(self.hand_over.attempt_bytes.body_fetched(bytes))
+    }
+
+    fn release_fetch_admission(&self) {
+        self.hand_over.fetch_admission.give_back();
+    }
+
+    fn acquire_fetch_admission<'a>(&'a self, hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(async move {
+            let _waiting = self.hand_over.lease.permit_wait(hop.url.as_str());
+            let permit = self
+                .hand_over
+                .run()
+                .governor
+                .share()
+                .admit(WorkKind::Http)
+                .await;
+            self.hand_over.fetch_admission.replace(permit);
         })
     }
 }

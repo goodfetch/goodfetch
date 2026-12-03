@@ -6,7 +6,7 @@
 //! Connection's (ADR 0083). Its handles are cheap clones of one Run, `Send + Sync +
 //! 'static`, and closing any of them closes it for all.
 
-pub(crate) mod progress;
+mod progress;
 
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,9 @@ use goodfetch_protocol::run::{
     RecordingInvalidDetails, RecordingMode, RecordingSaveAsParams, RecordingSaved, RunId,
     RunProgress, RunReport, RunStartParams, RunStarted, StartedAs, Tags,
 };
-use goodfetch_protocol::settings::{CONFIG_EXPLAIN, ConfigExplainParams, SettingsExplanation};
+use goodfetch_protocol::settings::{
+    CONFIG_EXPLAIN, ConfigExplainParams, ProjectSettings, SettingsExplanation,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -204,31 +206,58 @@ impl IntoFuture for Start {
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
         Box::pin(async move {
             let (settings, timeout) = checked?;
-            let (recording, recording_bytes) =
-                prepare_recording(&self.core, self.params.recording.take()).await?;
-            let record_path = daemon_record_path(&self.core, recording.as_ref());
-            self.params.settings = settings;
-            self.params.timeout = timeout;
-            self.params.project = self.core.project().cloned();
-            self.params.recording = recording;
-            self.params.recording_bytes = recording_bytes;
-            start_on_core(
+            let recording = self.params.recording.take();
+            start_recorded(
                 self.core,
                 RUN_START.name,
-                self.params,
+                recording,
                 false,
-                record_path,
-                |started: RunStarted| (started, ()),
+                |recording, recording_bytes, project| {
+                    self.params.settings = settings;
+                    self.params.timeout = timeout;
+                    self.params.project = project;
+                    self.params.recording = recording;
+                    self.params.recording_bytes = recording_bytes;
+                    self.params
+                },
             )
             .await
-            .map(|(run, ())| run)
         })
     }
 }
 
+/// Prepares `recording` (reading any replay file on `core`'s blocking pool and
+/// deriving any Daemon record path), builds the opener params with the resolved
+/// recording and project fields, and starts the Run on `core`.
+pub(crate) async fn start_recorded<P>(
+    core: Core,
+    opener: &'static str,
+    recording: Option<Recording>,
+    detached: bool,
+    build_params: impl FnOnce(Option<Recording>, Option<String>, Option<ProjectSettings>) -> P,
+) -> Result<Run, Error>
+where
+    P: Serialize + Send + 'static,
+{
+    let (recording, recording_bytes) = prepare_recording(&core, recording).await?;
+    let record_path = daemon_record_path(&core, recording.as_ref());
+    let project = core.project().cloned();
+    let params = build_params(recording, recording_bytes, project);
+    start_on_core(
+        core,
+        opener,
+        params,
+        detached,
+        record_path,
+        |started: RunStarted| (started, ()),
+    )
+    .await
+    .map(|(run, ())| run)
+}
+
 /// Returns the local file path to stream on Run end when `recording` is in
 /// `record` mode against a Daemon (`Endpoint::Daemon` / `Endpoint::Exposed`).
-pub(crate) fn daemon_record_path(core: &Core, recording: Option<&Recording>) -> Option<PathBuf> {
+fn daemon_record_path(core: &Core, recording: Option<&Recording>) -> Option<PathBuf> {
     recording
         .filter(|recording| recording.mode == RecordingMode::Record && core.is_daemon())
         .map(|recording| PathBuf::from(&recording.path))
@@ -236,7 +265,7 @@ pub(crate) fn daemon_record_path(core: &Core, recording: Option<&Recording>) -> 
 
 /// Reads a replay recording's bytes on a blocking thread of `core` (ADR 0105),
 /// or produces an empty replay recording on a `TestEngine` when none was named.
-pub(crate) async fn prepare_recording(
+async fn prepare_recording(
     core: &Core,
     recording: Option<Recording>,
 ) -> Result<(Option<Recording>, Option<String>), Error> {
@@ -284,7 +313,7 @@ pub(crate) async fn prepare_recording(
 
 /// Starts a Run on `core` with `opener`, `params`, `detached`, and optional
 /// Daemon `record_path`.
-pub(crate) async fn start_on_core<T, U, F>(
+async fn start_on_core<T, U, F>(
     core: Core,
     opener: &'static str,
     params: impl Serialize + Send + 'static,
@@ -670,6 +699,7 @@ impl ClientConnection {
         crate::markers::warn_operation(CONFIG_EXPLAIN.name);
         Query::new(
             self.sender(),
+            self.redirect_slot(),
             CONFIG_EXPLAIN.name,
             Ok(ConfigExplainParams {
                 project: self.project().cloned(),

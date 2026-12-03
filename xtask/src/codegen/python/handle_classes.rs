@@ -732,8 +732,7 @@ fn member(
 /// the largest unit that keeps it whole, or as none.
 fn timeout_default(layer: &Layer, owner: &str, setting: &str) -> Result<String> {
     let default = match layer
-        .setting_defaults
-        .get(setting)
+        .setting_default(setting)
         .map(|default| (default, default.as_u64()))
     {
         Some((Value::Null, _)) => "none".to_owned(),

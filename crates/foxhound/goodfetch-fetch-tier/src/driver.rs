@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use encoding_rs::Encoding;
+use goodfetch_encoding::{Kind, content_type};
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
@@ -50,6 +51,9 @@ use goodfetch_frontier::backoff_classes::Met;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::dns::IpFamily;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::page::proxy::{
+    PROXY_AUTH_FAILED, PROXY_UNAVAILABLE, ProxyAuthFailedDetails, ProxyUnavailableDetails,
+};
 use goodfetch_protocol::page::{
     NAVIGATION_FAILED, NavigationFailedDetails, RESPONSE_TRUNCATED, ResponseTruncatedDetails,
 };
@@ -57,20 +61,15 @@ use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::tls::CertificateFailure;
 use url::Url;
 
-use crate::charset::Streamed;
-use crate::content_types::{Accepts, declared, typed};
+use crate::charset::{Stream, Streamed};
+use crate::content_types::{Accepts, declared, is_document, typed};
 use crate::decoding;
 use crate::headers::Headers;
 use crate::sniffing::MAX_BYTES_TO_SNIFF;
-use crate::untouched::{Passed, UntouchedReaders};
+use crate::untouched::{Passed, UntouchedPass, UntouchedReaders};
 
-mod failure;
-mod own_read;
 #[cfg(test)]
 mod tests;
-
-pub use failure::FetchFailure;
-use own_read::OwnRead;
 
 /// One hop of a fetch: one request as it leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,7 +341,7 @@ pub enum TransportFailure {
     /// error of its own, its network error named as the browser names it
     /// (ADR 0020): the browser resends and decodes itself, so it is never
     /// sent again.
-    Browser(BrowserFailure),
+    Browser(CallFailure),
     /// A replaying Run's Response recording lacked the request: refused as
     /// `response_not_recorded`, never retried and never sent (ADR 0105).
     Recorded(CallFailure),
@@ -376,41 +375,6 @@ impl std::fmt::Debug for CallFailure {
     }
 }
 
-/// The error the browser of the browser-fetch tier ended a hop with, two
-/// of them equal when their codes and messages are.
-#[derive(Clone)]
-pub struct BrowserFailure(pub CallError);
-
-impl PartialEq for BrowserFailure {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.code() == other.0.code() && self.0.message() == other.0.message()
-    }
-}
-
-impl Eq for BrowserFailure {}
-
-impl std::fmt::Debug for BrowserFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BrowserFailure")
-            .field("code", &self.0.code())
-            .field("message", &self.0.message())
-            .finish()
-    }
-}
-
-/// What an HTTP tier's hop met, as the backoff classes read it (spec
-/// #579): its answer's status and `Proxy-Status`, the proxy having
-/// forwarded the hop itself when `forwarded` (an `http:` URL sent to an
-/// HTTP proxy), so that only then can the field name the proxy's own error.
-pub fn met(status: u16, headers: &Headers, forwarded: bool) -> Met<'_> {
-    Met::Response {
-        status,
-        proxy_status: headers.get("proxy-status"),
-        forwarded,
-    }
-}
-
 impl TransportFailure {
     /// The failure as a hop to `url` reports it: an egress refusal names
     /// the hop's URL, whatever URL the library's error carried; any other
@@ -436,7 +400,7 @@ impl TransportFailure {
     }
 
     /// The network error Chrome names the same failure with.
-    pub fn network_error(&self) -> &'static str {
+    pub(crate) fn network_error(&self) -> &'static str {
         match self {
             Self::Egress(_) | Self::Recorded(_) => "net::ERR_BLOCKED_BY_CLIENT",
             Self::NameNotResolved => "net::ERR_NAME_NOT_RESOLVED",
@@ -469,11 +433,11 @@ impl TransportFailure {
     /// certificate's own error, the error the Session's proxy did not open
     /// with, and `navigation_failed` with its network
     /// error for every other failure, retryable (ADR 0118).
-    pub fn error(&self, url: &str) -> CallError {
+    pub(crate) fn error(&self, url: &str) -> CallError {
         match self {
             Self::Egress(refused) => return refused.error(),
-            Self::Browser(failure) => return failure.0.clone(),
-            Self::ClientCertificate(failure)
+            Self::Browser(failure)
+            | Self::ClientCertificate(failure)
             | Self::Proxy(failure)
             | Self::Recorded(failure)
             | Self::Backend(failure) => {
@@ -610,7 +574,7 @@ pub struct FetchBounds {
 impl FetchBounds {
     /// The timeouts and limits a Run's resolved settings give, whose
     /// timeout keys always hold a duration.
-    pub fn of(settings: &Resolved) -> Self {
+    pub(crate) fn of(settings: &Resolved) -> Self {
         Self {
             first_byte: Deadline::of(settings, &TIMEOUT_FIRST_BYTE)
                 .expect("invariant: `timeout.first_byte` resolves to a duration"),
@@ -645,7 +609,7 @@ pub async fn fetch(
     bounds: &FetchBounds,
     clock: &Clock,
 ) -> Result<Fetched, FetchFailure> {
-    fetch_on(transport, hop, Reuse::Allowed, bounds, clock, None, None).await
+    fetch_on(transport, hop, bounds, clock, FetchOptions::default()).await
 }
 
 /// How a crate-internal fetch differs from [`fetch`].
@@ -693,16 +657,7 @@ pub(crate) async fn fetch_with(
     clock: &Clock,
     options: FetchOptions<'_>,
 ) -> Result<Fetched, FetchFailure> {
-    fetch_on(
-        transport,
-        hop,
-        options.reuse,
-        bounds,
-        clock,
-        options.own,
-        options.keep,
-    )
-    .await
+    fetch_on(transport, hop, bounds, clock, options).await
 }
 
 /// Network-layer document headers Chromium appends after the `Fetch` stage,
@@ -796,17 +751,16 @@ fn unaccepted_fetched(url: Url, sent: Sent, refused: String) -> Fetched {
     }
 }
 
-/// [`fetch`] whose first send goes on a connection `reuse` allows, of an
-/// `own` document and `keep` cap as [`fetch_with`] says.
+/// [`fetch`] under `options`: connection reuse, an `own` document, and a
+/// `keep` cap as [`fetch_with`] says.
 async fn fetch_on(
     transport: &dyn Transport,
     hop: &Hop,
-    reuse: Reuse,
     bounds: &FetchBounds,
     clock: &Clock,
-    own: Option<OwnDocument<'_>>,
-    keep: Option<usize>,
+    options: FetchOptions<'_>,
 ) -> Result<Fetched, FetchFailure> {
+    let FetchOptions { reuse, own, keep } = options;
     let url = hop.url.as_str();
     let accepts = own.map(|own| own.accepts);
     let asked = asked(transport, hop);
@@ -1021,4 +975,146 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
             expected,
         },
     )
+}
+
+/// A fetch that failed: the error its attempt ends with, written once
+/// here, and the transport's failure when one made it, which says what
+/// the hop met to whoever retries or paces on it, so no one reads the
+/// error's details back (ADR 0127).
+#[derive(Clone, Debug)]
+pub struct FetchFailure {
+    error: CallError,
+    transport: Option<TransportFailure>,
+}
+
+impl FetchFailure {
+    /// The failure of a hop to `url` that `transport` gave no whole answer
+    /// to, through `proxy` when its transport leaves through one.
+    #[must_use]
+    pub fn of(transport: TransportFailure, url: &str, proxy: Option<&Url>) -> Self {
+        Self {
+            error: transport.error_through(url, proxy),
+            transport: Some(transport),
+        }
+    }
+
+    /// The error the attempt ends with.
+    #[must_use]
+    pub fn error(&self) -> &CallError {
+        &self.error
+    }
+
+    /// The error the attempt ends with, the failure given up.
+    #[must_use]
+    pub fn into_error(self) -> CallError {
+        self.error
+    }
+
+    /// The transport's failure, when one made it: none for an answer the
+    /// crawl refuses, a deadline or a limit.
+    #[must_use]
+    pub fn transport(&self) -> Option<&TransportFailure> {
+        self.transport.as_ref()
+    }
+}
+
+impl From<CallError> for FetchFailure {
+    fn from(error: CallError) -> Self {
+        Self {
+            error,
+            transport: None,
+        }
+    }
+}
+
+impl TransportFailure {
+    /// [`TransportFailure::error`] for a hop that left through `proxy`: a
+    /// failure of the proxy's own ends the attempt with the proxy's Error
+    /// code, never `navigation_failed` (ADRs 0053 and 0017): a 407 with
+    /// `proxy_auth_failed`, not retryable, and a tunnel it refused or a
+    /// proxy that could not be reached with `proxy_unavailable`.
+    fn error_through(&self, url: &str, proxy: Option<&Url>) -> CallError {
+        let Some(proxy) = proxy else {
+            return self.error(url);
+        };
+        let server = format!(
+            "{}://{}{}",
+            proxy.scheme(),
+            proxy.host_str().unwrap_or_default(),
+            proxy
+                .port_or_known_default()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default()
+        );
+        match self {
+            Self::ProxyAuthenticationRequired => CallError::new(
+                &PROXY_AUTH_FAILED,
+                format!(
+                    "The proxy {server} answered `407 Proxy Authentication Required` to the fetch of {url}."
+                ),
+                &ProxyAuthFailedDetails {
+                    proxy: server,
+                    url: url.to_owned(),
+                    username: Some(proxy.username().to_owned()).filter(|name| !name.is_empty()),
+                },
+            ),
+            Self::TunnelRefused | Self::ProxyUnreachable => {
+                let error = self.network_error();
+                CallError::new(
+                    &PROXY_UNAVAILABLE,
+                    format!("The proxy {server} failed the fetch of {url}: {error}."),
+                    &ProxyUnavailableDetails {
+                        proxy: server,
+                        url: Some(url.to_owned()),
+                        error: Some(error.to_owned()),
+                    },
+                )
+            }
+            _ => self.error(url),
+        }
+    }
+}
+
+/// What reads a crawl request's own document as its decoded bytes arrive:
+/// its text, and the readers' pass over the text handed out (issue 2188).
+struct OwnRead {
+    stream: Stream,
+    /// Boxed: the read is held across the body's awaits, and each of the
+    /// futures above a fetch, some holding several, would carry the pass.
+    pass: Option<Box<UntouchedPass>>,
+}
+
+impl OwnRead {
+    /// The read of `own`, of the type its head `declared`: none when that
+    /// type is no HTML or XHTML.
+    fn of((own, declared): (OwnDocument<'_>, &str)) -> Option<Self> {
+        let (essence, charset) = content_type(declared);
+        is_document(&essence).then(|| Self {
+            stream: Stream::new(Kind::of(&essence), charset, own.encoding),
+            pass: own.readers.and_then(UntouchedReaders::pass).map(Box::new),
+        })
+    }
+
+    /// Reads `decoded`, the body decoded so far.
+    fn advance(&mut self, decoded: &[u8]) {
+        let Self { stream, pass } = self;
+        stream.advance(decoded, &mut |text| {
+            if let Some(pass) = pass.as_mut() {
+                pass.write(text);
+            }
+        });
+    }
+
+    /// The text of `body`, the whole body decoded, and what the pass read
+    /// of it; neither when the text is still to find.
+    fn finish(self, body: &Bytes) -> (Option<Streamed>, Option<Passed>) {
+        let Self { stream, mut pass } = self;
+        let text = stream.finish(body, &mut |text| {
+            if let Some(pass) = pass.as_mut() {
+                pass.write(text);
+            }
+        });
+        let passed = text.as_ref().and(pass).map(|pass| pass.end());
+        (text, passed)
+    }
 }

@@ -23,12 +23,11 @@ use std::sync::atomic::Ordering;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_protocol::page::SessionId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use super::{EnginePage, EngineWork, Session, Sessions, lease_holds};
+use super::{EnginePage, EngineWork, Session, lease_holds};
 use crate::cdp::driver::{PageDriver, counted_as_releasing};
 use crate::page_value::{PageValue, ReleaseOptions, SparePageMode};
 use crate::pool::InBrowser;
@@ -143,193 +142,179 @@ struct PendingHopTake<'a> {
 impl Drop for PendingHopTake<'_> {
     fn drop(&mut self) {
         if let Some(kept) = self.kept.take() {
-            Sessions::close_kept_hop_page(self.open, kept);
+            close_kept_hop_page(self.open, kept);
         }
     }
 }
 
-impl Sessions {
-    /// Returns a hidden engine page for a browser-fetch HTTP hop on `session`,
-    /// reusing a kept hop page from `open.hop_pages` when `reuse` is true and
-    /// one is healthy, or opening a fresh hidden engine page otherwise
-    /// (ADR 0143; #3266).
-    ///
-    /// A kept hop page holds no governor `browser_page` admission, as engine
-    /// pages hold none.
-    pub(crate) async fn hop_engine_page(
-        &self,
-        session: &SessionId,
-        value: &PageValue,
-        reuse: bool,
-    ) -> Result<EnginePage, CallError> {
-        let open = self
-            .index
-            .session(session)
-            .ok_or_else(|| self.closed_session(session))?;
-        if let Some(failed) = &open.reopen_failed {
-            return Err(failed.clone());
-        }
-        open.life.call().await?;
-        lease_holds(value)?;
-        if reuse {
-            while let Some(kept) = open.hop_pages.take_newest() {
-                kept.cancel.cancel();
-                let mut pending = PendingHopTake {
-                    open: &open,
-                    kept: Some(kept),
-                };
-                let ready = {
-                    let mut rx = pending
-                        .kept
-                        .as_ref()
-                        .expect("invariant: kept hop held across wait")
-                        .ready
-                        .clone();
-                    rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
-                };
-                let kept = pending
+/// Returns a hidden engine page for a browser-fetch HTTP hop on `open`,
+/// reusing a kept hop page from `open.hop_pages` when `reuse` is true and
+/// one is healthy, or opening a fresh hidden engine page otherwise
+/// (ADR 0143; #3266).
+///
+/// A kept hop page holds no governor `browser_page` admission, as engine
+/// pages hold none.
+pub(super) async fn hop_engine_page(
+    open: &Arc<Session>,
+    value: &PageValue,
+    reuse: bool,
+) -> Result<EnginePage, CallError> {
+    if let Some(failed) = &open.reopen_failed {
+        return Err(failed.clone());
+    }
+    open.life.call().await?;
+    lease_holds(value)?;
+    if reuse {
+        while let Some(kept) = open.hop_pages.take_newest() {
+            kept.cancel.cancel();
+            let mut pending = PendingHopTake {
+                open,
+                kept: Some(kept),
+            };
+            let ready = {
+                let mut rx = pending
                     .kept
-                    .take()
-                    .expect("invariant: kept hop still held after wait");
-                if ready != Some(true)
-                    || kept.driver.is_lost()
-                    || kept.in_browser.is_recycled()
-                    || !open.life.serves()
-                {
-                    Self::close_kept_hop_page(&open, kept);
-                    continue;
-                }
-                kept.driver.replace_value(value.clone());
-                kept.in_browser.record_request_served();
-                return Ok(EnginePage {
-                    driver: kept.driver,
-                    in_browser: Some(kept.in_browser),
-                    owner: kept.owner,
-                    document_continued: kept.document_continued,
-                    isolated: true,
-                });
+                    .as_ref()
+                    .expect("invariant: kept hop held across wait")
+                    .ready
+                    .clone();
+                rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
+            };
+            let kept = pending
+                .kept
+                .take()
+                .expect("invariant: kept hop still held after wait");
+            if ready != Some(true)
+                || kept.driver.is_lost()
+                || kept.in_browser.is_recycled()
+                || !open.life.serves()
+            {
+                close_kept_hop_page(open, kept);
+                continue;
             }
+            kept.driver.replace_value(value.clone());
+            kept.in_browser.record_request_served();
+            return Ok(EnginePage {
+                driver: kept.driver,
+                in_browser: Some(kept.in_browser),
+                owner: kept.owner,
+                document_continued: kept.document_continued,
+                isolated: true,
+            });
         }
-        let page = self
-            .engine_page(session, value, EngineWork::Request)
-            .await?;
-        page.driver().work().count(Row::HopPagesOpened);
-        Ok(page)
     }
+    let page = open.open_engine_page(value, EngineWork::Request).await?;
+    page.driver().work().count(Row::HopPagesOpened);
+    Ok(page)
+}
 
-    /// Releases a hidden hop page after a browser-fetch HTTP hop finished
-    /// cleanly with a whole body: keeps it on `session`'s `hop_pages` when
-    /// `options.reuse` is true and the page, Session, and browser are healthy,
-    /// or closes it detached otherwise (ADR 0143; #3266).
-    pub(crate) fn release_hop_page(
-        &self,
-        session: &SessionId,
-        mut engine_page: EnginePage,
-        options: ReleaseOptions,
-    ) {
-        let Some(open) = self.index.session(session) else {
-            engine_page.close_detached();
-            return;
-        };
-        let (level, source) = *open.run.governor.share().sample_pressure().borrow();
-        let memory_pressured = super::is_memory_pressure(level, source);
-        let healthy = options.reuse
-            && options.healthy
-            && !memory_pressured
-            && engine_page.isolated
-            && open.life.serves()
-            && !engine_page.driver.is_lost()
-            && engine_page
-                .in_browser
-                .as_ref()
-                .is_some_and(|b| !b.is_recycled());
-        if !healthy {
-            engine_page.close_detached();
-            return;
-        }
-        let Some(in_browser) = engine_page.in_browser.take() else {
-            return;
-        };
-        let driver = engine_page.driver.clone();
-        let owner = TaskStarter::clone(&engine_page.owner);
-        let document_continued = engine_page.document_continued;
-        driver.replace_value(PageValue::empty());
-        let order = next_hop_order();
-        let cancel = CancellationToken::new();
-        let (ready_tx, ready_rx) = watch::channel(None);
-        let kept = KeptHopPage {
-            order,
-            driver: driver.clone(),
-            in_browser,
-            owner,
-            document_continued,
-            cancel: cancel.clone(),
-            ready: ready_rx,
-        };
-        if let Err(kept) = open.hop_pages.push(kept) {
-            Self::close_kept_hop_page(&open, *kept);
-            return;
-        }
-        let open_session = Arc::clone(&open);
-        let clock = open.run.identity.clock();
-        let span = open.run.identity.span().clone();
-        // Release work (`about:blank` under `blank`, plus idle timeout watch)
-        // runs off the hop's return path on the Session's owner (ADR 0143, 0146).
-        open.owner.spawn(
-            async move {
-                let cleaned = if options.spare_page == SparePageMode::Blank {
-                    counted_as_releasing(async { driver.navigate_blank().await.is_ok() }).await
-                } else {
-                    true
-                };
-                if !cleaned || driver.is_lost() {
-                    let _ = ready_tx.send_replace(Some(false));
-                    if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                        Self::close_kept_hop_page(&open_session, kept);
-                    }
-                    return;
-                }
-                let _ = ready_tx.send_replace(Some(true));
-                let idle = async {
-                    match options.idle_timeout {
-                        Some(timeout) => clock.sleep(timeout).await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    () = idle => {}
-                }
+/// Releases a hidden hop page after a browser-fetch HTTP hop finished
+/// cleanly with a whole body: keeps it on `open`'s `hop_pages` when
+/// `options.reuse` is true and the page, Session, and browser are healthy,
+/// or closes it detached otherwise (ADR 0143; #3266).
+pub(super) fn release_hop_page(
+    open: &Arc<Session>,
+    mut engine_page: EnginePage,
+    options: ReleaseOptions,
+) {
+    let (level, source) = *open.run.governor.share().sample_pressure().borrow();
+    let memory_pressured = super::is_memory_pressure(level, source);
+    let healthy = options.reuse
+        && options.healthy
+        && !memory_pressured
+        && engine_page.isolated
+        && open.life.serves()
+        && !engine_page.driver.is_lost()
+        && engine_page
+            .in_browser
+            .as_ref()
+            .is_some_and(|b| !b.is_recycled());
+    if !healthy {
+        engine_page.close_detached();
+        return;
+    }
+    let Some(in_browser) = engine_page.in_browser.take() else {
+        return;
+    };
+    let driver = engine_page.driver.clone();
+    let owner = TaskStarter::clone(&engine_page.owner);
+    let document_continued = engine_page.document_continued;
+    driver.replace_value(PageValue::empty());
+    let order = next_hop_order();
+    let cancel = CancellationToken::new();
+    let (ready_tx, ready_rx) = watch::channel(None);
+    let kept = KeptHopPage {
+        order,
+        driver: driver.clone(),
+        in_browser,
+        owner,
+        document_continued,
+        cancel: cancel.clone(),
+        ready: ready_rx,
+    };
+    if let Err(kept) = open.hop_pages.push(kept) {
+        close_kept_hop_page(open, *kept);
+        return;
+    }
+    let open_session = Arc::clone(open);
+    let clock = open.run.identity.clock();
+    let span = open.run.identity.span().clone();
+    // Release work (`about:blank` under `blank`, plus idle timeout watch)
+    // runs off the hop's return path on the Session's owner (ADR 0143, 0146).
+    open.owner.spawn(
+        async move {
+            let cleaned = if options.spare_page == SparePageMode::Blank {
+                counted_as_releasing(async { driver.navigate_blank().await.is_ok() }).await
+            } else {
+                true
+            };
+            if !cleaned || driver.is_lost() {
+                let _ = ready_tx.send_replace(Some(false));
                 if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                    Self::close_kept_hop_page(&open_session, kept);
+                    close_kept_hop_page(&open_session, kept);
                 }
+                return;
             }
-            .instrument(span),
-        );
-    }
+            let _ = ready_tx.send_replace(Some(true));
+            let idle = async {
+                match options.idle_timeout {
+                    Some(timeout) => clock.sleep(timeout).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = idle => {}
+            }
+            if let Some(kept) = open_session.hop_pages.take_by_order(order) {
+                close_kept_hop_page(&open_session, kept);
+            }
+        }
+        .instrument(span),
+    );
+}
 
-    /// Closes a kept hop page that was already removed from its Session's
-    /// `hop_pages`, on a task of its Session's owner so retirement and Run
-    /// end wait for it cleanly.
-    pub(super) fn close_kept_hop_page(open: &Arc<Session>, kept: KeptHopPage) {
-        cancel_kept_hop(&kept);
-        let KeptHopPage {
-            driver,
-            in_browser,
-            document_continued,
-            ..
-        } = kept;
-        let span = open.run.identity.span().clone();
-        open.owner.spawn(
-            async move {
-                if document_continued {
-                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
-                }
-                driver.close().await;
-                drop(in_browser);
+/// Closes a kept hop page that was already removed from its Session's
+/// `hop_pages`, on a task of its Session's owner so retirement and Run
+/// end wait for it cleanly.
+pub(super) fn close_kept_hop_page(open: &Arc<Session>, kept: KeptHopPage) {
+    cancel_kept_hop(&kept);
+    let KeptHopPage {
+        driver,
+        in_browser,
+        document_continued,
+        ..
+    } = kept;
+    let span = open.run.identity.span().clone();
+    open.owner.spawn(
+        async move {
+            if document_continued {
+                crate::cdp::CdpPage::of(&driver).stop_subresources().await;
             }
-            .instrument(span),
-        );
-    }
+            driver.close().await;
+            drop(in_browser);
+        }
+        .instrument(span),
+    );
 }

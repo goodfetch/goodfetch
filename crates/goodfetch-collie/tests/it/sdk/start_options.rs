@@ -62,11 +62,12 @@ async fn play(env: &TestEnv) -> Played {
     resumed.finish().await.unwrap();
     let zero = collie.start().timeout(Duration::ZERO).await;
 
+    let recording_path = env.home().join("recordings").join("a.warc");
     let first = collie
         .start()
         .run_id(&planned)
         .plan("plans/a.json")
-        .recording(recording("recordings/a.warc"))
+        .recording(recording(recording_path.to_str().unwrap()))
         .accept_plugin_change("shop-prices")
         .no_timeout()
         .await

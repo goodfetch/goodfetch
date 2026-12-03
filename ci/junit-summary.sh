@@ -16,9 +16,18 @@
 # rest.
 set -euo pipefail
 
+xtask_bin=""
+if [[ ${1:-} == --xtask ]]; then
+  xtask_bin=${2:?usage: ci/junit-summary.sh [--xtask <path>] [vm|container]}
+  shift 2
+fi
 where=${1:-host}
 written=target/junit-summary.md
-xtask=(cargo run --quiet --locked --bin xtask -- junit-summary --summary "$written")
+if [[ -n $xtask_bin ]]; then
+  xtask=("$xtask_bin" junit-summary --summary "$written")
+else
+  xtask=(cargo run --quiet --locked --bin xtask -- junit-summary --summary "$written")
+fi
 
 mkdir -p target
 rm -f "$written"
@@ -28,7 +37,7 @@ case "$where" in
   vm) ci/vm/exec.sh "${xtask[@]}" || status=$? ;;
   container) ci/hosted/exec.sh "${xtask[@]}" || status=$? ;;
   *)
-    echo "usage: ci/junit-summary.sh [vm|container]" >&2
+    echo "usage: ci/junit-summary.sh [--xtask <path>] [vm|container]" >&2
     exit 2
     ;;
 esac

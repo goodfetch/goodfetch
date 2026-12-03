@@ -863,9 +863,9 @@ impl RawCallLine {
         }
     }
 
-    /// The Run whose trace it is a line of.
-    pub fn run(&self) -> &RunId {
-        &self.run
+    /// Whether this line belongs to `run_id`'s trace.
+    pub fn is_for(&self, run_id: &RunId) -> bool {
+        &self.run == run_id
     }
 
     /// Whether it was written.

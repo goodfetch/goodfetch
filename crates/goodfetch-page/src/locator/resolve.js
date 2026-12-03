@@ -11,7 +11,8 @@
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
   const testIdAttr = testIdAttribute || "data-testid";
-
+  const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];
+  const shadowOf = (node) => node.shadowRoot ?? closedRoots?.get(node) ?? null;
   const ancestors = (node) => {
     const chain = [];
     let current = node;
@@ -101,16 +102,20 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       }
       const all = node.querySelectorAll("*");
       for (let index = 0; index < all.length; index += 1) {
-        if (all[index].shadowRoot) {
+        const sr = shadowOf(all[index]);
+        if (sr) {
           pierced = true;
-          visit(all[index].shadowRoot);
+          visit(sr);
         }
       }
     };
     visit(root);
-    if (root instanceof Element && root.shadowRoot) {
-      pierced = true;
-      visit(root.shadowRoot);
+    if (root instanceof Element) {
+      const sr = shadowOf(root);
+      if (sr) {
+        pierced = true;
+        visit(sr);
+      }
     }
     return pierced && found.length > 1 ? found.toSorted(compareOrder) : found;
   };
@@ -122,12 +127,14 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const visitChildren = (parent) => {
       for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
         elements.push(child);
-        if (child.shadowRoot) visitChildren(child.shadowRoot);
+        const sr = shadowOf(child);
+        if (sr) visitChildren(sr);
         visitChildren(child);
       }
     };
-    if (root instanceof Element && root.shadowRoot) {
-      visitChildren(root.shadowRoot);
+    if (root instanceof Element) {
+      const sr = shadowOf(root);
+      if (sr) visitChildren(sr);
     }
     visitChildren(root);
     return elements;
@@ -162,8 +169,9 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         }
         return;
       }
-      if (node.shadowRoot) {
-        collectText(node.shadowRoot, parts, skipElement);
+      const sr = shadowOf(node);
+      if (sr) {
+        collectText(sr, parts, skipElement);
         return;
       }
     }
@@ -421,8 +429,9 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         }
         return;
       }
-      if (node.shadowRoot) {
-        collectAccessibleSubtreeText(node.shadowRoot, parts, includeHidden, skipElement);
+      const sr = shadowOf(node);
+      if (sr) {
+        collectAccessibleSubtreeText(sr, parts, includeHidden, skipElement);
         return;
       }
     }
@@ -776,12 +785,9 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         return false;
       }
       let childMatched = false;
-      if (node.shadowRoot) {
-        for (
-          let child = node.shadowRoot.firstElementChild;
-          child;
-          child = child.nextElementSibling
-        ) {
+      const sr = shadowOf(node);
+      if (sr) {
+        for (let child = sr.firstElementChild; child; child = child.nextElementSibling) {
           if (walk(child)) childMatched = true;
         }
       }
@@ -800,9 +806,12 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       return false;
     };
 
-    if (root instanceof Element && root.shadowRoot) {
-      for (let child = root.shadowRoot.firstElementChild; child; child = child.nextElementSibling) {
-        walk(child);
+    if (root instanceof Element) {
+      const sr = shadowOf(root);
+      if (sr) {
+        for (let child = sr.firstElementChild; child; child = child.nextElementSibling) {
+          walk(child);
+        }
       }
     }
     for (let child = root.firstElementChild; child; child = child.nextElementSibling) {

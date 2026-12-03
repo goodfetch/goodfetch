@@ -117,6 +117,12 @@ impl Portal {
     pub(crate) fn revoke(&self) {
         self.sessions.lock().revoke();
     }
+
+    /// Resets portal sessions and mutable frontier table state for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        *self.sessions.lock() = sessions::Sessions::default();
+        *self.table.lock() = frontier::Table::new(self.seed);
+    }
 }
 
 /// The ordinal of a task host name, `<ordinal>.portal.test`.

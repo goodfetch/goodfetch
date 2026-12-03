@@ -5596,6 +5596,14 @@
           "arrived_in": "0.1",
           "description": "The layer that locked it, if any: an Operator policy's lock, a\nRecipe that declares it without exposing it, or the default for an\nhonesty guarantee."
         },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Derived context for the effective value, when two settings combine into\na concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`\nreporting `at most N requests download at once`; spec #2194).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "anyOf": [
             {
@@ -27131,7 +27139,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A body or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
+      "description": "A body, rendered document (under `crawl.analysis.budget_scope: all_bodies`) or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
       "details": {
         "$ref": "#/$defs/ResponseLimitExceededDetails"
       },
@@ -28671,6 +28679,7 @@
             "matches",
             "meminfo_opens",
             "messages_no_hook",
+            "observed_body_reads",
             "opening_commands",
             "opens",
             "origin_transactions",
@@ -32796,7 +32805,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session",
         "page"
       ],
@@ -36398,7 +36406,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session",
         "page"
       ],
@@ -36599,7 +36606,7 @@
       "clearable": false,
       "default": 67108864,
       "deprecated": null,
-      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
       "fixed_for_run": false,
       "name": "network.max_body_size",
       "product": "collie",

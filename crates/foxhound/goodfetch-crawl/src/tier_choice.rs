@@ -156,6 +156,43 @@ pub(crate) enum AttemptPlan {
 }
 
 impl AttemptPlan {
+    /// How many bodies this plan holds at the same time (spec #2194; #3247,
+    /// #3249):
+    /// - `Race`: 2 (document-tier fetch and browser navigation run in parallel;
+    ///   `delivery/attempt/race.rs:48-154`);
+    /// - `ForcedWalled`: 0 (returns blocked without fetching);
+    /// - `Sample`, `ForcedProbe`, `ForcedSample`, and all single-document
+    ///   plans: 1 (`Sample` runs `on_http`, `light_sampled`, `browser_sample`,
+    ///   and optional `replays`/`aside` sequentially, closing each page before
+    ///   the next; `delivery/attempt.rs:1722-1975`).
+    #[must_use]
+    pub(crate) fn bodies_held_together(&self) -> u64 {
+        match self {
+            Self::ForcedWalled(_) => 0,
+            Self::Race(_) => 2,
+            Self::Sitemap
+            | Self::Syndication
+            | Self::On(_)
+            | Self::OnNoWallTest(_)
+            | Self::Replayed(_)
+            | Self::ForcedReplayed(_, _)
+            | Self::ForcedProbe(_)
+            | Self::ForcedSample(_)
+            | Self::Sample(_) => 1,
+        }
+    }
+
+    /// Whether this plan fetches multiple documents sequentially in one attempt
+    /// (so under `all_bodies` its single-body reservation stays held across
+    /// phases until the attempt ends).
+    #[must_use]
+    pub(crate) fn holds_reservation_across_phases(&self) -> bool {
+        matches!(
+            self,
+            Self::Sample(_) | Self::ForcedProbe(_) | Self::ForcedSample(_)
+        )
+    }
+
     /// The client the attempt's Session sends from, which its draw asks
     /// the pool for, its Label's HTTP sent `from` that client under
     /// `auto` (`fetch.http_from`): a sitemap's fetch is read by an HTTP
@@ -835,9 +872,7 @@ impl Unit {
     fn holds(&self, tier: &FetchTier) -> bool {
         match self {
             Self::Learned { tier: learned, .. } => learned == tier,
-            Self::Split { segments, .. } => segments
-                .iter()
-                .any(|segment| segment.tier.as_ref() == Some(tier)),
+            Self::Split { segments, .. } => segments.iter().any(|segment| segment.holds(tier)),
             Self::Sampling { .. } | Self::Walled { .. } | Self::Forced { .. } => false,
         }
     }
@@ -894,10 +929,7 @@ impl Unit {
             } => Some(Plan::On(FetchTier::Browser)),
             Self::Split { segments, .. } => {
                 match segments.iter().find(|kept| kept.name == segment) {
-                    Some(Segment {
-                        tier: Some(tier), ..
-                    }) => Some(Plan::On(tier.clone())),
-                    Some(Segment { tier: None, .. }) => Some(Plan::Sample),
+                    Some(kept) => Some(kept.plan()),
                     None if segments.len() < MAX_SEGMENTS => None,
                     // The rest share the Label's choice.
                     None => Some(Plan::On(FetchTier::Browser)),
@@ -1005,9 +1037,7 @@ impl Unit {
         for sample in samples {
             Segment::take(&mut segments, sample, count);
         }
-        let some_matched = segments
-            .iter()
-            .any(|kept| kept.tier != Some(FetchTier::Browser));
+        let some_matched = segments.iter().any(Segment::is_cheaper_than_browser);
         if segments.len() > 1 && some_matched {
             Self::Split {
                 segments,
@@ -1042,6 +1072,26 @@ fn kept_with(kept: &mut Option<Replay>, replayed: Option<Replay>) {
 }
 
 impl Segment {
+    /// Whether this segment's chosen tier is `tier`.
+    fn holds(&self, tier: &FetchTier) -> bool {
+        self.tier.as_ref() == Some(tier)
+    }
+
+    /// Whether this segment matched a tier cheaper than `browser` (or is still
+    /// sampling toward one).
+    fn is_cheaper_than_browser(&self) -> bool {
+        self.tier != Some(FetchTier::Browser)
+    }
+
+    /// What this segment plans for a request: its chosen tier, or another
+    /// sample while its choice is still being made.
+    fn plan(&self) -> Plan {
+        match &self.tier {
+            Some(tier) => Plan::On(tier.clone()),
+            None => Plan::Sample,
+        }
+    }
+
     /// Takes `sample` among `segments`, opening its segment while fewer
     /// than [`MAX_SEGMENTS`] are kept.
     fn take(segments: &mut Vec<Self>, sample: &Sample, count: usize) {

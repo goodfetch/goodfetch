@@ -7,12 +7,16 @@
 //! its one `live-check` issue. A new issue goes to the spec whose ticket
 //! added the test or declared the Live check (ADR 0136), or to triage when
 //! none is found.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::check::Finding;
 use crate::github::Api;
@@ -44,6 +48,133 @@ struct Inputs {
     runtime: Option<String>,
 }
 
+/// One flaky `(test_id, tree_hash, config)` pair detected in the local JUnit
+/// store (both passed and failed on identical inputs; ADR 0064 / `#4214`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlakyCandidate {
+    pub(crate) runner: String,
+    pub(crate) test_id: String,
+    pub(crate) tree_hash: String,
+    pub(crate) config: String,
+    pub(crate) passes: usize,
+    pub(crate) failures: usize,
+}
+
+/// Summary produced by `xtask results scan` over the local JUnit history store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalScanReport {
+    pub(crate) total_runs: usize,
+    pub(crate) unique_tests: usize,
+    pub(crate) flaky: Vec<FlakyCandidate>,
+}
+
+impl LocalScanReport {
+    /// Renders a local Markdown health summary and exact same-day quarantine
+    /// report for `quarantine.toml`.
+    pub(crate) fn render_markdown_summary(&self) -> String {
+        let mut out = format!(
+            "# T3 Test Health & Flake Scan Summary\n\n\
+             - **Total ingested test runs:** {}\n\
+             - **Unique tests observed:** {}\n\
+             - **Flaky `(test_id, tree_hash, config)` pairs detected:** {}\n\n",
+            self.total_runs,
+            self.unique_tests,
+            self.flaky.len()
+        );
+        if self.flaky.is_empty() {
+            out.push_str(
+                "No flaky tests detected across identical `(test_id, tree_hash, config)` groups.\n",
+            );
+            return out;
+        }
+        out.push_str(
+            "## Quarantine Report (same-day `quarantine.toml` action)\n\n\
+             | Runner | Test ID | Tree Hash | Config | Passes | Failures |\n\
+             |---|---|---|---|---|---|\n",
+        );
+        for item in &self.flaky {
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | `{}` | `{}` | {} | {} |",
+                item.runner, item.test_id, item.tree_hash, item.config, item.passes, item.failures
+            );
+        }
+        out.push_str("\n### Same-day quarantine commands\n\n```bash\n");
+        for item in &self.flaky {
+            let _ = writeln!(
+                out,
+                "just quarantine-triage {} {:?} <flaky-issue-number> --write",
+                item.runner, item.test_id
+            );
+        }
+        out.push_str("```\n");
+        out
+    }
+}
+
+fn build_local_report(test_runs: &[&TestRun]) -> LocalScanReport {
+    let unique_tests = test_runs
+        .iter()
+        .map(|run| (&run.runner, &run.test))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut flaky = Vec::new();
+    for (test, groups) in flaky_tests(test_runs) {
+        for (inputs, runs) in groups {
+            let passes = runs
+                .iter()
+                .filter(|run| run.outcome == Outcome::Passed)
+                .count();
+            let failures = runs
+                .iter()
+                .filter(|run| run.outcome == Outcome::Failed)
+                .count();
+            let config = match inputs.runtime.as_deref() {
+                Some(runtime) => format!("{}/{}/{}", inputs.os, inputs.arch, runtime),
+                None => format!("{}/{}", inputs.os, inputs.arch),
+            };
+            flaky.push(FlakyCandidate {
+                runner: test.runner.clone(),
+                test_id: test.test.clone(),
+                tree_hash: inputs.tree,
+                config,
+                passes,
+                failures,
+            });
+        }
+    }
+    LocalScanReport {
+        total_runs: test_runs.len(),
+        unique_tests,
+        flaky,
+    }
+}
+
+fn write_summary(summary_path: &Path, report: &LocalScanReport) -> Result<()> {
+    if let Some(parent) = summary_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating summary directory `{}`", parent.display()))?;
+    }
+    std::fs::write(summary_path, report.render_markdown_summary())
+        .with_context(|| format!("writing health summary `{}`", summary_path.display()))
+}
+
+/// Scans the local JUnit results store without contacting GitHub, returning
+/// every `(test_id, tree_hash, config)` pair showing both pass and fail and
+/// optionally writing the Markdown health and quarantine summary.
+pub(crate) fn scan_local(store: &Path, summary_path: Option<&Path>) -> Result<LocalScanReport> {
+    let attempts = results::read_all(store)?;
+    let test_runs: Vec<&TestRun> = attempts
+        .iter()
+        .flat_map(|attempt| &attempt.test_runs)
+        .collect();
+    let report = build_local_report(&test_runs);
+    if let Some(path) = summary_path {
+        write_summary(path, &report)?;
+    }
+    Ok(report)
+}
+
 /// Scans the store at `store` and opens, updates or reopens the issues
 /// through `api` in `repository`. Fails on a Live check that
 /// `ci/live-checks.toml` does not declare, after keeping its issue.
@@ -52,6 +183,7 @@ pub(crate) fn scan(
     store: &Path,
     api: &Api<'_>,
     repository: &str,
+    summary_path: Option<&Path>,
 ) -> Result<Vec<Finding>> {
     let live_checks = LiveChecks::read(root)?;
     let mut findings = Vec::new();
@@ -60,6 +192,10 @@ pub(crate) fn scan(
         .iter()
         .flat_map(|attempt| &attempt.test_runs)
         .collect();
+    if let Some(path) = summary_path {
+        let report = build_local_report(&test_runs);
+        write_summary(path, &report)?;
+    }
     let mut issues = Issues::new(api, repository);
     let owners = Owners::new(api, repository);
     for (test, groups) in flaky_tests(&test_runs) {
@@ -111,12 +247,15 @@ pub(crate) fn scan(
 /// the last of its titles, searched in the runner's test files, so an
 /// earlier mention elsewhere does not count. None for another runner.
 fn added_test(test: &TestKey) -> Option<Added> {
-    let (written, files) = match test.runner.as_str() {
+    added_test_for(&test.runner, &test.test)
+}
+
+/// The text that first wrote `test` for `runner` in the source, used for
+/// ADR 0136 spec/milestone ownership resolution (`scan`, `bisect`).
+pub(crate) fn added_test_for(runner: &str, test: &str) -> Option<Added> {
+    let (written, files) = match runner {
         "nextest" => {
-            let path = test
-                .test
-                .split_once(' ')
-                .map_or(test.test.as_str(), |(_, path)| path);
+            let path = test.split_once(' ').map_or(test, |(_, path)| path);
             let mut segments = path.rsplit("::");
             let leaf = segments.next()?;
             let is_case = leaf
@@ -126,12 +265,12 @@ fn added_test(test: &TestKey) -> Option<Added> {
             (format!("fn {function}("), ":(glob)**/*.rs")
         }
         "pytest" => {
-            let leaf = test.test.rsplit("::").next()?;
+            let leaf = test.rsplit("::").next()?;
             let function = leaf.split_once('[').map_or(leaf, |(function, _)| function);
             (format!("def {function}("), ":(glob)**/test_*.py")
         }
-        "vitest" => (own_title(&test.test).to_owned(), ":(glob)**/*.test.*"),
-        "playwright" => (own_title(&test.test).to_owned(), ":(glob)**/*.spec.*"),
+        "vitest" => (own_title(test).to_owned(), ":(glob)**/*.test.*"),
+        "playwright" => (own_title(test).to_owned(), ":(glob)**/*.spec.*"),
         _ => return None,
     };
     (!written.is_empty()).then(|| Added {
@@ -270,4 +409,129 @@ fn live_check_body(check: &str, area: &str, last: &[&TestRun]) -> String {
         );
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::results::{LocalGateStatus, LocalIngest, ingest_local};
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture helper forwards distinct local-ingest fields"
+    )]
+    fn ingest_fixture(
+        root: &Path,
+        store: &Path,
+        filename: &str,
+        xml: &str,
+        status: LocalGateStatus,
+        commit: &str,
+        tree: &str,
+        order_seed: &str,
+    ) {
+        let path = root.join(filename);
+        std::fs::write(&path, xml).unwrap();
+        ingest_local(&LocalIngest {
+            root,
+            store: store.to_path_buf(),
+            form: "t3".to_owned(),
+            suite: Some("t3".to_owned()),
+            tier: "t3".to_owned(),
+            status,
+            commit: Some(commit.to_owned()),
+            tree: Some(tree.to_owned()),
+            branch: Some("main".to_owned()),
+            order_seed: Some(order_seed.to_owned()),
+            entropy_seed: None,
+            junit_paths: vec![path],
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn local_scan_flags_pass_and_fail_on_identical_test_tree_and_config_and_renders_quarantine_report()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_a = "1111111111111111111111111111111111111111";
+
+        ingest_fixture(
+            dir.path(),
+            &store,
+            "pass.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="0">
+  <testsuite name="goodfetch-engine::it" tests="3" failures="0">
+    <testcase classname="goodfetch-engine::it" name="flaky::races_sometimes" time="0.1"/>
+    <testcase classname="goodfetch-engine::it" name="stable::always_green" time="0.1"/>
+    <testcase classname="goodfetch-engine::it" name="regression::breaks_on_new_tree" time="0.1"/>
+  </testsuite>
+</testsuites>"#,
+            LocalGateStatus::Pass,
+            commit_a,
+            tree_a,
+            "42",
+        );
+
+        ingest_fixture(
+            dir.path(),
+            &store,
+            "fail.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="flaky::races_sometimes" time="0.2">
+      <failure message="timed out">race lost</failure>
+    </testcase>
+    <testcase classname="goodfetch-engine::it" name="stable::always_green" time="0.1"/>
+  </testsuite>
+</testsuites>"#,
+            LocalGateStatus::Fail,
+            commit_a,
+            tree_a,
+            "99",
+        );
+
+        ingest_fixture(
+            dir.path(),
+            &store,
+            "other-tree.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="regression::breaks_on_new_tree" time="0.2">
+      <failure message="assertion failed">broken in tree B</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#,
+            LocalGateStatus::Fail,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "2222222222222222222222222222222222222222",
+            "42",
+        );
+
+        let summary_path = dir.path().join("t3-health-summary.md");
+        let report = scan_local(&store, Some(&summary_path)).unwrap();
+
+        assert_eq!(report.flaky.len(), 1, "expected exactly 1 flaky candidate");
+        let candidate = &report.flaky[0];
+        assert_eq!(candidate.runner, "nextest");
+        assert_eq!(
+            candidate.test_id,
+            "goodfetch-engine::it flaky::races_sometimes"
+        );
+        assert_eq!(candidate.tree_hash, tree_a);
+        assert_eq!(candidate.passes, 1);
+        assert_eq!(candidate.failures, 1);
+
+        let summary = std::fs::read_to_string(&summary_path).unwrap();
+        assert!(summary.contains("goodfetch-engine::it flaky::races_sometimes"));
+        assert!(summary.contains(tree_a));
+        assert!(summary.contains("quarantine.toml"));
+        assert!(summary.contains("just quarantine-triage"));
+        assert!(!summary.contains("regression::breaks_on_new_tree"));
+        assert!(!summary.contains("stable::always_green"));
+    }
 }

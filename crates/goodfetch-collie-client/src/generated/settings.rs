@@ -50,7 +50,6 @@ pub mod action {
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,
-            ::goodfetch_protocol::catalog::SettingScope::Label,
             ::goodfetch_protocol::catalog::SettingScope::Session,
             ::goodfetch_protocol::catalog::SettingScope::Page,
         ],
@@ -1371,7 +1370,6 @@ pub mod locator {
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,
-            ::goodfetch_protocol::catalog::SettingScope::Label,
             ::goodfetch_protocol::catalog::SettingScope::Session,
             ::goodfetch_protocol::catalog::SettingScope::Page,
         ],
@@ -1381,7 +1379,7 @@ pub mod locator {
 /// The `network.*` settings.
 pub mod network {
 
-    /// The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    /// The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
     ///
     /// `network.max_body_size`.
     pub const MAX_BODY_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(

@@ -341,6 +341,20 @@ export interface FoxhoundSettings {
     readonly extractor?: string;
   };
   readonly crawl?: {
+    readonly analysis?: {
+      /**
+       * What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+       *
+       * `crawl.analysis.budget_scope`.
+       */
+      readonly budgetScope?: "waiting" | "all_bodies";
+      /**
+       * The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+       *
+       * `crawl.analysis.max_pending_bytes`.
+       */
+      readonly maxPendingBytes?: number | null;
+    };
     readonly browser?: {
       /**
        * Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
@@ -1122,7 +1136,7 @@ export interface FoxhoundSettings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -2299,6 +2313,20 @@ export interface CrawlSettings {
     readonly extractor?: string;
   };
   readonly crawl?: {
+    readonly analysis?: {
+      /**
+       * What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+       *
+       * `crawl.analysis.budget_scope`.
+       */
+      readonly budgetScope?: "waiting" | "all_bodies";
+      /**
+       * The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+       *
+       * `crawl.analysis.max_pending_bytes`.
+       */
+      readonly maxPendingBytes?: number | null;
+    };
     readonly browser?: {
       /**
        * Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
@@ -3080,7 +3108,7 @@ export interface CrawlSettings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -3946,14 +3974,6 @@ export interface CrawlSettings {
  * that `undefined` is never a value.
  */
 export interface LabelSettings {
-  readonly action?: {
-    /**
-     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
-     *
-     * `action.force`.
-     */
-    readonly force?: boolean;
-  };
   readonly content?: {
     /**
      * The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
@@ -4025,14 +4045,6 @@ export interface LabelSettings {
      * `fetch.tier`.
      */
     readonly tier?: "auto" | "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
-  };
-  readonly locator?: {
-    /**
-     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
-     *
-     * `locator.test_id_attribute`.
-     */
-    readonly testIdAttribute?: string;
   };
   readonly revisit?: {
     /**
@@ -4237,6 +4249,10 @@ const SPELLING: Spelling = {
     extractor: "extractor",
   }],
   crawl: ["crawl", {
+    analysis: ["analysis", {
+      budgetScope: "budget_scope",
+      maxPendingBytes: "max_pending_bytes",
+    }],
     browser: ["browser", {
       pageReuse: "page_reuse",
       sparePage: "spare_page",

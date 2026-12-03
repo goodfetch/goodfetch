@@ -182,3 +182,81 @@ async def test_alazy_load_offloads_sync_client_and_detects_async() -> None:
         list(async_loader.lazy_load())
     async_docs = [doc async for doc in async_loader.alazy_load()]
     assert [d.page_content for d in async_docs] == ["async-no-call"]
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-1138")
+@pytest.mark.anyio
+async def test_loader_ignores_boolean_through_cursor() -> None:
+    """Boolean `through` values from `dataset.page` are rejected as non-int."""
+    observed_sync_through: list[int | None] = []
+    observed_async_through: list[int | None] = []
+
+    class _SyncBoolThroughView:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def records(
+            self,
+            _dataset: object,
+            *,
+            after: int | None = None,
+            through: int | None = None,
+        ) -> Iterator[DatasetRecord[dict[str, object]]]:
+            del after
+            observed_sync_through.append(through)
+            return iter(())
+
+    class _SyncBoolThroughClient:
+        def call(self, _method: str, _params: object) -> dict[str, object]:
+            return {"through": True}
+
+        def open_crawl_run(self, _run_id: str) -> _SyncBoolThroughView:
+            return _SyncBoolThroughView()
+
+    class _AsyncBoolThroughView:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def records(
+            self,
+            _dataset: object,
+            *,
+            after: int | None = None,
+            through: int | None = None,
+        ) -> AsyncIterator[DatasetRecord[dict[str, object]]]:
+            del after
+            observed_async_through.append(through)
+            if False:
+                yield cast("DatasetRecord[dict[str, object]]", None)
+
+    class _AsyncBoolThroughClient:
+        async def call(self, _method: str, _params: object) -> dict[str, object]:
+            await anyio.lowlevel.checkpoint()
+            return {"through": True}
+
+        async def open_crawl_run(self, _run_id: str) -> _AsyncBoolThroughView:
+            return _AsyncBoolThroughView()
+
+    sync_loader = FoxhoundDatasetLoader(
+        cast("FoxhoundLoaderClient", _SyncBoolThroughClient()),
+        run_id="r-bool",
+        dataset="catalog",
+        follow=False,
+    )
+    assert list(sync_loader.lazy_load()) == []
+    assert observed_sync_through == [None]
+
+    async_loader = FoxhoundDatasetLoader(
+        cast("FoxhoundLoaderClient", _AsyncBoolThroughClient()),
+        run_id="r-bool",
+        dataset="catalog",
+        follow=False,
+    )
+    assert [doc async for doc in async_loader.alazy_load()] == []
+    assert observed_async_through == [None]

@@ -196,7 +196,6 @@ fn page_context(
             caching: caching.clone(),
             trace: None,
         },
-        pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         files: Mutex::new(None),
@@ -1221,7 +1220,6 @@ fn clean_non_fetch_state(
         session_failure: Arc::clone(&context.state.session_failure),
         cosmetic: None,
         engine_requests: context.state.engine_requests.clone(),
-        pending: Arc::clone(&context.state.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         files: Mutex::new(None),
@@ -1303,8 +1301,7 @@ fn non_fetch_redirect_events() -> [Value; 2] {
 /// `Network.responseReceivedExtraInfo`.
 #[test]
 fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3xx_redirects() {
-    let runtime = goodfetch_test_support::runtime();
-    runtime.block_on(async {
+    goodfetch_test_support::runtime().block_on(async {
         let env = TestEnv::new();
         let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
         let (driver, mut played, mut connection) = played_page();
@@ -1315,7 +1312,8 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
 
         let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
         let state = clean_non_fetch_state(&context, &driver, Vec::new());
-        state.pending.join(&state);
+        let pending = super::Pending::default();
+        pending.join(&state);
         let clean_context = Arc::new(PageContext::new(
             driver.clone(),
             Sender::Page(cell.subscribe()),
@@ -1328,7 +1326,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
         ));
         live.run
             .identity
-            .spawn(super::dispatch(events, Arc::clone(&clean_context)));
+            .spawn(Arc::clone(&clean_context).dispatch(events));
 
         let run_case = async {
             assert!(
@@ -1347,7 +1345,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
             );
             driver.after_events(async {}).await;
             tokio::task::yield_now().await;
-            assert!(state.pending.any(), "navigation_pending must be true");
+            assert!(pending.any(), "navigation_pending must be true");
 
             assert!(
                 played
@@ -1389,7 +1387,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
             );
             driver.after_events(async {}).await;
             tokio::task::yield_now().await;
-            assert!(!state.pending.any(), "Loaded must clear navigation_pending");
+            assert!(!pending.any(), "Loaded must clear navigation_pending");
         };
 
         tokio::select! {
@@ -1484,5 +1482,49 @@ fn ensure_fetch_retries_after_cdp_error_and_drains_deferred_frames() {
 
         drop((context, page_events, state, driver, played, live));
         tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for #4313 (`E8a`): a `waits=true` interception task spawned via
+/// [`super::Answering::take`] must exit immediately when its page's `TaskOwner`
+/// is cancelled, rather than deadlocking `PageOwner::serve`'s `owner.stop()`
+/// while the browser stays open until `Pool::stop()`.
+#[test]
+fn spawned_answer_stops_when_page_owner_is_cancelled() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let page_tasks = live.run.identity.owner().child();
+        let page_identity = live.run.identity.starting_on(&page_tasks);
+        let mut answering = super::Answering {
+            answers: futures_util::stream::FuturesUnordered::new(),
+            run: page_identity,
+        };
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        answering.take(true, async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx
+            .await
+            .expect("spawned interception answer must start running");
+
+        let stopped = tokio::select! {
+            biased;
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                page_tasks.stop(),
+            ) => result.is_ok(),
+            () = &mut engine => panic!("the engine ended before the test"),
+        };
+        assert!(
+            stopped,
+            "spawned interception answer must exit when its TaskOwner is cancelled"
+        );
+
+        drop((answering, live));
+        engine.await;
     });
 }

@@ -203,7 +203,7 @@ function runInspectorCli(
   });
 }
 
-describe("MCP Inspector CLI runs (#418)", () => {
+describe("MCP Inspector CLI runs (#418)", { tags: ["hermetic"] }, () => {
   test.override("provingGroundSeed", INSPECTOR_SEED);
 
   test("real commit artifact: goodfetch-collie passes boot smoke (with Proving ground), --strict on all profiles, and --verify --require-digests", async ({

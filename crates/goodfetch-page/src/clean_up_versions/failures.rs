@@ -114,7 +114,10 @@ impl Unobtained {
     pub(crate) fn of(failure: SourceFailure, fetching: &Fetching) -> Self {
         match failure {
             SourceFailure::Offline => Self::Offline {
-                layer: fetching.offline.unwrap_or(SettingsLayer::Default),
+                layer: fetching
+                    .check_online()
+                    .err()
+                    .unwrap_or(SettingsLayer::Default),
             },
             SourceFailure::Network { host } | SourceFailure::Redirects { host } => {
                 Self::Unreachable { host }

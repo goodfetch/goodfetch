@@ -547,6 +547,22 @@ class ConnectionContentSettings(TypedDict):
     """
 
 
+class ConnectionCrawlAnalysisSettings(TypedDict):
+    """The `crawl.analysis` settings of `FoxhoundSettings`."""
+
+    budget_scope: NotRequired[Literal["waiting", "all_bodies"]]
+    """What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+
+    `crawl.analysis.budget_scope`.
+    """
+
+    max_pending_bytes: NotRequired[int | None]
+    """The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+
+    `crawl.analysis.max_pending_bytes`.
+    """
+
+
 class ConnectionCrawlBrowserSettings(TypedDict):
     """The `crawl.browser` settings of `FoxhoundSettings`."""
 
@@ -1025,6 +1041,8 @@ class ConnectionCrawlTrapLinksSettings(TypedDict):
 
 class ConnectionCrawlSettings(TypedDict):
     """The `crawl` settings of `FoxhoundSettings`."""
+
+    analysis: NotRequired[ConnectionCrawlAnalysisSettings]
 
     browser: NotRequired[ConnectionCrawlBrowserSettings]
 
@@ -1793,7 +1811,7 @@ class ConnectionNetworkSettings(TypedDict):
     """The `network` settings of `FoxhoundSettings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """
@@ -3745,6 +3763,22 @@ class RunContentSettings(TypedDict):
     """
 
 
+class RunCrawlAnalysisSettings(TypedDict):
+    """The `crawl.analysis` settings of `CrawlSettings`."""
+
+    budget_scope: NotRequired[Literal["waiting", "all_bodies"]]
+    """What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+
+    `crawl.analysis.budget_scope`.
+    """
+
+    max_pending_bytes: NotRequired[int | None]
+    """The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+
+    `crawl.analysis.max_pending_bytes`.
+    """
+
+
 class RunCrawlBrowserSettings(TypedDict):
     """The `crawl.browser` settings of `CrawlSettings`."""
 
@@ -3979,6 +4013,8 @@ class RunCrawlTrapLinksSettings(TypedDict):
 
 class RunCrawlSettings(TypedDict):
     """The `crawl` settings of `CrawlSettings`."""
+
+    analysis: NotRequired[RunCrawlAnalysisSettings]
 
     browser: NotRequired[RunCrawlBrowserSettings]
 
@@ -4657,7 +4693,7 @@ class RunNetworkSettings(TypedDict):
     """The `network` settings of `CrawlSettings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """
@@ -5725,16 +5761,6 @@ class CrawlSettings(TypedDict):
     warc: NotRequired[RunWarcSettings]
 
 
-class LabelActionSettings(TypedDict):
-    """The `action` settings of `LabelSettings`."""
-
-    force: NotRequired[bool]
-    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
-
-    `action.force`.
-    """
-
-
 class LabelContentSettings(TypedDict):
     """The `content` settings of `LabelSettings`."""
 
@@ -5822,16 +5848,6 @@ class LabelFetchSettings(TypedDict):
     """The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).
 
     `fetch.tier`.
-    """
-
-
-class LabelLocatorSettings(TypedDict):
-    """The `locator` settings of `LabelSettings`."""
-
-    test_id_attribute: NotRequired[str]
-    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
-
-    `locator.test_id_attribute`.
     """
 
 
@@ -5954,15 +5970,11 @@ class LabelSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
-    action: NotRequired[LabelActionSettings]
-
     content: NotRequired[LabelContentSettings]
 
     crawl: NotRequired[LabelCrawlSettings]
 
     fetch: NotRequired[LabelFetchSettings]
-
-    locator: NotRequired[LabelLocatorSettings]
 
     revisit: NotRequired[LabelRevisitSettings]
 

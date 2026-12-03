@@ -1,0 +1,63 @@
+name = "collie"
+display_name = "Collie"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "{workspace}/Cargo.lock"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/goodfetch/goodfetch"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["{bench_bin}", "__competitor-collie"]
+
+[profiles.base_default]
+allocator = "system"
+row_class = "supplementary"
+pgo = "none"
+symbol_ordering = false
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-default" }
+notes = "Opt-in Base x Default (zero PGO, zero symbol ordering, default shipped allocator)."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-matched" }
+notes = "Base x Matched: all 4 controls off (A6/A7), Guard off Pending(#2440)."
+
+[profiles.peak_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-default" }
+notes = "Peak x Default: strictly held-out PGO, linked to Layer 2 Collie ablation."
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-matched" }
+notes = "Peak x Matched: strictly held-out PGO, all 4 controls off (A6/A7), Guard off Pending(#2440)."
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.browser]
+supported = true
+guarantees = []
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Collie drives one browser page at a time; multi-page HTTP crawling belongs to Foxhound."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Collie drives one browser page at a time; multi-domain polite crawling belongs to Foxhound."

@@ -24,7 +24,6 @@ mod charset;
 // The tests of the pure modules a benchmark compiles in through `#[path]`
 // sit beside them, declared here, so the benchmark builds without them.
 #[cfg(test)]
-#[path = "charset/tests.rs"]
 mod charset_tests;
 mod choice;
 mod content_types;
@@ -40,6 +39,7 @@ mod hedging;
 mod http_profile;
 mod kept_responses;
 mod light_browser;
+mod pending_bytes;
 mod proxied;
 mod redirects;
 mod redundant;
@@ -75,11 +75,11 @@ pub use document::{
 };
 pub use driver::{
     Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, Reuse, Sending, Sent,
-    Transport, TransportFailure, fetch, met,
+    Transport, TransportFailure, fetch,
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
-    HopChecks, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
+    HopChecks, NavigationCancel, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;
@@ -97,6 +97,9 @@ pub use kept_responses::{
 pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,
     prepare as prepare_light_browser, unsent as light_browser_unsent,
+};
+pub use pending_bytes::{
+    AttemptBytes, BudgetScope, HedgeBytesGuard, PendingBytes, PendingBytesGuard,
 };
 pub use redundant::Requester;
 pub use refresh::fuzz_refresh;

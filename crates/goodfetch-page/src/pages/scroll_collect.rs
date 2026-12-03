@@ -101,11 +101,8 @@ impl Collection<'_> {
             let added = kept.keep(collected, bounds.max_rows);
             (added, kept.full(bounds.max_rows))
         };
-        let answer = |ended: ListEnded, declared: Option<Declared>| ScrollCollected {
-            rows: std::mem::take(&mut kept.lock().rows),
-            ended,
-            declared,
-        };
+        let answer =
+            |ended: ListEnded, declared: Option<Declared>| kept.lock().finish(ended, declared);
         let clock = &self.page.clock;
         let mut collected = self.read().await?;
         let mut matched = collected.matched;

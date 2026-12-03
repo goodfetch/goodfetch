@@ -4,9 +4,12 @@
 // requested value.
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function verifyFill(expected) {
+  const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];
   let element = document.activeElement;
-  while (element && element.shadowRoot && element.shadowRoot.activeElement) {
-    element = element.shadowRoot.activeElement;
+  while (element) {
+    const sr = element.shadowRoot ?? closedRoots?.get(element);
+    if (!sr || !sr.activeElement) break;
+    element = sr.activeElement;
   }
   if (!element) return true;
   if (element.isContentEditable) {

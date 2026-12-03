@@ -45,6 +45,10 @@ const GENERATED: &str = "crates/protocol/generated";
 /// recognizes (under `crates/protocol/src/`).
 const CODEGEN_INPUT: &str = "crates/protocol/src/types.rs";
 
+/// A second codegen input path under `crates/protocol/src/` so a clean merge
+/// can touch codegen inputs on both sides without a textual conflict.
+const CODEGEN_INPUT_MAIN: &str = "crates/protocol/src/events.rs";
+
 /// The file in [`GENERATED`] the `just` stand-in's `just codegen` writes,
 /// with `written again`, when the stand-in folder holds `codegen-writes`.
 const WRITTEN: &str = "output.json";
@@ -200,6 +204,8 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            [ -z \"$alone\" ] || rmdir \"{running}\"\n\
            if [ -f \"{failing}\" ]; then\n\
              mkdir -p target/red-steps/quick/nextest/quick && echo '<testsuites/>' >target/red-steps/quick/nextest/quick/junit.xml\n\
+             mkdir -p target/gate-evidence/001-quick && echo '<testsuites/>' >target/gate-evidence/001-quick/nextest.xml\n\
+             printf '{{\"schema_version\":1,\"invocation_id\":\"001-quick\",\"step\":\"quick\",\"exit_status\":3,\"runners\":[{{\"runner\":\"nextest\",\"exit_status\":3,\"junit_paths\":[\"nextest.xml\"]}}],\"non_test_failures\":[]}}\\n' >target/gate-evidence/001-quick/manifest.json\n\
              mkdir -p target/steps/quick && echo 'a lint failed' >target/steps/quick/lint.log\n\
              echo 'a test failed'; exit 3\n\
            fi\n\
@@ -244,9 +250,9 @@ struct Run {
     calls: Vec<String>,
 }
 
-/// What a quick merge of a change a test reads says of its gate, in the
-/// gate's log and in the merge's message.
-const A_TEST_READS_THE_CHANGE: &str = "`just pre-merge quick` (a test reads the change, and the full gate runs only when the owner asks for it with `--full`; the Pre-merge suite, perf, the stress run, the visual tests, the Linux-only tests and the full gate's other steps did not run)";
+/// What a T2 merge of a change a test reads says of its gate, in the gate's
+/// log and in the merge's message (`D2`, spec `#4187` / `#4212`).
+const A_TEST_READS_THE_CHANGE: &str = "`just pre-merge t2` (a test reads the change; T2 no-new-red ratchet mode, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for `--full`)";
 
 /// Lands a pull request on `main` as `just merge` does when a test reads its
 /// change and it merged on the quick gate: a merge commit whose message says
@@ -565,6 +571,17 @@ fn a_failing_gate_keeps_its_log_and_test_results_and_is_swept_too() {
         std::fs::read_to_string(kept[0].join("steps/quick/lint.log")).unwrap(),
         "a lint failed\n"
     );
+    // Immutable per-invocation evidence folders and manifests (`E1`, #4320).
+    assert!(
+        kept[0]
+            .join("gate-evidence/001-quick/manifest.json")
+            .is_file()
+    );
+    assert!(
+        kept[0]
+            .join("gate-evidence/001-quick/nextest.xml")
+            .is_file()
+    );
     assert!(
         run.stdout
             .contains(&format!("kept in {}", kept[0].display())),
@@ -815,8 +832,8 @@ fn a_gate_the_script_does_not_know_merges_nothing() {
 /// nothing about the spec. Only the full gate's stress run needs a LazyFS
 /// build, so the quick and docs gates run without one.
 #[rstest]
-#[case::a_change_a_test_reads("full", "change", &[], "quick")]
-#[case::a_specs_last_pull_request("full", "spec/130", &[], "quick")]
+#[case::a_change_a_test_reads("full", "change", &[], "t2")]
+#[case::a_specs_last_pull_request("full", "spec/130", &[], "t2")]
 #[case::a_specs_documents("docs", "spec/130", &[], "docs")]
 #[case::a_specs_change_no_test_reads("quick", "spec/130", &[], "quick")]
 #[case::the_owners_full_gate("full", "change", &["--full"], "all")]
@@ -905,6 +922,11 @@ fn a_quick_merge_of_a_change_a_test_reads_says_what_it_did_not_run() {
     &[],
     "`just pre-merge quick` (no test, benchmark, model, container or Evaluation reads the change)"
 )]
+#[case::t2_observe_ramp(
+    "full",
+    &["--observe-t2"],
+    "`just pre-merge t2` (a test reads the change; T2 no-new-red ratchet mode with `--observe-t2` observation window, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for `--full`)"
+)]
 fn a_gate_says_which_gate_ran_and_why(
     #[case] affected: &str,
     #[case] options: &[&str],
@@ -969,7 +991,7 @@ fn no_count_of_quick_merges_sends_a_change_to_the_full_gate(
     );
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(forms(&run), ["quick"], "{}", run.stdout);
+    assert_eq!(forms(&run), ["t2"], "{}", run.stdout);
     let merged = run
         .calls
         .iter()
@@ -987,10 +1009,11 @@ fn forms(run: &Run) -> Vec<&str> {
         .collect()
 }
 
-/// `--past-cap` and `--full` are the gate's two options, the owner's alone,
-/// in either order, and any other is refused before the gate starts.
+/// `--past-cap`, `--full`, and `--observe-t2` are the gate's options, in any
+/// order, and any other is refused before the gate starts.
 #[rstest]
-#[case::past_cap(&["--past-cap"], Some(0), "quick")]
+#[case::past_cap(&["--past-cap"], Some(0), "t2")]
+#[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
 #[case::full(&["--full"], Some(0), "all")]
 #[case::full_after_past_cap(&["--past-cap", "--full"], Some(0), "all")]
 #[case::past_cap_after_full(&["--full", "--past-cap"], Some(0), "all")]
@@ -1027,10 +1050,9 @@ fn past_cap_and_full_are_the_gates_options(
     assert_eq!(gates, expected);
 }
 
-/// A quick gate's hand-over of its base's listings rests on no test reading
-/// the change. A quick merge of a change a test reads may add, rename or
-/// remove tests, so the base's listings are not the merge's: none is kept,
-/// and the next stress run lists its base from a checkout.
+/// A `T2` merge of a change a test reads builds the test binaries and runs
+/// `stress`, so it saves fresh stress listings for the merged head rather than
+/// reusing stale base listings (`D2`, spec `#4187` / `#4212`).
 #[test]
 fn a_quick_merge_of_a_change_a_test_reads_hands_no_listings_to_the_merge() {
     let (workspace, head) = pull_request();
@@ -1046,19 +1068,17 @@ fn a_quick_merge_of_a_change_a_test_reads_hands_no_listings_to_the_merge() {
     );
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert!(!listings(&workspace).exists(), "{}", run.stdout);
     assert!(
-        run.stdout
-            .contains("the next stress run lists its base from a checkout"),
-        "{}",
-        run.stdout
-    );
-    assert!(
-        !run.calls
+        run.calls
             .iter()
             .any(|call| call.contains("stress listings")),
-        "{:?}",
+        "T2 gate builds test binaries and saves fresh stress listings: {:?}",
         run.calls
+    );
+    assert!(
+        run.stdout.contains("Saved the stress listings of"),
+        "{}",
+        run.stdout
     );
 }
 
@@ -1810,13 +1830,9 @@ fn a_head_without_its_bases_tip_is_gated_and_merged_with_it() {
     );
 }
 
-/// On a clean merge with the base's tip where neither side touched an input of
-/// `xtask codegen`, the gate skips `just codegen` and logs why, noting that
-/// `xtask codegen --check` in `gate lint` still enforces the invariant
-/// (ADR 0135's note of 2026-11-29).
-#[test]
-fn a_clean_merge_without_codegen_inputs_skips_codegen() {
-    let (workspace, head, tip) = pull_request_behind_main("main.txt", b"on main\n");
+fn assert_clean_merge_skips_codegen(pr_file: Option<&str>, main_file: &str, expected_log: &str) {
+    let (workspace, head, tip) =
+        pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
 
@@ -1838,17 +1854,56 @@ fn a_clean_merge_without_codegen_inputs_skips_codegen() {
         "{:?}",
         run.calls
     );
-    assert!(
-        run.stdout
-            .contains("Neither side of the merge touched an input of `xtask codegen`: skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)"),
-        "{}",
-        run.stdout
+    assert!(run.stdout.contains(expected_log), "{}", run.stdout);
+}
+
+/// On a clean merge with the base's tip where neither side touched an input of
+/// `xtask codegen`, the gate skips `just codegen` and logs why, noting that
+/// `xtask codegen --check` in `gate lint` still enforces the invariant
+/// (ADR 0135's notes of 2026-11-29 and 2026-12-01, P5).
+#[test]
+fn a_clean_merge_without_codegen_inputs_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        None,
+        "main.txt",
+        "Neither side of the merge touched an input of `xtask codegen`: skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
     );
 }
 
-fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &str) {
+/// On a clean merge with the base's tip where only the pull request side
+/// touched an input of `xtask codegen`, the gate skips `just codegen` and logs
+/// why, noting that `xtask codegen --check` in `gate lint` still enforces the
+/// invariant (ADR 0135's note of 2026-12-01, P5).
+#[test]
+fn a_clean_merge_where_only_pr_touches_a_codegen_input_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        Some(CODEGEN_INPUT),
+        "main.txt",
+        "Only the pull request side of the merge touched an input of `xtask codegen` (main did not): skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
+    );
+}
+
+/// On a clean merge with the base's tip where only `main`'s side touched an
+/// input of `xtask codegen`, the gate skips `just codegen` and logs why, noting
+/// that `xtask codegen --check` in `gate lint` still enforces the invariant
+/// (ADR 0135's note of 2026-12-01, P5).
+#[test]
+fn a_clean_merge_where_only_base_touches_a_codegen_input_skips_codegen() {
+    assert_clean_merge_skips_codegen(
+        None,
+        CODEGEN_INPUT,
+        "Only main's side of the merge touched an input of `xtask codegen` (the pull request did not): skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)",
+    );
+}
+
+/// When both the pull request side and `main`'s side of a clean merge with the
+/// base's tip touched an input of `xtask codegen`, the gate runs `just codegen`
+/// on the merge before pushing and gating it (ADR 0135's notes of 2026-11-26
+/// and 2026-12-01, P5).
+#[test]
+fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
     let (workspace, head, tip) =
-        pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
+        pull_request_behind_main_with_files(Some(CODEGEN_INPUT), CODEGEN_INPUT_MAIN, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
 
@@ -1870,22 +1925,6 @@ fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &s
         "written again\n"
     );
     assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
-}
-
-/// When the pull request side of a clean merge with the base's tip touched an
-/// input of `xtask codegen`, the gate runs `just codegen` on the merge before
-/// pushing and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
-#[test]
-fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
-    assert_merge_with_bases_tip_runs_codegen(Some(CODEGEN_INPUT), "main.txt");
-}
-
-/// When `main`'s side of a clean merge with the base's tip touched an input of
-/// `xtask codegen`, the gate runs `just codegen` on the merge before pushing
-/// and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
-#[test]
-fn a_merge_where_main_touches_a_codegen_input_holds_what_codegen_writes_on_it() {
-    assert_merge_with_bases_tip_runs_codegen(None, CODEGEN_INPUT);
 }
 
 /// If `xtask codegen --matching-inputs` fails on a clean merge, the gate errs
@@ -2013,7 +2052,8 @@ fn a_merge_on_which_codegen_fails_or_rewrites_the_lock_is_refused_before_any_ste
     #[case] marker: &str,
     #[case] what: &str,
 ) {
-    let (workspace, head, _) = pull_request_behind_main(CODEGEN_INPUT, b"on main\n");
+    let (workspace, head, _) =
+        pull_request_behind_main_with_files(Some(CODEGEN_INPUT), CODEGEN_INPUT_MAIN, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join(marker), "").unwrap();
 
@@ -2450,6 +2490,108 @@ fn pre_lock_filter_refuses_bad_commits_before_acquiring_the_merge_lock(#[case] f
     );
 }
 
+/// When a pull request modifies `xtask/src/floor_guard/`, `pre_lock_filter`
+/// defers `floor-guard` from `origin/main`'s older binary to the merged gate
+/// worktree while still running `dco`, `commit-messages`, and `commit-leaks`
+/// before acquiring the lock.
+#[test]
+fn pre_lock_filter_defers_floor_guard_when_pr_modifies_floor_guard_source() {
+    let (workspace, _) = pull_request();
+    workspace.write(
+        "xtask/src/floor_guard/rules.rs",
+        b"// updated floor-guard rule\n",
+    );
+    commit_all(&workspace, "Update floor-guard rule");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    // Even if origin/main's pre-filter `floor-guard` would fail, it must be
+    // deferred to the merged gate worktree rather than blocking pre-lock.
+    std::fs::write(stand_in.join("prefilter-fails"), "floor-guard\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("deferring `floor-guard` to the merged gate worktree"),
+        "expected floor-guard deferral note in stdout:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just floor-guard ")),
+        "pre-lock filter must not run origin/main's `just floor-guard`: {:?}",
+        run.calls
+    );
+    for required in ["dco", "commit-messages", "commit-leaks"] {
+        assert!(
+            run.calls
+                .iter()
+                .any(|call| call == &format!("just {required} origin/main {head}")),
+            "pre-lock filter must still run `{required}`: {:?}",
+            run.calls
+        );
+    }
+    assert!(
+        run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge ")),
+        "merged gate worktree must still run `just pre-merge`: {:?}",
+        run.calls
+    );
+}
+
+/// On any non-zero gate exit, `ci/merge-pr.sh` writes a compact
+/// `<run>.summary.txt` alongside `<run>.log` and `<run>.status` with failed
+/// step names, failing test names, and the last 40 lines of the log.
+#[test]
+fn merge_gate_writes_structured_failure_summary_on_red_gate() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("timing-events"),
+        "step\tlint\t12\t0\nstep\tt2-suite\t45\t101\n",
+    )
+    .unwrap();
+    std::fs::write(stand_in.join("failing"), "").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(3), "{}{}", run.stdout, run.stderr);
+    let logs_dir = workspace.path().join(".git/goodfetch-gate-logs");
+    let summaries: Vec<PathBuf> = std::fs::read_dir(&logs_dir)
+        .expect("gate logs dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".summary.txt"))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "expected one .summary.txt alongside .log/.status in {}",
+        logs_dir.display()
+    );
+    let summary = std::fs::read_to_string(&summaries[0]).expect("read summary");
+    assert!(
+        summary.contains(&format!("pr: #{NUMBER}"))
+            && summary.contains("exit_status: 3")
+            && summary.contains("t2-suite (exit 101)")
+            && summary.contains("failing_tests:")
+            && summary.contains("=== gate log (last 40 lines) ==="),
+        "unexpected structured failure summary:\n{summary}"
+    );
+}
+
 /// Gate timing telemetry (`T-A0`, spec #4185, issue 4197): every `ci/merge-pr.sh`
 /// invocation (passed, pre-filter rejected, and failed gate step) writes a
 /// structured JSONL record that `xtask budgets --timings` summarizes across
@@ -2599,4 +2741,546 @@ fn merge_pr_fails_closed_when_shared_quiet_share_lock_is_held() {
         run.calls
     );
     assert!(!gate_lock(&workspace).exists());
+}
+
+/// `N5` (#4344): `ci/merge-pr.sh` runs `just _gate-verify docs <head>` before
+/// merging a `gate=docs` PR, refuses to merge when verification fails, and
+/// includes verified reused origins in the merge commit message when it passes.
+#[test]
+fn merge_pr_verifies_docs_gate_verdict_and_reports_reused_origins() {
+    // 1. Failing `_gate-verify` on `gate=docs` refuses the merge.
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("gate"), "docs").unwrap();
+    std::fs::write(stand_in.join("verdict-fails"), "").unwrap();
+
+    let red = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        red.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        red.stdout,
+        red.stderr
+    );
+    assert!(
+        red.calls
+            .iter()
+            .any(|call| call == &format!("just _gate-verify docs {head}")),
+        "expected `_gate-verify docs {head}` call: {:?}",
+        red.calls
+    );
+    assert!(
+        !red.calls.iter().any(|call| call.starts_with("gh pr merge")),
+        "failed docs verdict must refuse merge: {:?}",
+        red.calls
+    );
+
+    // 2. Passing `_gate-verify` on `gate=docs` with reused origins reports them in merge body.
+    std::fs::remove_file(stand_in.join("verdict-fails")).unwrap();
+    std::fs::write(stand_in.join("verdict-origins"), "origin\tdeadbeef01\n").unwrap();
+
+    let green = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        green.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        green.stdout,
+        green.stderr
+    );
+    assert!(
+        green
+            .calls
+            .iter()
+            .any(|call| call == &format!("just _gate-verify docs {head}")),
+        "expected `_gate-verify docs {head}` call: {:?}",
+        green.calls
+    );
+    assert!(
+        green
+            .calls
+            .iter()
+            .any(|call| call.starts_with("gh pr merge") && call.contains("deadbeef01")),
+        "docs merge commit must report verified reused origins: {:?}",
+        green.calls
+    );
+}
+
+fn plant_stale_and_gated_xtask_stand_ins(
+    workspace: &Workspace,
+    stand_in: &Path,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let direct_calls = stand_in.join("direct-xtask-calls");
+    let worktree_target_debug = workspace.path().join(".git/goodfetch-gate/target/debug");
+    std::fs::create_dir_all(&worktree_target_debug).unwrap();
+    let stale_xtask = worktree_target_debug.join("xtask");
+    std::fs::write(
+        &stale_xtask,
+        "#!/bin/sh\necho \"STALE_XTASK $*\" >>\"$0.log\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stale_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cargo_path = stand_in.join("cargo");
+    let cargo_script = std::fs::read_to_string(&cargo_path).unwrap();
+    let build_hook = format!(
+        "  *\" build --quiet --locked --bin xtask \"*)\n\
+           mkdir -p \"$PWD/target/debug\"\n\
+           cat >\"$PWD/target/debug/xtask\" <<'XTASK_EOF'\n\
+#!/bin/sh\n\
+echo \"direct $*\" >>\"{direct_calls}\"\n\
+case \"$1\" in\n\
+  affected) echo \"gate=quick\" ;;\n\
+  planted-lint) echo \"planted lint failure from gated head\" >&2; exit 1 ;;\n\
+  sweep-target) exit 0 ;;\n\
+  *) exit 0 ;;\n\
+esac\n\
+XTASK_EOF\n\
+           chmod +x \"$PWD/target/debug/xtask\"\n\
+           exit 0\n\
+           ;;\n",
+        direct_calls = direct_calls.display()
+    );
+    let patched_cargo = cargo_script.replacen(
+        "case \" $* \" in\n",
+        &format!("case \" $* \" in\n{build_hook}"),
+        1,
+    );
+    std::fs::write(&cargo_path, patched_cargo).unwrap();
+
+    let just_path = stand_in.join("just");
+    let just_script = std::fs::read_to_string(&just_path).unwrap();
+    let just_hook = r#"
+case "$1" in
+  xtask_bin=*)
+    xbin="${1#xtask_bin=}"
+    shift
+    if [ "$1" = pre-merge ]; then
+      "$xbin" planted-lint
+      exit $?
+    fi
+    ;;
+esac
+"#;
+    let patched_just = just_script.replacen(
+        "if [ \"$1\" = codegen ]; then",
+        &format!("{just_hook}\nif [ \"$1\" = codegen ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched_just).unwrap();
+    (stale_xtask, direct_calls)
+}
+
+#[test]
+fn gate_builds_xtask_once_from_gated_head_replaces_stale_binary_and_fails_on_planted_lint() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let (stale_xtask, direct_calls) = plant_stale_and_gated_xtask_stand_ins(&workspace, &stand_in);
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "gate must turn red on planted lint from rebuilt gated xtask (not stale binary):\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !stale_xtask.with_extension("log").exists(),
+        "stale xtask binary from earlier commit must never run"
+    );
+    let build_calls: Vec<&String> = run
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("cargo build --quiet --locked --bin xtask "))
+        .collect();
+    assert_eq!(
+        build_calls.len(),
+        1,
+        "gate must build xtask exactly once from gated worktree: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls.iter().any(
+            |c| c.contains("cargo run --quiet --locked --bin xtask -- affected")
+                || c.contains("cargo run --quiet --locked --bin xtask -- sweep-target")
+        ),
+        "downstream affected and sweep-target must invoke the built xtask binary directly: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls.iter().any(|c| c.starts_with("just xtask_bin=")
+            && c.contains("/target/debug/xtask pre-merge quick")),
+        "merge-pr must pass resolved xtask path explicitly as xtask_bin=<path>: {:?}",
+        run.calls
+    );
+    let direct = std::fs::read_to_string(&direct_calls).unwrap_or_default();
+    assert!(
+        direct.contains("direct affected ")
+            && direct.contains("direct planted-lint")
+            && direct.contains("direct sweep-target "),
+        "expected direct invocations of rebuilt gated xtask binary, got:\n{direct}"
+    );
+}
+
+fn install_stepping_clock_and_v2_pre_merge(stand_in: &Path) {
+    let clock_file = stand_in.join("clock");
+    std::fs::write(&clock_file, "1800000000\n").unwrap();
+    let date_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$*\" = '-u +%s' ]; then\n\
+           now=$(cat \"{clock}\")\n\
+           echo $((now + 1)) >\"{clock}\"\n\
+           echo \"$now\"\n\
+         else\n\
+           exec /bin/date \"$@\"\n\
+         fi\n",
+        clock = clock_file.display(),
+    );
+    let date_path = stand_in.join("date");
+    std::fs::write(&date_path, date_script).unwrap();
+    std::fs::set_permissions(&date_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let just_path = stand_in.join("just");
+    let just_orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        "if [ \"$1\" = pre-merge ] && [ -n \"${{GOODFETCH_GATE_TIMING_FILE:-}}\" ]; then\n\
+           s0=$(cat \"{clock}\")\n\
+           s1=$((s0 + 40))\n\
+           s2=$((s1 + 60))\n\
+           echo \"$s2\" >\"{clock}\"\n\
+           printf 'phase\\tcompile\\t25\\t0\\t%s\\t%s\\thost-check\\n' \"$s0\" \"$((s0 + 25))\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'phase\\tlink\\t15\\t0\\t%s\\t%s\\thost-tests\\n' \"$((s0 + 25))\" \"$s1\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'step\\tcross-compile\\t40\\t0\\t%s\\t%s\\n' \"$s0\" \"$s1\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'substep\\txtask-compat\\t12\\t0\\t%s\\t%s\\n' \"$s1\" \"$((s1 + 12))\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           printf 'step\\tlint\\t60\\t0\\t%s\\t%s\\n' \"$s1\" \"$s2\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+         fi\n",
+        clock = clock_file.display(),
+    );
+    let patched_just = just_orig.replacen(
+        "echo 'the steps ran'\n",
+        &format!("echo 'the steps ran'\n{hook}"),
+        1,
+    );
+    std::fs::write(&just_path, patched_just).unwrap();
+}
+
+fn attributed_verdict_seconds(record: &serde_json::Value, rtv: u64) -> u64 {
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for key in ["lead_in", "steps", "substeps", "phases", "tail"] {
+        for item in record[key].as_array().unwrap() {
+            if let (Some(start), Some(end)) = (
+                item["start_offset_seconds"].as_u64(),
+                item["end_offset_seconds"].as_u64(),
+            ) {
+                let s = start.min(rtv);
+                let e = end.min(rtv);
+                if e > s {
+                    intervals.push((s, e));
+                }
+            }
+        }
+    }
+    intervals.sort_unstable();
+    let mut covered = 0u64;
+    if let Some(&(mut cur_s, mut cur_e)) = intervals.first() {
+        for &(s, e) in intervals.iter().skip(1) {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                covered += cur_e - cur_s;
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        covered += cur_e - cur_s;
+    }
+    covered
+}
+
+fn assert_telemetry_v2_attribution(rec: &serde_json::Value) {
+    assert_eq!(rec["schema_version"], 2);
+    assert_eq!(rec["compile_seconds"], 25);
+    assert_eq!(rec["link_seconds"], 15);
+    assert_eq!(rec["compat_check_seconds"], 12);
+    let rtv = rec["request_to_verdict_seconds"].as_u64().unwrap();
+    let covered = attributed_verdict_seconds(rec, rtv);
+    assert!(
+        rtv >= 100 && covered * 100 >= rtv * 98,
+        "covered {covered}/{rtv}\nrecord: {rec}"
+    );
+    let has_name = |field: &str, expected: &str| {
+        rec[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"].as_str() == Some(expected))
+    };
+    for expected in [
+        "read-pr",
+        "pre-filter",
+        "lock-wait",
+        "worktree-checkout",
+        "affected",
+        "compiler-cache",
+        "fetch",
+    ] {
+        assert!(
+            has_name("lead_in", expected),
+            "missing lead_in `{expected}` in {rec}"
+        );
+    }
+    for expected in ["verify", "merge-push", "stress-listings", "sweep-target"] {
+        assert!(
+            has_name("tail", expected),
+            "missing tail `{expected}` in {rec}"
+        );
+    }
+    assert!(!rec["cargo_builds"].as_array().unwrap().is_empty(), "{rec}");
+    assert!(
+        has_name("phases", "host-check") && has_name("substeps", "xtask-compat"),
+        "{rec}"
+    );
+}
+
+/// Telemetry v2 (`M1`, #4314): a fixture merge-gate run emits additive v2
+/// JSONL records with start/end offsets for lead-in, steps, substeps, phases,
+/// tail, execution mode, and per-Cargo-build events covering >= 98% of
+/// `request_to_verdict_seconds`, and archives pre-existing legacy v1 lines to
+/// `.v1.jsonl` without losing them in `xtask budgets --timings`.
+#[test]
+fn merge_gate_emits_telemetry_v2_with_full_offset_attribution_and_archives_v1() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings.jsonl");
+    let archive_path = workspace.path().join("gate-timings.v1.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let legacy_v1 = r#"{"recorded_at":"2026-11-30T04:00:00Z","pr":1,"head":"legacy111","gate":"quick","outcome":"pass","exit_status":0,"pre_filter_seconds":2,"lock_wait_seconds":5,"compile_seconds":20,"link_seconds":10,"compat_check_seconds":15,"request_to_verdict_seconds":60,"steps":[{"name":"lint","duration_seconds":30,"exit_status":0}]}"#;
+    std::fs::write(&timings_path, format!("{legacy_v1}\n")).unwrap();
+    install_stepping_clock_and_v2_pre_merge(&stand_in);
+
+    std::fs::write(stand_in.join("gate"), "full\n").unwrap();
+    let observe_run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--observe-t2"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(
+        observe_run.code,
+        Some(0),
+        "{}{}",
+        observe_run.stdout,
+        observe_run.stderr
+    );
+
+    std::fs::write(stand_in.join("gate"), "quick\n").unwrap();
+    let standard_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(
+        standard_run.code,
+        Some(0),
+        "{}{}",
+        standard_run.stdout,
+        standard_run.stderr
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&archive_path).unwrap().trim(),
+        legacy_v1
+    );
+    let active_raw = std::fs::read_to_string(&timings_path).unwrap();
+    let records: Vec<serde_json::Value> = active_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid v2 JSONL"))
+        .collect();
+    assert_eq!(records.len(), 2, "active:\n{active_raw}");
+    assert_eq!(records[0]["mode"], "observe-t2");
+    assert_eq!(records[1]["mode"], "standard");
+    assert_telemetry_v2_attribution(&records[0]);
+
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains("(3 runs, 0 failed)"),
+        "{}",
+        report.stdout
+    );
+}
+
+/// Telemetry v2 (`M2`, #4317): `ci/merge-pr.sh` records step-boundary cgroup
+/// v2 counters into the JSONL record when present and explicit `null` when
+/// absent, and `xtask budgets --timings` reads both records cleanly.
+#[test]
+fn merge_gate_emits_populated_and_null_step_cgroup_counters() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings-cg.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let cg_json = r#"{"before":{"cpu":{"usage_usec":100,"user_usec":80,"system_usec":20,"nr_throttled":0,"throttled_usec":0},"cpu_pressure":{"some_total_usec":1,"full_total_usec":0},"memory_pressure":{"some_total_usec":2,"full_total_usec":1},"io_pressure":{"some_total_usec":3,"full_total_usec":1},"memory_current_bytes":4096,"memory_peak_bytes":8192},"after":{"cpu":{"usage_usec":500,"user_usec":400,"system_usec":100,"nr_throttled":1,"throttled_usec":10},"cpu_pressure":{"some_total_usec":5,"full_total_usec":2},"memory_pressure":{"some_total_usec":6,"full_total_usec":3},"io_pressure":{"some_total_usec":9,"full_total_usec":4},"memory_current_bytes":8192,"memory_peak_bytes":16384},"cpu_usage_delta_usec":400,"cpu_user_delta_usec":320,"cpu_system_delta_usec":80,"cpu_throttled_delta_usec":10,"cpu_pressure_some_delta_usec":4,"cpu_pressure_full_delta_usec":2,"memory_pressure_some_delta_usec":4,"memory_pressure_full_delta_usec":2,"io_pressure_some_delta_usec":6,"io_pressure_full_delta_usec":3,"memory_peak_bytes":16384}"#;
+
+    std::fs::write(
+        stand_in.join("timing-events"),
+        format!(
+            "step\tlint\t12\t0\t1800000000\t1800000012\t{cg_json}\n\
+             step\tdco\t1\t0\t1800000012\t1800000013\tnull\n\
+             step\tnotices\t1\t0\t1800000013\t1800000014\n"
+        ),
+    )
+    .unwrap();
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+
+    let raw = std::fs::read_to_string(&timings_path).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    let steps = rec["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{rec}");
+    assert_eq!(steps[0]["name"], "lint");
+    assert_eq!(steps[0]["cgroup"]["cpu_usage_delta_usec"], 400);
+    assert_eq!(steps[0]["cgroup"]["memory_peak_bytes"], 16_384);
+    assert_eq!(steps[1]["name"], "dco");
+    assert!(
+        steps[1].as_object().unwrap().contains_key("cgroup") && steps[1]["cgroup"].is_null(),
+        "expected explicit null cgroup on dco: {}",
+        steps[1]
+    );
+    assert_eq!(steps[2]["name"], "notices");
+    assert!(
+        steps[2].as_object().unwrap().contains_key("cgroup") && steps[2]["cgroup"].is_null(),
+        "expected explicit null cgroup on notices: {}",
+        steps[2]
+    );
+
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings-cg.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains("(1 runs, 0 failed)"),
+        "{}",
+        report.stdout
+    );
+}
+
+/// Regression for K7 (`M1`): if opening/writing the `.v1.jsonl` archive fails,
+/// `ci/merge-pr.sh` must NOT truncate `goodfetch-gate-timings.jsonl` and lose
+/// existing legacy v1 telemetry lines.
+#[test]
+fn merge_gate_preserves_legacy_v1_timings_when_archive_write_fails() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings-keep.jsonl");
+    let archive_blocker = workspace.path().join("gate-timings-keep.v1.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    let legacy_line = r#"{"recorded_at":"2026-11-01T00:00:00Z","pr":99,"head":"deadbeef","gate":"quick","exit_status":0,"total_seconds":10}"#;
+    std::fs::write(&timings_path, format!("{legacy_line}\n")).unwrap();
+    // Make the archive path a directory so opening it for append fails.
+    std::fs::create_dir(&archive_blocker).unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+
+    let after = std::fs::read_to_string(&timings_path).unwrap();
+    assert!(
+        after.contains(legacy_line),
+        "legacy v1 record must not be truncated when archive fails:\n{after}"
+    );
+    assert!(
+        after.contains(r#""schema_version":2"#),
+        "new v2 record must still be appended:\n{after}"
+    );
+}
+
+#[test]
+fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("branch"), "change").unwrap();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+
+    let strict = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(strict.code, Some(0), "{}{}", strict.stdout, strict.stderr);
+    let strict_verify: Vec<&String> = strict
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("just _gate-verify t2 "))
+        .collect();
+    assert!(
+        !strict_verify.is_empty()
+            && strict_verify
+                .iter()
+                .all(|c| !c.contains("--allow-observe-t2-waived")),
+        "strict T2 must call _gate-verify t2 without --allow-observe-t2-waived: {strict_verify:?}"
+    );
+
+    let (workspace2, head2) = pull_request();
+    let stand_in2 = stand_ins(&workspace2, &head2);
+    std::fs::write(stand_in2.join("branch"), "change").unwrap();
+    std::fs::write(stand_in2.join("gate"), "full").unwrap();
+    let observed = merge_with(
+        &workspace2,
+        &stand_in2,
+        &["--observe-t2"],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        observed.code,
+        Some(0),
+        "{}{}",
+        observed.stdout,
+        observed.stderr
+    );
+    assert!(
+        observed
+            .calls
+            .iter()
+            .any(|c| c.starts_with("just _gate-verify t2 ")
+                && c.contains("--allow-observe-t2-waived")),
+        "--observe-t2 must pass --allow-observe-t2-waived explicitly to _gate-verify: {:?}",
+        observed.calls
+    );
 }

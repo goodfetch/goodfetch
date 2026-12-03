@@ -14,38 +14,42 @@ import { crawl, listing, products } from "./programs/two-page-types.ts";
 /** The token the script's `hello` carries. */
 const TOKEN = "remote-daemon-token";
 
-describe("a Foxhound Connection to a remote Daemon whose link drops", () => {
-  test(
-    "sends a Dataset's stream of Records again after the last Record read, so its reader gets each once",
-    { tags: ["story:11-6"] },
-    async ({ testEnv, processes }) => {
-      const daemon = await startScriptedDaemon(
-        testEnv,
-        processes,
-        "connect/remote-drop-resumes-records.json",
-        "websocket",
-      );
-      const env = {
-        ...scriptedEngineEnv(testEnv, "foxhound", "connect/foxhound-accepted.json"),
-        GOODFETCH_URL: `ws://${daemon.address}`,
-        GOODFETCH_TOKEN: TOKEN,
-      };
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const foxhound = await Foxhound.connect({ env });
-      const run = await foxhound.startCrawl(crawl, {
-        seeds: [seed("https://shop.test/a", listing)],
-        runId: "nightly",
-      });
+describe(
+  "a Foxhound Connection to a remote Daemon whose link drops",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "sends a Dataset's stream of Records again after the last Record read, so its reader gets each once",
+      { tags: ["story:11-6"] },
+      async ({ testEnv, processes }) => {
+        const daemon = await startScriptedDaemon(
+          testEnv,
+          processes,
+          "connect/remote-drop-resumes-records.json",
+          "websocket",
+        );
+        const env = {
+          ...scriptedEngineEnv(testEnv, "foxhound", "connect/foxhound-accepted.json"),
+          GOODFETCH_URL: `ws://${daemon.address}`,
+          GOODFETCH_TOKEN: TOKEN,
+        };
+        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const foxhound = await Foxhound.connect({ env });
+        const run = await foxhound.startCrawl(crawl, {
+          seeds: [seed("https://shop.test/a", listing)],
+          runId: "nightly",
+        });
 
-      const records: DatasetRecord<unknown>[] = [];
-      for await (const record of run.records(products)) records.push(record);
-      await run.finish();
-      await foxhound.close();
+        const records: DatasetRecord<unknown>[] = [];
+        for await (const record of run.records(products)) records.push(record);
+        await run.finish();
+        await foxhound.close();
 
-      expect({
-        numbers: records.map((record) => record.number),
-        exit: await daemon.exit,
-      }).toEqual({ numbers: [1, 2], exit: expect.objectContaining({ code: 0 }) });
-    },
-  );
-});
+        expect({
+          numbers: records.map((record) => record.number),
+          exit: await daemon.exit,
+        }).toEqual({ numbers: [1, 2], exit: expect.objectContaining({ code: 0 }) });
+      },
+    );
+  },
+);

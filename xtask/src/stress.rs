@@ -44,6 +44,7 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::gate;
 use crate::git;
+use crate::known_failures;
 use crate::metadata::{self, Package};
 use crate::output;
 use crate::quarantine;
@@ -52,14 +53,6 @@ use crate::runners::{Runner, TestId};
 
 /// How many times a new or changed test runs (ADR 0064).
 const CHANGED_RUNS: u32 = 20;
-
-/// How many times a lightweight (`hermetic`) test taken off the quarantine
-/// list runs before exiting quarantine (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_LIGHTWEIGHT_RUNS: u32 = 200;
-
-/// How many times a heavy (`browser`/`container`/E2E) test taken off the
-/// quarantine list runs in a `T3` window (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_HEAVY_RUNS: u32 = 50;
 
 /// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
 /// spec #4186, #4205).
@@ -86,84 +79,9 @@ impl StressTier {
     }
 }
 
-/// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier deferred
-/// to asynchronous `T3` stress (#4205).
-pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
-    match runner {
-        Runner::Playwright => true,
-        Runner::Nextest => {
-            let name = test.nextest_name();
-            let binary = test.nextest_binary();
-            let has_prefix = |prefixes: &[&str]| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
-            };
-            let heavy_name_prefix = has_prefix(&[
-                "lazyfs::",
-                "soak::",
-                "journeys::",
-                "browser_",
-                "browsers::",
-                "light_browser::",
-                "background_traffic::",
-                "container::",
-                "docker::",
-                "launch::",
-                "proxy::",
-                "service_manager::",
-                "virtual_display::",
-                "compile_fail::",
-            ]);
-            let heavy_sink_container = binary == "goodfetch-sink::it"
-                && has_prefix(&[
-                    "postgres::",
-                    "cloud_stores::",
-                    "mysql_duckdb_smtp::",
-                    "sftp_ftp::",
-                ]);
-            let heavy_collie_browser = binary == "goodfetch-collie::it"
-                && has_prefix(&[
-                    "navigation_egress::",
-                    "request_kinds::",
-                    "page::",
-                    "page_events::",
-                    "locator::",
-                    "sessions::",
-                    "source_build::",
-                ]);
-            let heavy_binary = matches!(
-                binary,
-                "goodfetch-proving-ground::it"
-                    | "goodfetch-conformance::it"
-                    | "goodfetch-foxhound-compile-fail::it"
-            );
-            let heavy_file = test_file.is_some_and(is_heavy_path);
-            heavy_name_prefix
-                || heavy_sink_container
-                || heavy_collie_browser
-                || heavy_binary
-                || heavy_file
-        }
-        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
-    }
-}
-
-fn is_heavy_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/e2e/")
-        || lower.starts_with("e2e/")
-        || lower.contains("/browser/")
-        || lower.contains("/browsers/")
-        || lower.contains("/container/")
-        || lower.contains("/containers/")
-        || lower.contains("/integration/")
-        || lower.contains("/journeys/")
-        || lower.contains("/visual/")
-        || lower.contains("lazyfs")
-        || lower.contains("soak")
-}
+/// Canonical heavy-test cost-tier classifier owned by `runners` (#4205, #4214).
+#[cfg(test)]
+use crate::runners::is_heavy_test;
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {
@@ -324,12 +242,9 @@ fn owed_count(
     tier: StressTier,
     deferred_heavy: &mut usize,
 ) -> Option<u32> {
-    let heavy = is_heavy_test(runner, &listed.test, test_file);
-    let unquarantined_runs = if heavy {
-        UNQUARANTINED_HEAVY_RUNS
-    } else {
-        UNQUARANTINED_LIGHTWEIGHT_RUNS
-    };
+    let exit_tier = quarantine::exit_tier_with_tags(runner, &listed.test, test_file, &listed.tags);
+    let heavy = exit_tier.is_heavy();
+    let unquarantined_runs = exit_tier.runs();
     let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
         Some(unquarantined_runs)
     } else if !listed_at_base.contains(&listed.test)
@@ -357,6 +272,26 @@ fn owed_count(
         .unwrap_or(0);
     let owed = count.saturating_sub(earned);
     (owed > 0).then_some(owed)
+}
+
+/// Pre-existing baseline failures listed in `ci/known-failures.toml` are
+/// excluded from synchronous `T2` stress (`--tier t2`, no-new-red ratchet mode)
+/// so a PR touching a shared test file is not blocked by an unrelated tracked
+/// baseline failure; `T3` and `all` stress runs still include them.
+fn read_t2_known_failures(
+    root: &Path,
+    tier: StressTier,
+) -> Result<BTreeMap<Runner, BTreeSet<String>>> {
+    let mut known: BTreeMap<Runner, BTreeSet<String>> = BTreeMap::new();
+    if tier != StressTier::T2 || !root.join(known_failures::MANIFEST).is_file() {
+        return Ok(known);
+    }
+    for entry in known_failures::read(root)? {
+        if let Some(runner) = Runner::from_name(&entry.runner) {
+            known.entry(runner).or_default().insert(entry.id);
+        }
+    }
+    Ok(known)
 }
 
 /// The tests the change from `base` to the workspace at `root` stresses,
@@ -387,6 +322,7 @@ fn select(
     } else {
         BTreeSet::new()
     };
+    let t2_known_failures = read_t2_known_failures(root, tier)?;
     let listed_in_the_change = quarantined(lists_in_the_change(root, &base)?);
     let base_listings = base_listings(root, runners, &base, saved, &lists)?;
     let packages = metadata::packages(runners.cargo, root)?;
@@ -414,7 +350,11 @@ fn select(
         };
         let listed_at_base = &base_listings[&runner];
         for listed in head {
-            if head_list.contains(&(runner, listed.test.clone())) {
+            if head_list.contains(&(runner, listed.test.clone()))
+                || t2_known_failures
+                    .get(&runner)
+                    .is_some_and(|ids| ids.contains(listed.test.as_str()))
+            {
                 continue;
             }
             let test_file = file(&root, &packages, &listed.location, &listed.test);
@@ -896,5 +836,40 @@ mod tests {
                 "expected lightweight T2 classification for `{raw}`"
             );
         }
+    }
+
+    #[test]
+    fn t2_stress_excludes_known_failures_while_t3_and_all_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci = dir.path().join("ci");
+        std::fs::create_dir_all(&ci).unwrap();
+        std::fs::write(
+            ci.join("known-failures.toml"),
+            r##"[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing baseline failure"
+"##,
+        )
+        .unwrap();
+
+        let t2 = read_t2_known_failures(dir.path(), StressTier::T2).unwrap();
+        assert!(
+            t2.get(&Runner::Nextest).is_some_and(|ids| ids.contains(
+                "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+            ))
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::T3)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::All)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

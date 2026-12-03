@@ -13,29 +13,29 @@
 
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
 
-use super::hook_call::called;
-use super::{Answer, On};
+use super::Answer;
+use super::hook_call::{HookTarget, called};
 use crate::staging::SetAside;
 
 /// The answer of an attempt whose handler answered `handled`, once each
 /// Record it is about to commit went through the Record stage's Hooks:
 /// `handled` when every call returned, else how the first that did not
 /// ended the attempt.
-pub(super) async fn passed(on: &On<'_>, handled: CrawlRequestHandled) -> Answer {
-    let label = on.leased.crawl_request.label.as_str();
-    let pushed = on.lease.set_aside();
+pub(super) async fn passed(target: HookTarget<'_>, handled: CrawlRequestHandled) -> Answer {
+    let label = target.leased.crawl_request.label.as_str();
+    let pushed = target.lease.set_aside();
     let records = pushed.iter().flat_map(SetAside::records);
     let mut ended = None;
     'records: for record in records {
-        for hook in on.hooks.on_record(label, &record.dataset) {
-            if let Some(answer) = called(on.hook_target(), hook, Some(record)).await {
+        for hook in target.hooks.on_record(label, &record.dataset) {
+            if let Some(answer) = called(target, hook, Some(record)).await {
                 ended = Some(answer);
                 break 'records;
             }
         }
     }
     if let Some(pushed) = pushed {
-        on.lease.put_back(pushed);
+        target.lease.put_back(pushed);
     }
     ended.unwrap_or(Answer::Handled(handled))
 }

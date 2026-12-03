@@ -32,6 +32,12 @@ pub(crate) const MANIFEST: &str = "ci/known-failures.toml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IssueRef(String);
 
+impl std::fmt::Display for IssueRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl IssueRef {
     fn parse(raw: RawIssue) -> Result<Self> {
         match raw {

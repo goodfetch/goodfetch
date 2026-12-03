@@ -504,6 +504,10 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.analysis]
+max_pending_bytes = 4
+budget_scope = "waiting"
+
 [settings.crawl.browser]
 page_reuse = true
 spare_page = "live"

@@ -127,6 +127,9 @@ pub(crate) struct Arguments {
     /// JUnit XML files or directories of `.xml` files collected so far.
     #[arg(long)]
     junit: Vec<PathBuf>,
+    /// Immutable per-invocation evidence directories containing `manifest.json` (`E1`).
+    #[arg(long = "evidence-dir")]
+    evidence_dirs: Vec<PathBuf>,
     /// Path to `ci/known-failures.toml` (defaults to the workspace's manifest).
     #[arg(long)]
     known_failures: Option<PathBuf>,
@@ -165,7 +168,17 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         None => known_failures::read(&environment.root)?,
     };
 
-    let junit_files = collect_xml_paths(&arguments.junit, environment)?;
+    let mut junit_files = collect_xml_paths(&arguments.junit, environment)?;
+    for dir in &arguments.evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        junit_files.extend(crate::junit::manifest::resolved_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+    }
+    junit_files.sort();
+    junit_files.dedup();
     let log_text = match &arguments.log {
         Some(path) => {
             let resolved = environment.path(path);
@@ -350,25 +363,8 @@ fn detect_infra_fault(input: &BreakerInput<'_>) -> Option<InfraFault> {
 }
 
 fn collect_xml_paths(inputs: &[PathBuf], environment: &Environment) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for raw in inputs {
-        let path = environment.path(raw);
-        if path.is_dir() {
-            for entry in std::fs::read_dir(&path)
-                .with_context(|| format!("reading JUnit directory {}", path.display()))?
-            {
-                let entry = entry?;
-                let child = entry.path();
-                if child.extension().is_some_and(|ext| ext == "xml") {
-                    files.push(child);
-                }
-            }
-        } else if path.exists() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
+    let resolved: Vec<PathBuf> = inputs.iter().map(|raw| environment.path(raw)).collect();
+    super::collect_xml_files(&resolved)
 }
 
 fn canonical_test_id(test: &str) -> String {

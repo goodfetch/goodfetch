@@ -278,32 +278,69 @@ fn browser_name(browser: BrowserName) -> &'static str {
     }
 }
 
+/// Per-OS default user data directory subpaths for a Chromium-family browser.
+#[derive(Clone, Copy)]
+struct DefaultDataSubpaths {
+    macos: &'static str,
+    windows: &'static str,
+    linux: &'static str,
+}
+
+/// Every [`BrowserName`] variant for default-profile safety inspection.
+const KNOWN_BROWSERS: [BrowserName; 6] = [
+    BrowserName::Chrome,
+    BrowserName::Chromium,
+    BrowserName::Edge,
+    BrowserName::Brave,
+    BrowserName::Firefox,
+    BrowserName::Safari,
+];
+
+/// Additional Chrome release-channel directories under the Linux config root.
+const LINUX_EXTRA_CHROME_DIRS: &[&str] = &["google-chrome-beta", "google-chrome-unstable"];
+
+/// Single exhaustive map of OS default user data directory subpaths per
+/// [`BrowserName`]. Adding a new `BrowserName` variant fails compilation here
+/// until its default directories are classified.
+const fn default_data_subpaths(browser: BrowserName) -> Option<DefaultDataSubpaths> {
+    match browser {
+        BrowserName::Chrome => Some(DefaultDataSubpaths {
+            macos: "Library/Application Support/Google/Chrome",
+            windows: "Google/Chrome/User Data",
+            linux: "google-chrome",
+        }),
+        BrowserName::Chromium => Some(DefaultDataSubpaths {
+            macos: "Library/Application Support/Chromium",
+            windows: "Chromium/User Data",
+            linux: "chromium",
+        }),
+        BrowserName::Edge => Some(DefaultDataSubpaths {
+            macos: "Library/Application Support/Microsoft Edge",
+            windows: "Microsoft/Edge/User Data",
+            linux: "microsoft-edge",
+        }),
+        BrowserName::Brave => Some(DefaultDataSubpaths {
+            macos: "Library/Application Support/BraveSoftware/Brave-Browser",
+            windows: "BraveSoftware/Brave-Browser/User Data",
+            linux: "BraveSoftware/Brave-Browser",
+        }),
+        BrowserName::Firefox | BrowserName::Safari => None,
+    }
+}
+
 /// Returns the OS default user data directory for `browser`, when known.
 #[expect(
     clippy::disallowed_methods,
     reason = "reads HOME/XDG_CONFIG_HOME/LOCALAPPDATA purely for path lookup inside blocking inspection"
 )]
 pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
+    let subpaths = default_data_subpaths(browser)?;
     if cfg!(target_os = "macos") {
         let home = PathBuf::from(std::env::var("HOME").ok()?);
-        let rel = match browser {
-            BrowserName::Chrome => "Library/Application Support/Google/Chrome",
-            BrowserName::Chromium => "Library/Application Support/Chromium",
-            BrowserName::Edge => "Library/Application Support/Microsoft Edge",
-            BrowserName::Brave => "Library/Application Support/BraveSoftware/Brave-Browser",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
-        Some(home.join(rel))
+        Some(home.join(subpaths.macos))
     } else if cfg!(windows) {
         let local = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?);
-        let rel = match browser {
-            BrowserName::Chrome => "Google/Chrome/User Data",
-            BrowserName::Chromium => "Chromium/User Data",
-            BrowserName::Edge => "Microsoft/Edge/User Data",
-            BrowserName::Brave => "BraveSoftware/Brave-Browser/User Data",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
-        Some(local.join(rel))
+        Some(local.join(subpaths.windows))
     } else {
         let config_root = std::env::var("XDG_CONFIG_HOME")
             .ok()
@@ -314,14 +351,7 @@ pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
                     .ok()
                     .map(|h| PathBuf::from(h).join(".config"))
             })?;
-        let rel = match browser {
-            BrowserName::Chrome => "google-chrome",
-            BrowserName::Chromium => "chromium",
-            BrowserName::Edge => "microsoft-edge",
-            BrowserName::Brave => "BraveSoftware/Brave-Browser",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
-        Some(config_root.join(rel))
+        Some(config_root.join(subpaths.linux))
     }
 }
 
@@ -334,40 +364,40 @@ pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
 fn is_default_browser_data_dir(path: &Path) -> bool {
     let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut defaults: Vec<PathBuf> = Vec::new();
-    let linux_subpaths = [
-        "google-chrome",
-        "google-chrome-beta",
-        "google-chrome-unstable",
-        "chromium",
-        "microsoft-edge",
-        "BraveSoftware/Brave-Browser",
-    ];
+    let linux_subpaths = || {
+        KNOWN_BROWSERS
+            .into_iter()
+            .filter_map(default_data_subpaths)
+            .map(|subpaths| subpaths.linux)
+            .chain(LINUX_EXTRA_CHROME_DIRS.iter().copied())
+    };
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         let xdg = PathBuf::from(xdg);
-        for sub in linux_subpaths {
-            defaults.push(xdg.join(sub));
-        }
+        defaults.extend(linux_subpaths().map(|sub| xdg.join(sub)));
     }
     if let Ok(home) = std::env::var("HOME") {
         let home = PathBuf::from(home);
         // Linux defaults
-        for sub in linux_subpaths {
-            defaults.push(home.join(".config").join(sub));
-        }
+        let config = home.join(".config");
+        defaults.extend(linux_subpaths().map(|sub| config.join(sub)));
         // macOS defaults
-        defaults.push(home.join("Library/Application Support/Google/Chrome"));
-        defaults.push(home.join("Library/Application Support/Chromium"));
-        defaults.push(home.join("Library/Application Support/Microsoft Edge"));
-        defaults.push(home.join("Library/Application Support/BraveSoftware/Brave-Browser"));
+        defaults.extend(
+            KNOWN_BROWSERS
+                .into_iter()
+                .filter_map(default_data_subpaths)
+                .map(|subpaths| home.join(subpaths.macos)),
+        );
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let local = PathBuf::from(local);
-        defaults.push(local.join("Google/Chrome/User Data"));
-        defaults.push(local.join("Chromium/User Data"));
-        defaults.push(local.join("Microsoft/Edge/User Data"));
-        defaults.push(local.join("BraveSoftware/Brave-Browser/User Data"));
+        defaults.extend(
+            KNOWN_BROWSERS
+                .into_iter()
+                .filter_map(default_data_subpaths)
+                .map(|subpaths| local.join(subpaths.windows)),
+        );
     }
     defaults.into_iter().any(|candidate| {
         let cand = std::fs::canonicalize(&candidate).unwrap_or(candidate);

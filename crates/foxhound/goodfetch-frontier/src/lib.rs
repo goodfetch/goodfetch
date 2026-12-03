@@ -29,6 +29,8 @@ mod identity;
 mod invariants;
 pub mod lastmod_trust;
 mod learn;
+#[cfg(test)]
+mod metamorphic;
 pub mod payload;
 mod politeness;
 mod queues;
@@ -59,10 +61,8 @@ pub use behind::Lesson;
 pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};
 pub use domain_key::{DomainKeys, host_of};
 pub use identity::{
-    Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, admit_reached,
-    canonical_identity, declared_key_of, ensure_forget_indexes, forget_stale, fuzz_url_key,
-    hold_reached, read_lookup, redirect_hop, redirect_reached, rewrite, stamp_unseen_visited,
-    touch_visited, url_key, visit_pending,
+    Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, VisitedStore,
+    canonical_identity, declared_key_of, fuzz_url_key, url_key,
 };
 pub use invariants::Invariants;
 pub use learn::{

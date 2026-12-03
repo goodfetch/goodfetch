@@ -52,3 +52,27 @@ fn a_late_close_leaves_a_body_being_judged_alone() {
         (vec![1], None, vec![1], vec![2])
     );
 }
+
+#[test]
+fn judging_and_judged_clear_answered_for_ending_run() {
+    use crate::runs::ActiveEffects;
+
+    let mut book = Book::new(ActiveEffects::default());
+    let (client, _handle) = Client::new();
+    let owner = Owner {
+        client,
+        attempt: None,
+    };
+    book.record_answered("ns".to_owned(), "k1".to_owned(), owner.clone());
+    assert!(!book.idle());
+
+    let entries = book.judging();
+    assert_eq!(entries, Vec::<i64>::new());
+    assert!(book.idle());
+
+    book.record_answered("ns".to_owned(), "k2".to_owned(), owner);
+    assert!(!book.idle());
+    let cut = book.judged(&[]);
+    assert!(cut.is_empty());
+    assert!(book.idle());
+}

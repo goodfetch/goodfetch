@@ -204,7 +204,7 @@ impl CertificateExceptions {
     }
 
     /// The owner bound to this Run's certificate exceptions, if any.
-    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+    pub(super) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
         self.reached.state_owner()
     }
 

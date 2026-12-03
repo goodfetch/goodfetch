@@ -57,7 +57,6 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
             caching: None,
             trace: None,
         },
-        pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         files: Mutex::new(None),
@@ -108,7 +107,7 @@ pub(crate) fn hold_serving(
     session: &SessionInterception,
 ) -> PageInterception {
     let state = Arc::new(state_of(session, Some(LeftFailure::default())));
-    PageInterception::joined(page, &state)
+    PageInterception::joined(page, &session.pending, &state)
 }
 
 /// The side of the interception of a Session `session-1`, held by its
@@ -137,7 +136,7 @@ fn a_page_that_closes_before_load_gives_back_its_navigations_permit() {
     let (page, session) = page_and_session();
     let held = hold_page(&page, &session);
     held.state.navigation.started("http://a.test/#top");
-    let carried = held.state.pending.take("http://a.test/");
+    let carried = session.pending.take("http://a.test/");
     let released = Arc::new(AtomicBool::new(false));
     let releasing = Arc::clone(&released);
     held.state
@@ -150,7 +149,7 @@ fn a_page_that_closes_before_load_gives_back_its_navigations_permit() {
         (
             carried.is_some_and(|carried| Arc::ptr_eq(&carried, &held.state)),
             released.load(Ordering::SeqCst),
-            held.state.pending.any(),
+            session.pending.any(),
         ),
         (true, true, false)
     );
@@ -238,8 +237,8 @@ fn a_pending_navigation_is_taken_once() {
     let held = hold_page(&page, &session);
     held.state.navigation.started("http://a.test/");
 
-    let first = held.state.pending.take("http://a.test/#top");
-    let second = held.state.pending.take("http://a.test/");
+    let first = session.pending.take("http://a.test/#top");
+    let second = session.pending.take("http://a.test/");
 
     assert_eq!((first.is_some(), second.is_some()), (true, false));
 }

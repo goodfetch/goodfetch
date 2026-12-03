@@ -68,7 +68,7 @@ async function conformance(
   return (await run.exit).code;
 }
 
-describe("the case-log reporter", () => {
+describe("the case-log reporter", { tags: ["hermetic"] }, () => {
   test("writes one entry per case run, with each check and no outcome", async ({
     processes,
     testEnv,

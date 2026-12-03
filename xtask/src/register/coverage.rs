@@ -1,6 +1,6 @@
 //! `xtask register coverage`, the last step of ADR 0072's coverage job: adds
 //! up the job's lcov reports and compares the project's line coverage with the
-//! `coverage.project` row of TESTING.md's Quality register. A fall past the
+//! `coverage.project` row of `ci/quality-register.toml`. A fall past the
 //! tolerance opens or updates one `needs-triage` issue, as `xtask budgets`
 //! does, and so does a row with no figure yet, naming its first one. No figure
 //! fails it or any merge: only a report or a row it cannot read does.
@@ -22,7 +22,7 @@ use crate::environment::Environment;
 use crate::issues::{Issues, Label};
 use crate::{github, output};
 
-use super::document::{self, FILE as TESTING, MEASURED, Register};
+use super::manifest::{self, MANIFEST, QualityRegister};
 
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
@@ -81,25 +81,21 @@ struct Report {
 }
 
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
-    let testing = environment.root.join(TESTING);
-    let text = std::fs::read_to_string(&testing)
-        .with_context(|| format!("reading {}", testing.display()))?;
-    let today = Register::read(&text).and_then(|register| {
-        register
-            .measured
-            .iter()
-            .find(|row| row.counter() == Some(ROW))
-            .map(|row| row.cell("Today").to_owned())
-    });
+    let manifest_path = environment.root.join(MANIFEST);
+    let text = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let register = QualityRegister::parse(&text)
+        .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    let row = register.row(ROW).cloned();
     let (reports, mut findings) = read_reports(&environment.path(&arguments.reports))?;
-    if today.is_none() {
+    if row.is_none() {
         findings.push(Finding::new(
             "coverage-row-missing",
             ROW,
-            format!("{TESTING}'s Measured table has no such row"),
+            format!("{MANIFEST} has no such row"),
         ));
     }
-    let Some(today) = today.filter(|_| findings.is_empty()) else {
+    let Some(row) = row.filter(|_| findings.is_empty()) else {
         return Ok(check::report(&findings));
     };
     let total = reports
@@ -107,16 +103,16 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         .try_fold(Lines::default(), |total, report| total.plus(report.lines))
         .context("adding up the reports' lines")?;
     let figure = total.percent();
-    let recorded = document::figure(&today);
+    let (recorded, today_display) = row.today_summary();
     output::line(&format!(
-        "{ROW}: {figure:.2} % of {} lines, the row holds {today}",
+        "{ROW}: {figure:.2} % of {} lines, the row holds {today_display}",
         total.found
     ));
     if arguments.write && recorded.is_none_or(|recorded| figure > recorded) {
-        let written = document::with_cell(&text, MEASURED, ROW, "Today", &format!("{figure:.2} %"))
-            .with_context(|| format!("writing {ROW} in {}", testing.display()))?;
-        std::fs::write(&testing, written)
-            .with_context(|| format!("writing {}", testing.display()))?;
+        let written = manifest::update_row_today_value(&text, ROW, figure, Some("%"))
+            .with_context(|| format!("writing {ROW} in {}", manifest_path.display()))?;
+        std::fs::write(&manifest_path, written)
+            .with_context(|| format!("writing {}", manifest_path.display()))?;
         output::line(&format!("wrote {figure:.2} % in {ROW}"));
         return Ok(ExitCode::SUCCESS);
     }
@@ -200,7 +196,7 @@ fn lines(report: &str) -> Option<Lines> {
 fn fall_body(figure: f64, recorded: f64, reports: &[Report]) -> String {
     format!(
         "The coverage job measured {figure:.2} % of the project's lines, under the {recorded:.2} % \
-         of `{ROW}` in {TESTING}'s Quality register and past its tolerance of 0.5 %. Read the \
+         of `{ROW}` in `{MANIFEST}` and past its tolerance of 0.5 %. Read the \
          run's `coverage-report` for what no test runs now (ADR 0072). No merge fails on this.\n\n\
          {}",
         table(reports)
@@ -210,7 +206,7 @@ fn fall_body(figure: f64, recorded: f64, reports: &[Report]) -> String {
 fn first_body(figure: f64, reports: &[Report]) -> String {
     format!(
         "The coverage job measured {figure:.2} % of the project's lines, and `{ROW}` in \
-         {TESTING}'s Quality register has no figure yet. In a pull request, unpack the run's \
+         `{MANIFEST}` has no figure yet. In a pull request, unpack the run's \
          `coverage-report` into `target/coverage` and run `xtask register coverage --reports \
          target/coverage --write`, which writes it in the row. Later runs compare with it.\n\n{}",
         table(reports)

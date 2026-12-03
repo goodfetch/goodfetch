@@ -434,6 +434,12 @@ pub struct ExplainedSetting {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub inactive: Vec<String>,
+    /// Derived context for the effective value, when two settings combine into
+    /// a concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`
+    /// reporting `at most N requests download at once`; spec #2194).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub note: Option<String>,
 }
 
 /// What `config.explain` answers and `config explain --json` prints:

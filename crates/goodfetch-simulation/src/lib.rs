@@ -19,9 +19,11 @@
 mod harness;
 mod network;
 mod seeds;
+mod swarm;
 
 pub use harness::{Fault, Host, Injection, Simulation};
 pub use network::{connect, listen};
+pub use swarm::{FaultKind, SWARM_T3_VARIABLE, SwarmConfig};
 /// The version of turmoil the Simulation pins, for scenarios that inject
 /// its faults and read its time.
 pub use turmoil;

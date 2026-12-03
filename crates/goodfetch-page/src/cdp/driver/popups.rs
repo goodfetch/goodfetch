@@ -119,6 +119,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Popups {
+    /// Registers `handler` for `context`, once for the context: a later
+    /// handler for the same context changes nothing.
+    fn follow(&self, context: &browser::BrowserContextID, handler: OnPopup) {
+        lock(&self.contexts)
+            .entry(context.clone())
+            .or_insert(handler);
+    }
+
+    /// The registered popup handler for `context`, if any.
+    fn handler_of(&self, context: Option<&browser::BrowserContextID>) -> Option<OnPopup> {
+        lock(&self.contexts).get(context?).cloned()
+    }
+
     /// Whether the engine attached `session` to `target` itself, or is
     /// attaching to `target`.
     fn owns(&self, target: &target::TargetID, session: &TargetSession) -> bool {
@@ -284,15 +297,13 @@ impl PageDriver {
     /// Hands the popups of the page's browser context to `handler`, once for
     /// the context: a later handler for the same context changes nothing.
     pub(crate) fn follow_popups(&self, handler: OnPopup) {
-        lock(&self.browser.state.popups.contexts)
-            .entry(self.context.clone())
-            .or_insert(handler);
+        self.browser.state.popups.follow(&self.context, handler);
     }
 
     /// The driver of a popup of the browser context `context`, which the
     /// browser attached on `session` and whose target is `popup`, prepared
     /// as every page is; its Session's proxy is the one
-    /// [`Self::for_session`] gives it.
+    /// [`Self::with_egress`] gives it.
     async fn popup(
         browser: Browser,
         session: TargetSession,
@@ -313,13 +324,6 @@ impl PageDriver {
             popup,
         ))
     }
-
-    /// This driver with its Session's `egress`, whose challenges it
-    /// answers.
-    pub(crate) fn for_session(mut self, egress: super::SessionEgress) -> Self {
-        Arc::make_mut(&mut self.shared).egress = egress;
-        self
-    }
 }
 
 /// The page target `attached` waits for the engine: a popup a Session's
@@ -335,10 +339,10 @@ pub(super) async fn attach(browser: Browser, attached: target::AttachedToTargetE
     if !waiting && browser.state.popups.owns(&info.target_id, &session) {
         return;
     }
-    let handler = info
-        .browser_context_id
-        .as_ref()
-        .and_then(|context| lock(&browser.state.popups.contexts).get(context).cloned());
+    let handler = browser
+        .state
+        .popups
+        .handler_of(info.browser_context_id.as_ref());
     let (opener, handler, context, is_lent_created) =
         match (info.opener_id, handler, info.browser_context_id) {
             (Some(opener), Some(handler), Some(context)) => {

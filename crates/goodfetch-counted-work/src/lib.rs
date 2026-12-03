@@ -557,6 +557,10 @@ rows! {
     /// `C5.charset_refetches`: a second GET sent to verify whether a chunked or
     /// content-coded document on the charset path was cut (ADR 0118, #1783).
     CharsetRefetches => "C5.charset_refetches", "intercepted_request", "charset_refetches";
+    /// `C5.observed_body_reads`: a response body read for a page's registered
+    /// response observer (`Network.getResponseBody` or staged wire bytes; 0 on
+    /// pages with no observer, ADR 0140, #2381).
+    ObservedBodyReads => "C5.observed_body_reads", "intercepted_request", "observed_body_reads";
 }
 
 /// The counts of one engine's Counted work, shared by every clone. A thread

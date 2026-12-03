@@ -21,6 +21,10 @@
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
 )]
 #![expect(
+    clippy::disallowed_types,
+    reason = "integration test opens a loopback WebSocket to real Chrome for Testing (ADR 0060)"
+)]
+#![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
@@ -38,6 +42,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
@@ -48,129 +53,127 @@ use goodfetch_engine::transport::{
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::runtime;
+use goodfetch_test_support::{
+    CertifiedFakeCdp, TestEnv, browser_cache, chrome_for_testing_debugged, runtime,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
 
-use crate::session_counts::session::{Page, RUN, answered, dependencies, engine};
+use crate::session_counts::session::{RUN, dependencies, engine};
 
-/// Simulated crawler-owned Chromium browser that answers CDP commands over
-/// the `run.borrow()` JSON-RPC relay and records every command sent to it.
+const BORROW_PAGE_URL: &str = "data:text/html,%3C!doctype%20html%3E%3Chtml%3E%3Chead%3E%3Ctitle%3ECrawler%20page%3C%2Ftitle%3E%3C%2Fhead%3E%3Cbody%3E%3Cmain%3ECrawler%20page%3C%2Fmain%3E%3Cinput%20id%3D%22password%22%20type%3D%22password%22%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
+
+fn live_runtime() -> goodfetch_runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("live tokio runtime")
+}
+
+/// Simulated crawler-owned Chromium browser backed by [`CertifiedFakeCdp`]
+/// that answers CDP commands over the `run.borrow()` JSON-RPC relay and
+/// records every command sent to it.
 #[derive(Clone)]
 struct FakeCrawlerBrowser {
     state: Arc<Mutex<FakeBrowserState>>,
 }
 
 struct FakeBrowserState {
-    default_context: String,
-    targets: BTreeMap<String, String>,
+    cdp: CertifiedFakeCdp,
     attached: BTreeMap<String, String>,
-    next_session: u32,
-    page: Page,
-    seen_methods: Vec<String>,
+    targets: Vec<String>,
 }
 
 impl FakeCrawlerBrowser {
-    fn new(default_context: &str, targets: &[(&str, &str)]) -> Self {
-        let mut map = BTreeMap::new();
-        for (tid, ctx) in targets {
-            map.insert((*tid).to_owned(), (*ctx).to_owned());
+    /// Creates a [`CertifiedFakeCdp`]-backed crawler browser with `default_count`
+    /// targets in the default context and `incognito_count` targets in a second
+    /// browser context.
+    fn new(default_count: usize, incognito_count: usize) -> Self {
+        let mut cdp = CertifiedFakeCdp::new();
+        let incognito_context = if incognito_count > 0 {
+            cdp.handle_raw(r#"{"id":2,"method":"Target.createBrowserContext","params":{}}"#)
+                .messages
+                .into_iter()
+                .find_map(|m| m["result"]["browserContextId"].as_str().map(str::to_owned))
+                .expect("browserContextId")
+        } else {
+            String::new()
+        };
+        let mut next_id = 3u64;
+        let mut targets = Vec::new();
+        for _ in 0..default_count {
+            let req = json!({
+                "id": next_id,
+                "method": "Target.createTarget",
+                "params": { "url": "https://example.test/" },
+            });
+            next_id += 1;
+            let tid = cdp
+                .handle_raw(&req.to_string())
+                .messages
+                .into_iter()
+                .find_map(|m| m["result"]["targetId"].as_str().map(str::to_owned))
+                .expect("targetId");
+            targets.push(tid);
+        }
+        for _ in 0..incognito_count {
+            let req = json!({
+                "id": next_id,
+                "method": "Target.createTarget",
+                "params": {
+                    "url": "https://example.test/",
+                    "browserContextId": incognito_context,
+                },
+            });
+            next_id += 1;
+            let tid = cdp
+                .handle_raw(&req.to_string())
+                .messages
+                .into_iter()
+                .find_map(|m| m["result"]["targetId"].as_str().map(str::to_owned))
+                .expect("targetId");
+            targets.push(tid);
         }
         Self {
             state: Arc::new(Mutex::new(FakeBrowserState {
-                default_context: default_context.to_owned(),
-                targets: map,
+                cdp,
                 attached: BTreeMap::new(),
-                next_session: 1,
-                page: Page::blank(),
-                seen_methods: Vec::new(),
+                targets,
             })),
         }
     }
 
-    /// Processes one raw CDP JSON command from the engine and returns the raw
-    /// CDP JSON response string.
+    async fn target(&self, index: usize) -> String {
+        self.state.lock().await.targets[index].clone()
+    }
+
+    /// Processes one raw CDP JSON command from the engine through
+    /// [`CertifiedFakeCdp`] and returns the raw CDP JSON response string.
     async fn handle_command(&self, raw: &str) -> String {
         let cmd: Value = serde_json::from_str(raw).expect("CDP command is JSON");
         let method = cmd["method"].as_str().expect("CDP command names method");
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
         let mut state = self.state.lock().await;
-        state.seen_methods.push(method.to_owned());
 
-        let mut answer = match method {
-            "Browser.getVersion" => json!({
-                "result": {
-                    "protocolVersion": "1.3",
-                    "product": "Chrome/135.0.7049.0",
-                    "revision": "0",
-                    "userAgent": "Chrome/135.0.7049.0",
-                    "jsVersion": "0",
-                }
-            }),
-            "Target.getBrowserContexts" => {
-                let mut others: Vec<String> = state
-                    .targets
-                    .values()
-                    .filter(|c| **c != state.default_context)
-                    .cloned()
-                    .collect();
-                others.sort();
-                others.dedup();
-                json!({
-                    "result": {
-                        "browserContextIds": others,
-                        "defaultBrowserContextId": state.default_context,
-                    }
-                })
-            }
-            "Target.getTargetInfo" => {
-                let tid = params
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("target-a1");
-                let ctx = state
-                    .targets
-                    .get(tid)
-                    .cloned()
-                    .unwrap_or_else(|| state.default_context.clone());
-                json!({
-                    "result": {
-                        "targetInfo": {
-                            "targetId": tid,
-                            "type": "page",
-                            "title": "Crawler page",
-                            "url": "https://example.test/",
-                            "attached": true,
-                            "canAccessOpener": false,
-                            "browserContextId": ctx,
-                        }
-                    }
-                })
-            }
-            "Target.attachToTarget" => {
-                let tid = params
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("target-a1")
-                    .to_owned();
-                let sid = format!("cdp-sid-{tid}-{}", state.next_session);
-                state.next_session += 1;
-                state.attached.insert(tid, sid.clone());
-                json!({ "result": { "sessionId": sid } })
-            }
-            "Target.detachFromTarget" | "Target.closeTarget" => {
-                json!({ "result": { "success": true } })
-            }
-            _ => match answered(method, &params, &mut state.page) {
-                Ok((result, _)) => json!({ "result": result }),
-                Err(error) => json!({ "error": error }),
-            },
-        };
-        answer["id"] = cmd["id"].clone();
-        if let Some(session) = cmd.get("sessionId") {
-            answer["sessionId"] = session.clone();
+        let exchange = state.cdp.handle_raw(raw);
+        let reply = exchange
+            .messages
+            .into_iter()
+            .find(|m| m.get("id").is_some())
+            .expect("CDP response carries id");
+        if method == "Target.attachToTarget"
+            && let (Some(tid), Some(sid)) = (
+                params.get("targetId").and_then(Value::as_str),
+                reply["result"]["sessionId"].as_str(),
+            )
+        {
+            state.attached.insert(tid.to_owned(), sid.to_owned());
         }
-        answer.to_string()
+        reply.to_string()
     }
 
     async fn session_for_target(&self, target_id: &str) -> Option<String> {
@@ -178,7 +181,133 @@ impl FakeCrawlerBrowser {
     }
 
     async fn seen_methods(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .await
+            .cdp
+            .received()
+            .iter()
+            .map(|cmd| cmd.method.clone())
+            .collect()
+    }
+}
+
+/// Real Chromium browser backed by pinned `chrome_for_testing_debugged`,
+/// bridging `$/borrow_command` JSON-RPC relay frames to Chrome's loopback
+/// browser WebSocket while recording every method sent (`F12`).
+#[derive(Clone)]
+struct RealChromeBrowser {
+    state: Arc<Mutex<RealChromeState>>,
+}
+
+struct RealChromeState {
+    ws: WebSocketStream<TcpStream>,
+    seen_methods: Vec<String>,
+    next_setup_id: u64,
+}
+
+impl RealChromeBrowser {
+    async fn connect(ws_url: &str) -> Self {
+        let parsed = Url::parse(ws_url).expect("valid Chrome WS URL");
+        let host = parsed.host_str().expect("Chrome WS host");
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let stream = TcpStream::connect((host, port))
+            .await
+            .expect("connect to Chrome WS");
+        let (ws, _) = tokio_tungstenite::client_async(ws_url, stream)
+            .await
+            .expect("Chrome WS handshake");
+        Self {
+            state: Arc::new(Mutex::new(RealChromeState {
+                ws,
+                seen_methods: Vec::new(),
+                next_setup_id: 100_000,
+            })),
+        }
+    }
+
+    async fn send_setup(&self, method: &str, params: Value) -> Value {
+        let mut state = self.state.lock().await;
+        let id = state.next_setup_id;
+        state.next_setup_id += 1;
+        let req = json!({ "id": id, "method": method, "params": params });
+        state
+            .ws
+            .send(Message::Text(req.to_string().into()))
+            .await
+            .expect("send setup CDP command");
+        loop {
+            let msg = state
+                .ws
+                .next()
+                .await
+                .expect("Chrome WS open")
+                .expect("Chrome WS frame");
+            if let Message::Text(text) = msg {
+                let parsed: Value = serde_json::from_str(&text).expect("Chrome CDP JSON");
+                if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&self, raw: &str) -> String {
+        let cmd: Value = serde_json::from_str(raw).expect("CDP command is JSON");
+        let id = cmd["id"].as_u64().expect("CDP command carries id");
+        let method = cmd["method"].as_str().expect("CDP command names method");
+        let mut state = self.state.lock().await;
+        state.seen_methods.push(method.to_owned());
+        state
+            .ws
+            .send(Message::Text(raw.to_owned().into()))
+            .await
+            .expect("forward CDP command to Chrome");
+        loop {
+            let msg = state
+                .ws
+                .next()
+                .await
+                .expect("Chrome WS open")
+                .expect("Chrome WS frame");
+            if let Message::Text(text) = msg {
+                let parsed: Value = serde_json::from_str(&text).expect("Chrome CDP JSON");
+                if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                    return text.to_string();
+                }
+            }
+        }
+    }
+
+    async fn seen_methods(&self) -> Vec<String> {
         self.state.lock().await.seen_methods.clone()
+    }
+}
+
+#[derive(Clone)]
+enum CrawlerBrowser {
+    Fake(FakeCrawlerBrowser),
+    Real(RealChromeBrowser),
+}
+
+impl From<FakeCrawlerBrowser> for CrawlerBrowser {
+    fn from(browser: FakeCrawlerBrowser) -> Self {
+        Self::Fake(browser)
+    }
+}
+
+impl From<RealChromeBrowser> for CrawlerBrowser {
+    fn from(browser: RealChromeBrowser) -> Self {
+        Self::Real(browser)
+    }
+}
+
+impl CrawlerBrowser {
+    async fn handle_command(&self, raw: &str) -> String {
+        match self {
+            Self::Fake(b) => b.handle_command(raw).await,
+            Self::Real(b) => b.handle_command(raw).await,
+        }
     }
 }
 
@@ -188,7 +317,7 @@ struct BorrowRpcClient {
     reader: BufReader<ConnectionReader>,
     writer: ConnectionWriter,
     next_id: u64,
-    relays: BTreeMap<u64, FakeCrawlerBrowser>,
+    relays: BTreeMap<u64, CrawlerBrowser>,
     buffered_notifications: VecDeque<Value>,
     buffered_replies: BTreeMap<u64, Value>,
     auto_credit: bool,
@@ -331,9 +460,13 @@ impl BorrowRpcClient {
 
     /// Starts `run.borrow`, grants initial credits, relays CDP frames until
     /// `$/borrow_ready` arrives, and returns `(call_id, ready_params)`.
-    async fn start_borrow(&mut self, params: Value, browser: FakeCrawlerBrowser) -> (u64, Value) {
+    async fn start_borrow(
+        &mut self,
+        params: Value,
+        browser: impl Into<CrawlerBrowser>,
+    ) -> (u64, Value) {
         let id = self.send_request("run.borrow", params).await;
-        self.relays.insert(id, browser);
+        self.relays.insert(id, browser.into());
         self.grant_credits(id, 64).await;
         loop {
             if let Some(pos) = self.buffered_notifications.iter().position(|n| {
@@ -380,11 +513,16 @@ fn provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
 /// Covers: story:5-70, error:secret_input_refused, error:session_not_savable
 #[test]
 fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secrets_and_save() {
-    let home = tempfile::tempdir().unwrap();
-    let (launcher, _browsers) = Launcher::scripted(None);
-    let eng = engine(Metrics::none(), launcher);
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let profile_dir = env.home().join("borrow-chrome-profile");
+    std::fs::create_dir_all(&profile_dir).expect("borrow profile dir");
+    let debugged = chrome_for_testing_debugged(&env, &cache, &profile_dir, &[] as &[&str])
+        .expect("debugged Chrome for Testing starts");
+    let chrome_url = debugged.url.clone();
+    let eng = engine(Metrics::none(), Launcher::Executable);
 
-    runtime().block_on(async {
+    live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut client = BorrowRpcClient::connect(&dialer).await;
@@ -410,36 +548,63 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
                 "run.start failed: {started}"
             );
 
-            let browser = FakeCrawlerBrowser::new(
-                "ctx-default",
-                &[
-                    ("target-a1", "ctx-default"),
-                    ("target-a2", "ctx-default"),
-                    ("target-b1", "ctx-incognito"),
-                ],
-            );
+            let browser = RealChromeBrowser::connect(&chrome_url).await;
+            let t1 = browser
+                .send_setup("Target.createTarget", json!({ "url": BORROW_PAGE_URL }))
+                .await;
+            let target_a1 = t1["result"]["targetId"].as_str().unwrap().to_owned();
+            let t1_info = browser
+                .send_setup("Target.getTargetInfo", json!({ "targetId": target_a1 }))
+                .await;
+            let default_ctx = t1_info["result"]["targetInfo"]["browserContextId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
 
-            // Borrow page in ctx-default.
+            let t2 = browser
+                .send_setup("Target.createTarget", json!({ "url": BORROW_PAGE_URL }))
+                .await;
+            let target_a2 = t2["result"]["targetId"].as_str().unwrap().to_owned();
+
+            let inc = browser
+                .send_setup("Target.createBrowserContext", json!({}))
+                .await;
+            let incognito_ctx = inc["result"]["browserContextId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let t3 = browser
+                .send_setup(
+                    "Target.createTarget",
+                    json!({
+                        "url": BORROW_PAGE_URL,
+                        "browserContextId": incognito_ctx,
+                    }),
+                )
+                .await;
+            let incognito_target = t3["result"]["targetId"].as_str().unwrap().to_owned();
+
+            // Borrow page in default context.
             let (borrow_a1, ready_a1) = client
                 .start_borrow(
                     json!({
                         "run_id": RUN,
                         "browser": "chromium",
-                        "target_id": "target-a1",
+                        "target_id": target_a1,
                     }),
                     browser.clone(),
                 )
                 .await;
             let session_a = ready_a1["session_id"].as_str().unwrap().to_owned();
             let page_a1 = ready_a1["page_id"].as_str().unwrap().to_owned();
-            assert_eq!(ready_a1["browser_context_id"], json!("ctx-default"));
+            assert_eq!(ready_a1["browser_context_id"], json!(default_ctx));
 
             // Borrowing a second page in the same context joins the same Session.
             let (borrow_a2, ready_a2) = client
                 .start_borrow(
                     json!({
                         "run_id": RUN,
-                        "target_id": "target-a2",
+                        "target_id": target_a2,
                     }),
                     browser.clone(),
                 )
@@ -452,17 +617,14 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
                 .start_borrow(
                     json!({
                         "run_id": RUN,
-                        "target_id": "target-b1",
+                        "target_id": incognito_target,
                     }),
                     browser.clone(),
                 )
                 .await;
             let session_b = incognito_ready["session_id"].as_str().unwrap().to_owned();
             assert_ne!(session_b, session_a);
-            assert_eq!(
-                incognito_ready["browser_context_id"],
-                json!("ctx-incognito")
-            );
+            assert_eq!(incognito_ready["browser_context_id"], json!(incognito_ctx));
 
             // Collie's calls act on the borrowed page and results are marked unguarded.
             let formats = client
@@ -483,7 +645,7 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
             let client_own = browser
                 .handle_command(r#"{"id":999,"method":"Browser.getVersion","params":{}}"#)
                 .await;
-            assert!(client_own.contains("Chrome/135"));
+            assert!(client_own.contains("Chrome/"));
 
             // Secret placeholder on a borrowed page raises secret_input_refused.
             let secret_fill = client
@@ -554,7 +716,7 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
             );
 
             // Provenance marks borrowed results as unguarded.
-            let prov = provenance_entries(home.path(), RUN);
+            let prov = provenance_entries(env.home(), RUN);
             assert!(
                 prov.iter()
                     .any(|entry| entry.get("unguarded") == Some(&json!(true))),
@@ -574,20 +736,20 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
             client.close().await;
         };
         let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
-            ..dependencies(home.path())
+            clock: Clock::system(),
+            ..dependencies(env.home())
         };
         let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver,);
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
+    let _ = debugged.process.stop();
 }
 
 /// Covers: story:5-70
 #[test]
 fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_run_end() {
     let home = tempfile::tempdir().unwrap();
-    let (launcher, _browsers) = Launcher::scripted(None);
-    let eng = engine(Metrics::none(), launcher);
+    let eng = engine(Metrics::none(), Launcher::Executable);
 
     runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
@@ -612,26 +774,25 @@ fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_
                 .await;
             assert!(started.get("result").is_some());
 
-            let browser = FakeCrawlerBrowser::new(
-                "ctx-default",
-                &[("target-1", "ctx-default"), ("target-2", "ctx-default")],
-            );
+            let browser = FakeCrawlerBrowser::new(2, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
             let (borrow_1, ready_1) = client
                 .start_borrow(
                     json!({
                         "run_id": RUN,
-                        "target_id": "target-1",
+                        "target_id": target_1,
                     }),
                     browser.clone(),
                 )
                 .await;
             let page_1 = ready_1["page_id"].as_str().unwrap().to_owned();
 
-            // Crawler closes target-1 -> CDP emits Target.detachedFromTarget -> Collie Page reports closed.
-            let sid_1 = browser.session_for_target("target-1").await.unwrap();
+            // Crawler closes target_1 -> CDP emits Target.detachedFromTarget -> Collie Page reports closed.
+            let sid_1 = browser.session_for_target(&target_1).await.unwrap();
             let detach_event = json!({
                 "method": "Target.detachedFromTarget",
-                "params": { "sessionId": sid_1, "targetId": "target-1" },
+                "params": { "sessionId": sid_1, "targetId": target_1 },
             })
             .to_string();
             client.send_borrow_frame(borrow_1, &detach_event).await;
@@ -658,7 +819,7 @@ fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_
                 .start_borrow(
                     json!({
                         "run_id": RUN,
-                        "target_id": "target-2",
+                        "target_id": target_2,
                     }),
                     browser.clone(),
                 )
@@ -689,8 +850,7 @@ fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_
 #[test]
 fn run_borrow_refuses_firefox_and_webkit_and_holds_stream_without_credits() {
     let home = tempfile::tempdir().unwrap();
-    let (launcher, _browsers) = Launcher::scripted(None);
-    let eng = engine(Metrics::none(), launcher);
+    let eng = engine(Metrics::none(), Launcher::Executable);
 
     runtime().block_on(async {
         let (network, dialer) = transport::in_memory();

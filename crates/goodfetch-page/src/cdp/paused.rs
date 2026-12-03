@@ -196,22 +196,18 @@ impl RequestHeaders<'_> {
 /// A 407 or 401 the browser reports for a paused request.
 #[derive(Debug)]
 pub(crate) struct AuthChallenge {
-    id: PausedId,
     event: fetch::AuthRequiredEvent,
 }
 
 impl AuthChallenge {
-    /// The challenge `event` reports, its ID taken out of it.
-    pub(crate) fn of(mut event: fetch::AuthRequiredEvent) -> Self {
-        Self {
-            id: PausedId::new(std::mem::take(&mut event.request_id)),
-            event,
-        }
+    /// The challenge `event` reports.
+    pub(crate) fn of(event: fetch::AuthRequiredEvent) -> Self {
+        Self { event }
     }
 
-    /// The ID its answer names.
-    pub(crate) fn id(&self) -> &PausedId {
-        &self.id
+    /// The paused request ID this challenge answers.
+    pub(crate) fn paused_id(&self) -> PausedId {
+        PausedId::new(self.event.request_id.clone())
     }
 
     /// The URL of the request challenged.
@@ -232,6 +228,15 @@ impl AuthChallenge {
     /// The frame that sent the request challenged.
     pub(crate) fn frame(&self) -> &str {
         &self.event.frame_id
+    }
+
+    /// The `Fetch.continueWithAuth` parameters answering this challenge with
+    /// `answer`.
+    fn continue_params(&self, answer: AuthAnswer) -> fetch::ContinueWithAuthParams {
+        fetch::ContinueWithAuthParams {
+            request_id: self.event.request_id.clone(),
+            auth_challenge_response: answer.into_response(),
+        }
     }
 }
 
@@ -558,21 +563,17 @@ impl CdpPage {
         .await
     }
 
-    /// Answers the challenge of the paused request `id` with `answer`.
+    /// Answers `challenge` with `answer`.
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the request or the page went first.
     pub(crate) async fn continue_with_auth(
         &self,
-        id: &PausedId,
+        challenge: &AuthChallenge,
         answer: AuthAnswer,
     ) -> Result<(), NotTaken> {
-        self.taken(&fetch::ContinueWithAuthParams {
-            request_id: id.as_str().to_owned(),
-            auth_challenge_response: answer.into_response(),
-        })
-        .await
+        self.taken(&challenge.continue_params(answer)).await
     }
 
     /// Stops any pending document load on the page's target (`Page.stopLoading`).

@@ -1,0 +1,11 @@
+[project]
+name = "goodfetch-bench-crawlee-py-runtime"
+version = "0.0.0"
+description = "Isolated Crawlee Python runtime for Layer 3 goodfetch-bench/competitors/crawlee-py (spec #4144)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "crawlee[beautifulsoup]==1.11.4",
+]
+
+[tool.uv]
+package = false

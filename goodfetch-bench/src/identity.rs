@@ -266,6 +266,33 @@ impl HostIdentity {
         Ok(())
     }
 
+    /// Verifies that an artifact's declared `execution_class` and `publishable`
+    /// flag agree with this host identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when either field disagrees.
+    pub fn verify_artifact_agreement(
+        &self,
+        execution_class: ExecutionClass,
+        publishable: bool,
+    ) -> Result<(), String> {
+        if execution_class != self.execution_class {
+            return Err(format!(
+                "execution_class `{}` disagrees with host_identity `{}`",
+                execution_class.label(),
+                self.execution_class.label()
+            ));
+        }
+        if publishable != self.is_publishable() {
+            return Err(format!(
+                "publishable={publishable} disagrees with host_identity.is_publishable()={}",
+                self.is_publishable()
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns a copy stamped with a fail-closed host status (such as
     /// `invalidated_host`) and marked non-publishable so every derived view
     /// inherits the invalidation.

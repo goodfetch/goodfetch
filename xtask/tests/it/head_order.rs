@@ -8,13 +8,20 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::workspace::Workspace;
 
-/// Two tests that share state: `test_second` passes only after
-/// `test_first`, so it fails in about half the orders a seed gives.
+/// Two tests that share state in one xdist loadgroup: `just test` runs pytest
+/// with `-n <workers> --dist=loadgroup`, which distributes ungrouped tests
+/// across separate worker processes; grouping them puts both on one worker in
+/// `pytest-randomly`'s shuffled order, so `test_second` passes only after
+/// `test_first` (about half the orders a seed gives).
 const ORDER_DEPENDENT: &str = r#""""Two tests that share state."""
+
+import pytest
+
+pytestmark = pytest.mark.xdist_group("shared")
 
 SEEN: list[int] = []
 
@@ -42,13 +49,7 @@ pub(crate) struct Fixture {
 pub(crate) fn fixture() -> Fixture {
     let workspace = Workspace::from_fixture("empty");
     workspace.link_installed_runners();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    std::fs::copy(
-        repository.join("justfile"),
-        workspace.path().join("justfile"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(".gitignore", b"node_modules\n.venv\ntarget\nstand-ins\n");
     workspace.write(
         "pyproject.toml",
@@ -188,10 +189,11 @@ fn shuffled_all_runs_the_shuffling_runners_unfiltered_in_the_heads_order() {
         run.calls,
         run.output
     );
+    let vitest_seed = seed.parse::<u64>().unwrap() % (1_u64 << 53);
     assert_eq!(
         ran("pnpm exec vitest run"),
         [&format!(
-            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={seed}"
+            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={vitest_seed}"
         )]
     );
     assert_eq!(
@@ -200,9 +202,25 @@ fn shuffled_all_runs_the_shuffling_runners_unfiltered_in_the_heads_order() {
             "pnpm exec playwright test --pass-with-no-tests --shuffle={seed}"
         )]
     );
+    let pytest_calls = ran("uv run pytest");
+    assert_eq!(pytest_calls.len(), 1, "{pytest_calls:?}");
+    let pytest_argv: Vec<&str> = pytest_calls[0].split_whitespace().collect();
     assert_eq!(
-        ran("uv run pytest"),
-        [&format!("uv run pytest -p randomly --randomly-seed={seed}")]
+        pytest_argv.get(..4),
+        Some(["uv", "run", "pytest", "-n"].as_slice()),
+        "{pytest_calls:?}"
+    );
+    assert!(
+        pytest_argv
+            .get(4)
+            .is_some_and(|w| w.parse::<usize>().is_ok() || *w == "auto"),
+        "expected xdist worker count in {pytest_calls:?}"
+    );
+    let seed_arg = format!("--randomly-seed={seed}");
+    assert_eq!(
+        pytest_argv.get(5..),
+        Some(["--dist=loadgroup", "-p", "randomly", seed_arg.as_str()].as_slice()),
+        "{pytest_calls:?}"
     );
 }
 

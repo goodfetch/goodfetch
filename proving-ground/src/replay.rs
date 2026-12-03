@@ -121,6 +121,11 @@ struct Refusal {
 pub(crate) struct Refusals(Mutex<Vec<Refusal>>);
 
 impl Refusals {
+    /// Clears recorded replay refusals for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        self.0.lock().clear();
+    }
+
     pub(crate) fn record(&self, method: &str, target: String) {
         self.0.lock().push(Refusal {
             method: method.to_owned(),

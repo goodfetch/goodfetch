@@ -32,8 +32,8 @@ use goodfetch_protocol::run::{
 
 use crate::call_error::CallError;
 use crate::dns::HostMapping;
-use crate::mask::{Masks, Scope};
-use crate::response_cache::freshness::{CREDENTIALS, first};
+use crate::mask::Masks;
+use crate::response_cache::freshness::{CREDENTIALS, first, joined};
 use crate::response_cache::{
     CacheRequest, NotRecorded, Recorded, Recording, Replaying, ResponseHead, Served, body_sha256,
 };
@@ -155,7 +155,7 @@ impl Entry {
             && self
                 .vary
                 .iter()
-                .all(|(name, value)| joined(&request.headers, name) == *value)
+                .all(|(name, value)| request.header_joined(name) == *value)
     }
 }
 
@@ -363,15 +363,7 @@ impl Replay {
     /// The hashes `request`'s body may be recorded under: of its canonical
     /// body, and of it with every Secret's value masked when that differs.
     fn body_keys(&self, request: &CacheRequest) -> Vec<String> {
-        let mut keys = vec![request.replay_key().to_owned()];
-        if let std::borrow::Cow::Owned(masked) = self.masks.apply_bytes(request.body(), Scope::Kept)
-        {
-            keys.push(body_sha256(
-                first(&request.headers, "content-type"),
-                &masked,
-            ));
-        }
-        keys
+        request.replay_keys(&self.masks)
     }
 
     fn miss(&self, request: &CacheRequest) -> Miss {
@@ -943,17 +935,6 @@ fn vary_names(headers: &[(String, String)]) -> impl Iterator<Item = String> {
     names.sort();
     names.dedup();
     names.into_iter()
-}
-
-/// The values of `headers`' `name`, trimmed and joined with `, `, as a
-/// header sent several times reads; `None` when it is not sent.
-fn joined(headers: &[(String, String)], name: &str) -> Option<String> {
-    let values: Vec<&str> = headers
-        .iter()
-        .filter(|(header, _)| header == name)
-        .map(|(_, value)| value.trim())
-        .collect();
-    (!values.is_empty()).then(|| values.join(", "))
 }
 
 /// A URL's host and path, which a [`Miss`]'s nearest URLs share.

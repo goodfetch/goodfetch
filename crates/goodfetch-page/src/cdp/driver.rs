@@ -39,7 +39,7 @@ mod emulation;
 mod ending;
 mod gestures;
 mod hidden_pages;
-mod identity;
+pub(super) mod identity;
 
 pub(crate) mod navigation;
 mod page_reader;
@@ -759,24 +759,49 @@ pub(crate) enum Behind {
     Borrowed(Arc<BorrowedBrowser>),
 }
 
+/// Waits until `owner` records a panic, `owner` closes cleanly, or `stopping`
+/// is cancelled.
+async fn wait_for_owner_panic(
+    owner: &TaskOwner,
+    stopping: CancellationToken,
+) -> Option<Option<String>> {
+    let closed = owner.child_token();
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => None,
+        () = owner.panicked() => Some(owner.panicked_crash_report().map(str::to_owned)),
+        () = closed.cancelled() => None,
+    }
+}
+
 impl Behind {
-    /// The browser's owner and its own state.
-    fn owned(&self) -> (&TaskOwner, &BrowserState) {
+    /// Whether any task of the browser's owner has panicked (ADR 0148).
+    pub(crate) fn has_panicked(&self) -> bool {
         match self {
-            Self::Launched(browser) => (&browser.owner, &browser.state),
-            Self::Borrowed(browser) => (&browser.owner, &browser.state),
+            Self::Launched(browser) => browser.has_panicked(),
+            Self::Borrowed(browser) => browser.has_panicked(),
         }
     }
 
-    /// The browser's task owner, whose tasks end with it.
-    pub(crate) fn tasks(&self) -> &TaskOwner {
-        self.owned().0
+    /// Waits until a task of the browser's owner panics, or returns `None` if
+    /// `stopping` or the browser's owner closes first (ADR 0148).
+    pub(crate) async fn wait_for_panic(
+        &self,
+        stopping: CancellationToken,
+    ) -> Option<Option<String>> {
+        match self {
+            Self::Launched(browser) => browser.wait_for_panic(stopping).await,
+            Self::Borrowed(browser) => browser.wait_for_panic(stopping).await,
+        }
     }
 
     /// Treats the browser as crashed, so its connection's end, the
     /// engine's close included, reads as a crash (ADR 0148).
     pub(crate) fn treat_as_crashed(&self) {
-        self.owned().1.panicked.cancel();
+        match self {
+            Self::Launched(browser) => browser.treat_as_crashed(),
+            Self::Borrowed(browser) => browser.treat_as_crashed(),
+        }
     }
 
     /// Closes a launched browser, or ends the engine's connection to a
@@ -951,6 +976,18 @@ impl BorrowedBrowser {
     /// The starting side of the browser's owner, whose tasks end with it.
     pub(crate) fn tasks(&self) -> &TaskStarter {
         &self.owner
+    }
+
+    fn has_panicked(&self) -> bool {
+        self.owner.has_panicked()
+    }
+
+    fn treat_as_crashed(&self) {
+        self.state.panicked.cancel();
+    }
+
+    async fn wait_for_panic(&self, stopping: CancellationToken) -> Option<Option<String>> {
+        wait_for_owner_panic(&self.owner, stopping).await
     }
 
     /// Ends the engine's connection to the browser, which stays open, and
@@ -1152,6 +1189,18 @@ impl LocalBrowser {
     /// The starting side of the browser's owner, whose tasks end with it.
     pub(crate) fn tasks(&self) -> &TaskStarter {
         &self.owner
+    }
+
+    fn has_panicked(&self) -> bool {
+        self.owner.has_panicked()
+    }
+
+    fn treat_as_crashed(&self) {
+        self.state.panicked.cancel();
+    }
+
+    async fn wait_for_panic(&self, stopping: CancellationToken) -> Option<Option<String>> {
+        wait_for_owner_panic(&self.owner, stopping).await
     }
 
     /// Its process's ID, once launched.
@@ -1656,20 +1705,6 @@ impl<B: Connect> SessionDriver<B> {
             .cloned()
     }
 
-    /// Re-applies this Session's device emulation, network throttling and
-    /// headless identity to `page` after a Lent page's attach ends
-    /// (ADRs 0083 and 0089; spec #578, ticket #3289).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by emulation tests; production callers reach PageDriver::reapply_after_attach through Seat"
-        )
-    )]
-    pub(crate) async fn reapply_after_attach(&self, page: &PageDriver) -> Result<(), CallError> {
-        page.reapply_after_attach(&self.emulation).await
-    }
-
     /// Closes the Session's browser context, and with it every page in it,
     /// its hidden pages closed first, which the context's disposal leaves
     /// open; the browser itself stays, for the Run's other Sessions. A
@@ -1942,6 +1977,10 @@ pub(crate) struct PageDriver {
     /// What the call driving it spent of its own deadline before its work
     /// began ([`Self::having_spent`]).
     spent: Duration,
+    /// Shared worlds registry scoped to this driver's child session when
+    /// created by [`Self::on_child`]; `None` on the main page driver so
+    /// cloning a main driver adds zero `Arc` refcount traffic (case C3-4).
+    child_worlds: Option<PageWorlds>,
     shared: Arc<PageShared>,
 }
 
@@ -1966,6 +2005,7 @@ impl PageDriver {
             browser,
             session,
             spent: Duration::ZERO,
+            child_worlds: None,
             shared: Arc::new(PageShared {
                 page_reader,
                 egress,
@@ -2205,8 +2245,7 @@ impl PageDriver {
         let endpoint = relay.endpoint();
         let (username, password) = (endpoint.username.to_owned(), endpoint.password.to_owned());
         relay
-            .auth_primed()
-            .get_or_try_init(|| {
+            .ensure_auth_primed(|| {
                 OPENING.scope(false, async move {
                     let browser = &self.browser;
                     let opening = browser.opening();
@@ -2251,7 +2290,6 @@ impl PageDriver {
                 })
             })
             .await
-            .map(|&()| ())
     }
 
     /// Runs the one-request relay authentication handshake on the hidden target
@@ -2818,9 +2856,11 @@ impl PageDriver {
     }
 
     /// The isolated worlds registry shared across this page and its
-    /// out-of-process frames.
+    /// out-of-process frames, scoped to this driver's target session.
     pub(crate) fn worlds(&self) -> &PageWorlds {
-        self.page_reader.worlds()
+        self.child_worlds
+            .as_ref()
+            .unwrap_or_else(|| self.page_reader.worlds())
     }
 
     /// The driver of the page's child target on `session`: its commands go
@@ -2828,8 +2868,10 @@ impl PageDriver {
     /// main frame is never one of its own frames.
     pub(crate) fn on_child(&self, session: TargetSession) -> Self {
         self.page_reader.watch_session(&session);
+        let child_worlds = Some(self.page_reader.worlds().for_session(session.0.clone()));
         Self {
             session,
+            child_worlds,
             ..self.clone()
         }
     }

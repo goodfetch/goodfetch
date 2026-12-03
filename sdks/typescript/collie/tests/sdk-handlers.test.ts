@@ -126,7 +126,7 @@ afterAll(() => {
   context.disable();
 });
 
-describe("SDK handlers in TypeScript", () => {
+describe("SDK handlers in TypeScript", { tags: ["hermetic"] }, () => {
   // Covers: story:7-72, story:7-73, story:7-114, story:7-76
   test("declares handlers in hello, serves extract.content, preserves GoodfetchError, wraps exceptions, cancels on $/cancel, and nests under incoming Trace context", async () => {
     const peer = scriptedTransport();

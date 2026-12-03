@@ -6393,6 +6393,12 @@ export interface ExplainedSetting {
    */
   lockedBy?: SettingsLayer | null;
   /**
+   * Derived context for the effective value, when two settings combine into
+   * a concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`
+   * reporting `at most N requests download at once`; spec #2194).
+   */
+  note?: string | null;
+  /**
    * For the run layer, where the value came from.
    */
   origin?: RunOrigin | null;

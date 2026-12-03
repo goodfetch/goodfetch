@@ -553,6 +553,12 @@ impl Enclose {
 pub struct ReadParams<'read>(Option<&'read dyn Any>);
 
 impl<'read> ReadParams<'read> {
+    /// Whether the call's params parsed into its handler's type.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.0.is_some()
+    }
+
     /// The params as `P`: `None` when they did not read into the handler's
     /// type or its type is not `P`.
     #[must_use]
@@ -682,6 +688,16 @@ impl Handler {
     /// The operation it handles.
     pub fn operation(&self) -> &'static Operation {
         self.operation
+    }
+
+    /// Appends `guard` to the guards checked before this handler runs.
+    fn push_guard(&mut self, guard: &Guard) {
+        self.guards = self.guards.iter().chain([guard]).map(Arc::clone).collect();
+    }
+
+    /// Appends `enclose` to the wrappers applied to this handler's cancellable answers.
+    fn push_enclose(&mut self, enclose: &Enclose) {
+        self.encloses = self.encloses.iter().chain([enclose]).cloned().collect();
     }
 
     /// Starts its call on `params`: the guards it asks, then the handler,
@@ -954,12 +970,7 @@ impl Contribution {
     #[must_use]
     pub fn guarded(mut self, guard: &Guard) -> Self {
         for handler in &mut self.handlers {
-            handler.guards = handler
-                .guards
-                .iter()
-                .chain([guard])
-                .map(Arc::clone)
-                .collect();
+            handler.push_guard(guard);
         }
         self
     }
@@ -969,7 +980,7 @@ impl Contribution {
     #[must_use]
     pub fn enclosed(mut self, enclose: &Enclose) -> Self {
         for handler in &mut self.handlers {
-            handler.encloses = handler.encloses.iter().chain([enclose]).cloned().collect();
+            handler.push_enclose(enclose);
         }
         self
     }
@@ -1088,7 +1099,7 @@ impl Contribution {
     }
 
     /// Who contributes it.
-    pub fn name(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.name
     }
 }
@@ -1431,12 +1442,7 @@ impl Composition {
             for (operations, guard) in &contribution.operation_guards {
                 for &operation in *operations {
                     if let Some(handler) = handlers.get_mut(operation) {
-                        handler.guards = handler
-                            .guards
-                            .iter()
-                            .chain([guard])
-                            .map(Arc::clone)
-                            .collect();
+                        handler.push_guard(guard);
                     }
                 }
             }

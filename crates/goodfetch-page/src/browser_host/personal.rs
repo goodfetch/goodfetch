@@ -334,7 +334,7 @@ async fn verify_hello(
         let guard = waiters.lock();
         guard
             .iter()
-            .find(|w| constant_time_eq(w.token.as_bytes(), presented.as_bytes()))
+            .find(|w| goodfetch_engine::endpoint::same_token(presented, &w.token))
             .map(|w| w.tx.clone())
     };
     let Some(tx) = matched_tx else {
@@ -399,15 +399,4 @@ async fn send_error(
     writer.write_all(&line).await.map_err(|_| ())?;
     writer.flush().await.map_err(|_| ())?;
     Ok(())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

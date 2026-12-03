@@ -268,7 +268,7 @@ async function startScriptedHttpEngine(options: {
 describe.skipIf(process.platform !== "linux")(
   "goodfetch-collie Activepieces piece against real Collie Daemon and pinned Activepieces image",
   () => {
-    test.override({ withDaemon: true, withHttpListener: true, withBrowser: true });
+    test.override({ withDaemon: true, withHttpListener: true });
 
     beforeAll(() => {
       execFileSync("pnpm", ["run", "build"], {
@@ -281,6 +281,7 @@ describe.skipIf(process.platform !== "linux")(
       "loads compiled dist/ piece, executes actions + real Daemon webhook delivery + scripted-engine errors, and exercises Activepieces container when available",
       {
         tags: [
+          "container",
           "story:11-252",
           "integration:activepieces/start-recipe",
           "integration:activepieces/start-catalog-run",

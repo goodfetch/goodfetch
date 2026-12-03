@@ -60,17 +60,17 @@ const TRACEPARENT_LENGTH: usize = 55;
 
 /// What a receiver keeps of a request's Trace context.
 #[derive(Debug)]
-pub(crate) struct Received {
+struct Received {
     /// The caller's span, remote, with its `tracestate` when that was
     /// kept; none when the request starts a new trace.
-    pub(crate) parent: Option<SpanContext>,
+    parent: Option<SpanContext>,
     /// What it dropped, each worth one `debug` event.
-    pub(crate) dropped: Vec<Dropped>,
+    dropped: Vec<Dropped>,
 }
 
 /// A value of a Trace context its receiver dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dropped {
+enum Dropped {
     /// A `traceparent` longer than 256 characters.
     TraceparentTooLong,
     /// A `traceparent` W3C Trace Context's rules do not read.
@@ -85,7 +85,7 @@ pub(crate) enum Dropped {
 
 impl Dropped {
     /// What the `debug` event says of it.
-    pub(crate) fn reason(self) -> &'static str {
+    fn reason(self) -> &'static str {
         match self {
             Self::TraceparentTooLong => "traceparent_too_long",
             Self::TraceparentUnreadable => "traceparent_unreadable",
@@ -100,7 +100,7 @@ impl Dropped {
 /// longer than 256 characters, starts a new trace and drops `tracestate`;
 /// a `tracestate` longer than 512 characters, unreadable, or without a
 /// valid `traceparent` is dropped, a valid `traceparent` kept.
-pub(crate) fn receive(context: &TraceContext) -> Received {
+fn receive(context: &TraceContext) -> Received {
     let mut dropped = Vec::new();
     let parent = context.traceparent.as_deref().and_then(|traceparent| {
         if traceparent.len() > MAX_TRACEPARENT {
@@ -367,7 +367,7 @@ impl RawMark {
 
     /// Its line, when it is one of `run_id`'s trace.
     pub(crate) fn line_of(&self, run_id: &RunId) -> Option<&Arc<RawCallLine>> {
-        self.line.as_ref().filter(|line| line.run() == run_id)
+        self.line.as_ref().filter(|line| line.is_for(run_id))
     }
 
     /// Its operation and arrival timestamp, when carried.

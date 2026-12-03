@@ -124,6 +124,43 @@ impl KeyState for Limits {
         tables.get_mut::<Proxies>().0.insert(key.to_owned(), *self);
     }
 
+    /// A proxy key's Delegation holds its limits and last start in memory
+    /// (ADR 0142, #2376), writing them back to the Politeness file when the
+    /// Delegation returns or is recalled.
+    const DELEGATES: bool = true;
+
+    fn delegated_under(key: &str) -> Option<&str> {
+        Some(key)
+    }
+
+    fn delegate(
+        connection: &Connection,
+        key: &str,
+        tables: &mut MemoryTables,
+    ) -> rusqlite::Result<()> {
+        let state = Self::load(connection, key, ())?;
+        tables.get_mut::<Proxies>().0.insert(key.to_owned(), state);
+        Ok(())
+    }
+
+    fn write_back(
+        tables: &MemoryTables,
+        key: &str,
+        connection: &Connection,
+    ) -> rusqlite::Result<()> {
+        let Some(kept) = tables
+            .get::<Proxies>()
+            .and_then(|proxies| proxies.0.get(key))
+        else {
+            return Ok(());
+        };
+        kept.save(connection, key, &())
+    }
+
+    fn forget(tables: &mut MemoryTables, key: &str) {
+        tables.get_mut::<Proxies>().0.remove(key);
+    }
+
     const STORE_PART: Option<&'static str> = Some("proxy_limits");
 
     fn store_key(key: &str) -> Option<&str> {

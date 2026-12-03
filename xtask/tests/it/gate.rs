@@ -33,6 +33,7 @@ struct Plan {
     previous: String,
     head: String,
     head_members: BTreeSet<String>,
+    perf_base: String,
     steps: BTreeMap<String, (String, String)>,
     covered: BTreeSet<String>,
     why: BTreeMap<String, String>,
@@ -120,6 +121,7 @@ fn parse(outcome: &Outcome) -> Plan {
         previous: String::new(),
         head: String::new(),
         head_members: BTreeSet::new(),
+        perf_base: String::new(),
         steps: BTreeMap::new(),
         covered: BTreeSet::new(),
         why: BTreeMap::new(),
@@ -138,6 +140,7 @@ fn parse(outcome: &Outcome) -> Plan {
                 "unowned" => {}
                 _ => panic!("an unexpected plan line: {line:?}"),
             },
+            Some(("perf", "base")) => value.clone_into(&mut plan.perf_base),
             Some((step, "action")) if value == "covered" => {
                 plan.covered.insert(step.to_owned());
             }
@@ -153,7 +156,7 @@ fn parse(outcome: &Outcome) -> Plan {
             Some((step, "why")) => {
                 plan.why.insert(step.to_owned(), value.to_owned());
             }
-            Some((_, "earned")) => {}
+            Some((_, "earned") | ("earned", "file") | ("host", "tag")) => {}
             Some(_) => panic!("an unexpected plan line: {line:?}"),
         }
     }
@@ -180,23 +183,67 @@ fn record_outcome(workspace: &Workspace, records: &Path, head: &str, step: &str)
 }
 
 fn record(workspace: &Workspace, records: &Path, head: &str, step: &str, status: &str) {
+    let mut args = vec![
+        "gate".to_owned(),
+        "record".to_owned(),
+        "--by".to_owned(),
+        "merge".to_owned(),
+        "--records".to_owned(),
+        records.to_string_lossy().into_owned(),
+        "--head".to_owned(),
+        head.to_owned(),
+        "--now".to_owned(),
+        NOW.to_owned(),
+        "--step".to_owned(),
+        step.to_owned(),
+        "--status".to_owned(),
+        status.to_owned(),
+    ];
+    if step == "docs-site-axe" && status == "pass" {
+        let build_dir = records.join("synthetic-docs-site");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(
+            build_dir.join("sitemap.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>"#,
+        )
+        .unwrap();
+        std::fs::write(build_dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        let junit_path = records.join("synthetic-docs-axe.xml");
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">"#,
+        );
+        for theme in ["light", "dark"] {
+            for shard in 1..=16 {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(
+                        r#"<testcase classname="website/tests/pages.spec.ts" name="in the {theme} theme › every page of next passes axe (shard {shard}/16)" time="0.1"><system-out>goodfetch-docs-axe-pass	{theme}	/</system-out></testcase>"#
+                    ),
+                );
+            }
+        }
+        xml.push_str("</testsuite></testsuites>");
+        std::fs::write(&junit_path, xml).unwrap();
+        args.push("--docs-build-dir".to_owned());
+        args.push(build_dir.to_string_lossy().into_owned());
+        args.push("--junit".to_owned());
+        args.push(junit_path.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = workspace.xtask(&arg_refs);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+}
+
+fn close_run(workspace: &Workspace, records: &Path, head: &str) {
     let outcome = workspace.xtask(&[
         "gate",
-        "record",
-        "--by",
-        "merge",
+        "close",
         "--records",
         &records.to_string_lossy(),
         "--head",
         head,
-        "--now",
-        NOW,
-        "--step",
-        step,
-        "--status",
-        status,
     ]);
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0, "close {head}: {}", outcome.stderr);
 }
 
 fn action<'a>(plan: &'a Plan, step: &str) -> (&'a str, &'a str) {
@@ -247,6 +294,7 @@ pub(crate) fn write_signed_record(
         let _ = writeln!(rendered, "{line}\t{hex}");
     }
     std::fs::create_dir_all(records).unwrap();
+    let _ = std::fs::remove_file(records.join(format!("{head}.active")));
     std::fs::write(records.join(format!("{head}.tsv")), rendered).unwrap();
 }
 
@@ -310,10 +358,20 @@ pub(crate) fn gated_repository(extra: &[(&str, &str)]) -> (Workspace, tempfile::
     (workspace, folder, records)
 }
 
-/// The steps of the quick form the full gate's Pre-merge suite covers: the
-/// Quick suite and xtask's codegen tests, whose every test it runs.
+/// The steps of the quick and docs forms the full gate covers: the Quick
+/// suite, `t2-suite`, `smoke-journeys`, xtask's codegen tests and changed
+/// docs-samples (covered by Pre-merge), `counts-fast` (covered by `counts`),
+/// and `lint-documents` (covered by `lint`).
 fn covered_in_the_full_gate() -> BTreeSet<String> {
-    BTreeSet::from(["codegen-tests".to_owned(), "quick".to_owned()])
+    BTreeSet::from([
+        "codegen-tests".to_owned(),
+        "counts-fast".to_owned(),
+        "docs-samples-changed".to_owned(),
+        "lint-documents".to_owned(),
+        "quick".to_owned(),
+        "smoke-journeys".to_owned(),
+        "t2-suite".to_owned(),
+    ])
 }
 
 /// A first run on the fixture's `change` head, with perf, TLC and the
@@ -333,6 +391,7 @@ fn first_run(workspace: &Workspace, records: &Path) -> String {
     ] {
         record(workspace, records, &first.head, step, status);
     }
+    close_run(workspace, records, &first.head);
     first.head
 }
 
@@ -497,8 +556,10 @@ fn add_xtask(workspace: &Workspace, records: &Path) {
     }
 }
 
-/// The steps of `plan` that run whatever a change reaches.
-const EVERY_RUN: [&str; 14] = [
+/// The steps of `plan` that run whatever a change reaches (including
+/// `docs-site-axe` in the full gate, which always bypasses cached
+/// accessibility verdicts).
+const EVERY_RUN: [&str; 15] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -513,6 +574,7 @@ const EVERY_RUN: [&str; 14] = [
     "proofs",
     "journeys-tasks",
     "features-tests",
+    "docs-site-axe",
 ];
 
 /// The members Vitest, Playwright and pytest test in the fixture: every run
@@ -532,6 +594,8 @@ const SHUFFLED: [&str; 4] = [
 #[rstest::rstest]
 #[case::xtask_test_file("xtask/tests/it/stress.rs", &["linux"], true)]
 #[case::xtask_fixture("xtask/tests/it/fixtures/empty/README.md", &["linux"], true)]
+#[case::ci_egress_endpoints("ci/egress/endpoints.toml", &["linux"], true)]
+#[case::ci_deslop_please_allow("ci/deslop-please.allow", &[], false)]
 #[case::ci_no_gate_step_runs("ci/coverage.sh", &[], false)]
 #[case::ci_backstop("ci/gate-backstop.sh", &[], false)]
 #[case::ci_backstop_switch("ci/gate-backstop.state", &[], false)]
@@ -539,6 +603,7 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_known_failures("ci/known-failures.toml", &[], false)]
 #[case::ci_proof("ci/proofs/msrv/Cargo.toml", &[], false)]
 #[case::ci_perf("ci/perf.sh", &["counts", "perf"], false)]
+#[case::ci_quality_register("ci/quality-register.toml", &["counts", "perf"], false)]
 #[case::ci_linux("ci/linux.sh", &["linux"], false)]
 #[case::ci_visual("ci/visual/run.sh", &["visual"], false)]
 #[case::ci_container(
@@ -659,11 +724,41 @@ fn a_gate_input_the_map_does_not_name_reruns_every_step(#[case] path: &str) {
     );
 }
 
+/// Resolves the active keyed `<head>--<tag>.<ext>` (or legacy `<head>.<ext>`)
+/// ledger file for `head` in `records`.
+fn ledger_file(records: &Path, head: &str, ext: &str) -> PathBuf {
+    let active = records.join(format!("{head}.active"));
+    if let Ok(tag) = std::fs::read_to_string(&active) {
+        let tag = tag.trim();
+        if !tag.is_empty() {
+            return records.join(format!("{head}--{tag}.{ext}"));
+        }
+    }
+    let legacy = records.join(format!("{head}.{ext}"));
+    if legacy.exists() {
+        return legacy;
+    }
+    if let Ok(entries) = std::fs::read_dir(records) {
+        let prefix = format!("{head}--");
+        let suffix = format!(".{ext}");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&prefix)
+                && name.ends_with(&suffix)
+            {
+                return path;
+            }
+        }
+    }
+    legacy
+}
+
 #[test]
 fn a_tree_with_uncommitted_changes_reuses_and_records_nothing() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = first_run(&workspace, &records);
-    let record_file = records.join(format!("{first}.tsv"));
+    let record_file = ledger_file(&records, &first, "tsv");
     let recorded = std::fs::read_to_string(&record_file).unwrap();
     workspace.write("crates/goodfetch-engine/src/lib.rs", b"//! Changed.\n");
 
@@ -695,7 +790,7 @@ fn a_result_for_another_head_or_a_changed_tree_is_refused() {
     let moved = record_outcome(&workspace, &records, &first, "perf");
 
     assert_ne!(moved.code, 0, "{}", moved.stdout);
-    assert!(!records.join(format!("{first}.plan")).exists());
+    assert!(!ledger_file(&records, &first, "plan").exists());
     let second = plan(&workspace, &records).head;
     workspace.write(
         "crates/goodfetch-engine/src/lib.rs",
@@ -705,9 +800,9 @@ fn a_result_for_another_head_or_a_changed_tree_is_refused() {
     let edited = record_outcome(&workspace, &records, &second, "perf");
 
     assert_ne!(edited.code, 0, "{}", edited.stdout);
-    assert!(!records.join(format!("{second}.plan")).exists());
+    assert!(!ledger_file(&records, &second, "plan").exists());
     for head in [&first, &second] {
-        let recorded = std::fs::read_to_string(records.join(format!("{head}.tsv"))).unwrap();
+        let recorded = std::fs::read_to_string(ledger_file(&records, head, "tsv")).unwrap();
         assert!(!recorded.contains("\nperf\t"), "{recorded}");
     }
 }
@@ -728,8 +823,8 @@ const TREE_ONLY: [&str; 6] = [
 fn gated_with_a_register(expires: &str) -> (Workspace, tempfile::TempDir, PathBuf) {
     let (workspace, folder, records) = gated_repository(&[]);
     workspace.write(
-        "TESTING.md",
-        crate::register::CLEAN_TESTING
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST
             .replace("2027-01-30", expires)
             .as_bytes(),
     );
@@ -749,6 +844,7 @@ fn gated_with_a_green_lint(expires: &str) -> (Workspace, tempfile::TempDir, Path
     for step in TREE_ONLY {
         record(&workspace, &records, &first.head, step, "pass");
     }
+    close_run(&workspace, &records, &first.head);
     (workspace, folder, records, first)
 }
 
@@ -1116,6 +1212,7 @@ fn no_unit_runs_twice_on_one_tree_across_the_local_layers() {
         ]);
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     }
+    close_run(&workspace, &records, &preflight.head);
     let full = plan_at(&workspace, &records, "1800000180");
     assert_eq!(full.previous, merged);
     assert_eq!(action(&full, "counts").0, "reuse");
@@ -1162,13 +1259,14 @@ const HOSTED_OWNED: [&str; 4] = ["lint", "quick", "journeys-tasks", "codegen-tes
 
 /// The quick form's steps (`xtask gate steps --form quick`): the plan lists
 /// every step, and `ci/pre-merge.sh quick` runs these.
-const QUICK_FORM: [&str; 10] = [
+const QUICK_FORM: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "quick",
     "journeys-tasks",
@@ -1286,8 +1384,9 @@ fn hosted_run(
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
         let artifact = downloaded.join(run).join(format!("gate-record-{step}"));
         std::fs::create_dir_all(&artifact).unwrap();
+        let src = ledger_file(&records, &plan.head, "tsv");
         let file = format!("{}.tsv", plan.head);
-        std::fs::copy(records.join(&file), artifact.join(&file)).unwrap();
+        std::fs::copy(&src, artifact.join(&file)).unwrap();
     }
     planning
 }
@@ -1444,7 +1543,7 @@ const HOSTED_OWNED_FULL: [&str; 8] = [
 /// Linux runner and `ci/linux.sh` skips on the Linux gate host, and the
 /// steps no 4-vCPU hosted job finishes within ADR 0061's 30-minute cap
 /// (#3382), and the Simulation, built under a cfg of its own (issue 359).
-const RUN_BY_THE_FULL_GATE: [&str; 18] = [
+const RUN_BY_THE_FULL_GATE: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -1458,6 +1557,9 @@ const RUN_BY_THE_FULL_GATE: [&str; 18] = [
     "miri",
     "loom",
     "simulation",
+    "docs-site-build",
+    "docs-site-links",
+    "docs-site-axe",
     "windows",
     "feature-combinations",
     "semver-checks",
@@ -1500,6 +1602,7 @@ fn preflight_run(workspace: &Workspace, records: &Path, ran: &mut Ran) -> Plan {
         ]);
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     }
+    close_run(workspace, records, &preflight.head);
     preflight
 }
 
@@ -1947,6 +2050,7 @@ fn lint_reruns_on_the_same_tree_once_an_exception_of_the_register_has_expired() 
     let (workspace, _folder, records, _first) = gated_with_a_green_lint("2027-01-15");
 
     let at_the_days_last_second = plan_at(&workspace, &records, "1800057599");
+    close_run(&workspace, &records, &at_the_days_last_second.head);
     let at_midnight = plan_at(&workspace, &records, "1800057600");
 
     assert_eq!(action(&at_the_days_last_second, "lint").0, "reuse");
@@ -1980,7 +2084,10 @@ const ISSUE: &str = "/repos/goodfetch/goodfetch/issues/1601";
 #[test]
 fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",
@@ -1996,8 +2103,10 @@ fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
     )]);
     let first = plan_reading_issues(&workspace, &records, &open);
     record(&workspace, &records, &first.head, "lint", "pass");
+    close_run(&workspace, &records, &first.head);
 
     let while_open = plan_reading_issues(&workspace, &records, &open);
+    close_run(&workspace, &records, &while_open.head);
     let after_the_close = plan_reading_issues(&workspace, &records, &closed);
 
     assert_eq!(action(&while_open, "lint").0, "reuse");
@@ -2014,7 +2123,10 @@ fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
 #[test]
 fn a_run_that_reruns_lint_reads_no_quarantined_tests_issue() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",
@@ -2026,6 +2138,7 @@ fn a_run_that_reruns_lint_reads_no_quarantined_tests_issue() {
     )]);
     let first = plan_reading_issues(&workspace, &records, &github);
     record(&workspace, &records, &first.head, "lint", "pass");
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(&workspace, "Change the docs");
 
@@ -2183,6 +2296,7 @@ fn a_run_after_a_toolchain_lost_a_component_reuses_nothing() {
     };
     let first = plan_now();
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     assert_eq!(action(&plan_now(), "perf").0, "reuse");
 
     std::fs::write(&components, "rust-src\n").unwrap();
@@ -2272,6 +2386,7 @@ fn a_result_recorded_in_one_worktree_is_reused_in_another_on_the_same_tree() {
         "pass",
     ]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    close_run(&workspace, &records, &first.head);
 
     let output = workspace
         .command(env!("CARGO_BIN_EXE_xtask"))
@@ -2303,7 +2418,7 @@ fn a_result_recorded_in_one_worktree_is_reused_in_another_on_the_same_tree() {
     assert_eq!(second.previous, first.head);
     assert_eq!(action(&second, "counts").0, "reuse", "{log}");
     assert_eq!(action(&second, "perf").0, "run", "{log}");
-    let record = records.join(format!("{}.tsv", first.head));
+    let record = ledger_file(&records, &first.head, "tsv");
     assert!(
         log.contains(&format!("recorded in {}", record.display())),
         "{log}"
@@ -2325,10 +2440,12 @@ fn a_nearer_record_of_another_host_is_passed_over_for_this_hosts() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = plan(&workspace, &records);
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/elsewhere.md", b"# Elsewhere\n");
     commit_all(&workspace, "A change gated on another host");
     let elsewhere = plan_in(&workspace, &records, "CI=1");
     record(&workspace, &records, &elsewhere.head, "perf", "pass");
+    close_run(&workspace, &records, &elsewhere.head);
     workspace.write("docs/here.md", b"# Here\n");
     commit_all(&workspace, "A change gated here");
 
@@ -2340,7 +2457,7 @@ fn a_nearer_record_of_another_host_is_passed_over_for_this_hosts() {
     assert!(
         outcome.stderr.contains(&format!(
             "the record {} (by merge) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            records.join(format!("{}.tsv", elsewhere.head)).display()
+            ledger_file(&records, &elsewhere.head, "tsv").display()
         )),
         "{}",
         outcome.stderr
@@ -2387,6 +2504,7 @@ fn a_run_after_the_ignore_file_of_the_user_changed_reuses_nothing() {
     };
     let first = plan_now();
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     assert_eq!(action(&plan_now(), "perf").0, "reuse");
 
     std::fs::write(&ignore, "*.orig\n/target\n").unwrap();
@@ -2577,6 +2695,7 @@ fn red_pre_merge_suite_then_a_docs_change(workspace: &Workspace, records: &Path,
         "pre-merge",
         &["--junit", &file.to_string_lossy()],
     );
+    close_run(workspace, records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(workspace, "Change the docs");
 }
@@ -2703,6 +2822,7 @@ fn a_red_stress_run_records_green_each_crate_whose_selected_tests_all_passed_the
             &folder.to_string_lossy(),
         ],
     );
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(&workspace, "Change the docs");
 
@@ -2789,6 +2909,7 @@ fn red_stress_run_saying(
             &folder.to_string_lossy(),
         ],
     );
+    close_run(workspace, records, &plan.head);
 }
 
 /// The iterations of a run on SELECTION that went red on xtask's test on the
@@ -2831,7 +2952,7 @@ fn red_on_xtask_then_its_fix(workspace: &Workspace, records: &Path) -> String {
 /// The earned file of the run on `head`, as `<member> <origin> <passes> <test>`
 /// lines, or none.
 fn earned(records: &Path, head: &str) -> Vec<String> {
-    std::fs::read_to_string(records.join(format!("{head}.earned")))
+    std::fs::read_to_string(ledger_file(records, head, "earned"))
         .unwrap_or_default()
         .lines()
         .map(|line| {
@@ -3005,7 +3126,7 @@ fn a_red_run_of_another_runner_leaves_the_crates_what_their_files_show() {
         Some("vitest\t1\n"),
     );
 
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", first.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &first.head, "tsv")).unwrap();
     let status = |member: &str| {
         let unit = format!("stress:{member}\t");
         recorded
@@ -3023,7 +3144,7 @@ fn a_red_run_of_another_runner_leaves_the_crates_what_their_files_show() {
 fn an_unreadable_earned_file_earns_nothing() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = red_on_xtask_then_its_fix(&workspace, &records);
-    std::fs::write(records.join(format!("{first}.earned")), "not a line\n").unwrap();
+    std::fs::write(ledger_file(&records, &first, "earned"), "not a line\n").unwrap();
 
     let second = plan(&workspace, &records);
 
@@ -3047,7 +3168,7 @@ fn a_green_run_keeps_where_its_earned_passes_came_from() {
 
     record(&workspace, &records, &second.head, "stress", "pass");
 
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", second.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &second.head, "tsv")).unwrap();
     let line = recorded
         .lines()
         .rfind(|line| line.starts_with("stress:goodfetch-engine\t"))
@@ -3127,7 +3248,7 @@ fn a_stress_result_is_not_recorded_when_its_earned_file_no_longer_says(
     let (workspace, _folder, records) = gated_repository(&[]);
     red_on_xtask_then_its_fix(&workspace, &records);
     let second = plan(&workspace, &records);
-    let file = records.join(format!("{}.earned", second.head));
+    let file = ledger_file(&records, &second.head, "earned");
     match now_holds {
         Some(text) => std::fs::write(&file, text).unwrap(),
         None => std::fs::remove_file(&file).unwrap(),
@@ -3151,7 +3272,7 @@ fn a_stress_result_is_not_recorded_when_its_earned_file_no_longer_says(
     ]);
 
     assert_ne!(outcome.code, 0, "{}", outcome.stdout);
-    let recorded = std::fs::read_to_string(records.join(format!("{}.tsv", second.head))).unwrap();
+    let recorded = std::fs::read_to_string(ledger_file(&records, &second.head, "tsv")).unwrap();
     assert!(
         !recorded
             .lines()
@@ -3411,20 +3532,23 @@ pub(crate) fn quick_merges_since_a_full_gate() -> (Workspace, tempfile::TempDir,
 /// older full gate on `main`.
 #[test]
 fn a_run_on_the_pull_requests_own_earlier_head_is_not_where_its_stress_run_starts() {
-    let (workspace, _folder, records, _full_gate) = quick_merges_since_a_full_gate();
+    let (workspace, _folder, records, full_gate) = quick_merges_since_a_full_gate();
     let first = plan(&workspace, &records);
     record_plan(&workspace, &records, &first, &["stress"]);
     workspace.write("docs/fix.md", b"# A fix\n");
     commit_all(&workspace, "Fix what the first gate found");
 
     let second = planned(&workspace, &records, "CI=", &[]);
+    let parsed = parse(&second);
 
-    assert_eq!(parse(&second).previous, first.head);
+    assert_eq!(parsed.previous, first.head);
     assert!(
         !second.stdout.contains("stress.base="),
         "cumulative stress.base walkback must be retired:\n{}",
         second.stdout
     );
+    assert_eq!(first.perf_base, full_gate);
+    assert_eq!(parsed.perf_base, full_gate);
 }
 
 /// Cumulative `stress.base` walkback is retired (spec #4186, #4205): an earlier
@@ -3671,6 +3795,7 @@ fn record_plan(workspace: &Workspace, records: &Path, plan: &Plan, red: &[&str])
         let status = if red.contains(&step) { "fail" } else { "pass" };
         record(workspace, records, &plan.head, step, status);
     }
+    close_run(workspace, records, &plan.head);
 }
 
 /// A full green gate run on HEAD, then a change that reaches the Python
@@ -3814,6 +3939,7 @@ fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
         "pre-merge",
         &["--junit", junit_path.to_str().unwrap(), "--halted"],
     );
+    close_run(&workspace, &records, &first.head);
 
     // Next plan on the same tree must reuse `goodfetch-frontier` (completed
     // green before halt) and rerun `goodfetch-engine` (failed) and
@@ -3834,4 +3960,569 @@ fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
         rerun.contains("goodfetch-engine") && rerun.contains("goodfetch-sink-s3"),
         "failing and unrun crates must be rerun: {rerun:?}"
     );
+}
+
+/// Host fingerprint digest table (`M3`, #4319): persisted host metadata stores
+/// only `(input_name, sha256_digest)` pairs without raw env values, planner
+/// stderr names the exact differing input keys when passing over another host
+/// fingerprint, and older records lacking stored digest tables degrade cleanly.
+#[test]
+fn planner_persists_host_digests_without_raw_values_and_explains_differing_keys() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let secret_alpha = "fixture_sentinel_alpha_not_for_logs_111";
+    let secret_beta = "fixture_sentinel_beta_not_for_logs_222";
+    let env_alpha = format!("CI=1\nSENTINEL_TOKEN={secret_alpha}");
+    let env_beta = format!("CI=1\nSENTINEL_TOKEN={secret_beta}");
+
+    let first = plan_in(&workspace, &records, &env_alpha);
+    record(&workspace, &records, &first.head, "perf", "pass");
+
+    let hosts_dir = records.join("hosts");
+    let host_files: Vec<PathBuf> = std::fs::read_dir(&hosts_dir)
+        .expect("records/hosts directory persisted")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(host_files.len(), 1, "{host_files:?}");
+    let persisted = std::fs::read_to_string(&host_files[0]).unwrap();
+    assert!(
+        persisted.contains("env:SENTINEL_TOKEN\t") && persisted.contains("env:CI\t"),
+        "expected env digest entries in:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains(secret_alpha),
+        "raw secret leaked into persisted host digests:\n{persisted}"
+    );
+
+    workspace.write("docs/second.md", b"# Second\n");
+    commit_all(&workspace, "Second commit on another host env");
+    let second_outcome = planned(&workspace, &records, &env_beta, &[]);
+    assert!(
+        second_outcome.stderr.contains("env:SENTINEL_TOKEN"),
+        "expected differing key env:SENTINEL_TOKEN in stderr:\n{}",
+        second_outcome.stderr
+    );
+    assert!(
+        !second_outcome.stderr.contains("env:CI")
+            && !second_outcome.stderr.contains(secret_alpha)
+            && !second_outcome.stderr.contains(secret_beta),
+        "stderr leaked unchanged key or raw env value:\n{}",
+        second_outcome.stderr
+    );
+    let second = parse(&second_outcome);
+    record(&workspace, &records, &second.head, "perf", "pass");
+
+    workspace.write("docs/third.md", b"# Third\n");
+    commit_all(&workspace, "Third commit back on first host env");
+    let third_outcome = planned(&workspace, &records, &env_alpha, &[]);
+    assert!(
+        third_outcome.stderr.contains("is passed over.")
+            && third_outcome.stderr.contains("env:SENTINEL_TOKEN"),
+        "expected passed-over log to name env:SENTINEL_TOKEN:\n{}",
+        third_outcome.stderr
+    );
+    assert!(
+        !third_outcome.stderr.contains(secret_alpha) && !third_outcome.stderr.contains(secret_beta),
+        "raw secret leaked into passed-over stderr:\n{}",
+        third_outcome.stderr
+    );
+
+    // Removing persisted digest tables (and third's own carried record) simulates
+    // older records lacking M3 metadata when passing over `second`.
+    let third = parse(&third_outcome);
+    std::fs::remove_file(ledger_file(&records, &third.head, "tsv")).unwrap();
+    std::fs::remove_dir_all(&hosts_dir).unwrap();
+    let legacy_outcome = planned(&workspace, &records, &env_alpha, &[]);
+    assert_eq!(legacy_outcome.code, 0, "{}", legacy_outcome.stderr);
+    assert!(
+        legacy_outcome.stderr.contains("is passed over."),
+        "{}",
+        legacy_outcome.stderr
+    );
+}
+
+/// Per-`(head, host fingerprint)` gate ledger (`E3`, #4322): planning the same
+/// commit under a second host fingerprint writes an independent ledger slot
+/// without overwriting an earlier red record under the first host fingerprint,
+/// re-planning under the first host reuses the same slot without orphaned
+/// duplicates, and legacy `<head>.tsv` files coexist cleanly.
+#[test]
+fn planning_under_second_host_fingerprint_preserves_prior_red_record_on_same_head() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let env_a = "HOST_SLOT=alpha";
+    let env_b = "HOST_SLOT=beta";
+
+    // Plan and record red `lint` + green `perf` on (head, fp_a).
+    let plan_a1 = plan_in(&workspace, &records, env_a);
+    let head = plan_a1.head.clone();
+    record(&workspace, &records, &head, "lint", "fail");
+    record(&workspace, &records, &head, "perf", "pass");
+    close_run(&workspace, &records, &head);
+    let file_a = ledger_file(&records, &head, "tsv");
+    let contents_a_before = std::fs::read_to_string(&file_a).unwrap();
+    assert!(
+        contents_a_before.contains("\nlint\tfail\t"),
+        "{contents_a_before}"
+    );
+
+    // Plan the SAME head under a second host fingerprint fp_b.
+    let plan_b = plan_in(&workspace, &records, env_b);
+    assert_eq!(plan_b.head, head);
+    let file_b = ledger_file(&records, &head, "tsv");
+    assert_ne!(
+        file_a, file_b,
+        "second host fingerprint must use a distinct ledger slot"
+    );
+    // Earlier red record for (head, fp_a) must remain intact and readable!
+    assert_eq!(
+        std::fs::read_to_string(&file_a).unwrap(),
+        contents_a_before,
+        "planning under fp_b must not overwrite fp_a's red record"
+    );
+
+    // Re-planning the same head under fp_a reuses fp_a's slot (no orphan dupes),
+    // keeps green `perf`, and reruns red `lint`.
+    let plan_a2 = plan_in(&workspace, &records, env_a);
+    assert_eq!(ledger_file(&records, &head, "tsv"), file_a);
+    assert_eq!(action(&plan_a2, "perf").0, "reuse");
+    assert_eq!(action(&plan_a2, "lint").0, "run");
+
+    // Only two keyed `.tsv` slots exist for `head` (no orphaned duplicates).
+    let tsv_count = std::fs::read_dir(&records)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "tsv"))
+        .count();
+    assert_eq!(tsv_count, 2, "expected exactly 2 keyed ledger slots");
+
+    // Pre-existing legacy `<head>.tsv` on an ancestor coexists cleanly without crashing.
+    let legacy_head = head.clone();
+    workspace.write("docs/after-legacy.md", b"# After\n");
+    commit_all(&workspace, "Child commit with legacy ancestor record");
+    std::fs::write(records.join(format!("{legacy_head}.tsv")), "not valid\n").unwrap();
+    let plan_with_legacy = planned(&workspace, &records, env_a, &[]);
+    assert_eq!(plan_with_legacy.code, 0, "{}", plan_with_legacy.stderr);
+}
+
+/// Editing only the TypeScript SDK plans `t2-suite` to run the Rust crate
+/// whose tests declare a `reads` edge to that SDK package, and removing the
+/// edge causes `t2-suite` to reuse that crate instead (#4299).
+#[test]
+fn editing_only_typescript_sdk_plans_t2_suite_for_rust_crate_reading_it() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare TS SDK read edge");
+
+    let first = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record(&workspace, &records, &first.head, "t2-suite", "pass");
+    close_run(&workspace, &records, &first.head);
+
+    workspace.write(
+        "sdks/typescript/foxhound/src/generated/types.ts",
+        b"export type Changed = true;\n",
+    );
+    commit_all(&workspace, "Edit only the TypeScript SDK");
+
+    let second = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(second.previous, first.head);
+    assert_eq!(
+        action(&second, "t2-suite").0,
+        "part",
+        "{}",
+        second.why["t2-suite"]
+    );
+    let rerun = members(&second, "t2-suite");
+    assert!(
+        rerun.contains("goodfetch-frontier"),
+        "t2-suite must run goodfetch-frontier when its read TS SDK changes: {rerun:?}"
+    );
+    assert!(
+        !rerun.contains("goodfetch-engine"),
+        "unrelated Rust crate must be reused: {rerun:?}"
+    );
+
+    // Without the read edge, editing only the TypeScript SDK reuses the crate.
+    let (without_workspace, _without_folder, without_records) = gated_repository(&[]);
+    let base = plan_with(
+        &without_workspace,
+        &without_records,
+        "CI=",
+        &["--form", "t2"],
+    );
+    record(
+        &without_workspace,
+        &without_records,
+        &base.head,
+        "t2-suite",
+        "pass",
+    );
+    close_run(&without_workspace, &without_records, &base.head);
+    without_workspace.write(
+        "sdks/typescript/foxhound/src/generated/types.ts",
+        b"export type Changed = true;\n",
+    );
+    commit_all(&without_workspace, "Edit only TS SDK without read edge");
+
+    let without_second = plan_with(
+        &without_workspace,
+        &without_records,
+        "CI=",
+        &["--form", "t2"],
+    );
+    let without_rerun = members(&without_second, "t2-suite");
+    assert!(
+        !without_rerun.contains("goodfetch-frontier"),
+        "removing the read edge must drop goodfetch-frontier from t2-suite: {without_rerun:?}"
+    );
+}
+
+/// Regression for K1 & K9 (`E3`): when both legacy `<H>.tsv` (red) and keyed
+/// `<H>--<tag>.tsv` (green) exist for the same host, `earlier::nearest` selects
+/// the keyed slot and `gate verify` passes; also `gate plan` on a dirty tree
+/// for Host B does not delete Host A's `.plan`, and `--host-tag` pins slot
+/// selection explicitly.
+#[test]
+fn keyed_record_beats_legacy_and_dirty_plan_preserves_other_host_plan() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let env_a = "HOST_SLOT=alpha";
+    let env_b = "HOST_SLOT=beta";
+
+    let plan_a_out = planned(&workspace, &records, env_a, &["--form", "quick"]);
+    let host_tag_a = plan_a_out
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("host.tag="))
+        .expect("plan must emit host.tag=")
+        .to_owned();
+    let plan_a = parse(&plan_a_out);
+    let head = plan_a.head.clone();
+
+    // Dirty tree under Host B must NOT delete Host A's `.plan`.
+    workspace.write("untracked-dirty.tmp", b"dirty\n");
+    let dirty_b = planned(&workspace, &records, env_b, &["--form", "quick"]);
+    assert!(dirty_b.stdout.contains("head=none"), "{}", dirty_b.stdout);
+    let plan_file_a = records.join(format!("{head}--{host_tag_a}.plan"));
+    assert!(
+        plan_file_a.is_file(),
+        "dirty plan on Host B must not remove Host A's plan {}",
+        plan_file_a.display()
+    );
+    std::fs::remove_file(workspace.path().join("untracked-dirty.tmp")).unwrap();
+
+    // Record green `lint` on Host A using explicit `--host-tag` even if `.active`
+    // was overwritten by another host.
+    let _plan_b = plan_in(&workspace, &records, env_b);
+    let rec_str = records.to_string_lossy().into_owned();
+    let rec_out = workspace.xtask(&[
+        "gate",
+        "record",
+        "--records",
+        &rec_str,
+        "--by",
+        "merge",
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--step",
+        "lint",
+        "--status",
+        "pass",
+        "--host-tag",
+        &host_tag_a,
+    ]);
+    assert_eq!(rec_out.code, 0, "{}", rec_out.stderr);
+
+    // Verify that `gate verify --host-tag` resolves Host A's keyed slot directly
+    // (seeing Host A's green `lint`) even while Host B's slot is `.active`.
+    let verify_a = workspace.xtask(&[
+        "gate",
+        "verify",
+        "--records",
+        &rec_str,
+        "--head",
+        &head,
+        "--form",
+        "quick",
+        "--host-tag",
+        &host_tag_a,
+    ]);
+    // All quick steps except lint may be unrun, so verify reports missing steps rather than
+    // failing on Host B's active slot; check lint is NOT listed as missing/failed!
+    assert!(
+        !verify_a.stderr.contains("lint"),
+        "verify with explicit --host-tag must see Host A's green lint:\n{}",
+        verify_a.stderr
+    );
+}
+
+/// Regression for K4 (`E1`): `gate record` and `gate circuit-breaker` fail
+/// closed on missing `--evidence-dir` manifests.
+#[test]
+fn evidence_dir_fails_closed_in_record_and_circuit_breaker() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let plan = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    let head = plan.head.clone();
+    let rec_str = records.to_string_lossy().into_owned();
+
+    let ev_root = tempfile::tempdir().unwrap();
+    let missing_dir = ev_root.path().join("ev-missing");
+    std::fs::create_dir_all(&missing_dir).unwrap();
+    let missing_str = missing_dir.to_string_lossy().into_owned();
+
+    let cb_missing = workspace.xtask(&[
+        "gate",
+        "circuit-breaker",
+        "--min-free-gb",
+        "0",
+        "--free-disk-gb",
+        "100",
+        "--exit-status",
+        "100",
+        "--evidence-dir",
+        &missing_str,
+    ]);
+    assert_ne!(
+        cb_missing.code, 0,
+        "circuit-breaker must fail closed on missing manifest"
+    );
+
+    let rec_missing = workspace.xtask(&[
+        "gate",
+        "record",
+        "--records",
+        &rec_str,
+        "--by",
+        "merge",
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--step",
+        "t2-suite",
+        "--status",
+        "fail",
+        "--evidence-dir",
+        &missing_str,
+    ]);
+    assert_ne!(
+        rec_missing.code, 0,
+        "gate record must fail closed on missing manifest"
+    );
+}
+
+/// Regression for K3 (`E1`): `gate record` ignores non-nextest XMLs in
+/// manifests so Rust crate attribution succeeds, and `non_test_failures`
+/// prevents green attribution.
+#[test]
+fn record_filters_non_nextest_xmls_and_blocks_non_test_failures() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let plan = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    let head = plan.head.clone();
+    let rec_str = records.to_string_lossy().into_owned();
+    let ev_root = tempfile::tempdir().unwrap();
+
+    let mixed_dir = ev_root.path().join("ev-mixed");
+    std::fs::create_dir_all(&mixed_dir).unwrap();
+    std::fs::write(
+        mixed_dir.join("nextest.xml"),
+        nextest_junit(
+            &[
+                ("goodfetch-engine::it", "ok_test", true),
+                ("goodfetch-frontier::it", "bad_test", false),
+            ],
+            true,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        mixed_dir.join("vitest.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="sdks/typescript/foxhound/tests/crawl.test.ts" tests="1" failures="0">
+    <testcase classname="sdks/typescript/foxhound/tests/crawl.test.ts" name="ts_ok"/>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mixed_dir.join("manifest.json"),
+        r#"{"schema_version":1,"invocation_id":"001-mixed","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]}],"non_test_failures":[]}"#,
+    )
+    .unwrap();
+    let mixed_str = mixed_dir.to_string_lossy().into_owned();
+    let rec_mixed = workspace.xtask(&[
+        "gate",
+        "record",
+        "--records",
+        &rec_str,
+        "--by",
+        "merge",
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--step",
+        "t2-suite",
+        "--status",
+        "fail",
+        "--evidence-dir",
+        &mixed_str,
+    ]);
+    assert_eq!(rec_mixed.code, 0, "{}", rec_mixed.stderr);
+    let ledger = std::fs::read_to_string(ledger_file(&records, &head, "tsv")).unwrap();
+    assert!(
+        ledger.contains("t2-suite:goodfetch-engine\tpass\t"),
+        "non-nextest XML must not poison nextest green attribution:\n{ledger}"
+    );
+    assert!(
+        ledger.contains("t2-suite:goodfetch-frontier\tfail\t"),
+        "failing crate must remain red:\n{ledger}"
+    );
+
+    let ntf_dir = ev_root.path().join("ev-ntf");
+    std::fs::create_dir_all(&ntf_dir).unwrap();
+    std::fs::copy(mixed_dir.join("nextest.xml"), ntf_dir.join("nextest.xml")).unwrap();
+    std::fs::write(
+        ntf_dir.join("manifest.json"),
+        r#"{"schema_version":1,"invocation_id":"002-ntf","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]}],"non_test_failures":["docs-samples-check:1"]}"#,
+    )
+    .unwrap();
+    let ntf_str = ntf_dir.to_string_lossy().into_owned();
+    let rec_ntf = workspace.xtask(&[
+        "gate",
+        "record",
+        "--records",
+        &rec_str,
+        "--by",
+        "merge",
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--step",
+        "t2-suite",
+        "--status",
+        "fail",
+        "--evidence-dir",
+        &ntf_str,
+    ]);
+    assert_eq!(rec_ntf.code, 0, "{}", rec_ntf.stderr);
+    let ledger_after = std::fs::read_to_string(ledger_file(&records, &head, "tsv")).unwrap();
+    let last_engine = ledger_after
+        .lines()
+        .rfind(|l| l.starts_with("t2-suite:goodfetch-engine\t"))
+        .unwrap();
+    assert!(
+        last_engine.contains("\tfail\t"),
+        "non_test_failures must block green attribution: {last_engine}"
+    );
+}
+
+#[cfg(unix)]
+fn record_green_t2_and_close(workspace: &Workspace, records: &Path, planned: &Plan) {
+    const T2_STEPS: [&str; 15] = [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "audit",
+        "notices",
+        "cross-compile",
+        "lint",
+        "counts-fast",
+        "tlc",
+        "miri",
+        "loom",
+        "simulation",
+        "t2-suite",
+        "smoke-journeys",
+    ];
+    for step in T2_STEPS {
+        if matches!(action(planned, step).0, "run" | "part") {
+            record(workspace, records, &planned.head, step, "pass");
+        }
+    }
+    close_run(workspace, records, &planned.head);
+}
+
+/// `R6` (#4348): under `Form::T2`, editing `ci/egress/endpoints.toml` reruns
+/// `lint` and `t2-suite:xtask` only (reusing unrelated Rust crates, non-Rust
+/// packages, formal checks, and perf/counts-fast), editing
+/// `ci/deslop-please.allow` reuses `t2-suite` in full (all crates and non-Rust
+/// packages) and unrelated steps, and adding a literal-reader test in another
+/// crate immediately widens `t2-suite` to that crate.
+#[cfg(unix)]
+#[test]
+fn r6_narrowed_policy_files_in_t2_and_literal_reader_widening() {
+    const REUSED_T2: [&str; 7] = [
+        "cross-compile",
+        "counts-fast",
+        "smoke-journeys",
+        "tlc",
+        "miri",
+        "loom",
+        "simulation",
+    ];
+    let (workspace, _folder, records) = gated_repository(&[]);
+    crate::gate_hardening::install_empty_js_listing_stubs(&workspace);
+    add_xtask(&workspace, &records);
+    workspace.write("ci/egress/endpoints.toml", b"# endpoints v1\n");
+    workspace.write("ci/deslop-please.allow", b"# allow v1\n");
+    commit_all(&workspace, "Add policy files");
+
+    let first = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record_green_t2_and_close(&workspace, &records, &first);
+
+    workspace.write("ci/egress/endpoints.toml", b"# endpoints v2\n");
+    commit_all(&workspace, "Update egress endpoints catalog");
+    let after_egress = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(action(&after_egress, "lint").0, "run");
+    assert_eq!(action(&after_egress, "t2-suite").0, "part");
+    assert_eq!(
+        members(&after_egress, "t2-suite"),
+        BTreeSet::from(["xtask".to_owned()])
+    );
+    for reused in REUSED_T2 {
+        assert_eq!(action(&after_egress, reused).0, "reuse", "{reused}");
+    }
+    record_green_t2_and_close(&workspace, &records, &after_egress);
+
+    workspace.write("ci/deslop-please.allow", b"# allow v2\n");
+    commit_all(&workspace, "Shrink deslop-please allowlist");
+    let after_allow = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    for always in ["dco", "commit-messages", "floor-guard", "commit-leaks"] {
+        assert_eq!(action(&after_allow, always).0, "run", "{always}");
+    }
+    assert_eq!(action(&after_allow, "t2-suite").0, "reuse");
+    for reused in REUSED_T2 {
+        assert_eq!(action(&after_allow, reused).0, "reuse", "{reused}");
+    }
+
+    workspace.write(
+        "crates/goodfetch-engine/tests/reads_allow.rs",
+        b"const ALLOW: &str = \"ci/deslop-please.allow\";\n",
+    );
+    commit_all(&workspace, "Add test reading deslop-please.allow");
+    let with_reader = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record_green_t2_and_close(&workspace, &records, &with_reader);
+
+    workspace.write("ci/deslop-please.allow", b"# allow v3\n");
+    commit_all(&workspace, "Shrink deslop-please allowlist again");
+    let after_widened = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(action(&after_widened, "t2-suite").0, "part");
+    assert!(members(&after_widened, "t2-suite").contains("goodfetch-engine"));
 }

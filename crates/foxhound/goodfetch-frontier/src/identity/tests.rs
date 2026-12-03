@@ -16,7 +16,7 @@ use url::Url;
 
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 
-use super::{Declared, Hop, TABLES, redirect_hop, redirect_reached, rewrite, url_key};
+use super::{Declared, Hop, TABLES, VisitedStore, url_key};
 use crate::admit::{Candidate, admit};
 use crate::bounds::{self, Bounds};
 use crate::invariants::Invariants;
@@ -211,20 +211,21 @@ fn of_two_chains_reaching_one_key_at_once_the_second_to_arrive_is_a_duplicate() 
         )
         .unwrap();
     }
+    let store = VisitedStore::new(&connection);
     let hop = |crawl_request: &str| {
-        redirect_hop(
-            &connection,
-            &Scope::read(&connection).unwrap(),
-            &every_host(),
-            crawl_request,
-            &slug,
-            &get,
-            None,
-        )
-        .unwrap()
+        store
+            .redirect_hop(
+                &Scope::read(&connection).unwrap(),
+                &every_host(),
+                crawl_request,
+                (&slug, &get, None),
+            )
+            .unwrap()
     };
     let reached = |crawl_request: &str| {
-        redirect_reached(&connection, crawl_request, &slug, &get, None).unwrap()
+        store
+            .admit_reached(crawl_request, (&slug, &get, None))
+            .unwrap()
     };
 
     let checked = (hop("A"), hop("B"));
@@ -286,16 +287,14 @@ fn a_redirect_hop_leaving_the_scope_is_out_of_scope() {
         .unwrap();
     }
     let hop = |url: &str| {
-        redirect_hop(
-            &connection,
-            &scope,
-            &every_host(),
-            "1",
-            &Url::parse(url).unwrap(),
-            &get,
-            None,
-        )
-        .unwrap()
+        VisitedStore::new(&connection)
+            .redirect_hop(
+                &scope,
+                &every_host(),
+                "1",
+                (&Url::parse(url).unwrap(), &get, None),
+            )
+            .unwrap()
     };
 
     let hops = [
@@ -372,16 +371,14 @@ fn a_redirect_hop_the_domain_policy_refuses_is_domain_policy_after_the_scope() {
     );
     let policy = Policy::new(&["*"], &["bücher.test", "127.0.0.1", "elsewhere.test"]).unwrap();
     let hop = |url: &str| {
-        redirect_hop(
-            &connection,
-            &scope,
-            &policy,
-            "1",
-            &Url::parse(url).unwrap(),
-            &get,
-            None,
-        )
-        .unwrap()
+        VisitedStore::new(&connection)
+            .redirect_hop(
+                &scope,
+                &policy,
+                "1",
+                (&Url::parse(url).unwrap(), &get, None),
+            )
+            .unwrap()
     };
 
     let hops = [
@@ -427,8 +424,11 @@ fn a_hook_rewrite_is_judged_by_the_scope_then_the_domain_policy() {
     );
     seeded(&connection, &scope, &["http://shop.test/"]);
     let policy = Policy::new(&["*"], &["admin.shop.test", "elsewhere.test"]).unwrap();
-    let judged =
-        |url: &str| rewrite(&connection, &scope, &policy, &Url::parse(url).unwrap()).unwrap();
+    let judged = |url: &str| {
+        VisitedStore::new(&connection)
+            .rewrite(&scope, &policy, &Url::parse(url).unwrap())
+            .unwrap()
+    };
 
     let rewrites = [
         judged("http://shop.test/b"),
@@ -509,5 +509,94 @@ fn a_request_keeping_its_fragment_is_one_request_per_fragment() {
             vec![true, true, false, true],
             vec![true, false, false, false]
         )
+    );
+}
+
+/// `VisitedStore` is a thin two-pointer handle whose lifecycle methods create
+/// forget indexes, record reached redirects, stamp/touch `last_seen_at`, and
+/// evict stale rows cleanly while preserving fresh ones.
+#[test]
+fn visited_store_is_two_words_and_drives_visited_lifecycle() {
+    assert_eq!(
+        std::mem::size_of::<VisitedStore<'_>>(),
+        2 * std::mem::size_of::<usize>(),
+    );
+    let connection = run_file();
+    for statement in crate::revisit::TABLES
+        .statements
+        .iter()
+        .chain(crate::lastmod_trust::TABLES.statements)
+    {
+        connection.execute(statement, []).unwrap();
+    }
+    let scope = Scope::new(
+        ScopeStrategy::SameHostname,
+        Patterns::default(),
+        Patterns::default(),
+    );
+    seeded(&connection, &scope, &["http://shop.test/seed"]);
+    let policy = Policy::new(&["*"], &["blocked.test"]).unwrap();
+    let get = HttpMethod::get();
+    let store = VisitedStore::new(&connection);
+
+    // Secondary forget indexes are idempotent.
+    store.ensure_forget_indexes().unwrap();
+    store.ensure_forget_indexes().unwrap();
+
+    // Rewrite and redirect_hop judge scope/policy/visited in order.
+    let target = Url::parse("http://shop.test/final").unwrap();
+    assert_eq!(store.rewrite(&scope, &policy, &target).unwrap(), None);
+    assert_eq!(
+        store
+            .rewrite(
+                &scope,
+                &policy,
+                &Url::parse("http://elsewhere.test/").unwrap()
+            )
+            .unwrap(),
+        Some(SkipReason::OutOfScope),
+    );
+    assert_eq!(
+        store
+            .redirect_hop(&scope, &policy, "req-a", (&target, &get, None))
+            .unwrap(),
+        Hop::Follow,
+    );
+
+    // admit_reached records the destination and blocks other requests.
+    assert_eq!(
+        store.admit_reached("req-a", (&target, &get, None)).unwrap(),
+        Hop::Follow,
+    );
+    assert_eq!(
+        store
+            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .unwrap(),
+        Hop::Duplicate,
+    );
+
+    // stamp_unseen stamps NULL rows, touch_visited advances one request, and
+    // forget_stale evicts only rows at or before cutoff_ms.
+    store.stamp_unseen(1_000).unwrap();
+    store.touch_visited("req-a", 5_000).unwrap();
+    let forgotten = store.forget_stale(2_000).unwrap();
+    assert_eq!(forgotten.len(), 1);
+    assert_eq!(forgotten[0].1, "1");
+    // req-a (last_seen_at = 5_000) survived.
+    assert_eq!(
+        store
+            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .unwrap(),
+        Hop::Duplicate,
+    );
+    // Evicting past 5_000 forgets req-a so another request can visit target again.
+    let forgotten_later = store.forget_stale(5_000).unwrap();
+    assert_eq!(forgotten_later.len(), 1);
+    assert_eq!(forgotten_later[0].1, "req-a");
+    assert_eq!(
+        store
+            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .unwrap(),
+        Hop::Follow,
     );
 }

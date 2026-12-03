@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::functions::{Declared, LocatorScrollCollectParams};
+use goodfetch_protocol::page::functions::{
+    Declared, ListEnded, LocatorScrollCollectParams, ScrollCollected,
+};
 use serde_json::Value;
 
 use crate::page_functions::Collected;
@@ -59,7 +61,7 @@ fn at_least_one(name: &str, unit: &str, value: Option<u64>) -> Result<Option<u64
 /// `deadline_exceeded` names.
 #[derive(Default)]
 pub(super) struct Kept {
-    pub(super) rows: Vec<Value>,
+    rows: Vec<Value>,
     keys: HashSet<String>,
     last: Option<String>,
 }
@@ -92,6 +94,19 @@ impl Kept {
         match &self.last {
             Some(key) => format!("{} rows kept, the last key `{key}`", self.rows.len()),
             None => "no rows kept".to_owned(),
+        }
+    }
+
+    /// Takes the kept rows into the finished [`ScrollCollected`] result.
+    pub(super) fn finish(
+        &mut self,
+        ended: ListEnded,
+        declared: Option<Declared>,
+    ) -> ScrollCollected {
+        ScrollCollected {
+            rows: std::mem::take(&mut self.rows),
+            ended,
+            declared,
         }
     }
 }

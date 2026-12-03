@@ -13,7 +13,6 @@ use std::time::Duration;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::HeldArtifact;
 use goodfetch_engine::egress::{ConfiguredKind, EgressClass, Policy};
-use goodfetch_engine::rule_sources::{self, SourceFailure};
 use goodfetch_engine::runs::RulesContext;
 use goodfetch_engine::settings::{Resolved, get_or_default};
 use goodfetch_protocol::browser_cache::{
@@ -168,19 +167,15 @@ pub(super) async fn fetch(
         files.push((format!("extra-{index}.txt"), text.as_bytes().to_vec()));
         texts.push(text);
     }
-    let (digest, artifact) = sources
-        .kept
-        .keep_extra(files, now)
-        .await
-        .map_err(|failure| {
-            download_failed(
-                asked,
-                "local",
-                DownloadFailure::Network,
-                &failure.to_string(),
-                context,
-            )
-        })?;
+    let (digest, artifact) = sources.keep_extra(files, now).await.map_err(|failure| {
+        download_failed(
+            asked,
+            "local",
+            DownloadFailure::Network,
+            &failure.to_string(),
+            context,
+        )
+    })?;
     Ok(FetchedExtra {
         digest,
         entries: asked.entries.clone(),
@@ -201,13 +196,11 @@ async fn fetch_url(
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let fetched = within(context.clock, asked.timeout, async {
-        match rule_sources::get_extra(url, &sources.fetching, page_policy, FILE_LIMIT).await {
-            Ok(answer) => Ok(Ok(answer)),
-            Err(SourceFailure::Refused(refused)) => Ok(Err(refused.error())),
-            Err(failure) => Err(Unobtained::of(failure, &sources.fetching)),
-        }
-    })
+    let fetched = within(
+        context.clock,
+        asked.timeout,
+        sources.get_extra_source(url, page_policy, FILE_LIMIT),
+    )
     .await;
     let answer = match fetched {
         Ok(Ok(answer)) => answer,
@@ -254,8 +247,6 @@ async fn read_file(
     let owned = PathBuf::from(path);
     let max_bytes = u64::try_from(FILE_LIMIT).unwrap_or(u64::MAX);
     let read = sources
-        .kept
-        .owner
         .blocking(move || {
             goodfetch_engine::saved_identities::read_file_capped_blocking(&owned, max_bytes)
         })

@@ -16,9 +16,12 @@
     reason = "a Borrowed browser's connection is opened here alone, to the addresses its `cdp_url` was judged on, so no other lookup chooses where it goes (ADRs 0056 and 0060)"
 )]
 
+use std::pin::Pin;
+
 use crate::browser_run::BrowserRun;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
-use goodfetch_cdp::{Connection, Framer, MAX_FRAME};
+use goodfetch_cdp::{CommandLog, Connection, Framer, MAX_FRAME};
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::dns::HostMapping;
 use goodfetch_engine::egress::{
@@ -158,6 +161,67 @@ pub(crate) async fn connect(
     connect_ws((run, on), &address, socket).await
 }
 
+/// Validates that `ws_url` is a loopback `ws://` address (`127.0.0.1` or
+/// `::1`) and returns its socket address.
+///
+/// # Errors
+///
+/// `browser_launch_failed` when `ws_url` is not a loopback `ws://` address.
+pub(crate) fn validate_loopback_ws(ws_url: &str) -> Result<(std::net::IpAddr, u16), CallError> {
+    let parsed = Url::parse(ws_url)
+        .ok()
+        .filter(|parsed| parsed.scheme() == WEBSOCKET)
+        .ok_or_else(|| local_unreachable(ws_url, "not a local ws:// address"))?;
+    let ip: std::net::IpAddr = match parsed.host() {
+        Some(Host::Ipv4(ip)) if ip.is_loopback() => std::net::IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) if ip.is_loopback() => std::net::IpAddr::V6(ip),
+        _ => return Err(local_unreachable(ws_url, "not a loopback address")),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    Ok((ip, port))
+}
+
+/// Connects and upgrades a loopback `ws://` CDP WebSocket using the engine's
+/// canonical WebSocket configuration.
+///
+/// # Errors
+///
+/// `browser_launch_failed` when `ws_url` is not a loopback `ws://` address or
+/// the endpoint refuses the TCP / WebSocket handshake.
+pub(crate) async fn open_local_ws(ws_url: &str) -> Result<WebSocketStream<TcpStream>, CallError> {
+    let (ip, port) = validate_loopback_ws(ws_url)?;
+    let stream = TcpStream::connect((ip, port))
+        .await
+        .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    let (socket, _) =
+        tokio_tungstenite::client_async_with_config(ws_url, stream, Some(websocket_config()))
+            .await
+            .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    Ok(socket)
+}
+
+/// Bridges an upgraded loopback WebSocket onto a [`goodfetch_cdp::Connection`]
+/// without spawning tasks, returning the connection, stoppable driver future,
+/// and stoppable WebSocket bridge future for supervised shutdown (issue 2594).
+pub(crate) fn bridge_local_ws(
+    socket: WebSocketStream<TcpStream>,
+    work: CountedWork,
+    log: Option<CommandLog>,
+    hook: goodfetch_cdp::OwnerHook,
+    stop: CancellationToken,
+) -> (
+    Connection,
+    super::Driving,
+    Pin<Box<dyn Future<Output = ()> + Send>>,
+) {
+    let (engine, bridge_end) = tokio::io::duplex(BUFFER);
+    let (reader, writer) = tokio::io::split(engine);
+    let (connection, driver) = Connection::new_owned(reader, writer, work, log, hook);
+    let driving = Box::pin(driver.run_until(stop.clone().cancelled_owned()));
+    let bridging = Box::pin(bridge(socket, bridge_end, stop));
+    (connection, driving, bridging)
+}
+
 /// Opens a CDP connection over WebSocket to an engine-managed loopback
 /// server (`ws://127.0.0.1:<port>/`, such as `lightpanda serve`, issue 1653),
 /// reusing `goodfetch-cdp`'s `Connection` and the WebSocket bridge without
@@ -171,23 +235,7 @@ pub(crate) async fn connect_local(
     (run, on): (&BrowserRun, &RunIdentity),
     ws_url: &str,
 ) -> Result<Connection, CallError> {
-    let parsed = Url::parse(ws_url)
-        .ok()
-        .filter(|parsed| parsed.scheme() == WEBSOCKET)
-        .ok_or_else(|| local_unreachable(ws_url, "not a local ws:// address"))?;
-    let ip: std::net::IpAddr = match parsed.host() {
-        Some(Host::Ipv4(ip)) if ip.is_loopback() => std::net::IpAddr::V4(ip),
-        Some(Host::Ipv6(ip)) if ip.is_loopback() => std::net::IpAddr::V6(ip),
-        _ => return Err(local_unreachable(ws_url, "not a loopback address")),
-    };
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let stream = TcpStream::connect((ip, port))
-        .await
-        .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
-    let (socket, _) =
-        tokio_tungstenite::client_async_with_config(ws_url, stream, Some(websocket_config()))
-            .await
-            .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    let socket = open_local_ws(ws_url).await?;
     connect_ws((run, on), ws_url, socket).await
 }
 

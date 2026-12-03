@@ -608,3 +608,486 @@ fn migration_guide_included_before_program_is_not_extracted_as_sample() {
         Vec::<Value>::new()
     );
 }
+
+fn init_git_docs_repo() -> (Workspace, String) {
+    let workspace = Workspace::from_fixture("docs-samples");
+    workspace.git(&["init", "--quiet", "--initial-branch=main"]);
+    workspace.git(&["config", "user.name", "Test User"]);
+    workspace.git(&["config", "user.email", "test@example.test"]);
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Base docs"]);
+    let base = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    (workspace, base)
+}
+
+fn output_val<'a>(stdout: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}=");
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing `{key}=` in stdout:\n{stdout}"))
+}
+
+/// Prose-only edits (even when inserting lines above existing runnable blocks
+/// and shifting their line numbers) and edits to non-runnable (`text` /
+/// `no_run`) blocks must yield zero changed runnable samples so zero language
+/// sample runners are invoked (`N5`, #4344).
+#[test]
+fn changed_invokes_zero_runners_for_prose_and_non_runnable_edits() {
+    let (workspace, base) = init_git_docs_repo();
+    let original = workspace.read_text("docs/guide.mdx");
+    let updated = original.replacen(
+        "# Guide\n",
+        "# Guide\n\nExtra prose line 1.\nExtra prose line 2.\n\n```text\nplain output\n```\n\n```ts no_run\nconst notRun = 1;\n```\n",
+        1,
+    );
+    assert_ne!(updated, original);
+    workspace.write("docs/guide.mdx", updated.as_bytes());
+    workspace.write("README.md", b"# Top-level README prose edit\n");
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Prose and non-runnable edits"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let filter_path = workspace.path().join("target/changed-filter.json");
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "0");
+    assert_eq!(output_val(&outcome.stdout, "runners"), "");
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert!(files.is_empty(), "expected empty filter, got {files:?}");
+}
+
+/// Modifying a single runnable code sample triggers only that changed sample's
+/// language runner and lists only its extracted file in the filter (`N5`, #4344).
+#[rstest]
+#[case::typescript(
+    "await {{connection}}.connect();\nawait engine.page.goto(\"https://proving-ground.goodfetch.dev/catalog\");",
+    "await {{connection}}.connect();\nawait engine.page.goto(\"https://proving-ground.goodfetch.dev/changed-ts\");",
+    "vitest",
+    "typescript/collie/docs/guide/line_7.ts"
+)]
+#[case::python(
+    "engine = {{connection}}.connect()\nengine.page.goto(\"https://proving-ground.goodfetch.dev/catalog\")",
+    "engine = {{connection}}.connect()\nengine.page.goto(\"https://proving-ground.goodfetch.dev/changed-py\")",
+    "pytest",
+    "python/collie/docs/guide/line_18.py"
+)]
+#[case::rust(
+    "let catalog = \"https://proving-ground.goodfetch.dev/catalog\";",
+    "let catalog = \"https://proving-ground.goodfetch.dev/changed-rs\";",
+    "rustdoc",
+    "rust/collie/docs/guide.md"
+)]
+#[case::console(
+    "$ {{executable}} fetch https://proving-ground.goodfetch.dev/catalog",
+    "$ {{executable}} fetch https://proving-ground.goodfetch.dev/changed-cli",
+    "trycmd",
+    "trycmd/collie/docs/guide/line_30.trycmd"
+)]
+#[case::mcp(
+    "\"https://proving-ground.goodfetch.dev/catalog\"",
+    "\"https://proving-ground.goodfetch.dev/changed-mcp\"",
+    "rmcp",
+    "mcp/collie/docs/guide/line_35.json"
+)]
+fn changed_selects_only_modified_runnable_samples_language_runner(
+    #[case] find: &str,
+    #[case] replace: &str,
+    #[case] expected_runner: &str,
+    #[case] expected_file: &str,
+) {
+    let (workspace, base) = init_git_docs_repo();
+    let original = workspace.read_text("docs/guide.mdx");
+    // For MCP the catalog URL appears in multiple blocks; replace only the last occurrence (MCP block).
+    let updated = if expected_runner == "rmcp" {
+        let idx = original.rfind(find).expect("find MCP block URL");
+        let mut s = original.clone();
+        s.replace_range(idx..idx + find.len(), replace);
+        s
+    } else {
+        original.replacen(find, replace, 1)
+    };
+    assert_ne!(updated, original, "replacement did not match");
+    workspace.write("docs/guide.mdx", updated.as_bytes());
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Edit single runnable sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stderr);
+
+    let filter_path = workspace.path().join("target/changed-filter.json");
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    assert_eq!(output_val(&outcome.stdout, "runners"), expected_runner);
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert_eq!(files, vec![expected_file.to_owned()]);
+    if expected_runner == "rustdoc" {
+        let rustdoc_collie = output_val(&outcome.stdout, "rustdoc_collie");
+        assert!(
+            !rustdoc_collie.is_empty(),
+            "expected rustdoc module ident:\n{}",
+            outcome.stdout
+        );
+        let include_rs = workspace.read_text("target/docs-samples/rust/collie/include.rs");
+        assert!(
+            include_rs.contains(&format!("pub mod {rustdoc_collie} {{}}")),
+            "expected {rustdoc_collie} in include.rs:\n{include_rs}"
+        );
+    }
+}
+
+/// Adding a brand-new docs page with a runnable sample selects it cleanly even
+/// though the file did not exist at the base commit (`N5`, #4344).
+#[test]
+fn changed_selects_runnable_sample_in_newly_added_page() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/new-page.md",
+        b"---\nproducts: [collie]\n---\n\n# New Page\n\n```python\nfrom goodfetch_collie import Collie\nprint(Collie)\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Add new docs page"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let outcome = workspace.xtask(&["docs-samples", "changed", "--base", &base, "--head", &head]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    assert_eq!(output_val(&outcome.stdout, "runners"), "pytest");
+    assert_eq!(output_val(&outcome.stdout, "pytest_collie"), "1");
+    assert_eq!(output_val(&outcome.stdout, "vitest_collie"), "0");
+}
+
+/// `compute_rustdoc_idents` reads from `head_commit` rather than the working
+/// tree, so uncommitted edits on disk cannot skew the reported rustdoc module
+/// identifiers (`K8`).
+#[test]
+fn changed_rustdoc_idents_read_head_commit_not_working_tree() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nlet _ = 1 + 1;\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Add rust sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Dirty the working tree with an extra rust sample before the committed one.
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nlet _ = 999;\n```\n\n```rust\nlet _ = 1 + 1;\n```\n",
+    );
+
+    let outcome = workspace.xtask(&["docs-samples", "changed", "--base", &base, "--head", &head]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    let rustdoc_collie = output_val(&outcome.stdout, "rustdoc_collie");
+    assert_eq!(
+        rustdoc_collie.split_whitespace().count(),
+        1,
+        "expected exactly 1 rustdoc ident from head commit:\n{}",
+        outcome.stdout
+    );
+}
+
+/// Proves `#4344` AC 4 (`K10`): a broken runnable docs sample in a changed docs
+/// page is selected into the `GOODFETCH_DOCS_SAMPLES_FILTER` file, extracted,
+/// and fails execution when run.
+#[test]
+fn broken_changed_runnable_sample_selected_and_fails_execution() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nassert_eq!(1, 2, \"planted broken docs sample\");\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Plant broken runnable sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let filter_path = workspace.path().join("changed-filter.json");
+    let changed = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(changed.code, 0, "{}", changed.stderr);
+    assert_eq!(output_val(&changed.stdout, "count"), "1");
+    assert_eq!(output_val(&changed.stdout, "runners"), "rustdoc");
+
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stderr);
+
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert_eq!(files.len(), 1);
+    let sample_file = workspace.path().join("target/docs-samples").join(&files[0]);
+    assert!(sample_file.is_file(), "missing {}", sample_file.display());
+
+    // Execute the extracted broken runnable sample via `rustdoc --test` and
+    // assert non-zero exit status (failing the gate).
+    let markdown = format!(
+        "```rust\n{}\n```\n",
+        std::fs::read_to_string(&sample_file).unwrap()
+    );
+    let md_path = workspace
+        .path()
+        .join("target/docs-samples/broken-sample.md");
+    std::fs::write(&md_path, markdown).unwrap();
+    let run = std::process::Command::new("rustdoc")
+        .args(["--test", "--edition=2024"])
+        .arg(&md_path)
+        .output()
+        .unwrap();
+    assert!(
+        !run.status.success(),
+        "planted broken runnable docs sample unexpectedly passed:\n{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+fn collect_mtimes(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<String, std::time::SystemTime> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, std::time::SystemTime>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+                out.insert(rel, mtime);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn extract_second_run_preserves_all_mtimes_when_inputs_unchanged() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let first = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+
+    let out_dir = workspace.path().join(OUTPUT);
+    let before = collect_mtimes(&out_dir);
+    assert!(before.contains_key("manifest.json"));
+    assert!(before.contains_key("rust/collie/include.rs"));
+    assert!(before.contains_key("rust/foxhound/include.rs"));
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+    for rel in before.keys() {
+        std::fs::File::open(out_dir.join(rel))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let aged = collect_mtimes(&out_dir);
+
+    let second = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(second.code, 0, "{}", second.stderr);
+
+    let after = collect_mtimes(&out_dir);
+    assert_eq!(
+        aged, after,
+        "second extract with unchanged inputs modified mtimes"
+    );
+}
+
+#[test]
+fn extract_selectively_updates_and_prunes_while_preserving_untouched_mtimes() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    workspace.write(
+        "docs/extra.mdx",
+        b"---\nproducts: [collie]\n---\n\n```ts\nconsole.log(\"v1\");\n```\n",
+    );
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+
+    let out_dir = workspace.path().join(OUTPUT);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+    let initial = collect_mtimes(&out_dir);
+    let extra_rel = initial
+        .keys()
+        .find(|k| k.contains("extra"))
+        .expect("extra sample extracted")
+        .clone();
+    let untouched_rel = initial
+        .keys()
+        .find(|k| !k.contains("extra") && *k != "manifest.json" && !k.ends_with("include.rs"))
+        .expect("untouched sample extracted")
+        .clone();
+
+    for rel in initial.keys() {
+        std::fs::File::open(out_dir.join(rel))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let aged_untouched = std::fs::metadata(out_dir.join(&untouched_rel))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    workspace.write(
+        "docs/extra.mdx",
+        b"---\nproducts: [collie]\n---\n\n```ts\nconsole.log(\"v2\");\n```\n",
+    );
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+    assert!(
+        std::fs::metadata(out_dir.join(&extra_rel))
+            .unwrap()
+            .modified()
+            .unwrap()
+            > aged_untouched,
+        "edited sample should have updated mtime"
+    );
+    assert_eq!(
+        std::fs::metadata(out_dir.join(&untouched_rel))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        aged_untouched,
+        "untouched sample mtime must be preserved on edit"
+    );
+
+    std::fs::remove_file(workspace.path().join("docs/extra.mdx")).unwrap();
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+    assert!(
+        !out_dir.join(&extra_rel).exists(),
+        "removed sample file must be pruned"
+    );
+    assert_eq!(
+        std::fs::metadata(out_dir.join(&untouched_rel))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        aged_untouched,
+        "untouched sample mtime must be preserved on delete"
+    );
+}
+
+#[test]
+fn check_fails_closed_on_zero_count_files_and_run_id_mismatches() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+
+    let counts_dir = workspace.path().join("target/docs-samples-counts");
+    std::fs::create_dir_all(&counts_dir).unwrap();
+
+    let empty_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--require-runner-counts",
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(empty_outcome.code, 1, "zero count files must fail closed");
+
+    std::fs::write(
+        counts_dir.join("all.json"),
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-1"},
+                {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rmcp", "product": "collie", "count": 1},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(
+        stale_outcome.code, 1,
+        "stale/missing run_id must fail closed"
+    );
+    let findings = stale_outcome.findings();
+    assert!(
+        findings.contains(&finding("docs-samples-runner-run-id", "vitest:collie")),
+        "expected mismatched run_id finding, got {findings:?}"
+    );
+    assert!(
+        findings.contains(&finding("docs-samples-runner-run-id", "rmcp:collie")),
+        "expected missing run_id finding, got {findings:?}"
+    );
+
+    std::fs::write(
+        counts_dir.join("all.json"),
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rmcp", "product": "collie", "count": 1, "run_id": "run-2"},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ok_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--require-runner-counts",
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(
+        ok_outcome.code, 0,
+        "{}\n{}",
+        ok_outcome.stdout, ok_outcome.stderr
+    );
+}

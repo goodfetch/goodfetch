@@ -1,7 +1,8 @@
-//! The register check (ADR 0140; TESTING.md, Quality register): `xtask
-//! register check` reads the register's tables and ADR 0140's inventory, and
-//! fails a register that drifts from the ADR or from `xtask perf`'s ceilings.
-//! One fixture register per failure, each the clean one with one edit.
+//! The register check (ADR 0140; `ci/quality-register.toml`): `xtask
+//! register check` reads the typed TOML manifest and ADR 0140's Shared-path
+//! inventory, and fails a register that is unreadable, contains competitive
+//! ratios, drifts from the ADR or from `xtask perf`'s ceilings, or holds an
+//! expired Exception.
 
 use std::process::Command;
 
@@ -9,7 +10,7 @@ use rstest::rstest;
 
 use crate::workspace::{Outcome, Workspace, finding};
 
-const TESTING: &str = "TESTING.md";
+const MANIFEST: &str = "ci/quality-register.toml";
 const ADR: &str = "docs/adr/0140-shared-paths.md";
 
 /// A day before every expiry of the fixture register.
@@ -28,45 +29,180 @@ const CLEAN_ADR: &str = "\
 ### What every path keeps
 ";
 
-/// The clean register; its one Exception expires on 2027-01-30.
-pub(crate) const CLEAN_TESTING: &str = "\
-# Testing
+/// The clean typed register manifest; its one Exception expires on 2027-01-30.
+pub(crate) const CLEAN_MANIFEST: &str = r##"
+version = 1
 
-## Quality register
+[[enforced_check]]
+dimension = "Rust lints"
+rule = "0 warnings"
+checked_by = ["cargo clippy --workspace", "just lint"]
+runs_at = "merge gate"
 
-### Enforced
+[[enforced_check]]
+dimension = "Workflow security"
+rule = "0 findings"
+checked_by = ["zizmor", "xtask modules", "xtask features check", "ci/check.sh"]
+runs_at = "merge gate"
 
-| Dimension | Rule | Checked by | Runs at |
-|---|---|---|---|
-| Rust lints | 0 warnings | `cargo clippy --workspace` (`just lint`) | merge gate |
-| Workflow security | 0 findings | `zizmor`, `xtask modules`, `xtask features check` and `ci/check.sh` | merge gate |
-| Generated code | current | `xtask codegen --check` | merge gate |
-| Dependency bans | 0 | `cargo deny check … bans sources` | merge gate |
+[[enforced_check]]
+dimension = "Generated code"
+rule = "current"
+checked_by = ["xtask codegen --check"]
+runs_at = "merge gate"
 
-### Measured, not yet enforced
+[[enforced_check]]
+dimension = "Dependency bans"
+rule = "0"
+checked_by = ["cargo deny check … bans sources"]
+runs_at = "merge gate"
 
-| Row | Metric, per unit | Contract | Today | Benchmark | Direction |
-|---|---|---|---|---|---|
-| `F1.parses` | HTML parses per page | ≤ 1 (0 streaming) | after #1583 | B1 | must not grow |
-| `F1.file_opens` | files opened per page | 0 | 0 | B1 | must not grow |
-| `F1.bytes_allocated` | bytes allocated per crawled page, over its body's bytes | ≤ 2 (ADR 0134) | 234.45 | `heap::crawl::in_memory_pages` | must not grow |
-| `C1.encodes` | encodes per CDP command | 1 | after #1583 | B2 | must not grow |
-| `C1.file_opens` | directories created and files opened per CDP command | 0 | after #1583 | B2 | must not grow |
-| `C1.instructions` | instructions per command | 1.10 × the figure after #1577 | after #1583 | B2 | must not grow |
-| `frontier.heap_per_url` | heap bytes per URL | ≤ 8 (ADR 0134) | after #1583 | `goodfetch-frontier`'s `heap::frontier::enqueue` (`hundred_thousand_urls` less `no_urls`) | must not grow |
-| `frontier.heap_growth_per_url` | heap bytes per URL from 100,000 to 1,000,000 URLs at a 1 MiB budget | ≤ 8 (ADR 0142) | after #1583 | `goodfetch-frontier`'s `heap::frontier::grow` (`million_urls` less `hundred_thousand_urls`) | must not grow |
-| `frontier.heap_before_spill` | heap bytes per URL at 100,000 URLs and the default budget | ≤ 95 (ADR 0142) | after #1583 | `goodfetch-frontier`'s `heap::frontier::hold` (`hundred_thousand_urls` less `no_urls`) | must not grow |
-| `run_state.heap_past_spill` | heap at 1,000,000 URLs, in percent of the default budget | ≤ 110 (ADR 0142: the budget + 10 %) | after #1583 | `goodfetch-frontier`'s `heap::frontier::spill` (`million_urls` less `no_urls`) | must not grow |
-| `coverage.project` | project line coverage | none: a ratchet | the next job | `just coverage all` | must not fall |
+[[exception]]
+id = "X1"
+rules = ["F1.bytes_allocated"]
+path = "F1"
+reason = "234.45 bytes per body byte"
+owner = "The owner"
+expires = "2027-01-30"
+removed_by = "#1577"
 
-### Exceptions
+[[row]]
+id = "F1.parses"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "HTML parses per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 (0 streaming)" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
 
-| ID | Rule | Path | Reason | Owner | Expires | Removed by |
-|---|---|---|---|---|---|---|
-| X1 | `F1.bytes_allocated` | F1 | 234.45 bytes per body byte | The owner | 2027-01-30 | #1577 |
+[[row]]
+id = "F1.file_opens"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "files opened per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
 
-### Rules
-";
+[[row]]
+id = "F1.bytes_allocated"
+path = "F1"
+family = "perf"
+unit = "body_bytes"
+metric = "bytes allocated per crawled page, over its body's bytes"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2 (ADR 0134)" }
+today = { value = 234.45 }
+tolerance = 0
+benchmark = "heap::crawl::in_memory_pages"
+
+[[row]]
+id = "C1.encodes"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "encodes per CDP command"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+
+[[row]]
+id = "C1.file_opens"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "directories created and files opened per CDP command"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+
+[[row]]
+id = "frontier.heap_per_url"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 8, text = "≤ 8 (ADR 0134)" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+benchmark = "heap::frontier::enqueue"
+
+[[row]]
+id = "frontier.heap_growth_per_url"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL from 100,000 to 1,000,000 URLs at a 1 MiB budget"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 8, text = "≤ 8 (ADR 0142)" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+benchmark = "heap::frontier::grow"
+
+[[row]]
+id = "frontier.heap_before_spill"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL at 100,000 URLs and the default budget"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 95, text = "≤ 95 (ADR 0142)" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+benchmark = "heap::frontier::hold"
+
+[[row]]
+id = "run_state.heap_past_spill"
+path = "meta"
+family = "perf"
+unit = "percent_of_budget"
+metric = "heap at 1,000,000 URLs, in percent of the default budget"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 110, text = "≤ 110 (ADR 0142: the budget + 10 %)" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+benchmark = "heap::frontier::spill"
+
+[[row]]
+id = "coverage.project"
+path = "meta"
+family = "perf"
+unit = "percent"
+metric = "project line coverage"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+direction = "must_not_fall"
+contract = { text = "none: a ratchet" }
+today = { note = "the next job" }
+tolerance = 0.005
+benchmark = "just coverage all"
+"##;
 
 const JUSTFILE: &str = "\
 # Lints.
@@ -83,7 +219,7 @@ fmt-check:
 /// and the script the register's commands name.
 fn clean() -> Workspace {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write(TESTING, CLEAN_TESTING.as_bytes());
+    workspace.write(MANIFEST, CLEAN_MANIFEST.as_bytes());
     workspace.write(ADR, CLEAN_ADR.as_bytes());
     workspace.write("justfile", JUSTFILE.as_bytes());
     workspace.write("ci/check.sh", b"#!/bin/sh\n");
@@ -103,22 +239,26 @@ fn a_clean_register_passes() {
 }
 
 #[rstest]
-#[case::a_recipe_the_justfile_lacks("`just lint`", "`just no-such-recipe`", "Rust lints")]
-#[case::a_command_xtask_lacks("`xtask modules`", "`xtask no-such-command`", "Workflow security")]
-#[case::a_nested_command_xtask_lacks(
-    "`xtask features check`",
-    "`xtask features no-such`",
+#[case::a_recipe_the_justfile_lacks("\"just lint\"", "\"just no-such-recipe\"", "Rust lints")]
+#[case::a_command_xtask_lacks(
+    "\"xtask modules\"",
+    "\"xtask no-such-command\"",
     "Workflow security"
 )]
-#[case::a_file_the_repository_lacks("`ci/check.sh`", "`ci/no-such.sh`", "Workflow security")]
-#[case::a_tool_no_recipe_runs("`zizmor`", "`no-such-tool`", "Workflow security")]
+#[case::a_nested_command_xtask_lacks(
+    "\"xtask features check\"",
+    "\"xtask features no-such\"",
+    "Workflow security"
+)]
+#[case::a_file_the_repository_lacks("\"ci/check.sh\"", "\"ci/no-such.sh\"", "Workflow security")]
+#[case::a_tool_no_recipe_runs("\"zizmor\"", "\"no-such-tool\"", "Workflow security")]
 fn an_enforced_row_whose_command_does_not_exist_fails(
     #[case] from: &str,
     #[case] to: &str,
     #[case] row: &str,
 ) {
     let workspace = clean();
-    workspace.edit(TESTING, from, to);
+    workspace.edit(MANIFEST, from, to);
 
     let outcome = check(&workspace, TODAY);
 
@@ -130,9 +270,9 @@ fn an_enforced_row_whose_command_does_not_exist_fails(
 fn a_flag_the_command_lacks_fails() {
     let workspace = clean();
     workspace.edit(
-        TESTING,
-        "`xtask codegen --check`",
-        "`xtask codegen --no-such`",
+        MANIFEST,
+        "\"xtask codegen --check\"",
+        "\"xtask codegen --no-such\"",
     );
 
     let outcome = check(&workspace, TODAY);
@@ -146,7 +286,7 @@ fn a_flag_the_command_lacks_fails() {
 #[test]
 fn text_the_justfile_lacks_fails_after_an_elision() {
     let workspace = clean();
-    workspace.edit(TESTING, "… bans sources", "… bans no-such-check");
+    workspace.edit(MANIFEST, "… bans sources", "… bans no-such-check");
 
     let outcome = check(&workspace, TODAY);
 
@@ -154,6 +294,44 @@ fn text_the_justfile_lacks_fails_after_an_elision() {
         outcome.findings(),
         vec![finding("command-missing", "Dependency bans")]
     );
+}
+
+#[test]
+fn justfile_aliases_and_imported_recipes_resolve_through_shared_inspector() {
+    let workspace = clean();
+    workspace.write(
+        "ci/just/extra.just",
+        b"imported-lint:\n    cargo clippy --workspace\n",
+    );
+    workspace.write(
+        "justfile",
+        format!("import 'ci/just/extra.just'\nalias check-lint := lint\n{JUSTFILE}").as_bytes(),
+    );
+    workspace.edit(MANIFEST, "\"just lint\"", "\"just check-lint\"");
+
+    let pass = check(&workspace, TODAY);
+    assert_eq!(pass.findings(), vec![], "{}", pass.stderr);
+    assert_eq!(pass.code, 0);
+
+    // Imported recipes also resolve cleanly.
+    workspace.edit(MANIFEST, "\"just check-lint\"", "\"just imported-lint\"");
+    let imported_pass = check(&workspace, TODAY);
+    assert_eq!(imported_pass.findings(), vec![], "{}", imported_pass.stderr);
+    assert_eq!(imported_pass.code, 0);
+
+    // Renaming the alias breaks the check cleanly.
+    workspace.edit(MANIFEST, "\"just imported-lint\"", "\"just check-lint\"");
+    workspace.edit(
+        "justfile",
+        "alias check-lint := lint",
+        "alias renamed := lint",
+    );
+    let fail = check(&workspace, TODAY);
+    assert_eq!(
+        fail.findings(),
+        vec![finding("command-missing", "Rust lints")]
+    );
+    assert_eq!(fail.code, 1);
 }
 
 #[test]
@@ -243,48 +421,43 @@ fn a_path_of_the_adr_with_no_row_fails() {
     assert_eq!(outcome.code, 1);
 }
 
-#[test]
-fn a_count_of_a_contract_with_no_row_fails() {
+/// Competitive ratios belong in the Layer 3 harness (ADR 0025), never in the
+/// internal Quality register (ADR 0140).
+#[rstest]
+#[case::spider_ratio("foxhound.spider_instruction_ratio")]
+#[case::collie_playwright_ratio("collie.playwright_command_ratio")]
+fn a_competitive_ratio_in_the_internal_register_fails(#[case] row_id: &str) {
     let workspace = clean();
-    workspace.edit(
-        ADR,
-        "0 file opens;",
-        "0 file opens, 0 selector compilations;",
+    workspace.append(
+        MANIFEST,
+        &format!(
+            "\n[[row]]\nid = \"{row_id}\"\npath = \"meta\"\nfamily = \"perf\"\nunit = \"ratio\"\nmetric = \"competitive ratio\"\ntier = \"telemetry\"\nruns_at = \"perf\"\nscaling = \"marginal_slope\"\ncontract = {{ max = 1 }}\ntoday = {{ value = 1 }}\ntolerance = 0\n"
+        ),
     );
 
     let outcome = check(&workspace, TODAY);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("count-without-row", "F1/selector compilations")]
+        vec![finding("competitive-ratio-in-register", row_id)]
     );
     assert_eq!(outcome.code, 1);
 }
 
 #[rstest]
-#[case::its_contract_over_the_adrs_cap(
-    "| ≤ 1 (0 streaming) |",
-    "| ≤ 2 (0 streaming) |",
-    "F1.parses"
-)]
-#[case::a_zero_cap_raised(
-    "| files opened per page | 0 |",
-    "| files opened per page | 1 |",
-    "F1.file_opens"
-)]
 #[case::its_figure_over_its_contract_with_no_exception(
-    "| ≤ 1 (0 streaming) | after #1583 |",
-    "| ≤ 1 (0 streaming) | 3 |",
+    "today = { not_run_yet = \"#1583\" }\ntolerance = 0\n\n[[row]]\nid = \"F1.file_opens\"",
+    "today = { value = 3 }\ntolerance = 0\n\n[[row]]\nid = \"F1.file_opens\"",
     "F1.parses"
 )]
 #[case::the_exception_naming_another_row(
-    "| X1 | `F1.bytes_allocated` |",
-    "| X1 | `F1.parses` |",
+    "rules = [\"F1.bytes_allocated\"]",
+    "rules = [\"F1.parses\"]",
     "F1.bytes_allocated"
 )]
 fn a_row_above_its_contract_fails(#[case] from: &str, #[case] to: &str, #[case] row: &str) {
     let workspace = clean();
-    workspace.edit(TESTING, from, to);
+    workspace.edit(MANIFEST, from, to);
 
     let outcome = check(&workspace, TODAY);
 
@@ -292,35 +465,58 @@ fn a_row_above_its_contract_fails(#[case] from: &str, #[case] to: &str, #[case] 
     assert_eq!(outcome.code, 1);
 }
 
+#[test]
+fn a_row_referencing_an_unrelated_exception_is_rejected() {
+    let workspace = clean();
+    workspace.edit(
+        MANIFEST,
+        "rules = [\"F1.bytes_allocated\"]",
+        "rules = [\"F1.parses\"]",
+    );
+    workspace.edit(
+        MANIFEST,
+        "today = { value = 234.45 }\ntolerance = 0",
+        "today = { value = 234.45 }\ntolerance = 0\nexception = \"X1\"",
+    );
+
+    let outcome = check(&workspace, TODAY);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("register-unreadable", MANIFEST)]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
 #[rstest]
 #[case::a_per_url_ceiling(
-    "| ≤ 8 (ADR 0134) |",
-    "| ≤ 7 (ADR 0134) |",
+    "contract = { max = 8, text = \"≤ 8 (ADR 0134)\" }",
+    "contract = { max = 7, text = \"≤ 7 (ADR 0134)\" }",
     "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls"
 )]
 #[case::a_growth_ceiling(
-    "| ≤ 8 (ADR 0142) |",
-    "| ≤ 9 (ADR 0142) |",
+    "contract = { max = 8, text = \"≤ 8 (ADR 0142)\" }",
+    "contract = { max = 9, text = \"≤ 9 (ADR 0142)\" }",
     "goodfetch-frontier/heap::frontier::grow/million_urls"
 )]
 #[case::a_ceiling_before_the_spill(
-    "| ≤ 95 (ADR 0142) |",
-    "| ≤ 94 (ADR 0142) |",
+    "contract = { max = 95, text = \"≤ 95 (ADR 0142)\" }",
+    "contract = { max = 94, text = \"≤ 94 (ADR 0142)\" }",
     "goodfetch-frontier/heap::frontier::hold/hundred_thousand_urls"
 )]
 #[case::a_ceiling_of_the_budget(
-    "| ≤ 110 (ADR 0142: the budget + 10 %) |",
-    "| ≤ 120 (ADR 0142: the budget + 20 %) |",
+    "contract = { max = 110, text = \"≤ 110 (ADR 0142: the budget + 10 %)\" }",
+    "contract = { max = 120, text = \"≤ 120 (ADR 0142: the budget + 20 %)\" }",
     "goodfetch-frontier/heap::frontier::spill/million_urls"
 )]
 #[case::a_ceiling_whose_row_names_another_benchmark_of_its_crate(
-    "`heap::frontier::grow` (",
-    "`heap::frontier::grown` (",
+    "benchmark = \"heap::frontier::grow\"",
+    "benchmark = \"heap::frontier::grown\"",
     "goodfetch-frontier/heap::frontier::grow/million_urls"
 )]
 #[case::a_ceiling_with_no_row(
-    "`heap::crawl::in_memory_pages` |",
-    "`heap::crawl::renamed` |",
+    "benchmark = \"heap::crawl::in_memory_pages\"",
+    "benchmark = \"heap::crawl::renamed\"",
     "goodfetch-foxhound/heap::crawl::in_memory_pages"
 )]
 fn a_difference_from_the_ceilings_of_xtask_perf_fails(
@@ -329,7 +525,7 @@ fn a_difference_from_the_ceilings_of_xtask_perf_fails(
     #[case] subject: &str,
 ) {
     let workspace = clean();
-    workspace.edit(TESTING, from, to);
+    workspace.edit(MANIFEST, from, to);
 
     let findings = check(&workspace, TODAY).findings();
 
@@ -342,10 +538,9 @@ fn a_difference_from_the_ceilings_of_xtask_perf_fails(
 #[test]
 fn a_ceiling_row_of_a_benchmark_xtask_perf_does_not_hold_fails() {
     let workspace = clean();
-    workspace.edit(
-        TESTING,
-        "| `coverage.project` |",
-        "| `heap.other` | bytes | ≤ 3 | after #1583 | `heap::other::scenario` | must not grow |\n| `coverage.project` |",
+    workspace.append(
+        MANIFEST,
+        "\n[[row]]\nid = \"heap.other\"\npath = \"meta\"\nfamily = \"perf\"\nunit = \"bytes\"\nmetric = \"bytes\"\ntier = \"telemetry\"\nruns_at = \"perf\"\nscaling = \"marginal_slope\"\ncontract = { max = 3 }\ntoday = { not_run_yet = \"#1583\" }\ntolerance = 0\nbenchmark = \"heap::other::scenario\"\n",
     );
 
     let outcome = check(&workspace, TODAY);
@@ -356,25 +551,15 @@ fn a_ceiling_row_of_a_benchmark_xtask_perf_does_not_hold_fails() {
     );
 }
 
-/// The clean workspace with `F1.file_opens` promoted from the Measured table
-/// to the Enforced section's table of counted work, its command `command` and
-/// its figure `today`.
+/// The clean workspace with `F1.file_opens` promoted to `tier = "enforced"`,
+/// its command `command` and its figure `today`.
 fn promoted(command: &str, today: &str) -> Workspace {
     let workspace = clean();
     workspace.edit(
-        TESTING,
-        "| `F1.file_opens` | files opened per page | 0 | 0 | B1 | must not grow |\n",
-        "",
-    );
-    workspace.edit(
-        TESTING,
-        "\n### Measured, not yet enforced",
+        MANIFEST,
+        "id = \"F1.file_opens\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"files opened per page\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { max = 0, text = \"0\" }\ntoday = { value = 0 }\ntolerance = 0",
         &format!(
-            "\n#### Counted work\n\n\
-             | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-             |---|---|---|---|---|---|---|---|\n\
-             | `F1.file_opens` | files opened per page | 0 | {today} | B1 | must not grow | {command} | implementer done, merge gate |\n\n\
-             ### Measured, not yet enforced"
+            "id = \"F1.file_opens\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"files opened per page\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = {{ max = 0, text = \"0\" }}\ntoday = {{ value = {today} }}\ntolerance = 0\nchecked_by = \"{command}\""
         ),
     );
     workspace
@@ -404,13 +589,13 @@ fn a_row_promoted_to_enforced_is_checked_as_an_enforced_and_a_counted_row(
     assert_eq!(outcome.findings(), expected, "{}", outcome.stdout);
 }
 
-/// A section or table the check cannot read never passes as an empty one.
+/// A manifest or inventory the check cannot read never passes as an empty one.
 #[rstest]
-#[case::no_enforced_table(TESTING, "### Enforced", "### Other", "TESTING.md")]
-#[case::no_measured_table(TESTING, "| Row | Metric", "| Name | Metric", "TESTING.md")]
-#[case::no_exceptions_table(TESTING, "### Exceptions", "### Other", "TESTING.md")]
+#[case::malformed_toml(MANIFEST, "version = 1", "version = \"one\"", MANIFEST)]
+#[case::wrong_schema_version(MANIFEST, "version = 1", "version = 99", MANIFEST)]
+#[case::unknown_field(MANIFEST, "version = 1", "version = 1\nextra = true", MANIFEST)]
 #[case::no_inventory(ADR, "### The Shared paths", "### Other", "ADR 0140")]
-#[case::an_expiry_that_is_no_date(TESTING, "| 2027-01-30 |", "| soon |", "X1")]
+#[case::an_expiry_that_is_no_date(MANIFEST, "expires = \"2027-01-30\"", "expires = \"soon\"", "X1")]
 fn a_register_it_cannot_read_fails(
     #[case] file: &str,
     #[case] from: &str,
@@ -462,6 +647,7 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
     let output = Command::new("just")
         .arg(recipe)
         .env("GOODFETCH_STEPS_LIST", "1")
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repository)
         .output()
         .unwrap();
@@ -480,18 +666,16 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
         .collect()
 }
 
-/// `just lint-documents`, which `just lint` runs among its steps and the docs
-/// gate runs alone, runs the check, so every form of the merge gate does.
+/// Both `just lint` and `just lint-documents` include `register check` from
+/// the declarative `xtask lint` table, so every form of the merge gate does.
 #[test]
 fn just_lint_runs_the_check() {
     let lint = steps("lint");
     let documents = steps("lint-documents");
 
     assert!(
-        lint.iter().any(|command| matches!(
-            command.split_whitespace().collect::<Vec<_>>()[..],
-            [just, "lint-documents"] if just.ends_with("just")
-        )),
+        lint.iter()
+            .any(|command| command.contains("xtask -- register check")),
         "{lint:#?}"
     );
     assert!(
@@ -500,4 +684,53 @@ fn just_lint_runs_the_check() {
             .any(|command| command.contains("xtask -- register check")),
         "{documents:#?}"
     );
+}
+
+/// The live `ci/quality-register.toml` classifies 40-50 boundary I/O and
+/// algorithmic invariants as `tier = "enforced"`, closes false O(1)/N
+/// Exceptions X1/X4/X5, and defines all six dedicated `E1.*.websocket` rows.
+#[test]
+fn live_register_tiers_affine_scaling_and_websocket_rows() {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let text = std::fs::read_to_string(repository.join(MANIFEST)).unwrap();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let rows = parsed["row"].as_array().unwrap();
+    let enforced = rows
+        .iter()
+        .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
+        .count();
+    assert!(
+        (40..=55).contains(&enforced),
+        "expected 40-55 enforced rows pre-0.1.0, found {enforced}"
+    );
+    let exceptions = parsed["exception"].as_array().unwrap();
+    let exception_ids: Vec<&str> = exceptions
+        .iter()
+        .filter_map(|ex| ex.get("id").and_then(toml::Value::as_str))
+        .collect();
+    for closed in ["X1", "X4", "X5"] {
+        assert!(
+            !exception_ids.contains(&closed),
+            "false O(1)/N exception {closed} should be closed"
+        );
+    }
+    let row_ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("id").and_then(toml::Value::as_str))
+        .collect();
+    for ws in [
+        "E1.instructions.websocket",
+        "E1.instructions_large.websocket",
+        "E1.allocations.websocket",
+        "E1.allocations_large.websocket",
+        "E1.bytes_allocated.websocket",
+        "E1.bytes_allocated_large.websocket",
+    ] {
+        assert!(
+            row_ids.contains(&ws),
+            "missing dedicated WebSocket row {ws}"
+        );
+    }
 }

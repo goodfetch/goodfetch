@@ -484,6 +484,22 @@ async function check(
     if (action === "drag_target") {
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };
     }
+    // Walk every ancestor shadow root to find the outermost closed shadow host
+    // and every closed shadow root on the path toward `element`: on `window`,
+    // `composedPath()` hides nodes inside closed shadow roots, stopping at the
+    // shadow host.
+    let closedHost = null;
+    const closedChain = [];
+    let curRoot = root;
+    let nextHost = null;
+    while (curRoot instanceof ShadowRoot) {
+      if (curRoot.mode === "closed") {
+        closedHost = curRoot.host;
+        closedChain.push({ shadowRoot: curRoot, nextHost });
+      }
+      nextHost = curRoot.host;
+      curRoot = curRoot.host.getRootNode();
+    }
     const state = { intercepted: null, reached: false };
     const listener = (event) => {
       // The page's own synthetic events are not the gesture's: they go on
@@ -494,16 +510,57 @@ async function check(
         state.reached = true;
         return;
       }
+      if (closedHost && path.includes(closedHost)) {
+        if (typeof event.clientX === "number" && !hitsTarget(hitAt(event.clientX, event.clientY))) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
+        }
+        // Let the event proceed into the closed shadow root chain where the
+        // shadow root capture listeners verify it lands on `element`.
+        return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
     };
-    for (const type of events) window.addEventListener(type, listener, true);
+    const shadowListeners = closedChain.map(({ shadowRoot, nextHost: innerHost }) => {
+      const shadowListener = (event) => {
+        if (!event.isTrusted) return;
+        const path = event.composedPath();
+        if (path.includes(element) || (control !== element && path.includes(control))) {
+          state.reached = true;
+          return;
+        }
+        if (
+          innerHost &&
+          path.includes(innerHost) &&
+          (typeof event.clientX !== "number" || hitsTarget(hitAt(event.clientX, event.clientY)))
+        ) {
+          return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
+      };
+      return { shadowRoot, shadowListener };
+    });
+    for (const type of events) {
+      window.addEventListener(type, listener, true);
+      for (const { shadowRoot, shadowListener } of shadowListeners) {
+        shadowRoot.addEventListener(type, shadowListener, true);
+      }
+    }
     const arm = {
       state,
       disarm() {
         clearTimeout(expiry);
-        for (const type of events) window.removeEventListener(type, listener, true);
+        for (const type of events) {
+          window.removeEventListener(type, listener, true);
+          for (const { shadowRoot, shadowListener } of shadowListeners) {
+            shadowRoot.removeEventListener(type, shadowListener, true);
+          }
+        }
         if (world[ARM] === arm) delete world[ARM];
       },
     };

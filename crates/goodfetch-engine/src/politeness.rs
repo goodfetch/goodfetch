@@ -679,11 +679,17 @@ trait Erased: Send + Sync {
     ) -> rusqlite::Result<(Option<SystemTime>, Option<Turn>)>;
 
     /// `take`, whose rule this is, in memory.
-    fn taken_in_memory(&self, store: &mut memory::Store, take: &Take<'_>) -> (Taken, Option<Turn>);
+    fn taken_in_memory(
+        &self,
+        store: &mut memory::Store,
+        tables: &mut MemoryTables,
+        take: &Take<'_>,
+    ) -> (Taken, Option<Turn>);
 
     fn given_back_in_memory(
         &self,
         store: &mut memory::Store,
+        tables: &mut MemoryTables,
         permit: &Permit,
         ending: Ending,
         now: SystemTime,
@@ -794,18 +800,31 @@ impl<R: PermitRule> Erased for R {
         given_back_in(transaction, permit, self, ending, now)
     }
 
-    fn taken_in_memory(&self, store: &mut memory::Store, take: &Take<'_>) -> (Taken, Option<Turn>) {
-        store.taken(take, self)
+    fn taken_in_memory(
+        &self,
+        store: &mut memory::Store,
+        tables: &mut MemoryTables,
+        take: &Take<'_>,
+    ) -> (Taken, Option<Turn>) {
+        store.taken(
+            tables,
+            &take.key,
+            &take.holder.run_id,
+            take.now,
+            take.in_turn,
+            self,
+        )
     }
 
     fn given_back_in_memory(
         &self,
         store: &mut memory::Store,
+        tables: &mut MemoryTables,
         permit: &Permit,
         ending: Ending,
         now: SystemTime,
     ) -> (Option<SystemTime>, Option<Turn>) {
-        store.given_back(permit, self, ending, now)
+        store.given_back(tables, permit, self, ending, now)
     }
 
     fn delegates(&self) -> bool {
@@ -1089,7 +1108,7 @@ impl Context {
 )]
 enum Backend {
     File(FileBackend),
-    Memory(memory::Store),
+    Memory(memory::Store, MemoryTables),
 }
 
 type Job = Box<dyn FnOnce(&mut Backend, &Context) + Send>;
@@ -1168,9 +1187,13 @@ impl<'a> Take<'a> {
         self.rule.0.taken(transaction, context, self)
     }
 
-    /// The take in memory, in `store`.
-    fn in_memory(&self, store: &mut memory::Store) -> (Taken, Option<Turn>) {
-        self.rule.0.taken_in_memory(store, self)
+    /// The take in memory, in `store` and `tables`.
+    fn in_memory(
+        &self,
+        store: &mut memory::Store,
+        tables: &mut MemoryTables,
+    ) -> (Taken, Option<Turn>) {
+        self.rule.0.taken_in_memory(store, tables, self)
     }
 }
 
@@ -1369,7 +1392,7 @@ impl Politeness {
             true,
         );
         let held = OwnPoliteness {
-            backend: Backend::Memory(memory::Store::default()),
+            backend: Backend::Memory(memory::Store::default(), MemoryTables::default()),
             context,
             jobs,
         };
@@ -1661,7 +1684,7 @@ impl Politeness {
         let turns = self
             .run(move |backend, context| match backend {
                 Backend::File(file) => file.stop_waiting(context, &run_id, now),
-                Backend::Memory(store) => {
+                Backend::Memory(store, _) => {
                     store.stop_waiting(&run_id);
                     Ok(Vec::new())
                 }
@@ -1786,7 +1809,7 @@ impl Politeness {
             return self.change(key, reads, change).await;
         }
         self.send(Box::new(move |backend, _| {
-            memory_of(backend).change(key.borrow(), reads, change);
+            change_in_memory(memory_of(backend).1, key.borrow(), reads, change);
         }))
         .await
     }
@@ -1814,9 +1837,10 @@ impl Politeness {
             return self.give_back(permit, rule, ending, now).await.map(drop);
         }
         self.send(Box::new(move |backend, context| {
+            let (store, tables) = memory_of(backend);
             let (_, turn) = rule
                 .0
-                .given_back_in_memory(memory_of(backend), &permit, ending, now);
+                .given_back_in_memory(store, tables, &permit, ending, now);
             context.wake(turn);
         }))
         .await
@@ -1868,8 +1892,8 @@ impl Politeness {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |backend, context| match backend {
             Backend::File(file) => file.take(context, take, answer),
-            Backend::Memory(store) => {
-                let _ = answer.send(Ok(take.in_memory(store)));
+            Backend::Memory(store, tables) => {
+                let _ = answer.send(Ok(take.in_memory(store, tables)));
             }
         });
         self.send(job).await?;
@@ -1917,7 +1941,7 @@ impl Politeness {
         let turns = self
             .answered(move |backend, context| match backend {
                 Backend::File(file) => file.recall(context, &key, now),
-                Backend::Memory(_) => Ok(Vec::new()),
+                Backend::Memory(_, _) => Ok(Vec::new()),
             })
             .await;
         match turns {
@@ -2021,6 +2045,19 @@ impl Politeness {
     }
 }
 
+/// Loads what `reads` names from `tables`, runs `change`, and saves what it wrote.
+fn change_in_memory<S: KeyState, T>(
+    tables: &mut MemoryTables,
+    key: &S::Key,
+    reads: S::Reads,
+    change: impl FnOnce(&mut S) -> (T, S::Writes),
+) -> T {
+    let mut state = S::load_from(tables, key, reads);
+    let (answer, writes) = change(&mut state);
+    state.save_to(tables, key, &writes);
+    answer
+}
+
 /// The job that changes the state `S` keeps under `key`, in one
 /// transaction on the file ([`Politeness::change`]).
 fn change_job<S, K, T, F>(
@@ -2036,7 +2073,7 @@ where
 {
     move |backend, context| match backend {
         Backend::File(file) => file.change(context, key.borrow(), reads, change),
-        Backend::Memory(store) => Ok(store.change(key.borrow(), reads, change)),
+        Backend::Memory(_, tables) => Ok(change_in_memory(tables, key.borrow(), reads, change)),
     }
 }
 
@@ -2276,7 +2313,8 @@ impl OwnPoliteness {
             now,
             in_turn: InTurn::Leaves,
         };
-        let (taken, turn) = take.in_memory(memory_of(&mut self.backend));
+        let (store, tables) = memory_of(&mut self.backend);
+        let (taken, turn) = take.in_memory(store, tables);
         self.context.wake(turn);
         taken
     }
@@ -2292,9 +2330,10 @@ impl OwnPoliteness {
         now: SystemTime,
     ) -> Option<SystemTime> {
         self.drain();
-        let (ready_at, turn) =
-            rule.0
-                .given_back_in_memory(memory_of(&mut self.backend), permit, ending, now);
+        let (store, tables) = memory_of(&mut self.backend);
+        let (ready_at, turn) = rule
+            .0
+            .given_back_in_memory(store, tables, permit, ending, now);
         self.context.wake(turn);
         ready_at
     }
@@ -2302,7 +2341,7 @@ impl OwnPoliteness {
     /// Withdraws `holder` as a waiter of every key, as its Run stops.
     pub fn stop_waiting(&mut self, holder: &Holder) {
         self.drain();
-        memory_of(&mut self.backend).stop_waiting(&holder.run_id);
+        memory_of(&mut self.backend).0.stop_waiting(&holder.run_id);
     }
 
     /// Runs the next job a handle sent, and every one queued behind it;
@@ -2361,11 +2400,11 @@ fn serve_on(
         .map_err(|error| sqlite_error(&failed, &error))
 }
 
-/// The store of a Run's own Politeness, which only such a Politeness
-/// sends jobs that read it.
-fn memory_of(backend: &mut Backend) -> &mut memory::Store {
+/// The store and tables of a Run's own Politeness, which only such a Politeness
+/// sends jobs that read them.
+fn memory_of(backend: &mut Backend) -> (&mut memory::Store, &mut MemoryTables) {
     match backend {
-        Backend::Memory(store) => store,
+        Backend::Memory(store, tables) => (store, tables),
         Backend::File(_) => {
             unreachable!("invariant: only a Run's own Politeness is held in memory")
         }
@@ -2494,7 +2533,9 @@ fn give_back_in(
 ) -> Result<(Option<SystemTime>, Option<Turn>), PolitenessError> {
     match backend {
         Backend::File(file) => file.give_back(context, permit, rule, ending, now),
-        Backend::Memory(store) => Ok(rule.0.given_back_in_memory(store, permit, ending, now)),
+        Backend::Memory(store, tables) => Ok(rule
+            .0
+            .given_back_in_memory(store, tables, permit, ending, now)),
     }
 }
 

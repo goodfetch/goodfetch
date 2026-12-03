@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar
 from pydantic import BaseModel
 
 from goodfetch_collie_client._installed_executables import BROWSERS_PATH_VARIABLE
-from goodfetch_collie_client.engine_choice import HOME_VARIABLE, home_of
+from goodfetch_collie_client.engine_choice import HOME_VARIABLE, home_of, line_of
 from goodfetch_collie_client.generated.errors import RunNotFoundError, ValueInvalidError
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 
@@ -327,14 +327,6 @@ def fake_error(
     )
 
 
-def _per_major_line(version: str) -> str:
-    """Per-major folder name for `version` (ADR 0030): `0.y` or `major`."""
-    parts = version.split(".")
-    major = parts[0] if parts else "0"
-    minor = parts[1] if len(parts) > 1 else "0"
-    return f"0.{minor}" if major == "0" else major
-
-
 def reconcile_run_effect(
     home: str,
     engine_version: str,
@@ -347,9 +339,7 @@ def reconcile_run_effect(
     Stands for a person's answer in a Product's testing kit (ADRs 0029 and
     0106); no SDK or engine RPC operation offers it.
     """
-    run_file = os.path.join(
-        home, _per_major_line(engine_version), "runs", run_id, "run.sqlite"
-    )
+    run_file = os.path.join(home, line_of(engine_version), "runs", run_id, "run.sqlite")
     if not os.path.exists(run_file):
         raise RunNotFoundError(
             f"TestEngine.reconcile: no Run file found for Run {run_id!r}"

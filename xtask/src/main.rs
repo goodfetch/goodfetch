@@ -20,16 +20,17 @@ mod api_baseline;
 mod api_check;
 mod artifacts;
 mod base_console;
+mod bisect;
 mod browser_releases;
 mod budgets;
 mod ceiling;
 mod check;
 mod child_cargo;
+mod child_cargo_guard;
 mod chromium;
 mod clients;
 mod codegen;
 mod commit_messages;
-mod compare;
 mod compat;
 mod containment;
 mod counts;
@@ -42,6 +43,7 @@ mod egress;
 mod environment;
 mod evict_caches;
 mod existing_code;
+mod expect_invariant;
 mod features;
 mod fixture_size;
 mod flake_check;
@@ -49,6 +51,8 @@ mod floor_guard;
 mod foxhound_module;
 mod foxhound_side;
 mod gate;
+mod gate_key;
+mod gate_narrowed;
 mod git;
 mod github;
 mod image_pins;
@@ -58,10 +62,12 @@ mod journeys;
 mod judged_commits;
 mod junit;
 mod junit_summary;
+mod justfile;
 mod kennel;
 mod known_failures;
 mod lazyfs;
 mod license_allowlist;
+mod lint;
 mod live_checks;
 mod load_proofs;
 mod markdown;
@@ -71,6 +77,7 @@ mod metadata;
 mod mocking_lockfile;
 mod models;
 mod modules;
+mod nextest_parity;
 mod no_retry;
 mod notices;
 mod os_services;
@@ -111,6 +118,9 @@ mod sweep_target;
 mod targets;
 mod telemetry;
 mod test_facts;
+mod test_seams;
+mod test_slice;
+mod test_tiers;
 mod test_tools;
 mod tlc;
 mod tree;
@@ -215,14 +225,6 @@ enum Command {
         #[arg(long)]
         records: Option<std::path::PathBuf>,
     },
-    /// The comparison matrix (ADRs 0134 and 0138): each scenario's cells,
-    /// Foxhound against Spider, Crawlee and Scrapy, crawling the Proving
-    /// ground's 1,000-page site on one machine, every metric reported only
-    /// once every trial did the same work.
-    Compare {
-        #[command(subcommand)]
-        command: compare::Command,
-    },
     /// The Compatibility corpus under `compat/` (ADR 0066).
     Compat {
         #[command(subcommand)]
@@ -249,6 +251,9 @@ enum Command {
         #[arg(long)]
         records: Option<std::path::PathBuf>,
     },
+    /// Fails on raw `Command::new` Cargo spawns in test suites or `xtask/src/`
+    /// outside the sanctioned `child_cargo` launcher modules (spec #4301 / #4305).
+    ChildCargo,
     /// Fails on a dependency against the workspace's enforced directions.
     DependencyDirection,
     /// Fast 5x isolated replay of a single failing test under locked zero-retry
@@ -293,6 +298,9 @@ enum Command {
         #[command(subcommand)]
         command: existing_code::Command,
     },
+    /// Fails on any production `.expect("...")` string literal under `crates/`
+    /// that does not start with `"invariant: "` (STYLE.md).
+    ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and
     /// each step's recorded result.
@@ -349,6 +357,9 @@ enum Command {
         #[command(subcommand)]
         command: mcp::Command,
     },
+    /// Declarative parallel lint runner across all lint profiles (`all`,
+    /// `documents`, `drift`, `types`, `fmt`; spec #4334, #4335).
+    Lint(lint::Arguments),
     /// Fails when `uv.lock` holds a mocking library such as pytest-mock (ADR 0062).
     MockingLockfile,
     /// Checks the model manifest, `test-support/fixtures/models.toml`, for
@@ -366,6 +377,9 @@ enum Command {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Fails when `.config/nextest.toml` (`leak-timeout` and Quick
+    /// `slow-timeout`) drifts from `docs/testing/` (#4234).
+    NextestParity,
     /// Fails on any setting, flag, variable or workflow pattern that retries a
     /// test (ADRs 0064 and 0074).
     NoRetry,
@@ -524,6 +538,12 @@ enum Command {
     /// read units of the folders given, none read in the last `--keep-hours`,
     /// only while their file systems have less free space than that line.
     SweepTarget(sweep_target::Arguments),
+    /// Automated `T3` red-run triage (`just t3-triage <runner> <test-id>`;
+    /// ADR 0064 & ADR 0135, `#4217`): 5x isolated flake filter followed by
+    /// single-test `git bisect --first-parent` for deterministic regressions.
+    T3Triage(bisect::T3TriageArguments),
+    /// Automatically triages failing test cases from `T3` JUnit XML outputs.
+    TriageFromJunit(bisect::TriageFromJunitArguments),
     /// The Performance targets report (ADR 0134): each target's figure on
     /// this machine, met or missed, never published and gating nothing.
     Targets {
@@ -533,6 +553,19 @@ enum Command {
     /// Fails on a setting that could turn telemetry on and on an analytics
     /// client in `Cargo.lock`, `uv.lock` or `pnpm-lock.yaml` (ADR 0043).
     Telemetry,
+    /// Fails on any unlisted `*_for_test` production seam or any retired
+    /// `ScriptedBrowsers` / `Launcher::scripted` reference across the
+    /// workspace (`docs/testing/dependencies-in-tests.md`, spec #4190).
+    TestSeams,
+    /// Multi-axis test slicing across cargo nextest, Vitest, pytest, and
+    /// Playwright by product, surface, cost tier, module/area, milestone, or
+    /// single test (#4208).
+    TestSlice(test_slice::Arguments),
+    /// Fails when any workspace `tests/it/` integration module lacks a cost
+    /// tier classification (`hermetic`, `browser`, `container`, `heavy`) or
+    /// belongs to more than one tier in `.config/nextest.toml`, or when any
+    /// required suite profile (`t2`, `smoke`, `t3`) is missing (#4207).
+    TestTiers,
     /// Builds the commit's executables that tests run with the tests' own
     /// Cargo profile and writes the test tool manifest of their paths, which
     /// `just test` puts in `GOODFETCH_TEST_TOOLS` (ADRs 0062 and 0094), and
@@ -692,9 +725,16 @@ enum ResultsCommand {
     /// `live-check` issue per Live check that failed or was inconclusive
     /// three times in a row.
     Scan {
-        /// A checkout of the results store.
+        /// Results store directory; defaults to `GOODFETCH_RESULTS_DIR` or
+        /// `<git-common-dir>/goodfetch-test-results`.
         #[arg(long)]
-        store: PathBuf,
+        store: Option<PathBuf>,
+        /// Optional path to write a local Markdown health and quarantine summary.
+        #[arg(long)]
+        summary: Option<PathBuf>,
+        /// Scan locally and emit the quarantine report without calling GitHub's API.
+        #[arg(long)]
+        local_only: bool,
         /// The repository whose issues the scan keeps, and GitHub's API.
         #[command(flatten)]
         github: github::Arguments,
@@ -802,6 +842,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::BrowserReleases(arguments) => browser_releases::run(&arguments, environment),
         Command::Budgets(arguments) => budgets::run(&arguments, environment),
         Command::Chromium { command } => chromium::run(&command, environment),
+        Command::ChildCargo => Ok(check::report(&child_cargo_guard::check(root)?)),
         Command::Clients { command } => clients::run(&command, environment),
         Command::Codegen(arguments) if arguments.folders => {
             for folder in codegen::owned_folders() {
@@ -840,6 +881,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Egress { command } => egress::run(command, environment),
         Command::EvictCaches(arguments) => evict_caches::run(&arguments, environment),
         Command::ExistingCode { command } => existing_code::run(command, environment),
+        Command::ExpectInvariant => Ok(check::report(&expect_invariant::check(root)?)),
         Command::Features { command } => features::run(command, environment),
         Command::FlakeCheck(arguments) => flake_check::run(&arguments, environment),
         Command::LoadProofs { command } => load_proofs::run(command, environment),
@@ -853,6 +895,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
+        Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),
         Command::Mcp { command } => mcp::run(&command, environment),
         Command::MockingLockfile => Ok(check::report(&mocking_lockfile::check(root)?)),
@@ -862,6 +905,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
                 workspace.map_or_else(|| root.to_path_buf(), |folder| root.join(folder));
             Ok(check::report(&modules::check(cargo, &workspace)?))
         }
+        Command::NextestParity => Ok(check::report(&nextest_parity::check(root)?)),
         Command::NoRetry => Ok(check::report(&no_retry::check(root)?)),
         Command::Notices(arguments) => notices::run(&arguments, environment),
         Command::OsServices { command } => os_services::run(command, environment),
@@ -878,7 +922,6 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::ReleaseSuite { command } => release_suite::run(command, environment),
         Command::Repeat(arguments) => repeat::run(arguments, environment),
         Command::Results { command } => run_results(command, environment),
-        Command::Compare { command } => compare::run(command, environment),
         Command::Rss { command } => rss::run(command, environment),
         Command::SdkApi => sdk_api::run(root),
         Command::SdkManifests => Ok(check::report(&sdk_manifests::check(root)?)),
@@ -893,8 +936,13 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::Stress { command } => stress::run(command, environment),
         Command::SweepTarget(arguments) => sweep_target::run(&arguments, environment),
+        Command::T3Triage(arguments) => bisect::run(&arguments, environment),
+        Command::TriageFromJunit(arguments) => bisect::run_from_junit(&arguments, environment),
         Command::Targets { command } => targets::run(command, environment),
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
+        Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
+        Command::TestSlice(arguments) => test_slice::run(&arguments, environment),
+        Command::TestTiers => Ok(check::report(&test_tiers::check(root, cargo)?)),
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),
@@ -942,27 +990,12 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             print_failed(&attempt.source(environment, &artifacts), &platform)
         }
         ResultsCommand::Ingest(arguments) => run_results_ingest(*arguments, environment),
-        ResultsCommand::Index { store, test, tree } => {
-            let store_dir = results::resolve_store_dir(
-                &environment.root,
-                store.as_deref(),
-                environment.results_dir.as_deref(),
-            );
-            for row in results::read_index(&store_dir)? {
-                if let Some(filter) = &test
-                    && !row.key.test_id.contains(filter)
-                {
-                    continue;
-                }
-                if let Some(filter) = &tree
-                    && row.key.tree_hash != *filter
-                {
-                    continue;
-                }
-                output::line(&serde_json::to_string(&row)?);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        ResultsCommand::Index { store, test, tree } => run_results_index(
+            store.as_deref(),
+            test.as_deref(),
+            tree.as_deref(),
+            environment,
+        ),
         ResultsCommand::LiveCheck { documents, junit } => {
             let documents: Vec<PathBuf> = documents.iter().map(path).collect();
             results::write_live_checks(&documents, &path(&junit))?;
@@ -997,13 +1030,67 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             output::line(&format!("commit={commit}"));
             Ok(ExitCode::SUCCESS)
         }
-        ResultsCommand::Scan { store, github } => Ok(check::report(&scan::scan(
-            &environment.root,
-            &path(&store),
-            &github.api(environment.token()),
-            &github.repository,
-        )?)),
+        ResultsCommand::Scan {
+            store,
+            summary,
+            local_only,
+            github,
+        } => run_results_scan(
+            store.as_deref(),
+            summary.as_deref(),
+            local_only,
+            &github,
+            environment,
+        ),
     }
+}
+
+fn run_results_index(
+    store: Option<&std::path::Path>,
+    test: Option<&str>,
+    tree: Option<&str>,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    for row in results::read_index(&store_dir)? {
+        if let Some(filter) = test
+            && !row.key.test_id.contains(filter)
+        {
+            continue;
+        }
+        if let Some(filter) = tree
+            && row.key.tree_hash != filter
+        {
+            continue;
+        }
+        output::line(&serde_json::to_string(&row)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_results_scan(
+    store: Option<&std::path::Path>,
+    summary: Option<&std::path::Path>,
+    local_only: bool,
+    github: &github::Arguments,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    let summary_path = summary.map(|file| environment.path(file));
+    if local_only {
+        let report = scan::scan_local(&store_dir, summary_path.as_deref())?;
+        output::line(report.render_markdown_summary().trim_end());
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(check::report(&scan::scan(
+        &environment.root,
+        &store_dir,
+        &github.api(environment.token()),
+        &github.repository,
+        summary_path.as_deref(),
+    )?))
 }
 
 /// Prints a failed attempt's tests as a diagnostic job matrix (ADR 0064).

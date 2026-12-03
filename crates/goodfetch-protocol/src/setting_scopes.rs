@@ -78,7 +78,7 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 27] = [
+pub const LABEL_SETTINGS: [&Setting; 25] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -100,8 +100,6 @@ pub const LABEL_SETTINGS: [&Setting; 27] = [
     &REVISIT_SITE_HINTS_PRIORITY,
     &REVISIT_SITE_HINTS_LASTMOD,
     &CONTENT_EXTRACTOR,
-    &LOCATOR_TEST_ID_ATTRIBUTE,
-    &ACTION_FORCE,
     &TIMEOUT_HOOK,
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
@@ -114,8 +112,9 @@ pub const LABEL_SETTINGS: [&Setting; 27] = [
 /// `timeout` (ADR 0080), the connection and a Run for `session.source`,
 /// which opening a Session takes as its `source` (ADR 0092), down to the
 /// Session for what a Session sets for itself, and down to the page for
-/// the content extractor; the connection and a Run for the rest. A crawl's
-/// Label also sets [`LABEL_SETTINGS`].
+/// the content extractor, `locator.test_id_attribute` and `action.force`;
+/// the connection and a Run for the rest. A crawl's Label also sets
+/// [`LABEL_SETTINGS`].
 pub fn of(setting: &Setting) -> &'static [SettingScope] {
     let name = setting.name;
     let label = label_sets(name);
@@ -123,11 +122,10 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
         &[]
     } else if name == TIMEOUT_RUN.name || matches!(setting.authority, Authority::ConnectionAlone) {
         &[Connection]
-    } else if name == CONTENT_EXTRACTOR.name
-        || name == LOCATOR_TEST_ID_ATTRIBUTE.name
-        || name == ACTION_FORCE.name
-    {
+    } else if name == CONTENT_EXTRACTOR.name {
         &[Connection, Run, Label, Session, Page]
+    } else if name == LOCATOR_TEST_ID_ATTRIBUTE.name || name == ACTION_FORCE.name {
+        &[Connection, Run, Session, Page]
     } else if SESSION_SETTINGS.iter().any(|setting| setting.name == name)
         || fixed_for_the_session(name)
     {

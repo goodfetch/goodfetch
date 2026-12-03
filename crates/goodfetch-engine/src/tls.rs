@@ -74,7 +74,7 @@ pub struct CertificateInvalid {
 impl CertificateInvalid {
     /// What `certificate_invalid` details: the host, the failure and the
     /// setting that makes an exception for its domain.
-    pub fn details(&self) -> CertificateInvalidDetails {
+    fn details(&self) -> CertificateInvalidDetails {
         let host = &self.host;
         let fix = match self.failure {
             CertificateFailure::Known(KnownCertificateFailure::UnknownIssuer) => format!(
@@ -226,17 +226,7 @@ impl Trust {
     /// Dropping the future loses only the answer.
     pub async fn of(settings: &Resolved, owner: &TaskStarter) -> Self {
         let listed = TrustedCas::of(settings);
-        owner
-            .blocking(move || {
-                listed.trust(|file| {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "it runs on the tasks module's blocking policy"
-                    )]
-                    std::fs::read(file)
-                })
-            })
-            .await
+        owner.blocking(move || listed.read_files()).await
     }
 }
 
@@ -267,16 +257,23 @@ impl TrustedCas {
         )
     }
 
-    /// The trust the listed files give, each read with `read`; a file that
-    /// cannot be read, or holds no certificate, and an entry that names no
-    /// host are logged and trust nothing.
-    pub(crate) fn trust(&self, read: impl Fn(&Path) -> io::Result<Vec<u8>>) -> Trust {
+    /// The trust the listed files give, each read from disk under the caller's
+    /// blocking policy; a file that cannot be read, or holds no certificate,
+    /// and an entry that names no host are logged and trust nothing.
+    pub(crate) fn read_files(&self) -> Trust {
         self.0
             .iter()
             .fold(Trust::default_roots(), |trust, (domain, files)| {
                 let authorities = files
                     .iter()
-                    .filter_map(|file| authorities_in(file, read(file)))
+                    .filter_map(|file| {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "callers run this on the tasks module's blocking policy"
+                        )]
+                        let bytes = std::fs::read(file);
+                        authorities_in(file, bytes)
+                    })
                     .flatten()
                     .collect();
                 match trust.clone().with_trusted_cas(domain, authorities) {
@@ -647,7 +644,7 @@ pub enum CertificateFileError {
 
 /// Why a key file reads as no private key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum KeyFileError {
+enum KeyFileError {
     /// It holds no private key, in PEM or DER.
     #[error("the file holds no private key, in PEM or DER")]
     NoKey,
@@ -700,7 +697,7 @@ pub fn read_certificates(
 ///
 /// [`KeyFileError`] when it holds no private key, or one that does not
 /// parse.
-pub fn read_private_key(file: &[u8]) -> Result<PrivateKeyDer<'static>, KeyFileError> {
+fn read_private_key(file: &[u8]) -> Result<PrivateKeyDer<'static>, KeyFileError> {
     let key = if is_pem(file) {
         PrivateKeyDer::from_pem_slice(file).map_err(|error| match error {
             pem::Error::NoItemsFound => KeyFileError::NoKey,

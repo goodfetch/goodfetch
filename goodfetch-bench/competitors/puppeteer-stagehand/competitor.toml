@@ -1,0 +1,60 @@
+name = "puppeteer-stagehand"
+display_name = "Puppeteer / Stagehand"
+ecosystem = "node"
+tier = "core"
+version = "25.17.0"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://pptr.dev"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "--dir", "{dir}", "install", "--frozen-lockfile"]
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm on matched guarantees."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm tuned for matched guarantees."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Puppeteer/Stagehand is a Chromium browser automation arm, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Puppeteer/Stagehand is a Chromium browser automation arm, not a static HTTP crawler."
+
+[scenarios.realistic]
+supported = false
+not_supported_reason = "Puppeteer/Stagehand is a Chromium browser automation arm, not a static HTTP crawler."
+
+[scenarios.handled]
+supported = false
+not_supported_reason = "Puppeteer/Stagehand is a Chromium browser automation arm, not a static HTTP crawler."

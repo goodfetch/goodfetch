@@ -5,7 +5,7 @@
 //! the plan that run follows; and `<head>.earned`, the clean passes of the
 //! members its stress run has short of their counts.
 //! A record is a `base\t<commit>` line and a `host\t<fingerprint>` line,
-//! then one `<unit>\t<pass|fail>\t<origin commit>\t<origin tree>\t<unix time>\t<layer>`
+//! then one `<unit>\t<pass|fail|waived>\t<origin commit>\t<origin tree>\t<unix time>\t<layer>`
 //! line per result, the layer being the one that ran it ([`Layer`]), with
 //! `\t<commit>` after it for a stress result that counted passes from an
 //! earlier head; the last line for a unit wins, so a run appends each step's
@@ -30,151 +30,112 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use hmac::{Hmac, Mac as _};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
-use super::plan::{EarnedPasses, GateRun, Layer, Outcome};
+use super::docs_axe::CONTENT_KEY_PREFIX;
+use super::host::FingerprintInput;
+use super::plan::{EarnedPasses, GateRun, Layer, Outcome, Status};
+pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
 
 const PASS: &str = "pass";
 const FAIL: &str = "fail";
+const WAIVED: &str = "waived";
+const NOT_RUN: &str = "not-run";
+const CLOSED_KEY: &str = "closed";
+const CLOSED_VALUE: &str = "complete";
 
-/// The host's gate key, which signs every local record line. Its file holds
-/// 64 hex digits made once from the operating system's random source and
-/// readable by its owner only; the key is those digits' bytes.
-pub(crate) struct Key(Vec<u8>);
+/// Identity of one local gate ledger slot (`E3`, #4322): keyed by `(head,
+/// host_tag)` (`<head>--<host_tag>.{tsv,plan,earned}`) for newly written
+/// records, or legacy `<head>.{tsv,plan,earned}` (`host_tag: None`) for
+/// pre-existing single-head records.
+///
+/// Ordering sorts keyed slots (`host_tag: Some(_)`) ahead of legacy slots
+/// (`host_tag: None`) for the same `head` so `earlier::nearest` agrees with
+/// `read_for_host_or_legacy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordKey {
+    pub(crate) head: String,
+    pub(crate) host_tag: Option<String>,
+}
 
-impl Key {
-    #[cfg(test)]
-    pub(crate) const fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    /// Default path of this host's gate key, outside every worktree:
-    /// `GOODFETCH_GATE_KEY`, else `$XDG_CONFIG_HOME/goodfetch/gate-records.key`,
-    /// else `$HOME/.config/goodfetch/gate-records.key`.
-    pub(crate) fn default_path() -> Result<PathBuf> {
-        if let Some(explicit) = std::env::var_os("GOODFETCH_GATE_KEY")
-            && !explicit.is_empty()
-        {
-            return Ok(PathBuf::from(explicit));
-        }
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return Ok(PathBuf::from(xdg).join("goodfetch/gate-records.key"));
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return Ok(PathBuf::from(home).join(".config/goodfetch/gate-records.key"));
-        }
-        bail!("cannot locate the host's gate key: set GOODFETCH_GATE_KEY or HOME")
-    }
-
-    /// The key in `path`.
-    pub(crate) fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading the gate's key in {}", path.display()))?;
-        let key = text.trim();
-        if key.len() < 32 {
-            bail!("the gate's key in {} is too short", path.display());
-        }
-        Ok(Self(key.as_bytes().to_vec()))
-    }
-
-    /// The key in `path`, created atomically with mode 0600 when absent.
-    pub(crate) fn load_or_create(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            let mut bytes = [0_u8; 32];
-            getrandom::fill(&mut bytes)
-                .map_err(|error| anyhow::anyhow!("reading random bytes: {error}"))?;
-            let digits = bytes.iter().fold(String::new(), |mut digits, byte| {
-                let _ = write!(digits, "{byte:02x}");
-                digits
-            });
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)
-                    .with_context(|| format!("creating {}", folder.display()))?;
-            }
-            let mut nonce = [0_u8; 8];
-            getrandom::fill(&mut nonce)
-                .map_err(|error| anyhow::anyhow!("reading random nonce: {error}"))?;
-            let nonce_hex = nonce.iter().fold(String::new(), |mut out, byte| {
-                let _ = write!(out, "{byte:02x}");
-                out
-            });
-            let tmp_name = format!(".gate-key.{}.{nonce_hex}.tmp", std::process::id());
-            let tmp = path.with_file_name(tmp_name);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&tmp)
-                .with_context(|| format!("creating temporary key {}", tmp.display()))?;
-            let write_result =
-                std::io::Write::write_all(&mut file, format!("{digits}\n").as_bytes());
-            drop(file);
-            if let Err(error) = write_result {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(error).with_context(|| format!("writing {}", tmp.display()));
-            }
-            match std::fs::hard_link(&tmp, path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                Err(error) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(error).with_context(|| {
-                        format!("installing the gate's key in {}", path.display())
-                    });
-                }
-            }
-        }
-        Self::load(path)
-    }
-
-    fn mac(&self, head: &str, line: &str) -> Hmac<Sha256> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0)
-            .expect("invariant: HMAC takes a key of any length");
-        mac.update(format!("{head}\n{line}").as_bytes());
-        mac
-    }
-
-    fn sign(&self, head: &str, line: &str) -> String {
-        let bytes = self.mac(head, line).finalize().into_bytes();
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        hex
-    }
-
-    fn signed(&self, head: &str, line: &str, mac: &str) -> bool {
-        if mac.len() != 64 {
-            return false;
-        }
-        let bytes: Option<Vec<u8>> = (0..mac.len())
-            .step_by(2)
-            .map(|at| {
-                mac.get(at..at + 2)
-                    .and_then(|digits| u8::from_str_radix(digits, 16).ok())
-            })
-            .collect();
-        bytes.is_some_and(|bytes| self.mac(head, line).verify_slice(&bytes).is_ok())
+impl Ord for RecordKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.head
+            .cmp(&other.head)
+            .then_with(|| other.host_tag.is_some().cmp(&self.host_tag.is_some()))
+            .then_with(|| self.host_tag.cmp(&other.host_tag))
     }
 }
 
-/// `line`, without its line break, signed for the run on `head`.
-pub(crate) fn signed_line(head: &str, line: &str, key: &Key) -> String {
-    format!("{line}\t{}\n", key.sign(head, line))
+impl PartialOrd for RecordKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl RecordKey {
+    /// Returns the keyed ledger slot for `(head, host)`.
+    pub(crate) fn for_host(head: &str, host: &str) -> Self {
+        Self {
+            head: head.to_owned(),
+            host_tag: Some(host_tag(host)),
+        }
+    }
+
+    /// Returns the legacy single-head ledger slot `<head>`.
+    pub(crate) fn legacy(head: &str) -> Self {
+        Self {
+            head: head.to_owned(),
+            host_tag: None,
+        }
+    }
+
+    /// Parses a `.tsv` / `.plan` / `.earned` filename stem into a `RecordKey`.
+    pub(crate) fn from_stem(stem: &str) -> Self {
+        if let Some((head, tag)) = stem.split_once("--")
+            && !head.is_empty()
+            && is_valid_host_tag(tag)
+        {
+            return Self {
+                head: head.to_owned(),
+                host_tag: Some(tag.to_owned()),
+            };
+        }
+        Self::legacy(stem)
+    }
+
+    /// Filename stem without extension (`<head>--<host_tag>` or legacy `<head>`).
+    pub(crate) fn stem(&self) -> String {
+        match &self.host_tag {
+            Some(tag) => format!("{}--{tag}", self.head),
+            None => self.head.clone(),
+        }
+    }
+
+    /// HMAC signing context binding every line to this record slot's identity.
+    pub(crate) fn signing_context(&self) -> String {
+        self.stem()
+    }
+}
+
+/// Validates that `tag` is a 16-character lowercase hex host tag matching
+/// [`host_tag`], preventing path traversal through `.active` or `--host-tag`.
+pub(crate) fn is_valid_host_tag(tag: &str) -> bool {
+    tag.len() == 16
+        && tag
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Compact 16-char lowercase hex tag derived from a host fingerprint.
+pub(crate) fn host_tag(host: &str) -> String {
+    if host.len() >= 16 && host.bytes().all(|b| b.is_ascii_hexdigit()) {
+        host[..16].to_ascii_lowercase()
+    } else {
+        let digest = format!("{:x}", Sha256::digest(host.as_bytes()));
+        digest[..16].to_owned()
+    }
 }
 
 fn is_mac_field(field: &str) -> bool {
@@ -185,31 +146,48 @@ fn parse_payload_line(
     line: &str,
     base: &mut Option<String>,
     host: &mut Option<String>,
+    closed: &mut bool,
     units: &mut BTreeMap<String, Outcome>,
 ) -> Result<()> {
     let fields: Vec<&str> = line.split('\t').collect();
     match fields.as_slice() {
         ["base", commit] => *base = Some((*commit).to_owned()),
         ["host", fingerprint] => *host = Some((*fingerprint).to_owned()),
-        [unit, status, origin, tree, at, by, earned_on @ ..] if earned_on.len() <= 1 => {
-            let green = match *status {
-                PASS => true,
-                FAIL => false,
-                other => bail!("the status of {unit} is pass or fail, not {other}"),
+        [CLOSED_KEY, CLOSED_VALUE] => *closed = true,
+        [CLOSED_KEY, other] => {
+            bail!("the closed marker must be `{CLOSED_KEY}\\t{CLOSED_VALUE}`, not {other:?}")
+        }
+        [unit, status, origin, tree, at, by, extra @ ..] if extra.len() <= 1 => {
+            let status = match *status {
+                PASS => Status::Pass,
+                FAIL => Status::Fail,
+                WAIVED => Status::Waived,
+                NOT_RUN => Status::NotRun,
+                other => {
+                    bail!("the status of {unit} is pass, fail, waived, or not-run, not {other}")
+                }
             };
             let by = Layer::from_name(by)
                 .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?;
+            let (earned_on, content_key) = match extra.first().copied() {
+                Some(field) if let Some(key) = field.strip_prefix(CONTENT_KEY_PREFIX) => {
+                    (None, Some(key.to_owned()))
+                }
+                Some(commit) => (Some(commit.to_owned()), None),
+                None => (None, None),
+            };
             units.insert(
                 (*unit).to_owned(),
                 Outcome {
-                    green,
+                    status,
                     origin: (*origin).to_owned(),
                     tree: (*tree).to_owned(),
                     at: at
                         .parse()
                         .with_context(|| format!("the time of {unit} is {at:?}"))?,
                     by,
-                    earned_on: earned_on.first().map(|commit| (*commit).to_owned()),
+                    earned_on,
+                    content_key,
                 },
             );
         }
@@ -221,10 +199,12 @@ fn parse_payload_line(
 }
 
 /// Parses a local record, requiring every non-empty line to carry a valid
-/// HMAC-SHA256 signature under `key` for `head`.
-pub(crate) fn parse(head: &str, text: &str, key: &Key) -> Result<GateRun> {
+/// HMAC-SHA256 signature under `key` for `id.signing_context()`.
+pub(crate) fn parse_keyed(id: &RecordKey, text: &str, key: &Key) -> Result<GateRun> {
+    let context = id.signing_context();
     let mut base = None;
     let mut host = None;
+    let mut closed = false;
     let mut units = BTreeMap::new();
     for (number, signed) in text
         .lines()
@@ -232,21 +212,39 @@ pub(crate) fn parse(head: &str, text: &str, key: &Key) -> Result<GateRun> {
         .filter(|(_, line)| !line.is_empty())
     {
         let line = match signed.rsplit_once('\t') {
-            Some((line, mac)) if key.signed(head, line, mac) => line,
+            Some((line, mac)) if key.signed(&context, line, mac) => line,
             _ => bail!(
-                "line {} of the record of {head} is not signed by this host's gate key",
-                number + 1
+                "line {} of the record of {} is not signed by this host's gate key",
+                number + 1,
+                id.stem()
             ),
         };
-        parse_payload_line(line, &mut base, &mut host, &mut units)?;
+        parse_payload_line(line, &mut base, &mut host, &mut closed, &mut units)?;
+    }
+    let base = base.context("a record names its base on a `base` line")?;
+    let host = host.context("a record names its host on a `host` line")?;
+    if let Some(tag) = &id.host_tag {
+        ensure!(
+            host_tag(&host) == *tag,
+            "the record {} names host {host} whose tag {} does not match slot tag {tag}",
+            id.stem(),
+            host_tag(&host)
+        );
     }
     Ok(GateRun {
-        head: head.to_owned(),
-        base: base.context("a record names its base on a `base` line")?,
-        host: host.context("a record names its host on a `host` line")?,
+        head: id.head.clone(),
+        base,
+        host,
         units,
         earned: BTreeMap::new(),
+        closed,
     })
+}
+
+/// Parses a legacy single-head local record signed under `head`.
+#[cfg(test)]
+pub(crate) fn parse(head: &str, text: &str, key: &Key) -> Result<GateRun> {
+    parse_keyed(&RecordKey::legacy(head), text, key)
 }
 
 /// Parses a hosted run's record produced on another host (GitHub Actions),
@@ -254,6 +252,7 @@ pub(crate) fn parse(head: &str, text: &str, key: &Key) -> Result<GateRun> {
 pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
     let mut base = None;
     let mut host = None;
+    let mut closed = false;
     let mut units = BTreeMap::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let stripped = match line.rsplit_once('\t') {
@@ -267,7 +266,7 @@ pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
             }
             _ => line,
         };
-        parse_payload_line(stripped, &mut base, &mut host, &mut units)?;
+        parse_payload_line(stripped, &mut base, &mut host, &mut closed, &mut units)?;
     }
     Ok(GateRun {
         head: head.to_owned(),
@@ -275,26 +274,45 @@ pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
         host: host.context("a record names its host on a `host` line")?,
         units,
         earned: BTreeMap::new(),
+        closed,
     })
 }
 
-pub(crate) fn render(record: &GateRun, key: &Key) -> String {
-    let mut text = signed_line(&record.head, &format!("base\t{}", record.base), key);
+pub(crate) fn render_keyed(id: &RecordKey, record: &GateRun, key: &Key) -> String {
+    let context = id.signing_context();
+    let mut text = signed_line(&context, &format!("base\t{}", record.base), key);
     text.push_str(&signed_line(
-        &record.head,
+        &context,
         &format!("host\t{}", record.host),
         key,
     ));
     for (unit, outcome) in &record.units {
-        text.push_str(&line(&record.head, unit, outcome, key));
+        text.push_str(&line_keyed(id, unit, outcome, key));
+    }
+    if record.closed {
+        text.push_str(&closed_line_keyed(id, key));
     }
     text
 }
 
-/// One unit's signed line in the record of the run on `head`.
-pub(crate) fn line(head: &str, unit: &str, outcome: &Outcome, key: &Key) -> String {
+/// The HMAC-SHA256-authenticated run-closed marker line for `id` (`R3`, `P19`).
+pub(crate) fn closed_line_keyed(id: &RecordKey, key: &Key) -> String {
+    signed_line(
+        &id.signing_context(),
+        &format!("{CLOSED_KEY}\t{CLOSED_VALUE}"),
+        key,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn render(record: &GateRun, key: &Key) -> String {
+    render_keyed(&RecordKey::legacy(&record.head), record, key)
+}
+
+/// One unit's signed line in the record of `id`.
+pub(crate) fn line_keyed(id: &RecordKey, unit: &str, outcome: &Outcome, key: &Key) -> String {
     let mut text = String::new();
-    let status = if outcome.green { PASS } else { FAIL };
+    let status = outcome.status.as_str();
     let _ = write!(
         text,
         "{unit}\t{status}\t{}\t{}\t{}\t{}",
@@ -305,8 +323,10 @@ pub(crate) fn line(head: &str, unit: &str, outcome: &Outcome, key: &Key) -> Stri
     );
     if let Some(earned_on) = &outcome.earned_on {
         let _ = write!(text, "\t{earned_on}");
+    } else if let Some(content_key) = &outcome.content_key {
+        let _ = write!(text, "\t{CONTENT_KEY_PREFIX}{content_key}");
     }
-    signed_line(head, &text, key)
+    signed_line(&id.signing_context(), &text, key)
 }
 
 /// The earned passes an earned file's text holds; a line that cannot be read,
@@ -387,9 +407,9 @@ pub(crate) fn add_earned(
         .collect()
 }
 
-/// The earned file of the run on `head`.
-pub(crate) fn earned_file(folder: &Path, head: &str) -> PathBuf {
-    folder.join(format!("{head}.earned"))
+/// The earned file of the run slot `id`.
+pub(crate) fn earned_file_for(folder: &Path, id: &RecordKey) -> PathBuf {
+    folder.join(format!("{}.earned", id.stem()))
 }
 
 /// The earned passes in `file`: none when it is missing, and an error when it
@@ -422,12 +442,12 @@ pub(crate) fn earned_passes(file: &Path) -> BTreeMap<String, u32> {
 /// what the plan kept, the members `kept`, and a green result must carry that
 /// mark for the backstop: a file that cannot be read or has lost one of them is
 /// an error, never a green result without it.
-pub(crate) fn earned_the_plan_kept(
+pub(crate) fn earned_the_plan_kept_for(
     folder: &Path,
-    head: &str,
+    id: &RecordKey,
     kept: &[String],
 ) -> Result<BTreeMap<String, EarnedPasses>> {
-    let file = earned_file(folder, head);
+    let file = earned_file_for(folder, id);
     let earned = read_earned_strictly(&file)?;
     if let Some(lost) = kept.iter().find(|member| !earned.contains_key(*member)) {
         bail!(
@@ -447,14 +467,14 @@ pub(crate) fn read_earned(file: &Path) -> BTreeMap<String, EarnedPasses> {
     })
 }
 
-/// Writes `earned` as the run on `head`'s, and removes the file when there are
+/// Writes `earned` for the run slot `id`, and removes the file when there are
 /// none.
-pub(crate) fn write_earned(
+pub(crate) fn write_earned_for(
     folder: &Path,
-    head: &str,
+    id: &RecordKey,
     earned: &BTreeMap<String, EarnedPasses>,
 ) -> Result<()> {
-    let file = earned_file(folder, head);
+    let file = earned_file_for(folder, id);
     if earned.is_empty() {
         return match std::fs::remove_file(&file) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -467,43 +487,200 @@ pub(crate) fn write_earned(
         .with_context(|| format!("writing {}", file.display()))
 }
 
-/// The record file of the run on `head`.
-pub(crate) fn file(folder: &Path, head: &str) -> PathBuf {
-    folder.join(format!("{head}.tsv"))
+/// The record file of the run slot `id`.
+pub(crate) fn file_for(folder: &Path, id: &RecordKey) -> PathBuf {
+    folder.join(format!("{}.tsv", id.stem()))
 }
 
-/// The plan file of the run on `head`.
-pub(crate) fn plan_file(folder: &Path, head: &str) -> PathBuf {
-    folder.join(format!("{head}.plan"))
+/// The plan file of the run slot `id`.
+pub(crate) fn plan_file_for(folder: &Path, id: &RecordKey) -> PathBuf {
+    folder.join(format!("{}.plan", id.stem()))
 }
 
-/// The heads that have a record in `folder`.
-pub(crate) fn heads(folder: &Path) -> Result<Vec<String>> {
+/// Pointer file naming the most recently planned `host_tag` for `head`, used
+/// by `gate record` and `gate verify` when invoked with `--head` alone without
+/// overwriting earlier host fingerprints' records (`E3`, #4322).
+pub(crate) fn active_file(folder: &Path, head: &str) -> PathBuf {
+    folder.join(format!("{head}.active"))
+}
+
+/// Records `id`'s `host_tag` as the active ledger slot for `id.head`.
+pub(crate) fn write_active(folder: &Path, id: &RecordKey) -> Result<()> {
+    if let Some(tag) = &id.host_tag {
+        let path = active_file(folder, &id.head);
+        std::fs::write(&path, format!("{tag}\n"))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolves the [`RecordKey`] for `head`: uses an explicit validated
+/// `--host-tag` when supplied, otherwise falls back to [`active_key`].
+pub(crate) fn resolve_key(
+    folder: &Path,
+    head: &str,
+    explicit_host_tag: Option<&str>,
+) -> Result<RecordKey> {
+    if let Some(tag) = explicit_host_tag {
+        ensure!(
+            is_valid_host_tag(tag),
+            "invalid host tag {tag:?}: expected 16 lowercase hexadecimal characters"
+        );
+        return Ok(RecordKey {
+            head: head.to_owned(),
+            host_tag: Some(tag.to_owned()),
+        });
+    }
+    Ok(active_key(folder, head))
+}
+
+/// Resolves the active [`RecordKey`] for `head` in `folder`: reads
+/// `<head>.active` when present and valid (16 lowercase hex chars), falls back
+/// to a legacy `<head>.tsv`/`.plan`, or a single `<head>--*.tsv`/`.plan` slot
+/// if one exists.
+pub(crate) fn active_key(folder: &Path, head: &str) -> RecordKey {
+    if let Ok(text) = std::fs::read_to_string(active_file(folder, head)) {
+        let tag = text.trim();
+        if is_valid_host_tag(tag) {
+            return RecordKey {
+                head: head.to_owned(),
+                host_tag: Some(tag.to_owned()),
+            };
+        }
+    }
+    let legacy = RecordKey::legacy(head);
+    if file_for(folder, &legacy).is_file() || plan_file_for(folder, &legacy).is_file() {
+        return legacy;
+    }
+    if let Ok(all) = keys(folder) {
+        let matching: Vec<RecordKey> = all.into_iter().filter(|k| k.head == head).collect();
+        if matching.len() == 1 {
+            return matching.into_iter().next().unwrap_or(legacy);
+        }
+    }
+    legacy
+}
+
+/// Safe flat filename stem for a host fingerprint digest table under
+/// `records/hosts/`.
+fn host_file_key(fingerprint: &str) -> String {
+    if !fingerprint.is_empty()
+        && fingerprint.len() <= 64
+        && fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        fingerprint.to_owned()
+    } else {
+        format!("{:x}", Sha256::digest(fingerprint.as_bytes()))
+    }
+}
+
+/// The persisted `(input_name, sha256_digest)` table for `fingerprint` (`M3`).
+pub(crate) fn host_file(folder: &Path, fingerprint: &str) -> PathBuf {
+    folder
+        .join("hosts")
+        .join(format!("{}.tsv", host_file_key(fingerprint)))
+}
+
+/// Persists the host fingerprint's `(input_name, sha256_digest)` table without
+/// any raw environment values (`M3`, #4319).
+pub(crate) fn write_host_inputs(
+    folder: &Path,
+    fingerprint: &str,
+    inputs: &[FingerprintInput],
+) -> Result<()> {
+    let path = host_file(folder, fingerprint);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut text = String::new();
+    for entry in inputs {
+        let _ = writeln!(text, "{}\t{}", entry.name, entry.digest);
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Reads the persisted `(input_name, sha256_digest)` table for `fingerprint`,
+/// returning `None` for older records that lack a stored digest table.
+pub(crate) fn read_host_inputs(folder: &Path, fingerprint: &str) -> Option<Vec<FingerprintInput>> {
+    let text = std::fs::read_to_string(host_file(folder, fingerprint)).ok()?;
+    let mut inputs = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (name, digest) = line.split_once('\t')?;
+        if !is_mac_field(digest) {
+            return None;
+        }
+        inputs.push(FingerprintInput {
+            name: name.to_owned(),
+            digest: digest.to_owned(),
+        });
+    }
+    Some(inputs)
+}
+
+/// Every ledger record slot (`<head>--<host_tag>.tsv` and legacy `<head>.tsv`)
+/// present directly in `folder`, sorted deterministically.
+pub(crate) fn keys(folder: &Path) -> Result<Vec<RecordKey>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }
-    let mut heads = Vec::new();
+    let mut result = Vec::new();
     for entry in
         std::fs::read_dir(folder).with_context(|| format!("reading {}", folder.display()))?
     {
         let path = entry
             .with_context(|| format!("reading {}", folder.display()))?
             .path();
-        if path.extension().is_some_and(|extension| extension == "tsv")
+        if path.is_file()
+            && path.extension().is_some_and(|extension| extension == "tsv")
             && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
         {
-            heads.push(stem.to_owned());
+            let record_key = RecordKey::from_stem(stem);
+            if record_key.head.len() == 40
+                && record_key.head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                result.push(record_key);
+            }
         }
     }
-    heads.sort();
-    Ok(heads)
+    result.sort();
+    Ok(result)
 }
 
-pub(crate) fn read(folder: &Path, head: &str, key: &Key) -> Result<GateRun> {
-    let path = file(folder, head);
+/// Returns true if `folder` holds any keyed or legacy `.tsv` record for `head`.
+pub(crate) fn has_record_for_head(folder: &Path, head: &str) -> Result<bool> {
+    Ok(keys(folder)?.iter().any(|k| k.head == head))
+}
+
+/// Reads the signed ledger record for `id` and its sibling earned passes.
+pub(crate) fn read_keyed(folder: &Path, id: &RecordKey, key: &Key) -> Result<GateRun> {
+    let path = file_for(folder, id);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut run = parse(head, &text, key).with_context(|| format!("reading {}", path.display()))?;
-    run.earned = read_earned(&earned_file(folder, head));
+    let mut run =
+        parse_keyed(id, &text, key).with_context(|| format!("reading {}", path.display()))?;
+    run.earned = read_earned(&earned_file_for(folder, id));
     Ok(run)
+}
+
+/// Reads the signed ledger record for `(head, host)`, falling back to a legacy
+/// single-head `<head>.tsv` record when no keyed slot exists for that host.
+pub(crate) fn read_for_host_or_legacy(
+    folder: &Path,
+    head: &str,
+    host: &str,
+    key: &Key,
+) -> Result<GateRun> {
+    let keyed = RecordKey::for_host(head, host);
+    if file_for(folder, &keyed).is_file() {
+        return read_keyed(folder, &keyed, key);
+    }
+    let legacy = RecordKey::legacy(head);
+    if file_for(folder, &legacy).is_file() {
+        return read_keyed(folder, &legacy, key);
+    }
+    // Fall back to reading the keyed path so the error names the expected file.
+    read_keyed(folder, &keyed, key)
 }

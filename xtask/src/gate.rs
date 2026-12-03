@@ -80,6 +80,7 @@ mod inventory;
 pub(crate) mod journal;
 mod lint;
 mod nextest_plan;
+pub(crate) mod phase_checkpoint;
 mod plan;
 mod quick_runs;
 mod record;
@@ -290,6 +291,13 @@ pub(crate) enum Command {
     T3 {
         #[command(subcommand)]
         command: t3::Command,
+    },
+    /// Signed same-commit-only checkpoints for stochastic/metrology `T3` phases
+    /// (`counts-deep`, `perf`, `daemon-soak`, `fuzz-32`, `swarm-dst-proptest`,
+    /// `constrained-shuffled`; `#4371` / `#4377`).
+    PhaseCheckpoint {
+        #[command(subcommand)]
+        command: phase_checkpoint::Command,
     },
     /// Content-keyed signed docs-site Playwright accessibility sweep ledger
     /// (`N3`, spec `#4339` / `#4340`, owner decision `P9`).
@@ -675,6 +683,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             return Ok(inventory::run(&arguments, environment));
         }
         Command::T3 { command } => return t3::run(command, environment),
+        Command::PhaseCheckpoint { command } => return phase_checkpoint::run(command, environment),
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
         Command::TargetPool { command } => return target_pool::run(command, environment),
         Command::CacheGc(arguments) => return subblock_cache::run_gc(&arguments, environment),

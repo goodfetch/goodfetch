@@ -533,13 +533,6 @@ fn record_case_outcome(
 /// each crate's `<testsuites tests=... failures=... errors=... time=...>`
 /// summary attributes and verifying strict round-trip [`test_cases`] parity
 /// (count and `(test_id, ending)` multiset) before returning (`#4373`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Phase B MR3 wires split_nextest_by_crate into chunked dag_exec subblock caching (#4371)"
-    )
-)]
 pub(crate) fn split_nextest_by_crate(text: &str) -> Result<BTreeMap<String, String>> {
     let input_cases = test_cases("nextest", text)?;
     let mut state = SplitState::default();

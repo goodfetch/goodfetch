@@ -1,10 +1,24 @@
-//! Event-driven `T3` full-workspace safety net merge-debt tracking (ADR 0135,
-//! spec `#4188` / `#4213`, `D1`).
+//! Event-driven `T3` full-workspace safety net merge-debt tracking and
+//! Level 1 + Level 2 resumable deterministic phase orchestration (ADR 0135,
+//! spec `#4188` / `#4213`, `D1`; spec `#4371` / `#4377`, MR6).
 //!
 //! Tracks merges landed since the last green `T3` run in persistent local gate
 //! state (`<records>/t3-state.json` on the 500 GB volume beside
-//! `goodfetch-gate-runs/`).
+//! `goodfetch-gate-runs/`), and plans/records deterministic `just t3-run`
+//! phases (`nextest-t3`, `ts-python`, `journeys`, `visual`, `lint-docs`,
+//! `docker-sinks`, `conformance`, `heavy-stress`) through the shared Level 1
+//! `SubblockStore` (`subblocks.tsv`) and Level 2 `JournalStore`
+//! (`journals/`, `resume-audit.tsv`), restoring `target/t3-junit/<phase>/` for
+//! `junit-scan` and `triage-from-junit`.
+//!
+//! Size: single cohesive concern — `xtask gate t3` merge-debt state and
+//! deterministic `T3` phase L1/L2 planning and recording.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous and reads host env/fs directly; blocking-fs and env bans target async/product crates (STYLE.md)"
+)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -12,7 +26,29 @@ use anyhow::{Context as _, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::evidence;
+use super::journal::{
+    AttemptOutcomeSource, AttemptSideFragments, JournalKey, JournalLoad, JournalRunner,
+    JournalStore, MergeEvidenceInput, RecordAttemptInput, TestOutcome,
+};
+use super::phase_checkpoint::{
+    no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
+};
+use super::plan::Layer;
+use super::runs::Key;
+use super::store_fs::{collect_regular_files_checked, current_unix_secs, ensure_real_dir};
+use super::subblock_cache::{
+    LookupOutcome, MaterializeTarget, RecordInput, SideFragments, SubblockCachePolicy,
+    SubblockStore,
+};
+use super::subblock_key::{
+    GitTreeIndex, StressTier, SubblockKeyContext, SubblockKind, SubblockSpec, SubblockSuite,
+    compute_subblock_key_detailed,
+};
+use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
+use crate::junit::{self, Ending, manifest as junit_manifest};
+use crate::runners::Runner;
 use crate::{git, output};
 
 /// Default merge-debt threshold (`K = 10` merges since the last green `T3`,
@@ -97,6 +133,136 @@ impl DebtReport {
     }
 }
 
+/// Canonical gate step label for Level 1/2 `T3` sub-blocks.
+pub(crate) const T3_STEP_NAME: &str = "t3-run";
+
+/// Deterministic functional `T3` phase eligible for Level 1 cross-commit
+/// sub-block caching and Level 2 per-test journal resumption (`#4371` / `#4377`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub(crate) enum DeterministicPhase {
+    NextestT3,
+    TsPython,
+    Journeys,
+    Visual,
+    LintDocs,
+    DockerSinks,
+    Conformance,
+    HeavyStress,
+}
+
+impl DeterministicPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NextestT3 => "nextest-t3",
+            Self::TsPython => "ts-python",
+            Self::Journeys => "journeys",
+            Self::Visual => "visual",
+            Self::LintDocs => "lint-docs",
+            Self::DockerSinks => "docker-sinks",
+            Self::Conformance => "conformance",
+            Self::HeavyStress => "heavy-stress",
+        }
+    }
+
+    const fn is_crate_nextest(self) -> bool {
+        matches!(self, Self::NextestT3 | Self::DockerSinks)
+    }
+}
+
+/// CLI arguments for `xtask gate t3 phase-plan`.
+#[derive(clap::Args)]
+pub(crate) struct PhasePlanArguments {
+    /// Shared gate records directory holding `subblocks.tsv` and `journals/`.
+    #[arg(long)]
+    records: PathBuf,
+    /// Host gate key; defaults to the host's key outside every worktree.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Commit SHA (`HEAD`); defaults to live `git rev-parse --verify HEAD`.
+    #[arg(long)]
+    head: Option<String>,
+    /// Deterministic `T3` phase to plan.
+    #[arg(long, value_enum)]
+    phase: DeterministicPhase,
+    /// Explicit full 64-hex host fingerprint (computed from host when omitted).
+    #[arg(long)]
+    host: Option<String>,
+    /// Step environment variables (`NAME=value` lines) used when `--host` is omitted.
+    #[arg(long, default_value = "")]
+    environment: String,
+    /// Cargo target directory for dep-info reads (`target` by default).
+    #[arg(long)]
+    target_dir: Option<PathBuf>,
+    /// Optional `GOODFETCH_ORDER_SEED` (defaults to env or tree-derived when set).
+    #[arg(long)]
+    order_seed: Option<String>,
+    /// Base commit SHA for `heavy-stress` (`GOODFETCH_STRESS_TIER=t3`).
+    #[arg(long)]
+    stress_base: Option<String>,
+    /// Optional Unix timestamp in seconds (defaults to current wall clock).
+    #[arg(long)]
+    now: Option<u64>,
+    /// Bypass Level 1 cache and Level 2 journal (`--no-resume` / `GOODFETCH_GATE_NO_RESUME=1`).
+    #[arg(long)]
+    no_resume: bool,
+    /// Destination directory (`target/t3-junit/<phase>/`) into which reused or
+    /// journal-merged JUnit XMLs are restored.
+    #[arg(long)]
+    restore_junit: Option<PathBuf>,
+}
+
+/// CLI arguments for `xtask gate t3 phase-record`.
+#[derive(clap::Args)]
+pub(crate) struct PhaseRecordArguments {
+    /// Shared gate records directory holding `subblocks.tsv` and `journals/`.
+    #[arg(long)]
+    records: PathBuf,
+    /// Host gate key; defaults to the host's key outside every worktree.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Commit SHA (`HEAD`); defaults to live `git rev-parse --verify HEAD`.
+    #[arg(long)]
+    head: Option<String>,
+    /// Deterministic `T3` phase that executed.
+    #[arg(long, value_enum)]
+    phase: DeterministicPhase,
+    /// Exit status of the executed phase command.
+    #[arg(long)]
+    exit_status: i32,
+    /// Set when the phase terminated due to `SIGTERM`/`SIGINT`.
+    #[arg(long)]
+    interrupted: bool,
+    /// Explicit full 64-hex host fingerprint (computed from host when omitted).
+    #[arg(long)]
+    host: Option<String>,
+    /// Step environment variables (`NAME=value` lines) used when `--host` is omitted.
+    #[arg(long, default_value = "")]
+    environment: String,
+    /// Cargo target directory for dep-info reads (`target` by default).
+    #[arg(long)]
+    target_dir: Option<PathBuf>,
+    /// Optional `GOODFETCH_ORDER_SEED`.
+    #[arg(long)]
+    order_seed: Option<String>,
+    /// Base commit SHA for `heavy-stress`.
+    #[arg(long)]
+    stress_base: Option<String>,
+    /// Space-separated list of crates executed in a partial `nextest-t3` /
+    /// `docker-sinks` run (when omitted, covers all workspace crates).
+    #[arg(long)]
+    crates: Option<String>,
+    /// Optional Unix timestamp in seconds (defaults to current wall clock).
+    #[arg(long)]
+    now: Option<u64>,
+    /// Bypass L1/L2 recording (`--no-resume` / `GOODFETCH_GATE_NO_RESUME=1`).
+    #[arg(long)]
+    no_resume: bool,
+    /// Phase JUnit directory (`target/t3-junit/<phase>/`) holding fresh runner
+    /// JUnit XML files.
+    #[arg(long)]
+    junit_dir: Option<PathBuf>,
+}
+
 /// `xtask gate t3` subcommands.
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -150,6 +316,14 @@ pub(crate) enum Command {
         #[arg(long)]
         records: PathBuf,
     },
+    /// Plans a deterministic `T3` phase against Level 1 (`subblocks.tsv`) and
+    /// Level 2 (`journals/`), restoring verified JUnit XMLs into
+    /// `target/t3-junit/<phase>/`.
+    PhasePlan(PhasePlanArguments),
+    /// Records a deterministic `T3` phase attempt into Level 2 (`journals/` and
+    /// ADR 0064 `resume-audit.tsv`) and promotes clean passes into Level 1
+    /// (`subblocks.tsv`).
+    PhaseRecord(PhaseRecordArguments),
 }
 
 /// Loads `T3State` from `path`, returning an empty default state when absent.
@@ -292,6 +466,1099 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 output::line(&commit);
             }
         }
+        Command::PhasePlan(args) => return run_phase_plan(&args, environment),
+        Command::PhaseRecord(args) => return run_phase_record(&args, environment),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_order_seed(explicit: Option<&str>) -> Option<String> {
+    if let Some(seed) = explicit {
+        let trimmed = seed.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    std::env::var("GOODFETCH_ORDER_SEED")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn t3_base_spec(kind: SubblockKind, nextest_profile: Option<&str>) -> SubblockSpec {
+    SubblockSpec {
+        step: T3_STEP_NAME.to_owned(),
+        kind,
+        suite: SubblockSuite::T3,
+        layer: Layer::Merge,
+        nextest_profile: nextest_profile.map(str::to_owned),
+        cargo_profile: None,
+        vitest_t2_tags_filter: None,
+        docs_samples_expected_products: None,
+        docs_axe_separate: None,
+        docs_links_separate: None,
+    }
+}
+
+fn t3_non_rust_specs(ts_packages: &[String], py_packages: &[String]) -> Vec<SubblockSpec> {
+    let mut specs = Vec::new();
+    for pkg in ts_packages {
+        specs.push(t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some(pkg.clone()),
+            },
+            None,
+        ));
+        specs.push(t3_base_spec(
+            SubblockKind::T3Playwright {
+                package: Some(pkg.clone()),
+            },
+            None,
+        ));
+    }
+    specs.push(t3_base_spec(SubblockKind::T3Vitest { package: None }, None));
+    specs.push(t3_base_spec(
+        SubblockKind::T3Playwright { package: None },
+        None,
+    ));
+    for pkg in py_packages {
+        specs.push(t3_base_spec(
+            SubblockKind::T3Pytest {
+                package: Some(pkg.clone()),
+            },
+            None,
+        ));
+    }
+    specs.push(t3_base_spec(SubblockKind::T3Pytest { package: None }, None));
+    specs
+}
+
+fn t3_heavy_stress_specs(
+    all_crates: Vec<String>,
+    ts_packages: Vec<String>,
+    py_packages: Vec<String>,
+    stress_base: Option<&str>,
+) -> Vec<SubblockSpec> {
+    let selected = vec![(20_u32, format!("base:{}", stress_base.unwrap_or("HEAD~1")))];
+    let mut specs: Vec<SubblockSpec> = all_crates
+        .into_iter()
+        .map(|member| {
+            t3_base_spec(
+                SubblockKind::Stress {
+                    tier: StressTier::T3,
+                    runner: Runner::Nextest,
+                    member,
+                    selected_tests: selected.clone(),
+                },
+                Some("ci"),
+            )
+        })
+        .collect();
+    for member in ts_packages {
+        specs.push(t3_base_spec(
+            SubblockKind::Stress {
+                tier: StressTier::T3,
+                runner: Runner::Vitest,
+                member,
+                selected_tests: selected.clone(),
+            },
+            None,
+        ));
+    }
+    for member in py_packages {
+        specs.push(t3_base_spec(
+            SubblockKind::Stress {
+                tier: StressTier::T3,
+                runner: Runner::Pytest,
+                member,
+                selected_tests: selected.clone(),
+            },
+            None,
+        ));
+    }
+    specs
+}
+
+fn t3_subblock_specs(
+    phase: DeterministicPhase,
+    workspace: &WorkspaceMembers,
+    stress_base: Option<&str>,
+    crates_filter: Option<&BTreeSet<String>>,
+) -> Vec<SubblockSpec> {
+    let all_crates: Vec<String> = workspace
+        .all()
+        .filter(|(_, kind)| *kind == affected::Kind::Crate)
+        .map(|(name, _)| name)
+        .collect();
+    let ts_packages: Vec<String> = workspace
+        .all()
+        .filter(|(_, kind)| *kind == affected::Kind::TypeScript)
+        .map(|(name, _)| name)
+        .collect();
+    let py_packages: Vec<String> = workspace
+        .all()
+        .filter(|(_, kind)| *kind == affected::Kind::Python)
+        .map(|(name, _)| name)
+        .collect();
+
+    match phase {
+        DeterministicPhase::NextestT3 => all_crates
+            .into_iter()
+            .filter(|k| crates_filter.is_none_or(|f| f.contains(k)))
+            .map(|krate| t3_base_spec(SubblockKind::T3Nextest { krate }, Some("t3")))
+            .collect(),
+        DeterministicPhase::DockerSinks => all_crates
+            .into_iter()
+            .filter(|k| crates_filter.is_none_or(|f| f.contains(k)))
+            .map(|krate| t3_base_spec(SubblockKind::T3Docker { krate }, Some("container")))
+            .collect(),
+        DeterministicPhase::TsPython => t3_non_rust_specs(&ts_packages, &py_packages),
+        DeterministicPhase::Journeys => {
+            let rust_set: BTreeSet<String> = all_crates.into_iter().collect();
+            let ts_set: BTreeSet<String> = ts_packages.into_iter().collect();
+            let py_set: BTreeSet<String> = py_packages.into_iter().collect();
+            vec![
+                t3_base_spec(
+                    SubblockKind::T3Journeys {
+                        runner: Runner::Nextest,
+                        owning_members: rust_set,
+                    },
+                    Some("ci"),
+                ),
+                t3_base_spec(
+                    SubblockKind::T3Journeys {
+                        runner: Runner::Vitest,
+                        owning_members: ts_set.clone(),
+                    },
+                    None,
+                ),
+                t3_base_spec(
+                    SubblockKind::T3Journeys {
+                        runner: Runner::Playwright,
+                        owning_members: ts_set,
+                    },
+                    None,
+                ),
+                t3_base_spec(
+                    SubblockKind::T3Journeys {
+                        runner: Runner::Pytest,
+                        owning_members: py_set,
+                    },
+                    None,
+                ),
+            ]
+        }
+        DeterministicPhase::Visual => vec![t3_base_spec(SubblockKind::T3Visual, None)],
+        DeterministicPhase::LintDocs => vec![t3_base_spec(SubblockKind::T3LintDocs, None)],
+        DeterministicPhase::Conformance => {
+            let rust_set: BTreeSet<String> = all_crates.into_iter().collect();
+            let ts_set: BTreeSet<String> = ts_packages.into_iter().collect();
+            let py_set: BTreeSet<String> = py_packages.into_iter().collect();
+            vec![
+                t3_base_spec(
+                    SubblockKind::T3Conformance {
+                        runner: Runner::Nextest,
+                        owning_members: rust_set,
+                    },
+                    Some("ci"),
+                ),
+                t3_base_spec(
+                    SubblockKind::T3Conformance {
+                        runner: Runner::Vitest,
+                        owning_members: ts_set,
+                    },
+                    None,
+                ),
+                t3_base_spec(
+                    SubblockKind::T3Conformance {
+                        runner: Runner::Pytest,
+                        owning_members: py_set,
+                    },
+                    None,
+                ),
+            ]
+        }
+        DeterministicPhase::HeavyStress => {
+            t3_heavy_stress_specs(all_crates, ts_packages, py_packages, stress_base)
+        }
+    }
+}
+
+fn crate_name_of(spec: &SubblockSpec) -> Option<&str> {
+    match &spec.kind {
+        SubblockKind::T3Nextest { krate } | SubblockKind::T3Docker { krate } => {
+            Some(krate.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn journal_runner_of(spec: &SubblockSpec) -> Option<JournalRunner> {
+    match spec.kind.runner_name() {
+        "nextest" => Some(JournalRunner::Nextest),
+        "vitest" => Some(JournalRunner::Vitest),
+        "playwright" => Some(JournalRunner::Playwright),
+        "pytest" => Some(JournalRunner::Pytest),
+        _ => None,
+    }
+}
+
+fn copy_xml_files_with_prefix(src_dir: &Path, dest_dir: &Path, prefix: &str) -> Result<usize> {
+    let canonical_src = ensure_real_dir(src_dir)?;
+    let mut files = Vec::new();
+    collect_regular_files_checked(&canonical_src, &canonical_src, &mut files)?;
+    files.retain(|(rel, _)| {
+        Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+    });
+    if files.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("creating {}", dest_dir.display()))?;
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut copied = 0_usize;
+    for (rel, full) in &files {
+        let flat = rel.replace('/', "--");
+        let dst = dest_dir.join(format!("{prefix}--{flat}"));
+        std::fs::copy(full, &dst)
+            .with_context(|| format!("restoring {} -> {}", full.display(), dst.display()))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn build_nextest_exclude_expr(passed_test_ids: &BTreeSet<String>) -> Option<String> {
+    const MAX_EXPR_BYTES: usize = 32 * 1024;
+    if passed_test_ids.is_empty() {
+        return None;
+    }
+    let mut clauses = Vec::with_capacity(passed_test_ids.len());
+    for raw in passed_test_ids {
+        let (binary, name) = raw.split_once(' ')?;
+        if binary.is_empty() || name.is_empty() {
+            return None;
+        }
+        clauses.push(format!("(binary_id(={binary}) & test(={name}))"));
+    }
+    let expr = format!("not ({})", clauses.join(" | "));
+    (expr.len() <= MAX_EXPR_BYTES).then_some(expr)
+}
+
+fn runner_of_junit_filename(rel: &str) -> Option<JournalRunner> {
+    let base = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    if base.starts_with("reused-") || base.starts_with("audit-") || base.starts_with("merged-") {
+        return None;
+    }
+    if base.starts_with("nextest") {
+        Some(JournalRunner::Nextest)
+    } else if base.starts_with("vitest") {
+        Some(JournalRunner::Vitest)
+    } else if base.starts_with("playwright") {
+        Some(JournalRunner::Playwright)
+    } else if base.starts_with("pytest") {
+        Some(JournalRunner::Pytest)
+    } else {
+        None
+    }
+}
+
+fn build_subblock_context_inputs(
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    tree: &str,
+    target_dir: Option<&Path>,
+) -> Result<(
+    GitTreeIndex,
+    WorkspaceMembers,
+    Option<evidence::RustInputs>,
+    BTreeSet<String>,
+)> {
+    let tree_index = GitTreeIndex::from_git(root, tree)?;
+    let workspace = WorkspaceMembers::read(cargo, root)?;
+    let target = target_dir.map_or_else(|| root.join("target"), Path::to_path_buf);
+    let rust_inputs = if target.is_dir() {
+        evidence::rust_inputs(root, cargo, &target, &workspace).ok()
+    } else {
+        None
+    };
+    let tests_read_elsewhere =
+        SubblockKeyContext::discover_tests_read_elsewhere(root, &workspace, &tree_index)?;
+    Ok((tree_index, workspace, rust_inputs, tests_read_elsewhere))
+}
+
+#[derive(Default)]
+struct PhasePlanTotals {
+    reused: usize,
+    missing: usize,
+    restored_junit_files: usize,
+    missing_crates: Vec<String>,
+    passed_in_partial_journals: BTreeSet<String>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates one deterministic sub-block against L1 cache and L2 journal"
+)]
+fn plan_single_subblock(
+    spec: &SubblockSpec,
+    phase: DeterministicPhase,
+    ctx: &SubblockKeyContext<'_>,
+    key: &Key,
+    l1_store: &SubblockStore,
+    l2_store: &JournalStore,
+    policy: SubblockCachePolicy,
+    head: &str,
+    host_fp: &str,
+    order_seed: Option<&str>,
+    now: u64,
+    restore_dir: Option<&Path>,
+    totals: &mut PhasePlanTotals,
+) -> Result<()> {
+    let computed = compute_subblock_key_detailed(ctx, spec)?;
+    if let LookupOutcome::Hit(entry) = l1_store.lookup(
+        key,
+        T3_STEP_NAME,
+        &computed.subblock_id,
+        &computed.content_key,
+        host_fp,
+        now,
+        policy,
+    )? {
+        if let Some(dest) = restore_dir {
+            let stage = tempfile::tempdir().context("creating L1 materialize staging dir")?;
+            let _ = l1_store.materialize(
+                &entry,
+                host_fp,
+                now,
+                &MaterializeTarget {
+                    evidence_dir: stage.path(),
+                    insta_refs_dest: None,
+                    test_records_dest: None,
+                    docs_samples_counts_dest: None,
+                    docs_samples_run_id: None,
+                },
+            )?;
+            let prefix = format!("reused-{}", computed.subblock_id.slug());
+            totals.restored_junit_files += copy_xml_files_with_prefix(stage.path(), dest, &prefix)?;
+        }
+        totals.reused += 1;
+        return Ok(());
+    }
+
+    if let Some(runner) = journal_runner_of(spec) {
+        let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
+        if let JournalLoad::Valid(journal) =
+            l2_store.load_for_content_key(key, &jkey, &computed.content_key, order_seed)
+        {
+            let latest = journal.latest_outcomes();
+            let last_clean = journal
+                .attempts
+                .last()
+                .is_some_and(|a| a.exit_status == 0 && !a.interrupted);
+            let any_fail = latest.values().any(|o| *o == TestOutcome::Fail);
+            if last_clean && !any_fail && !latest.is_empty() {
+                if let Some(dest) = restore_dir {
+                    let stage = tempfile::tempdir().context("creating L2 merge staging dir")?;
+                    let report = l2_store.merge_junit_into_evidence(
+                        key,
+                        &MergeEvidenceInput {
+                            id: &jkey,
+                            content_key: &computed.content_key,
+                            runner,
+                            out_dir: stage.path(),
+                            invocation_id: Some("t3-resumed"),
+                            chunk: None,
+                            insta_refs_out: None,
+                            test_records_out: None,
+                            docs_samples_counts_out: None,
+                        },
+                    )?;
+                    let prefix = format!("reused-l2-{}", computed.subblock_id.slug());
+                    totals.restored_junit_files +=
+                        copy_xml_files_with_prefix(stage.path(), dest, &prefix)?;
+                    if !report.l1_promotion_allowed {
+                        totals.restored_junit_files += copy_raw_audit_junits(
+                            &report.raw_attempt_junits,
+                            dest,
+                            &computed.subblock_id.slug(),
+                        )?;
+                    }
+                }
+                totals.reused += 1;
+                return Ok(());
+            }
+            if phase.is_crate_nextest() {
+                for (test_id, outcome) in latest {
+                    if outcome == TestOutcome::Pass {
+                        totals.passed_in_partial_journals.insert(test_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    totals.missing += 1;
+    if let Some(krate) = crate_name_of(spec) {
+        totals.missing_crates.push(krate.to_owned());
+    }
+    Ok(())
+}
+
+fn run_phase_plan(args: &PhasePlanArguments, environment: &Environment) -> Result<ExitCode> {
+    let root = environment.root.as_path();
+    let no_resume = no_resume_enabled(args.no_resume);
+    if no_resume {
+        output::line(
+            "action=run\nreused=0\nmissing=1\nrestored_junit_files=0\nmissing_crates=\nresume_exclude_expr=\nreason=--no-resume / GOODFETCH_GATE_NO_RESUME bypasses T3 L1+L2 resume",
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some((head, tree)) = resolve_clean_head_and_tree(root, args.head.as_deref())? else {
+        output::line(
+            "action=run\nreused=0\nmissing=1\nrestored_junit_files=0\nmissing_crates=\nresume_exclude_expr=\nreason=working tree has uncommitted changes",
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let records = environment.path(&args.records);
+    let key = super::resolve_key(environment, args.key.as_deref(), true)?;
+    let host_fp = resolve_host_fingerprint(environment, args.host.as_deref(), &args.environment)?;
+    let now = args.now.unwrap_or_else(current_unix_secs);
+    let order_seed = resolve_order_seed(args.order_seed.as_deref());
+    let target_dir = args.target_dir.as_deref().map(|p| environment.path(p));
+    let restore_dir = args.restore_junit.as_deref().map(|p| environment.path(p));
+
+    let (tree_index, workspace, rust_inputs, tests_read_elsewhere) =
+        build_subblock_context_inputs(root, &environment.cargo, &tree, target_dir.as_deref())?;
+    let base_ctx = SubblockKeyContext {
+        root,
+        head: &head,
+        tree: &tree,
+        tree_index: &tree_index,
+        host_fingerprint: &host_fp,
+        workspace: &workspace,
+        rust_inputs: rust_inputs.as_ref(),
+        tests_read_elsewhere: &tests_read_elsewhere,
+        order_seed: order_seed.as_deref(),
+        skipped_txt_digest: None,
+        docs_samples_manifest_digest: None,
+        docs_site_build_digest: None,
+        precomputed: None,
+    };
+    let precomputed = base_ctx.precompute()?;
+    let ctx = SubblockKeyContext {
+        precomputed: Some(&precomputed),
+        ..base_ctx
+    };
+
+    let specs = t3_subblock_specs(args.phase, &workspace, args.stress_base.as_deref(), None);
+    let l1_store = SubblockStore::new(records.clone());
+    let l2_store = JournalStore::new(records);
+    let policy = SubblockCachePolicy::from_flags(Layer::Merge, (false, no_resume), (false, false));
+
+    let mut totals = PhasePlanTotals::default();
+    for spec in &specs {
+        plan_single_subblock(
+            spec,
+            args.phase,
+            &ctx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &head,
+            &host_fp,
+            order_seed.as_deref(),
+            now,
+            restore_dir.as_deref(),
+            &mut totals,
+        )?;
+    }
+
+    let action = if totals.missing == 0 && !specs.is_empty() {
+        "reuse"
+    } else {
+        "run"
+    };
+    let exclude_expr = if args.phase.is_crate_nextest() && action == "run" {
+        build_nextest_exclude_expr(&totals.passed_in_partial_journals).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let reason = if action == "reuse" {
+        format!(
+            "all {} sub-block(s) of T3 phase `{}` satisfied from signed L1/L2 cache",
+            totals.reused,
+            args.phase.as_str()
+        )
+    } else {
+        format!(
+            "T3 phase `{}` has {} uncached sub-block(s) ({} reused)",
+            args.phase.as_str(),
+            totals.missing,
+            totals.reused
+        )
+    };
+    output::line(&format!(
+        "action={action}\nreused={}\nmissing={}\nrestored_junit_files={}\nmissing_crates={}\nresume_exclude_expr={exclude_expr}\nreason={reason}",
+        totals.reused,
+        totals.missing,
+        totals.restored_junit_files,
+        totals.missing_crates.join(" ")
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn copy_raw_audit_junits(raw_paths: &[PathBuf], dest_dir: &Path, slug: &str) -> Result<usize> {
+    if raw_paths.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("creating {}", dest_dir.display()))?;
+    let mut copied = 0_usize;
+    for path in raw_paths {
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attempt.xml");
+        let dst = dest_dir.join(format!("audit-{slug}-{name}"));
+        std::fs::copy(path, &dst).with_context(|| {
+            format!(
+                "copying audit JUnit {} -> {}",
+                path.display(),
+                dst.display()
+            )
+        })?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn write_manifest_evidence_dir(
+    dir: &Path,
+    invocation_id: &str,
+    runner_files: &[(String, Vec<PathBuf>)],
+) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut runners = Vec::new();
+    for (runner_name, paths) in runner_files {
+        let mut rel_paths = Vec::new();
+        for (idx, src) in paths.iter().enumerate() {
+            let base = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("junit.xml");
+            let file_name = if idx == 0 {
+                format!("{runner_name}-{base}")
+            } else {
+                format!("{runner_name}-{idx}-{base}")
+            };
+            std::fs::copy(src, dir.join(&file_name)).with_context(|| {
+                format!("staging JUnit {} into {}", src.display(), dir.display())
+            })?;
+            rel_paths.push(file_name);
+        }
+        runners.push(junit_manifest::RunnerEvidence {
+            runner: runner_name.clone(),
+            exit_status: 0,
+            junit_paths: rel_paths,
+        });
+    }
+    let manifest = junit_manifest::EvidenceManifest {
+        schema_version: junit_manifest::MANIFEST_SCHEMA_VERSION,
+        invocation_id: invocation_id.to_owned(),
+        step: T3_STEP_NAME.to_owned(),
+        chunk: None,
+        exit_status: 0,
+        runners,
+        non_test_failures: Vec::new(),
+    };
+    let encoded = serde_json::to_string_pretty(&manifest).context("encoding evidence manifest")?;
+    std::fs::write(
+        dir.join(junit_manifest::MANIFEST_FILE),
+        format!("{encoded}\n"),
+    )
+    .with_context(|| format!("writing manifest in {}", dir.display()))?;
+    Ok(())
+}
+
+fn collect_fresh_junits_by_runner(
+    junit_dir: &Path,
+) -> Result<BTreeMap<JournalRunner, Vec<PathBuf>>> {
+    let mut by_runner: BTreeMap<JournalRunner, Vec<PathBuf>> = BTreeMap::new();
+    if !junit_dir.is_dir() {
+        return Ok(by_runner);
+    }
+    let canonical = ensure_real_dir(junit_dir)?;
+    let mut files = Vec::new();
+    collect_regular_files_checked(&canonical, &canonical, &mut files)?;
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (rel, full) in files {
+        if !Path::new(&rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            continue;
+        }
+        if let Some(runner) = runner_of_junit_filename(&rel) {
+            by_runner.entry(runner).or_default().push(full);
+        }
+    }
+    Ok(by_runner)
+}
+
+fn copy_attempts_for_audit(
+    l2_store: &JournalStore,
+    jkey: &JournalKey,
+    dest_dir: &Path,
+    slug: &str,
+) -> Result<()> {
+    let attempts_dir = l2_store.attempts_dir(jkey);
+    if !attempts_dir.is_dir() {
+        return Ok(());
+    }
+    let mut raw_xmls = Vec::new();
+    for entry in std::fs::read_dir(&attempts_dir)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+            raw_xmls.push(p);
+        }
+    }
+    raw_xmls.sort();
+    let _ = copy_raw_audit_junits(&raw_xmls, dest_dir, slug)?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records one crate nextest L2 journal attempt and eligible L1 entry"
+)]
+fn record_one_crate_nextest(
+    krate: &str,
+    crate_xml: &str,
+    computed: &super::subblock_key::ComputedSubblockKey,
+    key: &Key,
+    l1_store: &SubblockStore,
+    l2_store: &JournalStore,
+    policy: SubblockCachePolicy,
+    args: &PhaseRecordArguments,
+    head: &str,
+    tree: &str,
+    host_fp: &str,
+    order_seed: Option<&str>,
+    now: u64,
+    junit_dir: Option<&Path>,
+) -> Result<(usize, usize, usize)> {
+    let cases = junit::test_cases("nextest", crate_xml)?;
+    let crate_failed = cases.iter().any(|c| c.ending == Ending::Failed);
+    let crate_exit = if crate_failed {
+        100
+    } else if args.interrupted {
+        143
+    } else {
+        0
+    };
+
+    let stage_xml =
+        tempfile::NamedTempFile::new().context("creating temporary per-crate JUnit file")?;
+    std::fs::write(stage_xml.path(), crate_xml)?;
+    let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
+    let report = l2_store.record_attempt(
+        key,
+        &RecordAttemptInput {
+            id: &jkey,
+            content_key: &computed.content_key,
+            tree,
+            order_seed,
+            runner: JournalRunner::Nextest,
+            exit_status: crate_exit,
+            interrupted: args.interrupted,
+            source: AttemptOutcomeSource::JunitFile(stage_xml.path()),
+            side_fragments: AttemptSideFragments::default(),
+            at: now,
+        },
+    )?;
+
+    if !report.l1_promotion_allowed
+        && let Some(dir) = junit_dir
+    {
+        copy_attempts_for_audit(l2_store, &jkey, dir, &computed.subblock_id.slug())?;
+    }
+
+    let mut l1_recorded = 0_usize;
+    if crate_exit == 0 && !args.interrupted {
+        let merged_stage = tempfile::tempdir().context("creating merged evidence dir")?;
+        let merge_report = l2_store.merge_junit_into_evidence(
+            key,
+            &MergeEvidenceInput {
+                id: &jkey,
+                content_key: &computed.content_key,
+                runner: JournalRunner::Nextest,
+                out_dir: merged_stage.path(),
+                invocation_id: Some(&format!("t3-{krate}")),
+                chunk: None,
+                insta_refs_out: None,
+                test_records_out: None,
+                docs_samples_counts_out: None,
+            },
+        )?;
+        if let Some(dir) = junit_dir {
+            std::fs::copy(
+                &merge_report.merged_junit_path,
+                dir.join(format!("merged-{}.xml", computed.subblock_id.slug())),
+            )?;
+        }
+        if report.l1_promotion_allowed && merge_report.l1_promotion_allowed {
+            l1_store.record(
+                key,
+                &RecordInput {
+                    step: T3_STEP_NAME,
+                    subblock_id: &computed.subblock_id,
+                    content_key: &computed.content_key,
+                    host: host_fp,
+                    origin: head,
+                    tree,
+                    at: now,
+                    by: Layer::Merge,
+                    policy,
+                    evidence_dir: Some(merged_stage.path()),
+                    side_fragments: &SideFragments::default(),
+                },
+            )?;
+            l1_recorded = 1;
+        }
+    }
+    Ok((l1_recorded, 1, report.fail_to_pass.len()))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records per-crate nextest L2 journal attempts and eligible L1 cache entries"
+)]
+fn record_crate_nextest_phase(
+    specs: &[SubblockSpec],
+    ctx: &SubblockKeyContext<'_>,
+    key: &Key,
+    l1_store: &SubblockStore,
+    l2_store: &JournalStore,
+    policy: SubblockCachePolicy,
+    args: &PhaseRecordArguments,
+    head: &str,
+    tree: &str,
+    host_fp: &str,
+    order_seed: Option<&str>,
+    now: u64,
+    junit_dir: Option<&Path>,
+) -> Result<(usize, usize, usize)> {
+    let mut split_by_crate: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(dir) = junit_dir {
+        let by_runner = collect_fresh_junits_by_runner(dir)?;
+        if let Some(nextest_files) = by_runner.get(&JournalRunner::Nextest) {
+            for xml_path in nextest_files {
+                let text = std::fs::read_to_string(xml_path)
+                    .with_context(|| format!("reading {}", xml_path.display()))?;
+                for (krate, crate_xml) in junit::split_nextest_by_crate(&text)? {
+                    split_by_crate.insert(krate, crate_xml);
+                }
+            }
+        }
+    }
+
+    let mut l1_recorded = 0_usize;
+    let mut l2_recorded = 0_usize;
+    let mut fail_to_pass = 0_usize;
+
+    for spec in specs {
+        let Some(krate) = crate_name_of(spec) else {
+            continue;
+        };
+        let computed = compute_subblock_key_detailed(ctx, spec)?;
+        if let Some(crate_xml) = split_by_crate.get(krate) {
+            let (l1, l2, ftp) = record_one_crate_nextest(
+                krate, crate_xml, &computed, key, l1_store, l2_store, policy, args, head, tree,
+                host_fp, order_seed, now, junit_dir,
+            )?;
+            l1_recorded += l1;
+            l2_recorded += l2;
+            fail_to_pass += ftp;
+        } else if args.exit_status == 0 && !args.interrupted {
+            let empty_stage = tempfile::tempdir().context("creating zero-test evidence dir")?;
+            write_manifest_evidence_dir(empty_stage.path(), &format!("t3-{krate}"), &[])?;
+            l1_store.record(
+                key,
+                &RecordInput {
+                    step: T3_STEP_NAME,
+                    subblock_id: &computed.subblock_id,
+                    content_key: &computed.content_key,
+                    host: host_fp,
+                    origin: head,
+                    tree,
+                    at: now,
+                    by: Layer::Merge,
+                    policy,
+                    evidence_dir: Some(empty_stage.path()),
+                    side_fragments: &SideFragments::default(),
+                },
+            )?;
+            l1_recorded += 1;
+        }
+    }
+
+    Ok((l1_recorded, l2_recorded, fail_to_pass))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records non-crate deterministic T3 phase attempts into L2 and L1 stores"
+)]
+fn record_non_crate_phase(
+    specs: &[SubblockSpec],
+    ctx: &SubblockKeyContext<'_>,
+    key: &Key,
+    l1_store: &SubblockStore,
+    l2_store: &JournalStore,
+    policy: SubblockCachePolicy,
+    args: &PhaseRecordArguments,
+    head: &str,
+    tree: &str,
+    host_fp: &str,
+    order_seed: Option<&str>,
+    now: u64,
+    junit_dir: Option<&Path>,
+) -> Result<(usize, usize, usize)> {
+    let by_runner = match junit_dir {
+        Some(dir) => collect_fresh_junits_by_runner(dir)?,
+        None => BTreeMap::new(),
+    };
+    let mut l1_count = 0_usize;
+    let mut l2_count = 0_usize;
+    let mut ftp_count = 0_usize;
+
+    for spec in specs {
+        let computed = compute_subblock_key_detailed(ctx, spec)?;
+        let mut allow_l1 = args.exit_status == 0 && !args.interrupted;
+        let matching_runner = journal_runner_of(spec);
+        let runner_xmls: Vec<PathBuf> = matching_runner
+            .and_then(|r| by_runner.get(&r))
+            .cloned()
+            .unwrap_or_default();
+
+        if let (Some(runner), Some(first_xml)) = (matching_runner, runner_xmls.first()) {
+            let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
+            let report = l2_store.record_attempt(
+                key,
+                &RecordAttemptInput {
+                    id: &jkey,
+                    content_key: &computed.content_key,
+                    tree,
+                    order_seed,
+                    runner,
+                    exit_status: args.exit_status,
+                    interrupted: args.interrupted,
+                    source: AttemptOutcomeSource::JunitFile(first_xml),
+                    side_fragments: AttemptSideFragments::default(),
+                    at: now,
+                },
+            )?;
+            l2_count += 1;
+            ftp_count += report.fail_to_pass.len();
+            if !report.l1_promotion_allowed {
+                allow_l1 = false;
+                if let Some(dir) = junit_dir {
+                    copy_attempts_for_audit(l2_store, &jkey, dir, &computed.subblock_id.slug())?;
+                }
+            }
+        }
+
+        if allow_l1 {
+            let stage = tempfile::tempdir().context("creating T3 phase evidence dir")?;
+            let runner_entries: Vec<(String, Vec<PathBuf>)> = match matching_runner {
+                Some(runner) if !runner_xmls.is_empty() => {
+                    vec![(runner.as_str().to_owned(), runner_xmls)]
+                }
+                _ => Vec::new(),
+            };
+            write_manifest_evidence_dir(
+                stage.path(),
+                &format!("t3-{}", computed.subblock_id.slug()),
+                &runner_entries,
+            )?;
+            if l1_store
+                .record(
+                    key,
+                    &RecordInput {
+                        step: T3_STEP_NAME,
+                        subblock_id: &computed.subblock_id,
+                        content_key: &computed.content_key,
+                        host: host_fp,
+                        origin: head,
+                        tree,
+                        at: now,
+                        by: Layer::Merge,
+                        policy,
+                        evidence_dir: Some(stage.path()),
+                        side_fragments: &SideFragments::default(),
+                    },
+                )
+                .is_ok()
+            {
+                l1_count += 1;
+            }
+        }
+    }
+    Ok((l1_count, l2_count, ftp_count))
+}
+
+fn run_phase_record(args: &PhaseRecordArguments, environment: &Environment) -> Result<ExitCode> {
+    let root = environment.root.as_path();
+    let no_resume = no_resume_enabled(args.no_resume);
+    if no_resume {
+        output::line(
+            "recorded=false\nl1_recorded=0\nl2_recorded=0\nfail_to_pass=0\nreason=--no-resume / GOODFETCH_GATE_NO_RESUME disables L1+L2 recording",
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some((head, tree)) = resolve_clean_head_and_tree(root, args.head.as_deref())? else {
+        output::line(
+            "recorded=false\nl1_recorded=0\nl2_recorded=0\nfail_to_pass=0\nreason=working tree has uncommitted changes",
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let records = environment.path(&args.records);
+    let key = super::resolve_key(environment, args.key.as_deref(), true)?;
+    let host_fp = resolve_host_fingerprint(environment, args.host.as_deref(), &args.environment)?;
+    let now = args.now.unwrap_or_else(current_unix_secs);
+    let order_seed = resolve_order_seed(args.order_seed.as_deref());
+    let target_dir = args.target_dir.as_deref().map(|p| environment.path(p));
+    let junit_dir = args.junit_dir.as_deref().map(|p| environment.path(p));
+
+    let (tree_index, workspace, rust_inputs, tests_read_elsewhere) =
+        build_subblock_context_inputs(root, &environment.cargo, &tree, target_dir.as_deref())?;
+    let base_ctx = SubblockKeyContext {
+        root,
+        head: &head,
+        tree: &tree,
+        tree_index: &tree_index,
+        host_fingerprint: &host_fp,
+        workspace: &workspace,
+        rust_inputs: rust_inputs.as_ref(),
+        tests_read_elsewhere: &tests_read_elsewhere,
+        order_seed: order_seed.as_deref(),
+        skipped_txt_digest: None,
+        docs_samples_manifest_digest: None,
+        docs_site_build_digest: None,
+        precomputed: None,
+    };
+    let precomputed = base_ctx.precompute()?;
+    let ctx = SubblockKeyContext {
+        precomputed: Some(&precomputed),
+        ..base_ctx
+    };
+
+    let crates_filter: Option<BTreeSet<String>> = args.crates.as_deref().and_then(|raw| {
+        let set: BTreeSet<String> = raw.split_whitespace().map(str::to_owned).collect();
+        (!set.is_empty()).then_some(set)
+    });
+    let specs = t3_subblock_specs(
+        args.phase,
+        &workspace,
+        args.stress_base.as_deref(),
+        crates_filter.as_ref(),
+    );
+    let l1_store = SubblockStore::new(records.clone());
+    let l2_store = JournalStore::new(records);
+    let policy = SubblockCachePolicy::from_flags(Layer::Merge, (false, no_resume), (false, false));
+
+    let (l1_recorded, l2_recorded, fail_to_pass) = if args.phase.is_crate_nextest() {
+        record_crate_nextest_phase(
+            &specs,
+            &ctx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            args,
+            &head,
+            &tree,
+            &host_fp,
+            order_seed.as_deref(),
+            now,
+            junit_dir.as_deref(),
+        )?
+    } else {
+        record_non_crate_phase(
+            &specs,
+            &ctx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            args,
+            &head,
+            &tree,
+            &host_fp,
+            order_seed.as_deref(),
+            now,
+            junit_dir.as_deref(),
+        )?
+    };
+
+    output::line(&format!(
+        "recorded=true\nl1_recorded={l1_recorded}\nl2_recorded={l2_recorded}\nfail_to_pass={fail_to_pass}"
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_nextest_exclude_expr_formats_binary_and_test_pairs() {
+        let passed = BTreeSet::from([
+            "crate-a::it mod1::t1".to_owned(),
+            "crate-a::it mod2::t2".to_owned(),
+        ]);
+        let expr = build_nextest_exclude_expr(&passed).expect("valid filterset");
+        assert_eq!(
+            expr,
+            "not ((binary_id(=crate-a::it) & test(=mod1::t1)) | (binary_id(=crate-a::it) & test(=mod2::t2)))"
+        );
+        assert!(build_nextest_exclude_expr(&BTreeSet::new()).is_none());
+    }
+
+    #[test]
+    fn runner_of_junit_filename_ignores_reused_audit_and_merged_files() {
+        assert_eq!(
+            runner_of_junit_filename("nextest-t3.xml"),
+            Some(JournalRunner::Nextest)
+        );
+        assert_eq!(
+            runner_of_junit_filename("vitest.xml"),
+            Some(JournalRunner::Vitest)
+        );
+        assert_eq!(
+            runner_of_junit_filename("playwright-docs.xml"),
+            Some(JournalRunner::Playwright)
+        );
+        assert_eq!(
+            runner_of_junit_filename("pytest-unit.xml"),
+            Some(JournalRunner::Pytest)
+        );
+        assert_eq!(
+            runner_of_junit_filename("reused-t3_nextest--nextest.xml"),
+            None
+        );
+        assert_eq!(runner_of_junit_filename("audit-crate-attempt-1.xml"), None);
+        assert_eq!(runner_of_junit_filename("merged-crate.xml"), None);
+    }
 }

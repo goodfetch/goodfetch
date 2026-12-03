@@ -38,9 +38,10 @@ use super::plan::{Layer, StepScopeKind};
 use super::steps::{Form, Kind, Stage};
 use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{
-    ISOLATED_RETRY_MAX_NEW_FAILURES, IsolatedRetryPlan, L2Plan, ReusedTimestamps, SessionParams,
-    SideDestinations, SubblockSession, materialize_filter_invocations, non_rust_kind,
-    parse_rustdoc_outcomes_for_crate, stage_single_runner_evidence_with_status, subblock_suite_for,
+    ENV_RESUME_FILTER_FILE, ISOLATED_RETRY_MAX_NEW_FAILURES, IsolatedRetryPlan, L2Plan,
+    ReusedTimestamps, SessionParams, SideDestinations, SubblockSession,
+    materialize_filter_invocations, non_rust_kind, parse_rustdoc_outcomes_for_crate,
+    stage_single_runner_evidence_with_status, subblock_suite_for,
 };
 use super::subblock_key::{StressTier, SubblockKind};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
@@ -1977,6 +1978,7 @@ impl ProcessStepExecutor {
                     step_name,
                     SubblockKind::Nextest {
                         krate: (*krate).clone(),
+                        binary: None,
                     },
                     suite,
                     Some(nextest_profile),
@@ -2027,6 +2029,7 @@ impl ProcessStepExecutor {
                 step_name,
                 SubblockKind::Nextest {
                     krate: krate.clone(),
+                    binary: None,
                 },
                 suite,
                 Some(nextest_profile),
@@ -2187,6 +2190,7 @@ impl ProcessStepExecutor {
         if merge_report.l1_promotion_allowed {
             l1_state.ran_nextest_chunks.push(RanNextestChunk {
                 crates: vec![krate.to_owned()],
+                only_binaries: BTreeMap::new(),
                 ev_dir: ev_rel,
                 refs_file: refs_out,
             });
@@ -2452,6 +2456,7 @@ impl ProcessStepExecutor {
         if !any_compile_error && merged_status == 0 && merge_report.l1_promotion_allowed {
             l1_state.ran_nextest_chunks.push(RanNextestChunk {
                 crates: vec![krate.to_owned()],
+                only_binaries: BTreeMap::new(),
                 ev_dir: merged_ev_rel.clone(),
                 refs_file: refs_out,
             });
@@ -3112,18 +3117,33 @@ impl ProcessStepExecutor {
             return Ok(l2_handled);
         }
         let batches: Vec<Vec<String>> = if !remaining_fresh.is_empty() {
-            if chunked_rust {
-                let env_results = std::env::var_os("GOODFETCH_RESULTS_DIR").map(PathBuf::from);
-                let durations =
-                    nextest_plan::load_nextest_durations(&self.root, None, env_results.as_deref());
-                nextest_plan::lpt_balance_crate_chunks(
-                    &remaining_fresh,
-                    self.t2_chunk_size,
-                    &durations,
-                )
-            } else {
-                vec![remaining_fresh]
+            let mut partial_batches: Vec<Vec<String>> = Vec::new();
+            let mut full_crates: Vec<String> = Vec::new();
+            for krate in remaining_fresh {
+                if l1_state.partial_crate_binaries.contains_key(&krate) {
+                    partial_batches.push(vec![krate]);
+                } else {
+                    full_crates.push(krate);
+                }
             }
+            if !full_crates.is_empty() {
+                if chunked_rust {
+                    let env_results = std::env::var_os("GOODFETCH_RESULTS_DIR").map(PathBuf::from);
+                    let durations = nextest_plan::load_nextest_durations(
+                        &self.root,
+                        None,
+                        env_results.as_deref(),
+                    );
+                    partial_batches.extend(nextest_plan::lpt_balance_crate_chunks(
+                        &full_crates,
+                        self.t2_chunk_size,
+                        &durations,
+                    ));
+                } else {
+                    partial_batches.push(full_crates);
+                }
+            }
+            partial_batches
         } else if rust_crates.is_empty() && request.action == StepAction::Run {
             vec![vec!["--rust-only".to_owned()]]
         } else {
@@ -3154,6 +3174,40 @@ impl ProcessStepExecutor {
         Ok(l2_handled)
     }
 
+    fn maybe_attach_l1_binary_filter_env(
+        target: &Path,
+        chunk: &[String],
+        partial_crate_binaries: &BTreeMap<String, Vec<String>>,
+        env_owned: &mut Vec<(String, String)>,
+    ) {
+        if let [single_crate] = chunk
+            && let Some(missing_bins) = partial_crate_binaries.get(single_crate)
+            && !missing_bins.is_empty()
+        {
+            let filter_dir = target.join("t2-l2-filters");
+            let _ = std::fs::create_dir_all(&filter_dir);
+            let filter_file = filter_dir.join(format!(
+                "l1-binaries-{}.txt",
+                single_crate.replace(['/', ':'], "_")
+            ));
+            let lines: Vec<String> = missing_bins
+                .iter()
+                .map(|bin| {
+                    format!(
+                        "binary_id(={})",
+                        crate::junit::nextest_binary_id(single_crate, bin)
+                    )
+                })
+                .collect();
+            if std::fs::write(&filter_file, format!("{}\n", lines.join("\n"))).is_ok() {
+                env_owned.push((
+                    ENV_RESUME_FILTER_FILE.to_owned(),
+                    filter_file.display().to_string(),
+                ));
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal single Rust chunk executor updating shared chunked suite and L1 state"
@@ -3182,7 +3236,7 @@ impl ProcessStepExecutor {
         let _ = std::fs::remove_file(self.root.join(junit_rel));
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
 
-        let env_owned = build_rust_chunk_env(
+        let mut env_owned = build_rust_chunk_env(
             step_name,
             &chunk_label,
             &chunk_ev_dir,
@@ -3191,6 +3245,12 @@ impl ProcessStepExecutor {
             self.head_oid.as_deref(),
             extra_env,
             paths,
+        );
+        Self::maybe_attach_l1_binary_filter_env(
+            &target,
+            chunk,
+            &l1_state.partial_crate_binaries,
+            &mut env_owned,
         );
         let env_pairs: Vec<(&str, &str)> = env_owned
             .iter()
@@ -3586,6 +3646,7 @@ impl ProcessStepExecutor {
             } else {
                 l1_state.ran_nextest_chunks.push(RanNextestChunk {
                     crates: vec![sibling.krate.clone()],
+                    only_binaries: BTreeMap::new(),
                     ev_dir: ev_rel,
                     refs_file: None,
                 });
@@ -3763,8 +3824,15 @@ impl ProcessStepExecutor {
             );
         }
         if chunk_status == 0 && !chunk_crates.is_empty() {
+            let mut only_binaries = BTreeMap::new();
+            for krate in chunk_crates {
+                if let Some(bins) = l1_state.partial_crate_binaries.get(krate) {
+                    only_binaries.insert(krate.clone(), bins.iter().cloned().collect());
+                }
+            }
             l1_state.ran_nextest_chunks.push(RanNextestChunk {
                 crates: chunk_crates.to_vec(),
+                only_binaries,
                 ev_dir: chunk_ev_dir.to_owned(),
                 refs_file,
             });
@@ -4389,6 +4457,9 @@ struct NonRustOutcome {
 
 struct RanNextestChunk {
     crates: Vec<String>,
+    /// Optional per-crate subset of canonical binary suffixes executed in this
+    /// chunk (empty means all binaries of the crate ran).
+    only_binaries: BTreeMap<String, BTreeSet<String>>,
     ev_dir: String,
     refs_file: Option<PathBuf>,
 }
@@ -4402,6 +4473,9 @@ struct RanNonRustUnit {
 #[derive(Default)]
 struct SuiteL1State {
     reused_ts: ReusedTimestamps,
+    /// Multi-integration-binary crates with partial L1 binary reuse: maps
+    /// `krate` -> missing canonical binary suffixes to run via nextest filter.
+    partial_crate_binaries: BTreeMap<String, Vec<String>>,
     ran_nextest_chunks: Vec<RanNextestChunk>,
     ran_rustdoc_crates: Vec<String>,
     ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
@@ -6272,6 +6346,78 @@ impl ProcessStepExecutor {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 nextest sub-block lookup and materialization helper"
+    )]
+    fn try_reuse_nextest_subblock(
+        &self,
+        session: &SubblockSession,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        krate: &str,
+        binary: Option<&str>,
+        test_records_dest: &Path,
+        paths: &ChunkedPaths<'_>,
+        reused_ts: &mut ReusedTimestamps,
+        now: u64,
+    ) -> Result<bool, FatalGateError> {
+        let nextest_spec = session.spec_for(
+            step_name,
+            SubblockKind::Nextest {
+                krate: krate.to_owned(),
+                binary: binary.map(str::to_owned),
+            },
+            suite,
+            Some(nextest_profile),
+        );
+        let krate_slug = krate.replace('/', "_");
+        let suffix = match binary {
+            Some(bin) => format!("{krate_slug}-{}", bin.replace(['/', ':'], "_")),
+            None => krate_slug,
+        };
+        let ev_rel =
+            self.next_evidence_dir_rel(step_name, Some(&format!("reused-nextest-{suffix}")));
+        let ev_abs = self.root.join(&ev_rel);
+        let refs_dest = (step_name == "pre-merge")
+            .then(|| paths.t2_refs_dir.join(format!("reused-{suffix}.txt")));
+        let sides = SideDestinations {
+            insta_refs_dest: refs_dest.as_deref(),
+            test_records_dest: (step_name == "pre-merge").then_some(test_records_dest),
+            docs_samples_counts_dest: Some(paths.docs_counts_dir),
+            docs_samples_run_id: Some(paths.docs_run_id),
+        };
+        match session.lookup_and_materialize(&nextest_spec, &ev_abs, &sides, now) {
+            Ok(Some(mat)) => {
+                if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+                    dirs.push(ev_rel);
+                }
+                let xml_src = ev_abs.join("nextest.xml");
+                if xml_src.is_file() {
+                    let _ = std::fs::copy(
+                        &xml_src,
+                        paths.t2_junit_dir.join(format!("reused-{suffix}.xml")),
+                    );
+                }
+                reused_ts.record_member(krate.to_owned(), mat.entry.at);
+                self.emit_l1_reuse(step_name, &mat.entry);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                let label = match binary {
+                    Some(bin) => format!("nextest:{krate}::{bin}"),
+                    None => format!("nextest:{krate}"),
+                };
+                Err(FatalGateError {
+                    exit_code: 1,
+                    message: format!("Level 1 sub-block cache lookup failed for {label}: {err:#}"),
+                })
+            }
+        }
+    }
+
     fn partition_suite_rust_subblocks(
         &self,
         step_name: &str,
@@ -6294,57 +6440,45 @@ impl ProcessStepExecutor {
         };
 
         for krate in rust_crates {
-            let nextest_spec = session.spec_for(
+            if let Some(binaries) = session.split_binaries_for_crate(step_name, suite, krate) {
+                let mut missing_bins = Vec::new();
+                for bin in &binaries {
+                    if !self.try_reuse_nextest_subblock(
+                        session,
+                        step_name,
+                        suite,
+                        nextest_profile,
+                        krate,
+                        Some(bin.as_str()),
+                        &test_records_dest,
+                        paths,
+                        &mut l1_state.reused_ts,
+                        now,
+                    )? {
+                        missing_bins.push(bin.clone());
+                    }
+                }
+                if !missing_bins.is_empty() {
+                    if missing_bins.len() < binaries.len() {
+                        l1_state
+                            .partial_crate_binaries
+                            .insert(krate.clone(), missing_bins);
+                    }
+                    missing_nextest.push(krate.clone());
+                }
+            } else if !self.try_reuse_nextest_subblock(
+                session,
                 step_name,
-                SubblockKind::Nextest {
-                    krate: krate.clone(),
-                },
                 suite,
-                Some(nextest_profile),
-            );
-            let slug = format!("reused-nextest-{}", krate.replace('/', "_"));
-            let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
-            let ev_abs = self.root.join(&ev_rel);
-            let refs_dest = (step_name == "pre-merge").then(|| {
-                paths
-                    .t2_refs_dir
-                    .join(format!("reused-{}.txt", krate.replace('/', "_")))
-            });
-            let sides = SideDestinations {
-                insta_refs_dest: refs_dest.as_deref(),
-                test_records_dest: (step_name == "pre-merge")
-                    .then_some(test_records_dest.as_path()),
-                docs_samples_counts_dest: Some(paths.docs_counts_dir),
-                docs_samples_run_id: Some(paths.docs_run_id),
-            };
-            match session.lookup_and_materialize(&nextest_spec, &ev_abs, &sides, now) {
-                Ok(Some(mat)) => {
-                    if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
-                        dirs.push(ev_rel);
-                    }
-                    let xml_src = ev_abs.join("nextest.xml");
-                    if xml_src.is_file() {
-                        let _ = std::fs::copy(
-                            &xml_src,
-                            paths
-                                .t2_junit_dir
-                                .join(format!("reused-{}.xml", krate.replace('/', "_"))),
-                        );
-                    }
-                    l1_state
-                        .reused_ts
-                        .record_member(krate.clone(), mat.entry.at);
-                    self.emit_l1_reuse(step_name, &mat.entry);
-                }
-                Ok(None) => missing_nextest.push(krate.clone()),
-                Err(err) => {
-                    return Err(FatalGateError {
-                        exit_code: 1,
-                        message: format!(
-                            "Level 1 sub-block cache lookup failed for nextest:{krate}: {err:#}"
-                        ),
-                    });
-                }
+                nextest_profile,
+                krate,
+                None,
+                &test_records_dest,
+                paths,
+                &mut l1_state.reused_ts,
+                now,
+            )? {
+                missing_nextest.push(krate.clone());
             }
 
             let rustdoc_spec = session.spec_for(
@@ -6597,6 +6731,7 @@ impl ProcessStepExecutor {
                 suite,
                 nextest_profile,
                 &chunk.crates,
+                &chunk.only_binaries,
                 &self.root.join(&chunk.ev_dir),
                 chunk.refs_file.as_deref(),
                 records_opt,
@@ -6673,6 +6808,7 @@ impl ProcessStepExecutor {
             let kind = if self.is_rust_crate(member) {
                 SubblockKind::Nextest {
                     krate: member.clone(),
+                    binary: None,
                 }
             } else if member.starts_with("pytest:")
                 || self.root.join(member).join("pyproject.toml").is_file()
@@ -6703,7 +6839,7 @@ impl ProcessStepExecutor {
                 Ok(None) => {
                     part.missing_members.push(member.clone());
                     match kind {
-                        SubblockKind::Nextest { krate } => part.missing_rust.push(krate),
+                        SubblockKind::Nextest { krate, .. } => part.missing_rust.push(krate),
                         SubblockKind::Vitest { package: Some(p) } => part.missing_vitest.push(p),
                         SubblockKind::Pytest { package: Some(p) } => part.missing_pytest.push(p),
                         _ => {}
@@ -6880,11 +7016,13 @@ impl ProcessStepExecutor {
         };
         if !part.missing_rust.is_empty() {
             session.refresh_rust_inputs();
+            let empty_binaries = BTreeMap::new();
             let _ = session.record_passing_nextest_chunk(
                 "quick",
                 suite,
                 "quick",
                 &part.missing_rust,
+                &empty_binaries,
                 &self.root.join(ev_dir),
                 None,
                 None,

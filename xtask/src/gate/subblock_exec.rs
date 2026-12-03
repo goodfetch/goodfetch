@@ -40,7 +40,7 @@ use super::subblock_cache::{
 };
 use super::subblock_key::{
     ContentKey, GitTreeIndex, PrecomputedKeyData, StressTier, SubblockId, SubblockKeyContext,
-    SubblockKind, SubblockSpec, SubblockSuite, compute_subblock_key_detailed,
+    SubblockKind, SubblockSpec, SubblockSuite, compute_subblock_key_detailed, crate_split_binaries,
 };
 use crate::affected::{self, WorkspaceMembers, strip_runner_prefix};
 use crate::git;
@@ -544,12 +544,84 @@ impl SubblockSession {
         Ok(true)
     }
 
-    /// Splits a chunk's `nextest.xml` by crate via [`junit::split_nextest_by_crate`]
-    /// and records every cleanly passing crate (along with filtered `insta-refs.txt`
-    /// and per-crate `test-records/` for `pre-merge`) into `SubblockStore`.
+    /// Returns canonical per-binary suffixes when `krate` has multiple
+    /// integration test binaries and `step`/`suite` runs integration tests
+    /// (i.e. outside `quick`), or `None` for crate-level sub-blocks.
+    pub(super) fn split_binaries_for_crate(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        krate: &str,
+    ) -> Option<Vec<String>> {
+        if step == "quick" || suite == SubblockSuite::Quick {
+            return None;
+        }
+        crate_split_binaries(&self.workspace, krate)
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "splitting and recording a nextest chunk takes step coordinates, crate list, evidence/side paths, and clock"
+        reason = "staging and recording one passing nextest sub-block takes step coordinates, target identity, XML/side inputs, and clock"
+    )]
+    fn record_one_passing_nextest_target(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        krate: &str,
+        binary: Option<String>,
+        xml: &str,
+        refs_text: Option<&str>,
+        records_by_crate: &BTreeMap<String, Vec<PathBuf>>,
+        now: u64,
+    ) -> Result<bool> {
+        let stage = tempfile::tempdir().context("creating nextest sub-block stage dir")?;
+        let ev_stage = stage.path().join("evidence");
+        let invocation_label = match &binary {
+            Some(bin) => format!("nextest-{krate}-{}", bin.replace(['/', ':'], "_")),
+            None => format!("nextest-{krate}"),
+        };
+        stage_single_runner_evidence(&ev_stage, step, &invocation_label, "nextest", xml)?;
+        let mut sides = SideFragments::default();
+        if let Some(refs_raw) = refs_text
+            && let Some(crate_dir) = self.workspace.folder(krate)
+        {
+            let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
+            let refs_stage = stage.path().join("insta-refs.txt");
+            std::fs::write(&refs_stage, filtered)?;
+            sides.insta_refs = Some(refs_stage);
+        }
+        if let Some(files) = records_by_crate.get(krate)
+            && !files.is_empty()
+        {
+            let rec_stage = stage.path().join("test-records");
+            std::fs::create_dir_all(&rec_stage)?;
+            for src in files {
+                if let Some(name) = src.file_name() {
+                    std::fs::copy(src, rec_stage.join(name))?;
+                }
+            }
+            sides.test_records_dir = Some(rec_stage);
+        }
+        let spec = self.spec_for(
+            step,
+            SubblockKind::Nextest {
+                krate: krate.to_owned(),
+                binary,
+            },
+            suite,
+            Some(nextest_profile),
+        );
+        self.record_passing_subblock(&spec, Some(&ev_stage), &sides, now)
+    }
+
+    /// Splits a chunk's `nextest.xml` by crate (or by exact nextest `binary_id`
+    /// for multi-integration-binary crates outside `quick`) and records every
+    /// cleanly passing sub-block (along with filtered `insta-refs.txt` and
+    /// per-crate `test-records/` for `pre-merge`) into `SubblockStore`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "splitting and recording a nextest chunk takes step coordinates, crate/binary scope, evidence/side paths, and clock"
     )]
     pub(super) fn record_passing_nextest_chunk(
         &self,
@@ -557,6 +629,7 @@ impl SubblockSession {
         suite: SubblockSuite,
         nextest_profile: &str,
         chunk_crates: &[String],
+        only_binaries: &BTreeMap<String, BTreeSet<String>>,
         chunk_ev_dir: &Path,
         chunk_refs_file: Option<&Path>,
         test_records_dir: Option<&Path>,
@@ -569,16 +642,33 @@ impl SubblockSession {
         if !manifest.non_test_failures.is_empty() {
             return Ok(0);
         }
+        let crate_splits: Vec<(&String, Option<Vec<String>>)> = chunk_crates
+            .iter()
+            .map(|krate| (krate, self.split_binaries_for_crate(step, suite, krate)))
+            .collect();
+        let needs_crate_split = crate_splits.iter().any(|(_, bins)| bins.is_none());
+        let needs_binary_split = crate_splits.iter().any(|(_, bins)| bins.is_some());
+
         let nextest_paths =
             crate::junit::manifest::resolved_nextest_junit_paths(chunk_ev_dir, &manifest)?;
         let mut combined_by_crate: BTreeMap<String, String> = BTreeMap::new();
+        let mut combined_by_binary: BTreeMap<String, String> = BTreeMap::new();
         for xml_path in &nextest_paths {
             let text = std::fs::read_to_string(xml_path)
                 .with_context(|| format!("reading {}", xml_path.display()))?;
-            let split = junit::split_nextest_by_crate(&text)
-                .with_context(|| format!("splitting {} by crate", xml_path.display()))?;
-            for (krate, xml) in split {
-                combined_by_crate.insert(krate, xml);
+            if needs_crate_split {
+                for (krate, xml) in junit::split_nextest_by_crate(&text)
+                    .with_context(|| format!("splitting {} by crate", xml_path.display()))?
+                {
+                    combined_by_crate.insert(krate, xml);
+                }
+            }
+            if needs_binary_split {
+                for (binary_id, xml) in junit::split_nextest_by_binary(&text)
+                    .with_context(|| format!("splitting {} by binary", xml_path.display()))?
+                {
+                    combined_by_binary.insert(binary_id, xml);
+                }
             }
         }
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
@@ -588,60 +678,50 @@ impl SubblockSession {
             .unwrap_or_default();
 
         let mut recorded = 0_usize;
-        for krate in chunk_crates {
-            let xml = if let Some(xml) = combined_by_crate.get(krate) {
-                let cases = junit::test_case_outcomes("nextest", xml)?;
-                if cases.iter().any(|c| c.ending == Ending::Failed) {
-                    continue;
-                }
-                xml.clone()
-            } else {
-                // Only cache zero-test crates when the entire chunk exited 0.
-                if manifest.exit_status != 0 {
-                    continue;
-                }
-                empty_junit_xml()
+        for (krate, maybe_binaries) in crate_splits {
+            let targets: Vec<Option<String>> = match maybe_binaries {
+                Some(all_bins) => all_bins
+                    .into_iter()
+                    .filter(|bin| {
+                        only_binaries
+                            .get(krate)
+                            .is_none_or(|subset| subset.contains(bin))
+                    })
+                    .map(Some)
+                    .collect(),
+                None => vec![None],
             };
-            let stage = tempfile::tempdir().context("creating nextest sub-block stage dir")?;
-            let ev_stage = stage.path().join("evidence");
-            stage_single_runner_evidence(
-                &ev_stage,
-                step,
-                &format!("nextest-{krate}"),
-                "nextest",
-                &xml,
-            )?;
-            let mut sides = SideFragments::default();
-            if let Some(ref refs_raw) = refs_text
-                && let Some(crate_dir) = self.workspace.folder(krate)
-            {
-                let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
-                let refs_stage = stage.path().join("insta-refs.txt");
-                std::fs::write(&refs_stage, filtered)?;
-                sides.insta_refs = Some(refs_stage);
-            }
-            if let Some(files) = records_by_crate.get(krate)
-                && !files.is_empty()
-            {
-                let rec_stage = stage.path().join("test-records");
-                std::fs::create_dir_all(&rec_stage)?;
-                for src in files {
-                    if let Some(name) = src.file_name() {
-                        std::fs::copy(src, rec_stage.join(name))?;
+            for binary in targets {
+                let found_xml = match &binary {
+                    Some(bin) => combined_by_binary.get(&junit::nextest_binary_id(krate, bin)),
+                    None => combined_by_crate.get(krate),
+                };
+                let xml = if let Some(xml) = found_xml {
+                    if junit::test_case_outcomes("nextest", xml)?
+                        .iter()
+                        .any(|c| c.ending == Ending::Failed)
+                    {
+                        continue;
                     }
+                    xml.clone()
+                } else if manifest.exit_status == 0 {
+                    empty_junit_xml()
+                } else {
+                    continue;
+                };
+                if self.record_one_passing_nextest_target(
+                    step,
+                    suite,
+                    nextest_profile,
+                    krate,
+                    binary,
+                    &xml,
+                    refs_text.as_deref(),
+                    &records_by_crate,
+                    now,
+                )? {
+                    recorded += 1;
                 }
-                sides.test_records_dir = Some(rec_stage);
-            }
-            let spec = self.spec_for(
-                step,
-                SubblockKind::Nextest {
-                    krate: krate.clone(),
-                },
-                suite,
-                Some(nextest_profile),
-            );
-            if self.record_passing_subblock(&spec, Some(&ev_stage), &sides, now)? {
-                recorded += 1;
             }
         }
         Ok(recorded)
@@ -1208,8 +1288,99 @@ impl SubblockSession {
         )
     }
 
-    /// Splits a nextest chunk's JUnit XML by crate and records each crate's
-    /// attempt into `JournalStore` (safe on PASS, FAIL, and `SIGTERM` partial runs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "journaling one nextest target binds step coordinates, target identity, XML/side inputs, exit/interrupt state, and clock"
+    )]
+    fn record_one_nextest_journal_target(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        krate: &str,
+        binary: Option<String>,
+        crate_xml: &str,
+        exit_status: i32,
+        interrupted: bool,
+        refs_text: Option<&str>,
+        records_by_crate: &BTreeMap<String, Vec<PathBuf>>,
+        now: u64,
+    ) -> Result<bool> {
+        let Ok(cases) = junit::test_case_outcomes("nextest", crate_xml) else {
+            return Ok(false);
+        };
+        if cases.is_empty() {
+            return Ok(false);
+        }
+        let stage = tempfile::tempdir().context("creating nextest journal stage dir")?;
+        let tmp_xml = stage.path().join("attempt.xml");
+        std::fs::write(&tmp_xml, crate_xml)?;
+
+        let mut refs_stage = None;
+        if let Some(refs_raw) = refs_text
+            && let Some(crate_dir) = self.workspace.folder(krate)
+        {
+            let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
+            if !filtered.is_empty() {
+                let p = stage.path().join("insta-refs.txt");
+                std::fs::write(&p, filtered)?;
+                refs_stage = Some(p);
+            }
+        }
+        let mut rec_stage = None;
+        if let Some(files) = records_by_crate.get(krate)
+            && !files.is_empty()
+        {
+            let dir = stage.path().join("test-records");
+            std::fs::create_dir_all(&dir)?;
+            for src in files {
+                if let Some(name) = src.file_name() {
+                    std::fs::copy(src, dir.join(name))?;
+                }
+            }
+            rec_stage = Some(dir);
+        }
+
+        let crate_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
+            if exit_status != 0 { exit_status } else { 100 }
+        } else if interrupted {
+            exit_status
+        } else {
+            0
+        };
+        let spec = self.spec_for(
+            step,
+            SubblockKind::Nextest {
+                krate: krate.to_owned(),
+                binary,
+            },
+            suite,
+            Some(nextest_profile),
+        );
+        let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+        let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
+        let _ = self.record_subblock_junit_attempt(
+            &spec,
+            &jkey,
+            &computed.content_key,
+            JournalRunner::Nextest,
+            &tmp_xml,
+            crate_exit,
+            interrupted,
+            AttemptSideFragments {
+                insta_refs: refs_stage.as_deref(),
+                test_records_dir: rec_stage.as_deref(),
+                docs_samples_counts_dir: None,
+            },
+            now,
+        )?;
+        Ok(true)
+    }
+
+    /// Splits a nextest chunk's JUnit XML by crate (or by binary for
+    /// multi-integration-binary crates outside `quick`) and records each
+    /// target's attempt into `JournalStore` (safe on PASS, FAIL, and `SIGTERM`
+    /// partial runs).
     #[expect(
         clippy::too_many_arguments,
         reason = "splitting and journaling a nextest chunk takes step coordinates, crate list, JUnit/side paths, exit/interrupt state, and clock"
@@ -1236,8 +1407,25 @@ impl SubblockSession {
         if xml_text.trim().is_empty() {
             return Ok(0);
         }
-        let Ok(split) = junit::split_nextest_by_crate(&xml_text) else {
-            return Ok(0);
+        let crate_splits: Vec<(&String, Option<Vec<String>>)> = chunk_crates
+            .iter()
+            .map(|krate| (krate, self.split_binaries_for_crate(step, suite, krate)))
+            .collect();
+        let split_by_crate = if crate_splits.iter().any(|(_, bins)| bins.is_none()) {
+            let Ok(split) = junit::split_nextest_by_crate(&xml_text) else {
+                return Ok(0);
+            };
+            split
+        } else {
+            BTreeMap::new()
+        };
+        let split_by_binary = if crate_splits.iter().any(|(_, bins)| bins.is_some()) {
+            let Ok(split) = junit::split_nextest_by_binary(&xml_text) else {
+                return Ok(0);
+            };
+            split
+        } else {
+            BTreeMap::new()
         };
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
         let records_by_crate = test_records_dir
@@ -1246,78 +1434,35 @@ impl SubblockSession {
             .unwrap_or_default();
 
         let mut recorded = 0_usize;
-        for krate in chunk_crates {
-            let Some(crate_xml) = split.get(krate) else {
-                continue;
+        for (krate, maybe_binaries) in crate_splits {
+            let targets: Vec<Option<String>> = match maybe_binaries {
+                Some(bins) => bins.into_iter().map(Some).collect(),
+                None => vec![None],
             };
-            let Ok(cases) = junit::test_case_outcomes("nextest", crate_xml) else {
-                continue;
-            };
-            if cases.is_empty() {
-                continue;
-            }
-            let stage = tempfile::tempdir().context("creating nextest journal stage dir")?;
-            let tmp_xml = stage.path().join("attempt.xml");
-            std::fs::write(&tmp_xml, crate_xml)?;
-
-            let mut refs_stage = None;
-            if let Some(ref refs_raw) = refs_text
-                && let Some(crate_dir) = self.workspace.folder(krate)
-            {
-                let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
-                if !filtered.is_empty() {
-                    let p = stage.path().join("insta-refs.txt");
-                    std::fs::write(&p, filtered)?;
-                    refs_stage = Some(p);
+            for binary in targets {
+                let target_xml = match &binary {
+                    Some(bin) => split_by_binary.get(&junit::nextest_binary_id(krate, bin)),
+                    None => split_by_crate.get(krate),
+                };
+                let Some(crate_xml) = target_xml else {
+                    continue;
+                };
+                if self.record_one_nextest_journal_target(
+                    step,
+                    suite,
+                    nextest_profile,
+                    krate,
+                    binary,
+                    crate_xml,
+                    exit_status,
+                    interrupted,
+                    refs_text.as_deref(),
+                    &records_by_crate,
+                    now,
+                )? {
+                    recorded += 1;
                 }
             }
-            let mut rec_stage = None;
-            if let Some(files) = records_by_crate.get(krate)
-                && !files.is_empty()
-            {
-                let dir = stage.path().join("test-records");
-                std::fs::create_dir_all(&dir)?;
-                for src in files {
-                    if let Some(name) = src.file_name() {
-                        std::fs::copy(src, dir.join(name))?;
-                    }
-                }
-                rec_stage = Some(dir);
-            }
-
-            let crate_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
-                if exit_status != 0 { exit_status } else { 100 }
-            } else if interrupted {
-                exit_status
-            } else {
-                0
-            };
-            let spec = self.spec_for(
-                step,
-                SubblockKind::Nextest {
-                    krate: krate.clone(),
-                },
-                suite,
-                Some(nextest_profile),
-            );
-            let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
-            let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
-            let _ = self.record_subblock_junit_attempt(
-                &spec,
-                &jkey,
-                &computed.content_key,
-                JournalRunner::Nextest,
-                &tmp_xml,
-                crate_exit,
-                interrupted,
-                AttemptSideFragments {
-                    insta_refs: refs_stage.as_deref(),
-                    test_records_dir: rec_stage.as_deref(),
-                    docs_samples_counts_dir: None,
-                },
-                now,
-            )?;
-            recorded += 1;
         }
         Ok(recorded)
     }
@@ -1773,6 +1918,7 @@ impl SubblockSession {
                 step,
                 SubblockKind::Nextest {
                     krate: krate.clone(),
+                    binary: None,
                 },
                 suite,
                 Some(nextest_profile),
@@ -2238,6 +2384,7 @@ pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> Subblock
         Runner::Pytest => SubblockKind::Pytest { package },
         Runner::Nextest => SubblockKind::Nextest {
             krate: package.unwrap_or_default(),
+            binary: None,
         },
     }
 }

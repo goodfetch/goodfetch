@@ -238,10 +238,24 @@ impl StressTier {
 
 /// Canonical logical sub-block kind determining its `subblock_id`, runner
 /// label, and exact transitive input closure.
+///
+/// For `Nextest` and `T3Nextest`, `binary` selects the granularity:
+/// - `None`: crate-level sub-block (`nextest:<krate>`, `t3-nextest:<krate>`),
+///   preserving single-binary / crate-level callers and existing tests.
+/// - `Some(bin)`: binary-level sub-block (`nextest:<krate>::<bin>`,
+///   `t3-nextest:<krate>::<bin>`), where `<bin>` uses a collision-free suffix
+///   matching nextest's `binary_id`:
+///   - integration test target (`kind == "test"`): `<target_name>`
+///     (e.g. `"it_gate"` -> `t3-nextest:xtask::it_gate`, nextest `binary_id` = `xtask::it_gate`);
+///   - executable unit-test target (`kind == "bin"`): `"bin/<target_name>"`
+///     (e.g. `"bin/xtask"` -> `t3-nextest:xtask::bin/xtask`, nextest `binary_id` = `xtask::bin/xtask`);
+///   - library / proc-macro unit-test target: [`crate::junit::NEXTEST_LIB_BINARY`]
+///     (`"lib/crate"` -> `t3-nextest:<krate>::lib/crate`, nextest `binary_id` = `<krate>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SubblockKind {
     Nextest {
         krate: String,
+        binary: Option<String>,
     },
     Rustdoc {
         krate: String,
@@ -274,6 +288,7 @@ pub(crate) enum SubblockKind {
     },
     T3Nextest {
         krate: String,
+        binary: Option<String>,
     },
     T3Docker {
         krate: String,
@@ -303,7 +318,14 @@ impl SubblockKind {
     /// Canonical `subblock_id` string for this kind.
     pub(crate) fn subblock_id(&self) -> Result<SubblockId> {
         let raw = match self {
-            Self::Nextest { krate } => format!("nextest:{krate}"),
+            Self::Nextest {
+                krate,
+                binary: None,
+            } => format!("nextest:{krate}"),
+            Self::Nextest {
+                krate,
+                binary: Some(bin),
+            } => format!("nextest:{krate}::{bin}"),
             Self::Rustdoc { krate } => format!("rustdoc:{krate}"),
             Self::Vitest { package: Some(pkg) } => format!("vitest:{}", strip_runner_prefix(pkg)),
             Self::Vitest { package: None } => "vitest::unowned".to_owned(),
@@ -325,7 +347,14 @@ impl SubblockKind {
                 runner.name(),
                 strip_runner_prefix(member)
             ),
-            Self::T3Nextest { krate } => format!("t3-nextest:{krate}"),
+            Self::T3Nextest {
+                krate,
+                binary: None,
+            } => format!("t3-nextest:{krate}"),
+            Self::T3Nextest {
+                krate,
+                binary: Some(bin),
+            } => format!("t3-nextest:{krate}::{bin}"),
             Self::T3Docker { krate } => format!("t3-docker:{krate}"),
             Self::T3Vitest { package: Some(pkg) } => {
                 format!("t3-vitest:{}", strip_runner_prefix(pkg))
@@ -402,9 +431,19 @@ impl SubblockKind {
 
     fn owns_xtask(&self) -> bool {
         match self {
-            Self::Nextest { krate }
+            // Binary-scoped `xtask` sub-blocks hash `XTASK_RUNNER_INPUTS` in the
+            // common envelope and hash `xtask`'s own non-test files + only that
+            // binary's test files in `hash_rust_subblock`, so editing
+            // `xtask/tests/it_gate/` never invalidates `xtask::it_release`.
+            Self::Nextest {
+                krate,
+                binary: None,
+            }
             | Self::Rustdoc { krate }
-            | Self::T3Nextest { krate }
+            | Self::T3Nextest {
+                krate,
+                binary: None,
+            }
             | Self::T3Docker { krate } => krate == "xtask",
             Self::Stress { member, .. } => strip_runner_prefix(member) == "xtask",
             Self::Smoke { owning_members, .. }
@@ -413,6 +452,71 @@ impl SubblockKind {
             _ => false,
         }
     }
+}
+
+/// Library / proc-macro Cargo target kinds mapped to [`crate::junit::NEXTEST_LIB_BINARY`].
+const LIB_TARGET_KINDS: [&str; 5] = ["lib", "rlib", "dylib", "cdylib", "proc-macro"];
+
+/// Returns the sorted canonical per-binary suffixes of every runnable nextest
+/// test binary of `krate` (targets without `required-features`):
+/// - [`crate::junit::NEXTEST_LIB_BINARY`] (`"lib/crate"`) for a library/proc-macro target
+/// - `"bin/<name>"` for an executable target
+/// - `"<name>"` for an integration `test` target
+pub(crate) fn crate_nextest_binaries(workspace: &WorkspaceMembers, krate: &str) -> Vec<String> {
+    let Some(pkg) = workspace
+        .cargo_packages()
+        .iter()
+        .find(|pkg| pkg.name == krate)
+    else {
+        return Vec::new();
+    };
+    let mut binaries = BTreeSet::new();
+    for target in &pkg.targets {
+        if !target.required_features.is_empty() {
+            continue;
+        }
+        if target
+            .kind
+            .iter()
+            .any(|kind| LIB_TARGET_KINDS.contains(&kind.as_str()))
+        {
+            binaries.insert(crate::junit::NEXTEST_LIB_BINARY.to_owned());
+        } else if target.kind.iter().any(|kind| kind == "bin") {
+            binaries.insert(format!("bin/{}", target.name));
+        } else if !target.kind.is_empty() && target.kind.iter().all(|kind| kind == "test") {
+            binaries.insert(target.name.clone());
+        }
+    }
+    binaries.into_iter().collect()
+}
+
+/// Returns `Some(binaries)` when `krate` has `>= 2` integration `test` targets
+/// without `required-features` (e.g. `xtask` with `it_gate`, `it_release`,
+/// `it_docs_features`, `it_heavy_fixtures` plus `bin/xtask`, or
+/// `goodfetch-bench`), or `None` when `krate` stays at crate-level granularity
+/// (`binary: None`).
+pub(crate) fn crate_split_binaries(
+    workspace: &WorkspaceMembers,
+    krate: &str,
+) -> Option<Vec<String>> {
+    let pkg = workspace
+        .cargo_packages()
+        .iter()
+        .find(|pkg| pkg.name == krate)?;
+    let integration_tests = pkg
+        .targets
+        .iter()
+        .filter(|target| {
+            target.required_features.is_empty()
+                && !target.kind.is_empty()
+                && target.kind.iter().all(|kind| kind == "test")
+        })
+        .count();
+    if integration_tests < 2 {
+        return None;
+    }
+    let binaries = crate_nextest_binaries(workspace, krate);
+    (!binaries.is_empty()).then_some(binaries)
 }
 
 /// Complete specification of a single logical sub-block whose content key is
@@ -1134,13 +1238,17 @@ fn hash_kind_inputs(
     pin_reason: &mut Option<String>,
 ) -> Result<()> {
     match &spec.kind {
-        SubblockKind::Nextest { krate }
-        | SubblockKind::T3Nextest { krate }
-        | SubblockKind::T3Docker { krate } => {
-            hash_rust_subblock(ctx, hasher, krate, false, spec, pin_reason)?;
+        SubblockKind::Nextest { krate, binary } | SubblockKind::T3Nextest { krate, binary } => {
+            let target = RustSubblockTarget::new(krate, binary.as_deref(), false);
+            hash_rust_subblock(ctx, hasher, target, spec, pin_reason)?;
+        }
+        SubblockKind::T3Docker { krate } => {
+            let target = RustSubblockTarget::new(krate, None, false);
+            hash_rust_subblock(ctx, hasher, target, spec, pin_reason)?;
         }
         SubblockKind::Rustdoc { krate } => {
-            hash_rust_subblock(ctx, hasher, krate, true, spec, pin_reason)?;
+            let target = RustSubblockTarget::new(krate, None, true);
+            hash_rust_subblock(ctx, hasher, target, spec, pin_reason)?;
         }
         SubblockKind::Vitest { package } | SubblockKind::T3Vitest { package } => {
             hash_vitest_subblock(ctx, hasher, package.as_deref(), spec)?;
@@ -1293,19 +1401,283 @@ fn hash_order_seed_if_needed(
     }
 }
 
-/// Hashes a Rust crate sub-block (`nextest:<crate>`, `rustdoc:<crate>`,
-/// `t3-nextest:<crate>`, `t3-docker:<crate>`).
+#[derive(Clone, Copy)]
+struct RustSubblockTarget<'a> {
+    krate: &'a str,
+    binary: Option<&'a str>,
+    is_rustdoc: bool,
+}
+
+impl<'a> RustSubblockTarget<'a> {
+    const fn new(krate: &'a str, binary: Option<&'a str>, is_rustdoc: bool) -> Self {
+        Self {
+            krate,
+            binary,
+            is_rustdoc,
+        }
+    }
+}
+
+enum OwnCrateSourceScope {
+    /// Exclude `<crate_folder>/tests/` (for `lib` / `bin` unit-test binaries).
+    NonTestsOnly,
+    /// Include all non-`tests/` files, own integration test files/folder, and
+    /// shared non-sibling files under `<crate_folder>/tests/`, excluding files
+    /// and folders owned by sibling integration `test` targets.
+    IntegrationExcluding {
+        excluded_files: BTreeSet<String>,
+        excluded_dirs: BTreeSet<String>,
+    },
+}
+
+impl OwnCrateSourceScope {
+    fn includes(&self, crate_folder: &str, path: &str) -> bool {
+        let trimmed = crate_folder.trim_end_matches('/');
+        match self {
+            Self::NonTestsOnly => {
+                let tests_prefix = format!("{trimmed}/tests/");
+                let tests_exact = format!("{trimmed}/tests");
+                !path.starts_with(&tests_prefix) && path != tests_exact
+            }
+            Self::IntegrationExcluding {
+                excluded_files,
+                excluded_dirs,
+            } => {
+                if excluded_files.contains(path) {
+                    return false;
+                }
+                !excluded_dirs
+                    .iter()
+                    .any(|dir| path == dir || path.starts_with(&format!("{dir}/")))
+            }
+        }
+    }
+}
+
+struct ResolvedRustBinary {
+    /// Cargo dep-info stem (`target.name.replace('-', "_")`) of this binary.
+    dep_info_name: String,
+    /// All dep-info stems required for this binary (non-test targets it links
+    /// against or executes, plus `dep_info_name`).
+    required_dep_info_names: Vec<String>,
+    /// File filter for `<crate_folder>` source hashing and literal scanning.
+    source_scope: OwnCrateSourceScope,
+}
+
+fn relative_target_src(
+    pkg: &crate::metadata::Package,
+    crate_folder: &str,
+    target: &crate::metadata::Target,
+) -> Option<String> {
+    let manifest_dir = pkg.manifest_path.parent()?;
+    let rel = target.src_path.strip_prefix(manifest_dir).ok()?;
+    let rel_str = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        return None;
+    }
+    let folder = crate_folder.trim_end_matches('/');
+    if folder.is_empty() {
+        Some(rel_str)
+    } else {
+        Some(format!("{folder}/{rel_str}"))
+    }
+}
+
+fn resolve_rust_binary(
+    workspace: &WorkspaceMembers,
+    krate: &str,
+    crate_folder: &str,
+    binary: &str,
+) -> Option<ResolvedRustBinary> {
+    let pkg = workspace
+        .cargo_packages()
+        .iter()
+        .find(|pkg| pkg.name == krate)?;
+
+    let (target, is_integration_test, is_bin_target) = if binary == crate::junit::NEXTEST_LIB_BINARY
+    {
+        let t = pkg.targets.iter().find(|t| {
+            t.required_features.is_empty()
+                && t.kind
+                    .iter()
+                    .any(|kind| LIB_TARGET_KINDS.contains(&kind.as_str()))
+        })?;
+        (t, false, false)
+    } else if let Some(bin_name) = binary.strip_prefix("bin/") {
+        let t = pkg.targets.iter().find(|t| {
+            t.required_features.is_empty()
+                && t.kind.iter().any(|kind| kind == "bin")
+                && t.name == bin_name
+        })?;
+        (t, false, true)
+    } else {
+        let t = pkg.targets.iter().find(|t| {
+            t.required_features.is_empty()
+                && !t.kind.is_empty()
+                && t.kind.iter().all(|kind| kind == "test")
+                && t.name == binary
+        })?;
+        (t, true, false)
+    };
+
+    let dep_info_name = target.name.replace('-', "_");
+    let mut required = BTreeSet::new();
+    required.insert(dep_info_name.clone());
+    for candidate in &pkg.targets {
+        if !candidate.required_features.is_empty() {
+            continue;
+        }
+        let is_lib = candidate
+            .kind
+            .iter()
+            .any(|kind| LIB_TARGET_KINDS.contains(&kind.as_str()));
+        let is_bin = candidate.kind.iter().any(|kind| kind == "bin");
+        if (is_bin_target && is_lib) || (is_integration_test && (is_lib || is_bin)) {
+            required.insert(candidate.name.replace('-', "_"));
+        }
+    }
+
+    let source_scope = if is_integration_test {
+        integration_exclusion_scope(pkg, crate_folder, target)
+    } else {
+        OwnCrateSourceScope::NonTestsOnly
+    };
+
+    Some(ResolvedRustBinary {
+        dep_info_name,
+        required_dep_info_names: required.into_iter().collect(),
+        source_scope,
+    })
+}
+
+fn integration_exclusion_scope(
+    pkg: &crate::metadata::Package,
+    crate_folder: &str,
+    target: &crate::metadata::Target,
+) -> OwnCrateSourceScope {
+    let own_rel = relative_target_src(pkg, crate_folder, target);
+    let own_dir = own_rel
+        .as_deref()
+        .and_then(|rel| rel.strip_suffix("/main.rs"))
+        .map(str::to_owned);
+    let tests_root = format!("{}/tests", crate_folder.trim_end_matches('/'));
+    let tests_prefix = format!("{tests_root}/");
+    let mut excluded_files = BTreeSet::new();
+    let mut excluded_dirs = BTreeSet::new();
+    for other in &pkg.targets {
+        if other.kind.is_empty()
+            || !other.kind.iter().all(|kind| kind == "test")
+            || other.name == target.name
+        {
+            continue;
+        }
+        let Some(other_rel) = relative_target_src(pkg, crate_folder, other) else {
+            continue;
+        };
+        if let Some(parent_dir) = other_rel.strip_suffix("/main.rs") {
+            let owns_self = own_dir.as_deref() == Some(parent_dir)
+                || own_rel
+                    .as_deref()
+                    .is_some_and(|rel| rel.starts_with(&format!("{parent_dir}/")));
+            if parent_dir != tests_root && !owns_self {
+                excluded_dirs.insert(parent_dir.to_owned());
+            }
+        } else {
+            if own_rel.as_deref() != Some(other_rel.as_str()) {
+                excluded_files.insert(other_rel.clone());
+            }
+            if let Some(stem_dir) = other_rel.strip_suffix(".rs")
+                && stem_dir.starts_with(&tests_prefix)
+            {
+                let owns_self = own_dir.as_deref() == Some(stem_dir)
+                    || own_rel
+                        .as_deref()
+                        .is_some_and(|rel| rel.starts_with(&format!("{stem_dir}/")));
+                if !owns_self {
+                    excluded_dirs.insert(stem_dir.to_owned());
+                }
+            }
+        }
+    }
+    OwnCrateSourceScope::IntegrationExcluding {
+        excluded_files,
+        excluded_dirs,
+    }
+}
+
+fn hash_scoped_own_crate_folder(
+    hasher: &mut Sha256,
+    index: &GitTreeIndex,
+    folder: &str,
+    scope: &OwnCrateSourceScope,
+) {
+    let trimmed = folder.trim_end_matches('/');
+    let blobs = index.under(trimmed);
+    if blobs.is_empty() {
+        hash_kv(hasher, "own_crate", trimmed, "absent");
+        return;
+    }
+    for (path, oid) in blobs {
+        if scope.includes(trimmed, path) {
+            hash_kv(hasher, "own_crate", path, oid);
+        }
+    }
+}
+
+fn resolve_own_crate_binary(
+    ctx: &SubblockKeyContext<'_>,
+    krate: &str,
+    binary: Option<&str>,
+    crate_folder: Option<&str>,
+    pin_reason: &mut Option<String>,
+) -> Option<ResolvedRustBinary> {
+    let bin = binary?;
+    let Some(folder) = crate_folder else {
+        set_pin(
+            pin_reason,
+            format!("unknown workspace crate `{krate}` for test binary `{bin}`"),
+        );
+        return None;
+    };
+    let resolved = resolve_rust_binary(ctx.workspace, krate, folder, bin);
+    if resolved.is_none() {
+        set_pin(
+            pin_reason,
+            format!("unknown test binary `{bin}` for workspace crate `{krate}`"),
+        );
+    }
+    resolved
+}
+
+/// Hashes a Rust crate or per-binary sub-block (`nextest:<crate>[::<bin>]`,
+/// `rustdoc:<crate>`, `t3-nextest:<crate>[::<bin>]`, `t3-docker:<crate>`).
 fn hash_rust_subblock(
     ctx: &SubblockKeyContext<'_>,
     hasher: &mut Sha256,
-    krate: &str,
-    is_rustdoc: bool,
+    target: RustSubblockTarget<'_>,
     spec: &SubblockSpec,
     pin_reason: &mut Option<String>,
 ) -> Result<()> {
+    let krate = target.krate;
     let crate_folder = ctx.workspace.folder(krate);
+    let resolved_binary = resolve_own_crate_binary(
+        ctx,
+        krate,
+        target.binary,
+        crate_folder.as_deref(),
+        pin_reason,
+    );
+
     if let Some(folder) = &crate_folder {
-        hash_tree_path(hasher, "own_crate", ctx.tree_index, folder);
+        if let Some(ref resolved) = resolved_binary {
+            hash_scoped_own_crate_folder(hasher, ctx.tree_index, folder, &resolved.source_scope);
+        } else {
+            hash_tree_path(hasher, "own_crate", ctx.tree_index, folder);
+        }
     } else {
         set_pin(
             pin_reason,
@@ -1313,8 +1685,6 @@ fn hash_rust_subblock(
         );
     }
 
-    // Transitive Cargo dependency closure (normal + build + dev + runs executables'
-    // built_from closure) + workspace-hack crates.
     let mut dep_crates = ctx.workspace.transitive_dependency_crates(krate);
     let all_crates = ctx.workspace.crate_names();
     for hack in WORKSPACE_HACK_CRATES {
@@ -1324,20 +1694,27 @@ fn hash_rust_subblock(
     }
 
     let mut hashed_crate_folders = BTreeSet::new();
-    let mut literal_folders: Vec<(String, bool)> = Vec::new();
+    let mut literal_folders: Vec<(String, LiteralFolderScope<'_>)> = Vec::new();
     if let Some(folder) = &crate_folder {
         hashed_crate_folders.insert(folder.clone());
-        literal_folders.push((folder.clone(), true));
+        let own_scope = resolved_binary
+            .as_ref()
+            .map_or(LiteralFolderScope::All, |r| {
+                LiteralFolderScope::Binary(&r.source_scope)
+            });
+        literal_folders.push((folder.clone(), own_scope));
     }
 
-    for dep in &dep_crates {
-        if dep == krate {
-            continue;
-        }
+    for dep in dep_crates.iter().filter(|dep| dep.as_str() != krate) {
         if let Some(dep_folder) = ctx.workspace.folder(dep) {
             hashed_crate_folders.insert(dep_folder.clone());
             let include_tests = ctx.tests_read_elsewhere.contains(dep);
-            literal_folders.push((dep_folder.clone(), include_tests));
+            let scope = if include_tests {
+                LiteralFolderScope::All
+            } else {
+                LiteralFolderScope::ExcludeTests
+            };
+            literal_folders.push((dep_folder.clone(), scope));
             hash_crate_folder(
                 hasher,
                 "dep_crate",
@@ -1348,31 +1725,24 @@ fn hash_rust_subblock(
         }
     }
 
-    // Non-Rust folders declared via `[package.metadata.goodfetch] reads` and
-    // their runtime transitive packages.
     for folder in ctx.workspace.transitive_dependency_folders(krate) {
         if !hashed_crate_folders.contains(&folder) {
             hash_tree_path(hasher, "reads_pkg", ctx.tree_index, &folder);
-            literal_folders.push((folder, true));
+            literal_folders.push((folder, LiteralFolderScope::All));
         }
     }
 
-    // Cargo dep-info + rerun-if-changed (fail-closed to HEAD^{tree} when missing).
     hash_rust_dep_info(
         ctx,
         hasher,
         krate,
         crate_folder.as_deref(),
+        target.binary.map(|bin| (bin, resolved_binary.as_ref())),
         &dep_crates,
         pin_reason,
     );
+    hash_literal_readers_scoped(ctx, hasher, &literal_folders)?;
 
-    // String-literal unowned file readers inside the crate and its transitive
-    // dependency folders (reading committed git blobs, never dirty disk).
-    hash_literal_readers(ctx, hasher, &literal_folders)?;
-
-    // `docs-samples` manifest digest for Product crates (`goodfetch-collie` /
-    // `goodfetch-foxhound`).
     if is_product_rust_crate(krate) {
         let manifest_digest = resolve_file_digest(
             ctx.root,
@@ -1381,15 +1751,13 @@ fn hash_rust_subblock(
         )?;
         hash_field(hasher, "docs_samples_manifest", &manifest_digest);
     }
-
-    if is_rustdoc {
+    if target.is_rustdoc {
         hash_opt_field(
             hasher,
             "docs_samples_expected_products",
             spec.docs_samples_expected_products.as_deref(),
         );
     }
-
     Ok(())
 }
 
@@ -1397,7 +1765,55 @@ fn is_product_rust_crate(krate: &str) -> bool {
     krate == crate::products::COLLIE.package || krate == crate::products::FOXHOUND.package
 }
 
-/// Hashes Cargo dep-info files outside `<crate_folder>` for `krate` and its
+fn collect_own_dep_info_paths<'a>(
+    rust_inputs: &'a RustInputs,
+    krate: &str,
+    own_folder: Option<&str>,
+    binary: Option<(&str, Option<&ResolvedRustBinary>)>,
+    external_paths: &mut BTreeSet<&'a str>,
+) {
+    match binary {
+        Some((_, Some(resolved))) => {
+            let mut add_unscoped = |inputs: Option<&'a BTreeSet<String>>| {
+                let Some(inputs) = inputs else { return };
+                for path in inputs {
+                    let already_hashed = own_folder.is_some_and(|folder| {
+                        RepoPath::new(path.as_str()).is_in(folder)
+                            && resolved.source_scope.includes(folder, path.as_str())
+                    });
+                    if !already_hashed {
+                        external_paths.insert(path.as_str());
+                    }
+                }
+            };
+            add_unscoped(rust_inputs.crate_inputs(krate));
+            add_unscoped(rust_inputs.target_inputs(krate, &resolved.dep_info_name));
+        }
+        Some((_, None)) => {}
+        None => {
+            let own_prefix = own_folder.map(RepoPath::new);
+            for inputs in [
+                rust_inputs.crate_inputs(krate),
+                rust_inputs.test_inputs(krate),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for path in inputs {
+                    if own_prefix
+                        .as_ref()
+                        .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
+                    {
+                        external_paths.insert(path.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hashes Cargo dep-info files outside `<crate_folder>` (and any cross-target
+/// or `tests/` dep-info reads for binary-scoped sub-blocks) for `krate` and its
 /// transitive dependency crates; sets `pin_reason` fail-closed whenever dep-info
 /// is absent or incomplete.
 fn hash_rust_dep_info(
@@ -1405,66 +1821,52 @@ fn hash_rust_dep_info(
     hasher: &mut Sha256,
     krate: &str,
     own_folder: Option<&str>,
+    binary: Option<(&str, Option<&ResolvedRustBinary>)>,
     dep_crates: &BTreeSet<String>,
     pin_reason: &mut Option<String>,
 ) {
     let Some(rust_inputs) = ctx.rust_inputs else {
+        let label = match binary {
+            Some((bin, _)) => format!("{krate}::{bin}"),
+            None => krate.to_owned(),
+        };
         set_pin(
             pin_reason,
-            format!("missing Cargo dep-info for `{krate}` (no RustInputs loaded)"),
+            format!("missing Cargo dep-info for `{label}` (no RustInputs loaded)"),
         );
         return;
     };
 
-    // Calling `reached` with an empty changed set returns ONLY crates that have
-    // missing dep-info (either none at all, or a required test target missing).
-    let missing_reason = if let Some(pre) = ctx.precomputed {
-        pre.missing_dep_info_reason(krate).map(str::to_owned)
-    } else {
-        rust_inputs
-            .reached(ctx.workspace, &BTreeSet::new())
-            .get(krate)
-            .filter(|read| read.missing_dep_info)
-            .map(|read| read.why.clone())
+    let missing_reason = match binary {
+        Some((bin, Some(resolved))) => rust_inputs
+            .missing_targets_reason(krate, &resolved.required_dep_info_names)
+            .map(|why| format!("missing Cargo dep-info for `{krate}::{bin}`: {why}")),
+        Some((bin, None)) => Some(format!(
+            "cannot verify Cargo dep-info for unknown test binary `{krate}::{bin}`"
+        )),
+        None => {
+            let raw = if let Some(pre) = ctx.precomputed {
+                pre.missing_dep_info_reason(krate).map(str::to_owned)
+            } else {
+                rust_inputs
+                    .reached(ctx.workspace, &BTreeSet::new())
+                    .get(krate)
+                    .filter(|read| read.missing_dep_info)
+                    .map(|read| read.why.clone())
+            };
+            raw.map(|why| format!("missing Cargo dep-info for `{krate}`: {why}"))
+        }
     };
     if let Some(why) = missing_reason {
-        set_pin(
-            pin_reason,
-            format!("missing Cargo dep-info for `{krate}`: {why}"),
-        );
+        set_pin(pin_reason, why);
         return;
     }
 
     let mut external_paths: BTreeSet<&str> = BTreeSet::new();
-    let own_prefix = own_folder.map(RepoPath::new);
+    collect_own_dep_info_paths(rust_inputs, krate, own_folder, binary, &mut external_paths);
 
-    if let Some(inputs) = rust_inputs.crate_inputs(krate) {
-        for path in inputs {
-            if own_prefix
-                .as_ref()
-                .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
-            {
-                external_paths.insert(path.as_str());
-            }
-        }
-    }
-    if let Some(inputs) = rust_inputs.test_inputs(krate) {
-        for path in inputs {
-            if own_prefix
-                .as_ref()
-                .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
-            {
-                external_paths.insert(path.as_str());
-            }
-        }
-    }
-
-    for dep in dep_crates {
-        if dep == krate {
-            continue;
-        }
+    for dep in dep_crates.iter().filter(|dep| dep.as_str() != krate) {
         let Some(dep_inputs) = rust_inputs.crate_inputs(dep) else {
-            // A dependency crate that wasn't built or has no lib dep-info fails closed.
             if !WORKSPACE_HACK_CRATES.contains(&dep.as_str()) {
                 set_pin(
                     pin_reason,
@@ -1491,8 +1893,6 @@ fn hash_rust_dep_info(
         if let Some(oid) = ctx.tree_index.blob(path) {
             hash_kv(hasher, "dep_info_blob", path, oid);
         } else {
-            // Generated or untracked file read by build/test: hash its disk
-            // digest if present, or mark absent.
             let full = ctx.root.join(path);
             if let Ok(bytes) = std::fs::read(&full) {
                 let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -1803,7 +2203,17 @@ fn hash_journeys_like_subblock(
     for member in owning_members {
         match ctx.workspace.kind(member) {
             Some(affected::Kind::Crate) => {
-                hash_rust_subblock(ctx, hasher, member, false, spec, pin_reason)?;
+                hash_rust_subblock(
+                    ctx,
+                    hasher,
+                    RustSubblockTarget {
+                        krate: member,
+                        binary: None,
+                        is_rustdoc: false,
+                    },
+                    spec,
+                    pin_reason,
+                )?;
             }
             Some(affected::Kind::TypeScript) => {
                 hash_non_rust_member_closure(ctx, hasher, Some(member), "ts:", ".test.")?;
@@ -1869,8 +2279,11 @@ fn hash_stress_subblock(
             hash_rust_subblock(
                 ctx,
                 hasher,
-                strip_runner_prefix(member),
-                false,
+                RustSubblockTarget {
+                    krate: strip_runner_prefix(member),
+                    binary: None,
+                    is_rustdoc: false,
+                },
                 spec,
                 pin_reason,
             )?;
@@ -1945,6 +2358,26 @@ fn hash_ancestor_conftest_files(index: &GitTreeIndex, hasher: &mut Sha256, packa
     }
 }
 
+enum LiteralFolderScope<'a> {
+    All,
+    ExcludeTests,
+    Binary(&'a OwnCrateSourceScope),
+}
+
+impl LiteralFolderScope<'_> {
+    fn includes(&self, folder: &str, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExcludeTests => {
+                let tests_prefix = format!("{folder}/tests/");
+                let tests_exact = format!("{folder}/tests");
+                !path.starts_with(&tests_prefix) && path != tests_exact
+            }
+            Self::Binary(scope) => scope.includes(folder, path),
+        }
+    }
+}
+
 /// Scans committed source blobs inside `folders` (each paired with whether its
 /// `tests/` subfolder is included) for string literals naming any tracked
 /// unowned file or directory prefix in `ctx.tree_index`, and hashes the git
@@ -1953,6 +2386,27 @@ fn hash_literal_readers(
     ctx: &SubblockKeyContext<'_>,
     hasher: &mut Sha256,
     folders: &[(String, bool)],
+) -> Result<()> {
+    let scoped: Vec<(String, LiteralFolderScope<'_>)> = folders
+        .iter()
+        .map(|(folder, include_tests)| {
+            (
+                folder.clone(),
+                if *include_tests {
+                    LiteralFolderScope::All
+                } else {
+                    LiteralFolderScope::ExcludeTests
+                },
+            )
+        })
+        .collect();
+    hash_literal_readers_scoped(ctx, hasher, &scoped)
+}
+
+fn hash_literal_readers_scoped(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    folders: &[(String, LiteralFolderScope<'_>)],
 ) -> Result<()> {
     let owned_index = if ctx.precomputed.is_some() {
         None
@@ -1970,15 +2424,13 @@ fn hash_literal_readers(
     let mut source_files: Vec<(&str, &str, &str)> = Vec::new();
     let mut seen_paths = BTreeSet::new();
     let mut needed_oids = BTreeSet::new();
-    for (folder, include_tests) in folders {
+    for (folder, scope) in folders {
         let trimmed = folder.trim_end_matches('/');
         if trimmed.is_empty() {
             continue;
         }
-        let tests_prefix = format!("{trimmed}/tests/");
-        let tests_exact = format!("{trimmed}/tests");
         for (path, oid) in ctx.tree_index.under(trimmed) {
-            if !*include_tests && (path.starts_with(&tests_prefix) || path == tests_exact) {
+            if !scope.includes(trimmed, path) {
                 continue;
             }
             let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
@@ -2551,6 +3003,7 @@ edition = "2021"
             },
             kind: SubblockKind::Nextest {
                 krate: krate.to_owned(),
+                binary: None,
             },
             suite,
             layer: Layer::Merge,
@@ -2591,6 +3044,19 @@ edition = "2021"
             SubblockKind::Pytest { package: None },
             SubblockKind::T3Nextest {
                 krate: "app-b".to_owned(),
+                binary: None,
+            },
+            SubblockKind::T3Nextest {
+                krate: "xtask".to_owned(),
+                binary: Some("it_gate".to_owned()),
+            },
+            SubblockKind::Nextest {
+                krate: "xtask".to_owned(),
+                binary: Some("bin/xtask".to_owned()),
+            },
+            SubblockKind::Nextest {
+                krate: "app-b".to_owned(),
+                binary: Some(crate::junit::NEXTEST_LIB_BINARY.to_owned()),
             },
             SubblockKind::T3Docker {
                 krate: "app-b".to_owned(),
@@ -3518,5 +3984,401 @@ edition = "2021"
             .collect();
         assert_eq!(remaining.len(), TREE_KEY_INDEX_MAX_ENTRIES);
         assert!(index_file.is_file());
+    }
+
+    /// Creates a minimal workspace with a multi-binary `xtask` crate (`bin/xtask`,
+    /// `tests/it_gate/main.rs`, `tests/it_release/main.rs`, and shared
+    /// `tests/common/mod.rs`) plus a single-integration-binary `lib-a` crate.
+    fn make_multi_binary_fixture_repo() -> (
+        tempfile::TempDir,
+        WorkspaceMembers,
+        String,
+        String,
+        GitTreeIndex,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write(
+            root,
+            "Cargo.toml",
+            r#"[workspace]
+resolver = "2"
+members = ["xtask", "crates/lib-a"]
+"#,
+        );
+        write(
+            root,
+            "xtask/Cargo.toml",
+            r#"[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(root, "xtask/src/main.rs", "fn main() {}\n");
+        write(
+            root,
+            "xtask/tests/common/mod.rs",
+            "pub fn helper() -> u32 { 1 }\n",
+        );
+        write(
+            root,
+            "xtask/tests/it_gate/main.rs",
+            "#[path = \"../common/mod.rs\"] mod common;\nconst GATE_DOC: &str = \"GATE_ONLY.md\";\n#[test] fn gate_ok() { assert_eq!(common::helper(), 1); }\n",
+        );
+        write(
+            root,
+            "xtask/tests/it_release/main.rs",
+            "#[path = \"../common/mod.rs\"] mod common;\n#[test] fn release_ok() { assert_eq!(common::helper(), 1); }\n",
+        );
+
+        write(
+            root,
+            "crates/lib-a/Cargo.toml",
+            r#"[package]
+name = "lib-a"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn val() -> u32 { 1 }\n",
+        );
+        write(
+            root,
+            "crates/lib-a/tests/it.rs",
+            "#[test] fn single_it() { assert_eq!(lib_a::val(), 1); }\n",
+        );
+        write(root, "GATE_ONLY.md", "# gate doc v1\n");
+        write(root, "quarantine.toml", "# empty\n");
+        write(root, "ci/known-failures.toml", "# empty\n");
+
+        init_and_commit(root);
+        let head = git::line(root, &["rev-parse", "HEAD"]).unwrap();
+        let tree = git::line(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let index = GitTreeIndex::from_git(root, &tree).unwrap();
+        let workspace = WorkspaceMembers::read(OsStr::new("cargo"), root).unwrap();
+        (dir, workspace, head, tree, index)
+    }
+
+    fn write_multi_binary_dep_info(
+        root: &Path,
+        include_xtask_bin: bool,
+        include_it_gate: bool,
+        include_it_release: bool,
+    ) -> RustInputs {
+        let canonical = std::fs::canonicalize(root).unwrap();
+        let target = canonical.join("target");
+        let _ = std::fs::remove_dir_all(&target);
+        let deps = target.join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+
+        if include_xtask_bin {
+            std::fs::write(
+                deps.join("xtask-0001.d"),
+                format!("xtask: {}\n", canonical.join("xtask/src/main.rs").display()),
+            )
+            .unwrap();
+        }
+        if include_it_gate {
+            std::fs::write(
+                deps.join("it_gate-0002.d"),
+                format!(
+                    "it_gate: {} {}\n",
+                    canonical.join("xtask/tests/it_gate/main.rs").display(),
+                    canonical.join("xtask/tests/common/mod.rs").display()
+                ),
+            )
+            .unwrap();
+        }
+        if include_it_release {
+            std::fs::write(
+                deps.join("it_release-0003.d"),
+                format!(
+                    "it_release: {} {}\n",
+                    canonical.join("xtask/tests/it_release/main.rs").display(),
+                    canonical.join("xtask/tests/common/mod.rs").display()
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            deps.join("lib_a-0004.d"),
+            format!(
+                "lib_a: {}\n",
+                canonical.join("crates/lib-a/src/lib.rs").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            deps.join("it-0005.d"),
+            format!(
+                "it: {}\n",
+                canonical.join("crates/lib-a/tests/it.rs").display()
+            ),
+        )
+        .unwrap();
+
+        let members = WorkspaceMembers::read(OsStr::new("cargo"), &canonical).unwrap();
+        super::super::evidence::rust_inputs(&canonical, OsStr::new("cargo"), &target, &members)
+            .unwrap()
+    }
+
+    fn binary_rust_spec(
+        krate: &str,
+        binary: Option<&str>,
+        suite: SubblockSuite,
+        t3: bool,
+    ) -> SubblockSpec {
+        let kind = if t3 {
+            SubblockKind::T3Nextest {
+                krate: krate.to_owned(),
+                binary: binary.map(str::to_owned),
+            }
+        } else {
+            SubblockKind::Nextest {
+                krate: krate.to_owned(),
+                binary: binary.map(str::to_owned),
+            }
+        };
+        SubblockSpec {
+            step: if t3 {
+                "t3-run".to_owned()
+            } else {
+                "t2-suite".to_owned()
+            },
+            kind,
+            suite,
+            layer: Layer::Merge,
+            nextest_profile: Some(if t3 { "t3" } else { "t2" }.to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        }
+    }
+
+    #[test]
+    fn per_binary_subblock_ids_and_slugs_are_canonical_and_collision_free() {
+        let gate_nextest = binary_rust_spec("xtask", Some("it_gate"), SubblockSuite::T2, false);
+        let bin_nextest = binary_rust_spec("xtask", Some("bin/xtask"), SubblockSuite::T2, false);
+        let gate_t3 = binary_rust_spec("xtask", Some("it_gate"), SubblockSuite::T3, true);
+        assert_eq!(
+            gate_nextest.kind.subblock_id().unwrap().as_str(),
+            "nextest:xtask::it_gate"
+        );
+        assert_eq!(
+            gate_t3.kind.subblock_id().unwrap().as_str(),
+            "t3-nextest:xtask::it_gate"
+        );
+        assert_eq!(
+            bin_nextest.kind.subblock_id().unwrap().as_str(),
+            "nextest:xtask::bin/xtask"
+        );
+        let lib_slug = SubblockId::parse("nextest:lib-a::lib/crate")
+            .unwrap()
+            .slug();
+        assert_ne!(
+            lib_slug,
+            SubblockId::parse("nextest:lib-a::lib").unwrap().slug()
+        );
+    }
+
+    #[test]
+    fn per_binary_subblock_keys_isolate_integration_binaries_and_literals() {
+        let (dir, workspace, head1, tree1, idx1) = make_multi_binary_fixture_repo();
+        let root = dir.path();
+
+        assert_eq!(
+            crate_split_binaries(&workspace, "xtask"),
+            Some(vec![
+                "bin/xtask".to_owned(),
+                "it_gate".to_owned(),
+                "it_release".to_owned(),
+            ])
+        );
+        assert_eq!(crate_split_binaries(&workspace, "lib-a"), None);
+
+        let gate_nextest = binary_rust_spec("xtask", Some("it_gate"), SubblockSuite::T2, false);
+        let release_nextest =
+            binary_rust_spec("xtask", Some("it_release"), SubblockSuite::T2, false);
+        let bin_nextest = binary_rust_spec("xtask", Some("bin/xtask"), SubblockSuite::T2, false);
+        let gate_t3 = binary_rust_spec("xtask", Some("it_gate"), SubblockSuite::T3, true);
+        let release_t3 = binary_rust_spec("xtask", Some("it_release"), SubblockSuite::T3, true);
+
+        let rust_inputs = write_multi_binary_dep_info(root, true, true, true);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let k_gate_1 = compute_subblock_key_detailed(&ctx1, &gate_nextest).unwrap();
+        let k_rel_1 = compute_subblock_key_detailed(&ctx1, &release_nextest).unwrap();
+        let k_bin_1 = compute_subblock_key_detailed(&ctx1, &bin_nextest).unwrap();
+        let k_gate_t3_1 = compute_subblock_key_detailed(&ctx1, &gate_t3).unwrap();
+        let k_rel_t3_1 = compute_subblock_key_detailed(&ctx1, &release_t3).unwrap();
+        assert!(!k_gate_1.pinned_to_tree && !k_rel_1.pinned_to_tree && !k_bin_1.pinned_to_tree);
+
+        // Editing `xtask/tests/it_gate/...` invalidates ONLY `xtask::it_gate`.
+        write(
+            root,
+            "xtask/tests/it_gate/main.rs",
+            "#[path = \"../common/mod.rs\"] mod common;\nconst GATE_DOC: &str = \"GATE_ONLY.md\";\n#[test] fn gate_ok() { assert_eq!(common::helper(), 1); /* edited */ }\n",
+        );
+        let (head2, tree2, idx2) = commit_all(root, "edit it_gate only");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        assert_ne!(
+            k_gate_1.content_key,
+            compute_subblock_key(&ctx2, &gate_nextest).unwrap()
+        );
+        assert_ne!(
+            k_gate_t3_1.content_key,
+            compute_subblock_key(&ctx2, &gate_t3).unwrap()
+        );
+        assert_eq!(
+            k_rel_1.content_key,
+            compute_subblock_key(&ctx2, &release_nextest).unwrap()
+        );
+        assert_eq!(
+            k_rel_t3_1.content_key,
+            compute_subblock_key(&ctx2, &release_t3).unwrap()
+        );
+        assert_eq!(
+            k_bin_1.content_key,
+            compute_subblock_key(&ctx2, &bin_nextest).unwrap()
+        );
+
+        // Unowned literal read only by `it_gate` invalidates ONLY `it_gate`.
+        let k_gate_2 = compute_subblock_key(&ctx2, &gate_nextest).unwrap();
+        write(root, "GATE_ONLY.md", "# gate doc v2\n");
+        let (head3, tree3, idx3) = commit_all(root, "edit GATE_ONLY.md");
+        let ctx3 = SubblockKeyContext {
+            head: &head3,
+            tree: &tree3,
+            tree_index: &idx3,
+            ..ctx2
+        };
+        assert_ne!(
+            k_gate_2,
+            compute_subblock_key(&ctx3, &gate_nextest).unwrap()
+        );
+        assert_eq!(
+            k_rel_1.content_key,
+            compute_subblock_key(&ctx3, &release_nextest).unwrap()
+        );
+    }
+
+    #[test]
+    fn per_binary_subblock_keys_invalidate_on_shared_src_and_fail_closed_on_missing_dep_info() {
+        let (dir, workspace, head1, tree1, idx1) = make_multi_binary_fixture_repo();
+        let root = dir.path();
+        let gate_nextest = binary_rust_spec("xtask", Some("it_gate"), SubblockSuite::T2, false);
+        let release_nextest =
+            binary_rust_spec("xtask", Some("it_release"), SubblockSuite::T2, false);
+        let bin_nextest = binary_rust_spec("xtask", Some("bin/xtask"), SubblockSuite::T2, false);
+        let rust_inputs = write_multi_binary_dep_info(root, true, true, true);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let k_gate_1 = compute_subblock_key(&ctx1, &gate_nextest).unwrap();
+        let k_rel_1 = compute_subblock_key(&ctx1, &release_nextest).unwrap();
+        let k_bin_1 = compute_subblock_key(&ctx1, &bin_nextest).unwrap();
+
+        // Shared `xtask/tests/common/mod.rs` invalidates BOTH integration binaries, not `bin/xtask`.
+        write(
+            root,
+            "xtask/tests/common/mod.rs",
+            "pub fn helper() -> u32 { 2 }\n",
+        );
+        let (head2, tree2, idx2) = commit_all(root, "edit shared tests/common");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        let k_gate_2 = compute_subblock_key(&ctx2, &gate_nextest).unwrap();
+        let k_rel_2 = compute_subblock_key(&ctx2, &release_nextest).unwrap();
+        assert_ne!(k_gate_1, k_gate_2);
+        assert_ne!(k_rel_1, k_rel_2);
+        assert_eq!(k_bin_1, compute_subblock_key(&ctx2, &bin_nextest).unwrap());
+
+        // `xtask/src/main.rs` invalidates ALL binaries of `xtask`.
+        write(root, "xtask/src/main.rs", "fn main() { let _ = 42; }\n");
+        let (head3, tree3, idx3) = commit_all(root, "edit xtask src");
+        let ctx3 = SubblockKeyContext {
+            head: &head3,
+            tree: &tree3,
+            tree_index: &idx3,
+            ..ctx2
+        };
+        assert_ne!(
+            k_gate_2,
+            compute_subblock_key(&ctx3, &gate_nextest).unwrap()
+        );
+        assert_ne!(
+            k_rel_2,
+            compute_subblock_key(&ctx3, &release_nextest).unwrap()
+        );
+        assert_ne!(k_bin_1, compute_subblock_key(&ctx3, &bin_nextest).unwrap());
+
+        // Missing dep-info for `it_release` fails closed ONLY for `it_release`.
+        let partial_inputs = write_multi_binary_dep_info(root, true, true, false);
+        let ctx_partial = SubblockKeyContext {
+            rust_inputs: Some(&partial_inputs),
+            ..ctx3
+        };
+        assert!(
+            !compute_subblock_key_detailed(&ctx_partial, &gate_nextest)
+                .unwrap()
+                .pinned_to_tree
+        );
+        assert!(
+            !compute_subblock_key_detailed(&ctx_partial, &bin_nextest)
+                .unwrap()
+                .pinned_to_tree
+        );
+        assert!(
+            compute_subblock_key_detailed(&ctx_partial, &release_nextest)
+                .unwrap()
+                .pinned_to_tree
+        );
+
+        // Missing dep-info for `bin/xtask` fails closed for ALL binaries.
+        let no_bin_inputs = write_multi_binary_dep_info(root, false, true, true);
+        let ctx_no_bin = SubblockKeyContext {
+            rust_inputs: Some(&no_bin_inputs),
+            ..ctx3
+        };
+        for spec in [&gate_nextest, &release_nextest, &bin_nextest] {
+            assert!(
+                compute_subblock_key_detailed(&ctx_no_bin, spec)
+                    .unwrap()
+                    .pinned_to_tree
+            );
+        }
     }
 }

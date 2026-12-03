@@ -720,3 +720,161 @@ fn t3_verify_conformance_checks_phases_1_2_junits_and_case_logs() {
     let red = ws.xtask(&verify_args);
     assert_ne!(red.code, 0, "failed case-log check must fail verification");
 }
+
+fn synthetic_multi_binary_xtask_workspace() -> (Workspace, String, String, String) {
+    let ws = Workspace::from_fixture("empty");
+    ws.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"xtask\"]\nresolver = \"2\"\n",
+    );
+    ws.write(
+        "xtask/Cargo.toml",
+        b"[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws.write("xtask/src/main.rs", b"fn main() {}\n");
+    ws.write(
+        "xtask/tests/it_gate/main.rs",
+        b"#[test]\nfn gate_case() {}\n",
+    );
+    ws.write(
+        "xtask/tests/it_release/main.rs",
+        b"#[test]\nfn release_case() {}\n",
+    );
+    ws.write(".gitignore", b"/target\n/records\n/gate.key\n");
+    ws.git(&["init", "-q", "-b", "main"]);
+    ws.git(&["config", "user.email", "test@goodfetch.dev"]);
+    ws.git(&["config", "user.name", "Test User"]);
+    ws.git(&["add", "-A"]);
+    ws.git(&["commit", "-q", "-m", "initial multi-binary xtask"]);
+    let head1 = ws.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let canonical = std::fs::canonicalize(ws.path()).unwrap();
+    let deps_dir = canonical.join("target/debug/deps");
+    std::fs::create_dir_all(&deps_dir).unwrap();
+    std::fs::write(
+        deps_dir.join("xtask-0001.d"),
+        format!("xtask: {}\n", canonical.join("xtask/src/main.rs").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        deps_dir.join("it_gate-0002.d"),
+        format!(
+            "it_gate: {}\n",
+            canonical.join("xtask/tests/it_gate/main.rs").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        deps_dir.join("it_release-0003.d"),
+        format!(
+            "it_release: {}\n",
+            canonical.join("xtask/tests/it_release/main.rs").display()
+        ),
+    )
+    .unwrap();
+
+    let records_s = ws.path().join("records").to_str().unwrap().to_owned();
+    let key_path = ws.path().join("gate.key");
+    std::fs::write(&key_path, format!("{TEST_KEY_HEX}\n")).unwrap();
+    let key_s = key_path.to_str().unwrap().to_owned();
+    (ws, head1, records_s, key_s)
+}
+
+#[test]
+fn t3_phase_plan_and_record_reuse_unaffected_binaries_in_multi_binary_crate() {
+    let (ws, head1, records_s, key_s) = synthetic_multi_binary_xtask_workspace();
+    let run_cli = |subcmd: &str, head: &str, extra: &[&str]| {
+        let out = t3_phase_cli(&ws, subcmd, &records_s, &key_s, head, extra);
+        assert_eq!(out.code, 0, "{subcmd} stderr: {}", out.stderr);
+        out
+    };
+
+    let junit_1 = ws.path().join("target/t3-junit-1/nextest-t3");
+    std::fs::create_dir_all(&junit_1).unwrap();
+    std::fs::write(
+        junit_1.join("nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"3\" failures=\"0\" errors=\"0\">\n",
+            "  <testsuite name=\"xtask::bin/xtask\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"unit_ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"xtask::it_gate\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"gate_case\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"xtask::it_release\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"release_case\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let junit_1_s = junit_1.to_str().unwrap().to_owned();
+    let rec1 = run_cli(
+        "phase-record",
+        &head1,
+        &[
+            "--exit-status",
+            "0",
+            "--now",
+            "1800000000",
+            "--junit-dir",
+            &junit_1_s,
+        ],
+    );
+    assert!(rec1.stdout.contains("l1_recorded=3"), "{}", rec1.stdout);
+
+    ws.write(
+        "xtask/tests/it_gate/main.rs",
+        b"#[test]\nfn gate_case() { assert_eq!(1 + 1, 2); }\n",
+    );
+    ws.git(&["add", "xtask/tests/it_gate/main.rs"]);
+    ws.git(&["commit", "-q", "-m", "edit it_gate only"]);
+    let head2 = ws.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let junit_2 = ws.path().join("target/t3-junit-2/nextest-t3");
+    let junit_2_s = junit_2.to_str().unwrap().to_owned();
+    let plan2 = run_cli(
+        "phase-plan",
+        &head2,
+        &["--now", "1800000060", "--restore-junit", &junit_2_s],
+    );
+    for needle in [
+        "action=run",
+        "reused=2",
+        "missing=1",
+        "restored_junit_files=2",
+        "missing_crates=xtask",
+        "missing_targets=xtask::it_gate",
+    ] {
+        assert!(
+            plan2.stdout.contains(needle),
+            "missing `{needle}`:\n{}",
+            plan2.stdout
+        );
+    }
+
+    std::fs::write(
+        junit_2.join("nextest-t3.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"1\" failures=\"0\" errors=\"0\"><testsuite name=\"xtask::it_gate\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"gate_case\" time=\"0.01\"/></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    let rec2 = run_cli(
+        "phase-record",
+        &head2,
+        &[
+            "--exit-status",
+            "0",
+            "--targets",
+            "xtask::it_gate",
+            "--now",
+            "1800000120",
+            "--junit-dir",
+            &junit_2_s,
+        ],
+    );
+    assert!(rec2.stdout.contains("l1_recorded=1"), "{}", rec2.stdout);
+
+    let plan3 = run_cli("phase-plan", &head2, &["--now", "1800000180"]);
+    assert!(
+        plan3.stdout.contains("action=reuse")
+            && plan3.stdout.contains("reused=3")
+            && plan3.stdout.contains("missing=0"),
+        "{}",
+        plan3.stdout
+    );
+}

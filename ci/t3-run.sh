@@ -333,11 +333,14 @@ snapshot_phase_junit() {
 }
 
 # Runs nextest against the prebuilt workspace metadata without invoking Cargo.
-# Package selection (`missing_crates`) is folded into `-E` as `package(=...)`.
+# Target selection (`missing_targets`) folds crate-level tokens (`<crate>`) into
+# `package(=...)` and per-binary tokens (`<crate>::<bin>`) into `binary_id(=...)`
+# (mapping `<crate>::lib/crate` to `binary_id(=<crate>)`).
 run_prebuilt_nextest() {
   local profile=$1
   local filter_expr=${2:-}
-  local missing_crates=${3:-}
+  local missing_targets=${3:-}
+  local allow_no_tests=${4:-false}
   local nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
   local args=(
     nextest run
@@ -345,20 +348,30 @@ run_prebuilt_nextest() {
     --cargo-metadata "$GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA"
     -P "$profile"
   )
+  if [[ $allow_no_tests == true ]]; then
+    args+=(--no-tests=pass)
+  fi
   if [[ -n ${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-} && -s ${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-} ]]; then
     args+=(--tool-config-file "goodfetch:$GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG")
   fi
-  local pkg_filter="" krate
-  if [[ -n $missing_crates ]]; then
-    for krate in $missing_crates; do
-      pkg_filter="${pkg_filter:+$pkg_filter | }package(=$krate)"
+  local target_filter="" target clause
+  if [[ -n $missing_targets ]]; then
+    for target in $missing_targets; do
+      if [[ $target == *"::lib/crate" ]]; then
+        clause="binary_id(=${target%::lib/crate})"
+      elif [[ $target == *"::"* ]]; then
+        clause="binary_id(=$target)"
+      else
+        clause="package(=$target)"
+      fi
+      target_filter="${target_filter:+$target_filter | }$clause"
     done
   fi
   local combined_filter=""
-  if [[ -n $pkg_filter && -n $filter_expr ]]; then
-    combined_filter="($pkg_filter) & ($filter_expr)"
-  elif [[ -n $pkg_filter ]]; then
-    combined_filter="$pkg_filter"
+  if [[ -n $target_filter && -n $filter_expr ]]; then
+    combined_filter="($target_filter) & ($filter_expr)"
+  elif [[ -n $target_filter ]]; then
+    combined_filter="$target_filter"
   elif [[ -n $filter_expr ]]; then
     combined_filter="$filter_expr"
   fi
@@ -456,6 +469,7 @@ t3_phase_record() {
   local dest=$3
   local crates=${4:-}
   local stress_base=${5:-}
+  local targets=${6:-}
   local args=(
     gate t3 phase-record
     --records "$records"
@@ -473,6 +487,9 @@ t3_phase_record() {
   fi
   if [[ -n $crates ]]; then
     args+=(--crates "$crates")
+  fi
+  if [[ -n $targets ]]; then
+    args+=(--targets "$targets")
   fi
   if [[ -n $stress_base ]]; then
     args+=(--stress-base "$stress_base")
@@ -519,10 +536,12 @@ ensure_t3_listings() {
 
 run_nextest_t3() {
   local dest="$t3_junit_dir/nextest-t3"
-  local plan_out="" action="run" missing_crates="" exclude_expr="" reason=""
+  local plan_out="" action="run" reused="0" missing_crates="" missing_targets="" exclude_expr="" reason=""
   if plan_out=$(t3_phase_plan "nextest-t3" "$dest"); then
     action=$(output_value action "$plan_out")
+    reused=$(output_value reused "$plan_out" 2>/dev/null || printf '0')
     missing_crates=$(output_value missing_crates "$plan_out")
+    missing_targets=$(output_value missing_targets "$plan_out" 2>/dev/null || printf '%s' "$missing_crates")
     exclude_expr=$(output_value resume_exclude_expr "$plan_out")
     reason=$(output_value reason "$plan_out")
   else
@@ -544,10 +563,15 @@ run_nextest_t3() {
     filter_expr="($filter_expr) & ($exclude_expr)"
   fi
 
+  local allow_no_tests=false
+  if [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); then
+    allow_no_tests=true
+  fi
+
   local status=0
-  run_prebuilt_nextest "t3" "$filter_expr" "$missing_crates" || status=$?
+  run_prebuilt_nextest "t3" "$filter_expr" "$missing_targets" "$allow_no_tests" || status=$?
   snapshot_phase_junit "nextest-t3"
-  record_t3_phase "nextest-t3" "$status" "$dest" "$missing_crates"
+  record_t3_phase "nextest-t3" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
 }
 
@@ -636,10 +660,12 @@ run_visual_docs() {
 
 run_docker_sinks() {
   local dest="$t3_junit_dir/docker-sinks"
-  local plan_out="" action="run" missing_crates="" exclude_expr="" reason=""
+  local plan_out="" action="run" reused="0" missing_crates="" missing_targets="" exclude_expr="" reason=""
   if plan_out=$(t3_phase_plan "docker-sinks" "$dest"); then
     action=$(output_value action "$plan_out")
+    reused=$(output_value reused "$plan_out" 2>/dev/null || printf '0')
     missing_crates=$(output_value missing_crates "$plan_out")
+    missing_targets=$(output_value missing_targets "$plan_out" 2>/dev/null || printf '%s' "$missing_crates")
     exclude_expr=$(output_value resume_exclude_expr "$plan_out")
     reason=$(output_value reason "$plan_out")
   else
@@ -650,10 +676,15 @@ run_docker_sinks() {
     return 0
   fi
 
+  local allow_no_tests=false
+  if [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); then
+    allow_no_tests=true
+  fi
+
   local status=0
-  run_prebuilt_nextest "container" "$exclude_expr" "$missing_crates" || status=$?
+  run_prebuilt_nextest "container" "$exclude_expr" "$missing_targets" "$allow_no_tests" || status=$?
   snapshot_phase_junit "docker-sinks"
-  record_t3_phase "docker-sinks" "$status" "$dest" "$missing_crates"
+  record_t3_phase "docker-sinks" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
 }
 

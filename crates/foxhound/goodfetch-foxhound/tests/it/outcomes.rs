@@ -66,7 +66,10 @@ fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
             "datasets": [{ "name": "items" }],
             "settings": crate::fetch_tiers::settings(
                 &proving_ground,
-                &json!({ "fetch": { "tier": "http" } }),
+                &json!({
+                    "fetch": { "tier": "http" },
+                    "politeness": { "domain": { "delay": 0 } },
+                }),
             ),
             "labels": { "item": {} },
         }),

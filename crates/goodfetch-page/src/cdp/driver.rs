@@ -93,9 +93,10 @@ use self::page_reader::PageReader;
 use self::permit_waits::PermitWaits;
 use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
 pub(crate) use self::targets::{mouse_event, pointer_click};
-use super::borrowed::{self, CdpUrl};
+use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
 use super::launch::{Launcher, Window, launch};
+use super::provider_limits::{ProviderLimits, ProviderPermit};
 use super::{FrameId, TargetId};
 use crate::browser_run::BrowserRun;
 use crate::egress_relay::EgressRelay;
@@ -304,6 +305,17 @@ pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 /// page script can read, as the Proving ground's CDP probe checks.
 const GUARD_MARKER: &str = "globalThis.__goodfetch_guard__ = true;";
 
+/// Whether the engine alone drives a browser or other code may also read and
+/// drive it (ADRs 0056 and 0114).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserOwnership {
+    /// Only the engine drives this browser (launched, local CDP, or exclusive `cdp_url`).
+    Exclusive,
+    /// Other code may also drive this browser (`running_browser`, `run.borrow()`,
+    /// or non-exclusive `cdp_url`).
+    Shared,
+}
+
 /// Immutable per-browser state shared by every [`Browser`] handle and
 /// referenced weakly by [`WeakBrowser`].
 pub(crate) struct BrowserShared {
@@ -324,6 +336,8 @@ pub(crate) struct BrowserShared {
     /// from a crash; a Borrowed browser's ended connection is its quit
     /// (spec #594's decision 11).
     launched: bool,
+    /// Whether other code may also drive this browser (ADRs 0056 and 0114).
+    ownership: BrowserOwnership,
     /// Whether this browser uses its default browser context (a Borrowed
     /// browser or a profile-directory launch), where `Target.createTarget`
     /// omits `browserContextId`.
@@ -480,6 +494,7 @@ impl Browser {
             process: None,
             closing: CancellationToken::new(),
             launched: true,
+            ownership: BrowserOwnership::Exclusive,
             default_context: false,
             local_cdp: false,
             state: Arc::default(),
@@ -1589,8 +1604,11 @@ impl Connect for Behind {
 
 /// Where a [`BorrowedBrowser`]'s CDP connection comes from.
 pub(crate) enum BorrowedSource {
-    /// A `cdp_url` WebSocket address (ADRs 0056 and 0115).
+    /// A `cdp_url` address (ADRs 0056 and 0115), governed by per-provider
+    /// Politeness limits (ADRs 0040, 0053, 0088).
     CdpUrl(CdpUrl),
+    /// A person's consented running browser (`running_browser`, ADR 0056).
+    RunningBrowser(CdpUrl),
     /// A client-relayed browser over `run.borrow()` (ADRs 0056 and 0089).
     Relayed {
         owner: TaskOwner,
@@ -1604,6 +1622,7 @@ pub(crate) enum BorrowedSource {
 
 enum BorrowedOrigin {
     CdpUrl(CdpUrl),
+    RunningBrowser(CdpUrl),
     Relayed {
         connection: Connection,
         label: String,
@@ -1629,6 +1648,9 @@ pub(crate) struct BorrowedBrowser {
     /// the loss (fix queue 104: each such call waited `timeout.close`).
     exit: watch::Receiver<Option<BrowserExit>>,
     connected: OnceCell<Browser>,
+    /// Cloud-browser provider Politeness Permit held for this `cdp_url`
+    /// Session's lifetime (ADRs 0040, 0053, 0088; #743).
+    provider_permit: Mutex<Option<ProviderPermit>>,
 }
 
 impl BorrowedBrowser {
@@ -1637,6 +1659,10 @@ impl BorrowedBrowser {
             BorrowedSource::CdpUrl(cdp_url) => (
                 run.identity.owner().child(),
                 BorrowedOrigin::CdpUrl(cdp_url),
+            ),
+            BorrowedSource::RunningBrowser(cdp_url) => (
+                run.identity.owner().child(),
+                BorrowedOrigin::RunningBrowser(cdp_url),
             ),
             BorrowedSource::Relayed {
                 owner,
@@ -1655,6 +1681,7 @@ impl BorrowedBrowser {
             state,
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
+            provider_permit: Mutex::new(None),
         }
     }
 
@@ -1734,7 +1761,22 @@ impl BorrowedBrowser {
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting: the connection still ends.
+    /// Releases any held cloud-browser provider Politeness Permit synchronously
+    /// (called when a `cdp_url` Session closes so waiting Runs wake immediately)
+    /// and closes the engine's connection for single-Session `cdp_url` browsers.
+    pub(crate) async fn release_provider_permit(&self) {
+        if let Some(permit) = self.provider_permit.lock().await.take() {
+            permit.release().await;
+        }
+        if matches!(self.source, BorrowedOrigin::CdpUrl(_)) {
+            self.owner.stop().await;
+        }
+    }
+
     pub(crate) async fn stop(&self) {
+        if let Some(permit) = self.provider_permit.lock().await.take() {
+            permit.release().await;
+        }
         self.owner.stop().await;
     }
 
@@ -1762,56 +1804,7 @@ impl BorrowedBrowser {
 impl Connect for BorrowedBrowser {
     async fn connect(&self) -> Result<Browser, CallError> {
         self.connected
-            .get_or_try_init(|| async {
-                let tasks = self.run.identity.starting_on(&self.owner);
-                let (connection, address) = match &self.source {
-                    BorrowedOrigin::CdpUrl(cdp_url) => {
-                        let connection = borrowed::connect((&self.run, &tasks), cdp_url).await?;
-                        (connection, cdp_url.address())
-                    }
-                    BorrowedOrigin::Relayed { connection, label } => {
-                        (connection.clone(), label.clone())
-                    }
-                    BorrowedOrigin::Local(ws_url) => (
-                        borrowed::connect_local((&self.run, &tasks), ws_url).await?,
-                        ws_url.clone(),
-                    ),
-                };
-                let mut browser = Browser::new(BrowserShared {
-                    id: BrowserId::next(),
-                    connection,
-                    exit: self.exit.clone(),
-                    executable: address,
-                    identity: None,
-                    product: None,
-                    process: None,
-                    closing: self.owner.child_token(),
-                    launched: false,
-                    default_context: self.is_borrowed(),
-                    local_cdp: !self.is_borrowed(),
-                    state: Arc::clone(&self.state),
-                    root_fell_behind: CancellationToken::new(),
-                    deadlines: Deadlines::of(&self.run.identity),
-                    work: self.run.identity.metrics().counted_work().clone(),
-                });
-                // The first answer says a browser speaks CDP there.
-                let version = browser
-                    .send(None, &browser::GetVersionParams {}, &browser.launching())
-                    .await
-                    .map_err(|error| self.map_open_failure(error))?;
-                browser.set_product(Arc::from(version.product));
-                // Local WebSocket endpoints (Lightpanda, issue 1653) do not
-                // host service workers and ignore `Target.setAutoAttach`'s
-                // target filter, which would auto-attach an extra session to
-                // every page target and siphon `Page.*`/`Network.*` events.
-                if self.is_borrowed() {
-                    browser
-                        .start_target_watchers(&tasks)
-                        .await
-                        .map_err(|error| self.map_open_failure(error))?;
-                }
-                Ok(browser)
-            })
+            .get_or_try_init(|| self.connect_once())
             .await
             .cloned()
     }
@@ -1826,11 +1819,348 @@ impl Connect for BorrowedBrowser {
 }
 
 impl BorrowedBrowser {
+    async fn connect_once(&self) -> Result<Browser, CallError> {
+        let tasks = self.run.identity.starting_on(&self.owner);
+        let (connection, address, ownership, mut permit, cdp_probe) =
+            self.open_origin(&tasks).await?;
+        let mut browser = Browser::new(BrowserShared {
+            id: BrowserId::next(),
+            connection,
+            exit: self.exit.clone(),
+            executable: address,
+            identity: None,
+            product: None,
+            process: None,
+            closing: self.owner.child_token(),
+            launched: false,
+            ownership,
+            default_context: self.is_borrowed(),
+            local_cdp: !self.is_borrowed(),
+            state: Arc::clone(&self.state),
+            root_fell_behind: CancellationToken::new(),
+            deadlines: Deadlines::of(&self.run.identity),
+            work: self.run.identity.metrics().counted_work().clone(),
+        });
+        let product = if let Some((cdp_url, connected)) = cdp_probe {
+            match self.verify_cdp_browser(&browser, cdp_url, &connected).await {
+                Ok(product) => product,
+                Err(err) => {
+                    if let Some(held) = permit.take() {
+                        held.abandoned().await;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            browser
+                .send(None, &browser::GetVersionParams {}, &browser.launching())
+                .await
+                .map_err(|error| self.map_open_failure(error))?
+                .product
+        };
+        browser.set_product(Arc::from(product));
+        // Local WebSocket endpoints (Lightpanda, issue 1653) do not host
+        // service workers and ignore `Target.setAutoAttach`'s target filter,
+        // which would auto-attach an extra session to every page target and
+        // siphon `Page.*`/`Network.*` events.
+        if self.is_borrowed()
+            && let Err(error) = browser.start_target_watchers(&tasks).await
+        {
+            if let Some(held) = permit.take() {
+                held.abandoned().await;
+            }
+            return Err(self.map_open_failure(error));
+        }
+        if let Some(held) = permit {
+            *self.provider_permit.lock().await = Some(held);
+        }
+        Ok(browser)
+    }
+
+    async fn open_origin<'a>(
+        &'a self,
+        tasks: &RunIdentity,
+    ) -> Result<
+        (
+            Connection,
+            String,
+            BrowserOwnership,
+            Option<ProviderPermit>,
+            Option<(&'a CdpUrl, ConnectedBorrowed)>,
+        ),
+        CallError,
+    > {
+        match &self.source {
+            BorrowedOrigin::CdpUrl(cdp_url) => {
+                let settings = self
+                    .run
+                    .identity
+                    .settings()
+                    .map(goodfetch_engine::settings::RunSettings::resolved);
+                let mut permit = if !cdp_url.is_browser_instance()
+                    && let Some(limits) = ProviderLimits::open(
+                        &self.run,
+                        settings,
+                        &cdp_url.url,
+                        &cdp_url.headers,
+                        self.owner.child_token(),
+                    )
+                    .await
+                {
+                    limits.take().await
+                } else {
+                    None
+                };
+                let connected = match borrowed::connect((&self.run, tasks), cdp_url).await {
+                    Ok(connected) => connected,
+                    Err(ConnectError::RateLimited(err)) => {
+                        if let Some(held) = permit.take() {
+                            held.refused().await;
+                        }
+                        return Err(err);
+                    }
+                    Err(ConnectError::Other(err)) => {
+                        if let Some(held) = permit.take() {
+                            held.abandoned().await;
+                        }
+                        return Err(err);
+                    }
+                };
+                let conn = connected.connection.clone();
+                let ownership = if cdp_url.exclusive {
+                    BrowserOwnership::Exclusive
+                } else {
+                    BrowserOwnership::Shared
+                };
+                Ok((
+                    conn,
+                    cdp_url.address(),
+                    ownership,
+                    permit,
+                    Some((cdp_url, connected)),
+                ))
+            }
+            BorrowedOrigin::RunningBrowser(cdp_url) => {
+                let connected = borrowed::connect((&self.run, tasks), cdp_url)
+                    .await
+                    .map_err(ConnectError::into_error)?;
+                let conn = connected.connection.clone();
+                Ok((
+                    conn,
+                    cdp_url.address(),
+                    BrowserOwnership::Shared,
+                    None,
+                    Some((cdp_url, connected)),
+                ))
+            }
+            BorrowedOrigin::Relayed { connection, label } => Ok((
+                connection.clone(),
+                label.clone(),
+                BrowserOwnership::Shared,
+                None,
+                None,
+            )),
+            BorrowedOrigin::Local(ws_url) => Ok((
+                borrowed::connect_local((&self.run, tasks), ws_url).await?,
+                ws_url.clone(),
+                BrowserOwnership::Exclusive,
+                None,
+                None,
+            )),
+        }
+    }
+
+    /// Verifies `Browser.getVersion` and browser-target identity on a `cdp_url`
+    /// WebSocket, returning ADR 0115's `cdp_url_not_browser`,
+    /// `cdp_url_unreachable`, or `deadline_exceeded` naming the sanitized URL.
+    async fn verify_cdp_browser(
+        &self,
+        browser: &Browser,
+        cdp_url: &CdpUrl,
+        connected: &ConnectedBorrowed,
+    ) -> Result<String, CallError> {
+        let product = self.verify_cdp_version(browser, cdp_url, connected).await?;
+        self.verify_browser_target(browser, cdp_url, connected)
+            .await?;
+        Ok(product)
+    }
+
+    fn remaining_launch_budget(
+        &self,
+        connected: &ConnectedBorrowed,
+        address: &str,
+    ) -> Result<Duration, CallError> {
+        let clock = self.run.identity.clock();
+        let elapsed = clock.now().saturating_duration_since(connected.started);
+        let limit = connected.deadline.duration().saturating_sub(elapsed);
+        if limit.is_zero() {
+            return Err(borrowed::cdp_deadline_exceeded(
+                &connected.deadline,
+                elapsed,
+                address,
+            ));
+        }
+        Ok(limit)
+    }
+
+    async fn verify_cdp_version(
+        &self,
+        browser: &Browser,
+        cdp_url: &CdpUrl,
+        connected: &ConnectedBorrowed,
+    ) -> Result<String, CallError> {
+        let clock = self.run.identity.clock();
+        let address = cdp_url.address();
+        let layer = cdp_url.origin.layer;
+        let limit = self.remaining_launch_budget(connected, &address)?;
+        let version = match browser
+            .connection
+            .send(None, &browser::GetVersionParams {}, limit)
+            .await
+        {
+            Ok(version) => version,
+            Err(Failure::TimedOut { .. }) => {
+                return Err(borrowed::cdp_deadline_exceeded(
+                    &connected.deadline,
+                    clock.now().saturating_duration_since(connected.started),
+                    &address,
+                ));
+            }
+            Err(Failure::Refused { message, .. }) => {
+                let browser_url =
+                    borrowed::probe_browser_url(&connected.probe_target, &clock).await;
+                return Err(borrowed::not_browser(
+                    &address,
+                    layer,
+                    format!("CDP refused `Browser.getVersion`: {message}"),
+                    browser_url,
+                ));
+            }
+            Err(Failure::Disconnected) => {
+                return Err(borrowed::unreachable(
+                    &address,
+                    layer,
+                    goodfetch_protocol::page::cdp_url::CdpUrlConnectFailure::ConnectionReset,
+                    "connection closed before `Browser.getVersion` answered",
+                ));
+            }
+            Err(other) => {
+                let browser_url =
+                    borrowed::probe_browser_url(&connected.probe_target, &clock).await;
+                return Err(borrowed::not_browser(
+                    &address,
+                    layer,
+                    format!("unexpected CDP response to `Browser.getVersion`: {other}"),
+                    browser_url,
+                ));
+            }
+        };
+        if !borrowed::is_supported_browser_product(&version.product) {
+            let browser_url = borrowed::probe_browser_url(&connected.probe_target, &clock).await;
+            return Err(borrowed::not_browser(
+                &address,
+                layer,
+                format!("unsupported product `{}`", version.product),
+                browser_url,
+            ));
+        }
+        Ok(version.product)
+    }
+
+    async fn verify_browser_target(
+        &self,
+        browser: &Browser,
+        cdp_url: &CdpUrl,
+        connected: &ConnectedBorrowed,
+    ) -> Result<(), CallError> {
+        let clock = self.run.identity.clock();
+        let address = cdp_url.address();
+        let layer = cdp_url.origin.layer;
+        let ctx_limit = self.remaining_launch_budget(connected, &address)?;
+        // `Target.getBrowserContexts` is a browser-target-only CDP command:
+        // Chromium, `CertifiedFakeCdp`, and cloud browser endpoints answer it
+        // on a browser target, while `page`, `worker`, and `node` targets
+        // refuse it (ADR 0115).
+        match browser
+            .connection
+            .send(None, &target::GetBrowserContextsParams {}, ctx_limit)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Failure::TimedOut { .. }) => Err(borrowed::cdp_deadline_exceeded(
+                &connected.deadline,
+                clock.now().saturating_duration_since(connected.started),
+                &address,
+            )),
+            Err(Failure::Disconnected) => Err(borrowed::unreachable(
+                &address,
+                layer,
+                goodfetch_protocol::page::cdp_url::CdpUrlConnectFailure::ConnectionReset,
+                "connection closed before browser target check answered",
+            )),
+            Err(Failure::Refused { message, .. }) => {
+                let observed = self
+                    .describe_non_browser_target(browser, connected, &message.to_string())
+                    .await;
+                let browser_url =
+                    borrowed::probe_browser_url(&connected.probe_target, &clock).await;
+                Err(borrowed::not_browser(
+                    &address,
+                    layer,
+                    observed,
+                    browser_url,
+                ))
+            }
+            Err(other) => {
+                let browser_url =
+                    borrowed::probe_browser_url(&connected.probe_target, &clock).await;
+                Err(borrowed::not_browser(
+                    &address,
+                    layer,
+                    format!("not a browser target: {other}"),
+                    browser_url,
+                ))
+            }
+        }
+    }
+
+    async fn describe_non_browser_target(
+        &self,
+        browser: &Browser,
+        connected: &ConnectedBorrowed,
+        refusal: &str,
+    ) -> String {
+        let address = &browser.executable;
+        if let Ok(limit) = self.remaining_launch_budget(connected, address)
+            && let Ok(info) = browser
+                .connection
+                .send(
+                    None,
+                    &target::GetTargetInfoParams { target_id: None },
+                    limit,
+                )
+                .await
+            && !info.target_info.r#type.is_empty()
+            && info.target_info.r#type != "browser"
+        {
+            return format!(
+                "CDP `{}` target (expected a `browser` target)",
+                info.target_info.r#type
+            );
+        }
+        if connected.ws_path.starts_with("/devtools/page/") {
+            "CDP `page` target (expected a `browser` target)".to_owned()
+        } else {
+            format!("not a browser target (`Target.getBrowserContexts` refused: {refusal})")
+        }
+    }
+
     /// Maps a connection drop during `Opening` on a `cdp_url` or
     /// `running_browser` to `cdp_url_unreachable` (ADRs 0056 and 0115; #742).
     fn map_open_failure(&self, error: CallError) -> CallError {
-        let BorrowedOrigin::CdpUrl(cdp_url) = &self.source else {
-            return error;
+        let cdp_url = match &self.source {
+            BorrowedOrigin::CdpUrl(cdp_url) | BorrowedOrigin::RunningBrowser(cdp_url) => cdp_url,
+            BorrowedOrigin::Relayed { .. } | BorrowedOrigin::Local(_) => return error,
         };
         if error.code() == goodfetch_protocol::page::BROWSER_LAUNCH_FAILED.name
             || error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
@@ -2053,6 +2383,7 @@ impl Connect for LocalBrowser {
                     process: launched.process,
                     closing: attempt,
                     launched: true,
+                    ownership: BrowserOwnership::Exclusive,
                     default_context: self.profile.is_some(),
                     local_cdp: false,
                     state: Arc::clone(&self.state),
@@ -2824,7 +3155,8 @@ impl PageDriver {
     pub(crate) fn access_info(&self) -> PageAccessInfo<'_> {
         PageAccessInfo {
             borrowed: !self.browser.launched,
-            other_code_may_read: !self.browser.launched || *self.other_code.borrow() > 0,
+            other_code_may_read: self.browser.ownership == BrowserOwnership::Shared
+                || *self.other_code.borrow() > 0,
             browser_context_id: &self.context,
         }
     }

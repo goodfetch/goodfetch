@@ -74,7 +74,7 @@ use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, TIMEO
 use secrecy::{ExposeSecret as _, SecretString};
 
 use self::limits::{Account, ProxyLimits};
-pub(crate) use self::limits::{ProxyPermit, TABLES};
+pub(crate) use self::limits::{ProxyPermit, TABLES, taken as take_politeness_permit};
 pub use self::party::{Answer, Party, party};
 pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
 use self::relay::{Credentials, Mode, Relay, basic};

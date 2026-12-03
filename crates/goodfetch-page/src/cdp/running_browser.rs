@@ -91,6 +91,7 @@ pub(crate) async fn discover(
         data_dir,
         cdp_url: CdpUrl {
             url: ws_url,
+            headers: std::collections::BTreeMap::new(),
             // `DevToolsActivePort` always points to the person's consented
             // local browser on loopback (never an arbitrary URL chosen by a
             // model or Recipe; model/Recipe approval ran before discovery).
@@ -98,6 +99,7 @@ pub(crate) async fn discover(
                 layer: SettingsLayer::UserConfiguration,
                 acting_for_model: false,
             },
+            exclusive: false,
         },
     })
 }

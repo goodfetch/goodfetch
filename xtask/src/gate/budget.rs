@@ -368,9 +368,12 @@ pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) 
     let tlc_workers = (cores / 2).clamp(1, 12);
     let tlc_heap_mb = mem_gib.saturating_mul(256).clamp(512, 16_384);
 
-    // Miri & Loom: bounded build jobs and libtest threads within CPU & RAM caps.
+    // Miri & Loom: bounded build jobs and libtest threads within CPU & RAM caps,
+    // capped at `cores / 4` (clamped 1..=8) so both fit concurrently beside a
+    // `cores / 2` heavy host step (`t2-suite`: e.g. `6 + 6 + 12 = 24` on a
+    // 24-core budget) without starving it (`#4379`).
     let ram_cap = usize::try_from((mem_gib / 2).max(1)).unwrap_or(usize::MAX);
-    let formal_cap = (cores / 2).clamp(1, 8).min(ram_cap).max(1);
+    let formal_cap = (cores / 4).clamp(1, 8).min(ram_cap).max(1);
 
     RunnerGrants {
         playwright_workers,
@@ -1477,10 +1480,10 @@ mod tests {
         assert_eq!(g4.pytest_workers, 3);
         assert_eq!(g4.tlc_workers, 2);
         assert_eq!(g4.tlc_heap_mb, 4096);
-        assert_eq!(g4.miri_jobs, 2);
-        assert_eq!(g4.miri_threads, 2);
-        assert_eq!(g4.loom_jobs, 2);
-        assert_eq!(g4.loom_threads, 2);
+        assert_eq!(g4.miri_jobs, 1);
+        assert_eq!(g4.miri_threads, 1);
+        assert_eq!(g4.loom_jobs, 1);
+        assert_eq!(g4.loom_threads, 1);
 
         // 12 cores / 45 GiB (CCX53 shared gate sweet spot)
         let g12 = derive_runner_grants(12, 45);
@@ -1491,10 +1494,10 @@ mod tests {
         assert_eq!(g12.pytest_workers, 8);
         assert_eq!(g12.tlc_workers, 6);
         assert_eq!(g12.tlc_heap_mb, 11_520);
-        assert_eq!(g12.miri_jobs, 6);
-        assert_eq!(g12.miri_threads, 6);
-        assert_eq!(g12.loom_jobs, 6);
-        assert_eq!(g12.loom_threads, 6);
+        assert_eq!(g12.miri_jobs, 3);
+        assert_eq!(g12.miri_threads, 3);
+        assert_eq!(g12.loom_jobs, 3);
+        assert_eq!(g12.loom_threads, 3);
 
         // 20 cores / 76 GiB (overlap threshold)
         let g20 = derive_runner_grants(20, 76);
@@ -1505,10 +1508,17 @@ mod tests {
         assert_eq!(g20.pytest_workers, 12);
         assert_eq!(g20.tlc_workers, 10);
         assert_eq!(g20.tlc_heap_mb, 16_384);
-        assert_eq!(g20.miri_jobs, 8);
-        assert_eq!(g20.miri_threads, 8);
-        assert_eq!(g20.loom_jobs, 8);
-        assert_eq!(g20.loom_threads, 8);
+        assert_eq!(g20.miri_jobs, 5);
+        assert_eq!(g20.miri_threads, 5);
+        assert_eq!(g20.loom_jobs, 5);
+        assert_eq!(g20.loom_threads, 5);
+
+        // 24 cores / 90 GiB (6 + 6 + 12 = 24 so miri + loom never starve t2-suite)
+        let g24 = derive_runner_grants(24, 90);
+        assert_eq!(g24.miri_jobs, 6);
+        assert_eq!(g24.miri_threads, 6);
+        assert_eq!(g24.loom_jobs, 6);
+        assert_eq!(g24.loom_threads, 6);
 
         // 28 cores / 106 GiB (idle CCX53 elastic budget)
         let g28 = derive_runner_grants(28, 106);
@@ -1519,10 +1529,10 @@ mod tests {
         assert_eq!(g28.pytest_workers, 12);
         assert_eq!(g28.tlc_workers, 12);
         assert_eq!(g28.tlc_heap_mb, 16_384);
-        assert_eq!(g28.miri_jobs, 8);
-        assert_eq!(g28.miri_threads, 8);
-        assert_eq!(g28.loom_jobs, 8);
-        assert_eq!(g28.loom_threads, 8);
+        assert_eq!(g28.miri_jobs, 7);
+        assert_eq!(g28.miri_threads, 7);
+        assert_eq!(g28.loom_jobs, 7);
+        assert_eq!(g28.loom_threads, 7);
 
         // Tight RAM (12 cores / 12 GiB) clamps docs page/axe concurrency safely.
         let tight = derive_runner_grants(12, 12);

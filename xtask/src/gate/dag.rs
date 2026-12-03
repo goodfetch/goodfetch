@@ -1304,12 +1304,25 @@ impl<'a> SchedulerState<'a> {
         Ok(())
     }
 
+    fn admission_priority(node: &DagNode) -> u8 {
+        match (node.kind, node.demand.exclusive) {
+            // Critical-path host steps (`docs-site-build`, `t2-suite`, `pre-merge`, etc.)
+            // admit ahead of `Kind::Beside` formal steps (`tlc`/`miri`/`loom`) so formal
+            // checks never starve `t2-suite` of CPU tokens (`#4379`).
+            (Kind::Step, Some(ExclusiveToken::SharedCargoTarget)) => 0,
+            (Kind::Step, _) => 1,
+            (Kind::Beside, _) => 2,
+            (Kind::After, _) => 3,
+        }
+    }
+
     fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<bool, FatalGateError> {
         let mut admitted_any = false;
-        for i in 0..self.nodes.len() {
-            if self.states[i] != NodeState::Pending || self.nodes[i].stage != stage {
-                continue;
-            }
+        let mut candidates: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.states[i] == NodeState::Pending && self.nodes[i].stage == stage)
+            .collect();
+        candidates.sort_by_key(|&i| Self::admission_priority(&self.nodes[i]));
+        for i in candidates {
             let deps_done = self.nodes[i].depends_on.iter().all(|dep| {
                 self.name_to_idx
                     .get(dep.as_str())
@@ -3017,6 +3030,220 @@ smoke-journeys.action=run\n";
         assert!(
             exec_impl.overlapped.load(Ordering::SeqCst),
             "docs-site-axe and t2-suite must execute concurrently"
+        );
+    }
+
+    fn ok_raw_result() -> RawExecutionResult {
+        RawExecutionResult {
+            raw_exit_status: 0,
+            effective_status: 0,
+            record_status: RecordStatus::Pass,
+            elapsed_secs: 0,
+            failure_class: FailureClass::None,
+            log_path: None,
+            junit_path: None,
+            halt_kind: HaltKind::None,
+            breaker_reason: None,
+            record_evidence: Vec::new(),
+            ran_test_step: false,
+            interrupted: false,
+        }
+    }
+
+    struct ConcurrentFormalAndT2Executor {
+        active_formal: AtomicUsize,
+        t2_started: AtomicBool,
+        all_three_active: AtomicBool,
+        gate_tx: Mutex<Vec<mpsc::Sender<()>>>,
+    }
+
+    impl StepExecutor for ConcurrentFormalAndT2Executor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            match request.node.name.as_str() {
+                "miri" | "loom" => {
+                    self.active_formal.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    self.gate_tx.lock().unwrap().push(tx);
+                    if self.t2_started.load(Ordering::SeqCst)
+                        && self.active_formal.load(Ordering::SeqCst) == 2
+                    {
+                        self.all_three_active.store(true, Ordering::SeqCst);
+                    }
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                    self.active_formal.fetch_sub(1, Ordering::SeqCst);
+                }
+                "t2-suite" => {
+                    self.t2_started.store(true, Ordering::SeqCst);
+                    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                    while std::time::Instant::now() < deadline {
+                        if self.active_formal.load(Ordering::SeqCst) == 2 {
+                            self.all_three_active.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    for tx in self.gate_tx.lock().unwrap().drain(..) {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    struct PriorityCheckExecutor {
+        started: Mutex<Vec<String>>,
+        release_beside: Mutex<Vec<mpsc::Sender<()>>>,
+        t2_admitted_while_beside_held: AtomicBool,
+    }
+
+    impl StepExecutor for PriorityCheckExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            self.started.lock().unwrap().push(request.node.name.clone());
+            if request.node.name == "t2-suite" {
+                self.t2_admitted_while_beside_held
+                    .store(true, Ordering::SeqCst);
+                for tx in self.release_beside.lock().unwrap().drain(..) {
+                    let _ = tx.send(());
+                }
+            } else {
+                let (tx, rx) = mpsc::channel();
+                self.release_beside.lock().unwrap().push(tx);
+                if !self.t2_admitted_while_beside_held.load(Ordering::SeqCst) {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                }
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    #[test]
+    fn miri_and_loom_do_not_starve_t2_suite_on_24_core_budget() {
+        let entries = vec![
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 45);
+        let miri = nodes.iter().find(|n| n.name == "miri").expect("miri node");
+        let loom = nodes.iter().find(|n| n.name == "loom").expect("loom node");
+        let t2 = nodes
+            .iter()
+            .find(|n| n.name == "t2-suite")
+            .expect("t2-suite node");
+        assert_eq!(miri.demand.cpu_tokens, 6);
+        assert_eq!(loom.demand.cpu_tokens, 6);
+        assert_eq!(t2.demand.cpu_tokens, 12);
+        assert!(
+            miri.demand.cpu_tokens + loom.demand.cpu_tokens + t2.demand.cpu_tokens <= 24,
+            "miri + loom + t2-suite must fit concurrently on a 24-core budget"
+        );
+
+        let exec_impl = Arc::new(ConcurrentFormalAndT2Executor {
+            active_formal: AtomicUsize::new(0),
+            t2_started: AtomicBool::new(false),
+            all_three_active: AtomicBool::new(false),
+            gate_tx: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.all_three_active.load(Ordering::SeqCst),
+            "miri, loom, and t2-suite must execute concurrently without token starvation"
+        );
+    }
+
+    #[test]
+    fn critical_path_t2_suite_is_admitted_ahead_of_beside_formal_steps() {
+        // tlc (12) + miri (6) + loom (6) = 24 CPU; without priority, beside steps
+        // listed ahead of t2-suite in Step::ALL would consume all 24 cores and
+        // starve t2-suite until one completes.
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 45);
+        let exec_impl = Arc::new(PriorityCheckExecutor {
+            started: Mutex::new(Vec::new()),
+            release_beside: Mutex::new(Vec::new()),
+            t2_admitted_while_beside_held: AtomicBool::new(false),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        let started = exec_impl.started.lock().unwrap();
+        let t2_pos = started
+            .iter()
+            .position(|name| name == "t2-suite")
+            .expect("t2-suite started");
+        let loom_pos = started
+            .iter()
+            .position(|name| name == "loom")
+            .expect("loom started");
+        assert!(
+            t2_pos < loom_pos,
+            "t2-suite must be admitted before loom does; started order: {started:?}"
         );
     }
 }

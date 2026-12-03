@@ -259,6 +259,22 @@ fn parse_label_pool_sources(
     for source in &sources {
         check_label_source_domains(name, SESSION_POOL_SOURCES.name, source)?;
     }
+    if sources.len() > 1
+        && let Some(exempt) = sources
+            .iter()
+            .find(|source| source.is_exempt_from_pool_rotation())
+    {
+        let reason = format!(
+            "`{}` sources (`profile_directory`, `running_browser`, `cdp_url`) are never rotated and cannot be combined with other entries in `{}`",
+            exempt.kind(),
+            SESSION_POOL_SOURCES.name,
+        );
+        return Err(invalid_source(
+            SESSION_POOL_SOURCES.name,
+            format!("The Label `{name}`: {reason}."),
+            reason,
+        ));
+    }
     Ok(sources)
 }
 

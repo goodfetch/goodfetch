@@ -74,7 +74,7 @@ mod version_check;
 mod wall_state;
 mod walls;
 
-pub use access_mode::{SigningPlan, run_signing_plan};
+pub use access_mode::{SigningPlan, run_signing_plan, run_signing_plan_for_sources};
 pub use browser_run::BrowserRun;
 pub use cdp::launch::{CdpEndpoint, Launcher};
 pub use clean_up_versions::manifest_file;
@@ -92,7 +92,7 @@ pub use proxy::{Answer as ProxyAnswer, Party, party};
 pub use proxy::{
     OfferedProxyKind, ProxyRoute, TransportPermit, TransportProxy, offered_proxy_kinds,
 };
-pub use recovery::is_login_redirect;
+pub use recovery::{is_login_path, is_login_redirect};
 pub use sessions::open_signing_plan;
 pub use trace::provenance;
 

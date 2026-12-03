@@ -157,6 +157,12 @@ const UNSUPPORTED_PAGE_CHECK_OPEN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOLED_SOURCE_ORIGIN: Operation = Operation {
+    name: "test.pooled_source_origin",
+    description: "Checks named_source preserves PooledSourceOrigin layer and for_model flags.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -651,7 +657,8 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &UNSUPPORTED_PAGE_CHECK_OPEN,
                     unsupported_page_check_open,
-                )),
+                ))
+                .with_handler(Handler::new(&POOLED_SOURCE_ORIGIN, pooled_source_origin)),
         );
     Engine::new(identity, &composition).unwrap()
 }
@@ -2383,4 +2390,132 @@ fn resumed_session_keeps_inheriting_run_source_when_own_source_omitted() {
         })
     );
     assert!(finished["result"].is_object(), "{finished}");
+}
+
+async fn pooled_source_origin(params: Value, context: CallContext) -> Result<Value, CallError> {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    use crate::approvals::source_requires_approval;
+    use crate::page_value::PooledSourceOrigin;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let browser = browser_run(&run, &context);
+    let cdp_source = SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+        headers: None,
+        exclusive: None,
+        domains: Some(vec!["example.com".to_owned()]),
+    };
+
+    let op_named = super::named_source(
+        &browser,
+        Some(Some(cdp_source.clone())),
+        Some(PooledSourceOrigin {
+            layer: SettingsLayer::OperatorPolicy,
+            for_model: false,
+        }),
+        &context,
+    )
+    .expect("named source present");
+    let op_requires_approval_for_model =
+        source_requires_approval(&op_named.source, op_named.layer, true, false);
+    let op_cdp_allowed_for_model = crate::cdp::borrowed::validate_cdp_url(
+        &browser,
+        &CdpUrl {
+            url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+            origin: CdpUrlOrigin {
+                layer: op_named.layer,
+                acting_for_model: true,
+            },
+        },
+    )
+    .await
+    .is_ok();
+
+    let user_named = super::named_source(
+        &browser,
+        Some(Some(cdp_source.clone())),
+        Some(PooledSourceOrigin {
+            layer: SettingsLayer::UserConfiguration,
+            for_model: false,
+        }),
+        &context,
+    )
+    .expect("named source present");
+    let user_requires_approval_for_model =
+        source_requires_approval(&user_named.source, user_named.layer, true, false);
+
+    let model_named = super::named_source(
+        &browser,
+        Some(Some(cdp_source.clone())),
+        Some(PooledSourceOrigin {
+            layer: SettingsLayer::Run,
+            for_model: true,
+        }),
+        &context,
+    )
+    .expect("named source present");
+    let model_cdp_refused = crate::cdp::borrowed::validate_cdp_url(
+        &browser,
+        &CdpUrl {
+            url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+            origin: CdpUrlOrigin {
+                layer: model_named.layer,
+                acting_for_model: model_named.acting_for_model,
+            },
+        },
+    )
+    .await
+    .is_err();
+
+    let label_named = super::named_source(&browser, Some(Some(cdp_source)), None, &context)
+        .expect("named source present");
+
+    let_go(&run).await;
+    Ok(json!({
+        "op_layer": format!("{:?}", op_named.layer),
+        "op_for_model": op_named.acting_for_model,
+        "op_requires_approval_for_model": op_requires_approval_for_model,
+        "op_cdp_allowed_for_model": op_cdp_allowed_for_model,
+        "user_layer": format!("{:?}", user_named.layer),
+        "user_requires_approval_for_model": user_requires_approval_for_model,
+        "model_layer": format!("{:?}", model_named.layer),
+        "model_for_model": model_named.acting_for_model,
+        "model_cdp_refused": model_cdp_refused,
+        "label_layer": format!("{:?}", label_named.layer),
+        "label_for_model": label_named.acting_for_model,
+    }))
+}
+
+/// Run-level `session.pool.sources` preserves `OperatorPolicy`/`UserConfiguration`
+/// and `for_model` through `PooledSession.source_origin` in `named_source`,
+/// keeping operator-configured loopback `cdp_url` exempt from approval and
+/// allowed on model runs while preserving `acting_for_model` when `for_model` is set.
+///
+/// Covers: story:6-252, story:6-254
+#[test]
+fn named_source_preserves_pooled_source_origin_layer_and_for_model() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.pooled_source_origin",
+        json!({ "run_id": "pooled-source-origin" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["op_layer"], json!("OperatorPolicy"), "{reply}");
+    assert_eq!(r["op_for_model"], json!(false), "{reply}");
+    assert_eq!(r["op_requires_approval_for_model"], json!(false), "{reply}");
+    assert_eq!(r["op_cdp_allowed_for_model"], json!(true), "{reply}");
+    assert_eq!(r["user_layer"], json!("UserConfiguration"), "{reply}");
+    assert_eq!(
+        r["user_requires_approval_for_model"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(r["model_layer"], json!("Run"), "{reply}");
+    assert_eq!(r["model_for_model"], json!(true), "{reply}");
+    assert_eq!(r["model_cdp_refused"], json!(true), "{reply}");
+    assert_eq!(r["label_layer"], json!("Run"), "{reply}");
+    assert_eq!(r["label_for_model"], json!(false), "{reply}");
 }

@@ -1418,14 +1418,7 @@ fn retiring_block_cause(error: &CallError) -> Option<goodfetch_protocol::block::
     }
     let cause: goodfetch_protocol::block::BlockCause =
         serde_json::from_value(error.details()?.get("cause")?.clone()).ok()?;
-    matches!(
-        cause,
-        goodfetch_protocol::block::BlockCause::Challenge
-            | goodfetch_protocol::block::BlockCause::Captcha
-            | goodfetch_protocol::block::BlockCause::RateLimit
-            | goodfetch_protocol::block::BlockCause::IpBlock
-    )
-    .then_some(cause)
+    cause.retires_session().then_some(cause)
 }
 
 impl Opener {

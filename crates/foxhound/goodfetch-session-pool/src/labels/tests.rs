@@ -277,6 +277,57 @@ fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
     );
 }
 
+/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn a_labels_multi_entry_session_pool_sources_refuses_exempt_sources_and_allows_single_entry() {
+    for list in [
+        json!([
+            { "kind": "saved_identity", "name": "alice" },
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] }
+        ]),
+        json!([
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] },
+            { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1", "domains": ["example.com"] }
+        ]),
+    ] {
+        let error = LabelPools::of(&declared(&json!({
+            "session": { "pool": { "sources": list } }
+        })))
+        .expect_err("multi-entry Label session.pool.sources with an exempt source must be refused");
+
+        let data = error.details().unwrap();
+        assert_eq!(
+            (error.code(), data["key"].clone(), data["layer"].clone()),
+            (
+                SETTING_INVALID.name,
+                json!("session.pool.sources"),
+                json!("run")
+            ),
+            "{}\n{data:?}",
+            error.message()
+        );
+    }
+
+    let pools = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "profile_directory",
+                    "path": "/tmp/profile",
+                    "browser": "chrome",
+                    "domains": ["example.com"],
+                }]
+            }
+        }
+    })))
+    .expect("single-entry exempt Label session.pool.sources remains valid");
+    assert!(
+        pools
+            .exempt_pools(None)
+            .contains(&PoolKey::Label("account".to_owned()))
+    );
+}
+
 /// Covers: story:6-254
 #[test]
 fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {

@@ -1672,7 +1672,7 @@ impl Sessions {
     ) -> Result<PageOpened, CallError> {
         let run = live(run_id, context).await?;
         let _ = page_settings(settings, &run, context)?;
-        let named = named_source(&run, None, context);
+        let named = named_source(&run, None, None, context);
         let (identity, emulation) =
             session_plans(&Values::default(), &run.identity, named.as_ref(), context)?;
         let opened = opening_source(
@@ -2837,7 +2837,8 @@ impl Sessions {
         );
         let position = *cell
             .get_or_try_init(|| async {
-                let named = named_source(&run, pooled.source.clone(), context);
+                let named =
+                    named_source(&run, pooled.source.clone(), pooled.source_origin, context);
                 let own = self
                     .handler_pages
                     .session_settings(run_id, &pooled.id, opening);
@@ -4597,7 +4598,7 @@ async fn reopened_session(
         .saved_identity_name
         .map(|name| (SessionSource::SavedIdentity { name }, SettingsLayer::Run))
         .or_else(|| {
-            named_source(run, None, context)
+            named_source(run, None, None, context)
                 .and_then(|named| reimportable_source(&named.source, named.layer))
         });
     let (page_check, reopen_failed) = match Declared::of(&run.identity, &settings) {
@@ -4660,7 +4661,7 @@ fn checked_new_source(
 ) -> Result<Option<NamedSource>, CallError> {
     let own = params.source.take();
     let own_source = own.is_some();
-    let named = named_source(run, own, context);
+    let named = named_source(run, own, None, context);
     if own_source && let Some(named) = &named {
         check_session_source(&named.source, Some(named.layer))
             .map_err(|error| settings_error(&error, context))?;
@@ -4680,15 +4681,21 @@ fn checked_new_source(
 fn named_source(
     run: &Arc<BrowserRun>,
     own: Option<Option<SessionSource>>,
+    source_origin: Option<crate::page_value::PooledSourceOrigin>,
     context: &CallContext,
 ) -> Option<NamedSource> {
     let opener_for_model = context.surface().acts_for_model();
     match own {
-        Some(own) => own.map(|source| NamedSource {
-            source,
-            layer: SettingsLayer::Run,
-            acting_for_model: opener_for_model,
-        }),
+        Some(own) => {
+            let (layer, for_model) = source_origin.map_or((SettingsLayer::Run, false), |origin| {
+                (origin.layer, origin.for_model)
+            });
+            own.map(|source| NamedSource {
+                source,
+                layer,
+                acting_for_model: for_model || opener_for_model,
+            })
+        }
         None => run
             .identity
             .settings()

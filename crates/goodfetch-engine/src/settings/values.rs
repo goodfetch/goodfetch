@@ -290,10 +290,26 @@ fn leaf(
         ValueKind::List(ValueKind::Shape(shape)) if shape.name == SESSION_SOURCE_SHAPE.name
     ) && let Some(items) = value.as_array()
     {
+        let mut parsed = Vec::with_capacity(items.len());
         for item in items {
             if let Ok(source) = serde_json::from_value::<SessionSource>(item.clone()) {
                 check_session_source_for_key(name, &source, Some(layer))?;
+                parsed.push(source);
             }
+        }
+        if items.len() > 1
+            && let Some(exempt) = parsed
+                .iter()
+                .find(|source| source.is_exempt_from_pool_rotation())
+        {
+            return Err(SettingsError::Invalid {
+                key: name.to_owned(),
+                layer: Some(layer),
+                reason: format!(
+                    "`{}` sources (`profile_directory`, `running_browser`, `cdp_url`) are never rotated and cannot be combined with other entries in `{name}`",
+                    exempt.kind(),
+                ),
+            });
         }
     }
     if name == SESSION_HTTP_CREDENTIALS.name

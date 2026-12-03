@@ -21,7 +21,8 @@ use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::FixedSettingChanged;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    Choosing, ContentTypes, HttpFrom, KeptResponsesConfig, LabelSettings, RunTier,
+    Choosing, ContentTypes, HttpFrom, KeptResponsesConfig, LabelSettings, PooledSourceOrigin,
+    RunTier,
 };
 use goodfetch_protocol::foxhound::continuous::{
     LastmodHint, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
@@ -59,6 +60,8 @@ pub(crate) struct Declared {
     /// The Run's `session.source`, its value and the layer that set it,
     /// when the Run's pool opens its Sessions from one.
     run_login: Option<SettingLimit>,
+    /// Who supplied the Run's `session.pool.sources`, when non-empty.
+    run_pool_sources_origin: Option<PooledSourceOrigin>,
 }
 
 impl Declared {
@@ -72,22 +75,31 @@ impl Declared {
         fragments: Fragments,
         settings: &Resolved,
     ) -> Result<Self, CallError> {
+        let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
         Ok(Self {
             settings: LabelSettings::of(labels)?,
-            pools: LabelPools::of(labels)?.with_run_sources(run_pool_sources(settings)),
+            pools: LabelPools::of(labels)?.with_run_sources(run_sources),
             fragments,
             run_login: run_login(settings),
+            run_pool_sources_origin,
         })
     }
 
     /// No Label, under the Run's `settings`: what a resumed crawl whose
     /// Labels no longer read takes, its requests on the Run's pool.
     pub(crate) fn none(settings: &Resolved) -> Self {
+        let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
         Self {
-            pools: LabelPools::default().with_run_sources(run_pool_sources(settings)),
+            pools: LabelPools::default().with_run_sources(run_sources),
             run_login: run_login(settings),
+            run_pool_sources_origin,
             ..Self::default()
         }
+    }
+
+    /// Who supplied the Run's `session.pool.sources`, when non-empty.
+    pub(crate) fn run_pool_sources_origin(&self) -> Option<PooledSourceOrigin> {
+        self.run_pool_sources_origin
     }
 
     /// The setting that gives the Sessions of a request of `label` a login,
@@ -96,6 +108,15 @@ impl Declared {
         match self.pools.pool(label) {
             PoolKey::Run => self.run_login.as_ref(),
             pool @ PoolKey::Label(_) => self.pools.login(&pool),
+        }
+    }
+
+    /// Whether the pool `key` holds a login (from `session.source`,
+    /// `session.pool.sources`, or a Label's `login` step).
+    pub(crate) fn pool_holds_login(&self, key: &PoolKey) -> bool {
+        match key {
+            PoolKey::Run => self.run_login.is_some(),
+            PoolKey::Label(_) => self.pools.login(key).is_some(),
         }
     }
 
@@ -339,15 +360,21 @@ fn run_login(settings: &Resolved) -> Option<SettingLimit> {
         })
 }
 
-/// The Run's resolved `session.pool.sources` list, empty when unset or `null`.
-fn run_pool_sources(settings: &Resolved) -> Vec<SessionSource> {
+/// The Run's resolved `session.pool.sources` list and who supplied it, empty
+/// when unset or `null`.
+fn run_pool_sources(settings: &Resolved) -> (Vec<SessionSource>, Option<PooledSourceOrigin>) {
     let Some(effective) = settings.effective(&SESSION_POOL_SOURCES) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    serde_json::from_value::<Option<Vec<SessionSource>>>(effective.value.clone())
+    let sources = serde_json::from_value::<Option<Vec<SessionSource>>>(effective.value.clone())
         .ok()
         .flatten()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let origin = (!sources.is_empty()).then_some(PooledSourceOrigin {
+        layer: effective.layer,
+        for_model: effective.for_model,
+    });
+    (sources, origin)
 }
 
 /// `setting_locked` for `fetch.http_from: transport`, set by `by`, on a

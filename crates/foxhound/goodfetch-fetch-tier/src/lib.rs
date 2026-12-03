@@ -86,7 +86,7 @@ pub use goodfetch_page::BrowserRun;
 pub use goodfetch_page::locator::{LocatorRef, render as render_locator};
 pub use goodfetch_page::page_value::{
     BeforeNavigate, BrowserSampleFacts, DiscoveredByClicking, HeldPlace, Opening, PooledSession,
-    RemovedFields,
+    PooledSourceOrigin, RemovedFields,
 };
 pub use goodfetch_page::{OfferedProxyKind, is_login_redirect, offered_proxy_kinds};
 pub use headers::Headers;

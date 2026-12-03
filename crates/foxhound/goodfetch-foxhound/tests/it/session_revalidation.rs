@@ -11,30 +11,16 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::time::Duration;
 
-use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::Surface;
-use goodfetch_test_client::{Attached, Hello};
-use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache};
+use goodfetch_test_support::{ProvingGround, TestEnv};
 use serde_json::{Value, json};
+
+use crate::{cli_engine, send_progress_poll};
 
 /// Proving ground seed for `login/3` (`3.login.test`).
 const SEED: u64 = 773;
 const LOGIN_HOST: &str = "3.login.test";
 const PUBLIC_HOST: &str = "access.test";
-
-/// An Attached Foxhound engine connected as the CLI surface so tests may
-/// answer engine-raised Human pauses via `page.pause_answer` (ADR 0092).
-fn cli_engine(env: &TestEnv) -> Attached {
-    let cache = browser_cache(env).expect("Playwright's Chrome for Testing is installed");
-    crate::opened_by(
-        Attached::start_with(env, crate::FOXHOUND, Duration::from_secs(60), |command| {
-            command.env(BROWSERS_PATH_VARIABLE, &cache);
-        }),
-        Hello::needing(Product::Foxhound).surface(Surface::Cli),
-    )
-}
 
 /// Sends a raw HTTP/1.1 request to `proving_ground`'s loopback address and
 /// returns `(headers, body)`.
@@ -204,21 +190,6 @@ fn start_and_kill_at(
     }
     killed.kill();
     handled
-}
-
-/// Sends one `run.progress` poll on `engine`.
-fn send_progress_poll(engine: &mut Attached, run_id: &str, seq: &mut u64, after: Option<u64>) {
-    *seq += 1;
-    let mut params = json!({ "run_id": run_id });
-    if let Some(after) = after {
-        params["after"] = json!(after);
-    }
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": format!("progress-{seq}"),
-        "method": "run.progress",
-        "params": params,
-    }));
 }
 
 /// Resumes `run_id`, optionally logging in on any engine-raised Human pause
@@ -842,5 +813,87 @@ fn resumed_label_own_pool_session_takes_same_revalidation_and_recovery_path() {
     assert_eq!(
         committed_orders(&env, "reval-label"),
         vec!["O-01", "article", "O-02"]
+    );
+}
+
+/// Case (f): When a `state_file` source is refreshed on disk while the crawl is
+/// down, the recovery ladder's automated Step 2 (`reimport`) re-establishes the
+/// revoked login ahead of `human_pause`, committing every Record once with zero
+/// Human pauses.
+///
+/// Covers: story:6-255
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test writes temporary state_file storageState JSON from outside any async worker"
+)]
+fn resumed_session_recovers_automatically_via_state_file_reimport_without_human_pause() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let (username, password) = login3_credentials(&proving_ground);
+    let step0_cookie = login3_cookie(&proving_ground, &username, &password);
+
+    let write_state_file = |path: &std::path::Path, cookie_pair: &str| {
+        let (name, value) = cookie_pair
+            .split_once('=')
+            .expect("session cookie pair contains '='");
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "cookies": [{
+                    "name": name,
+                    "value": value,
+                    "domain": LOGIN_HOST,
+                    "path": "/",
+                }],
+                "origins": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    write_state_file(&state_path, &step0_cookie);
+
+    let mut settings = base_settings(&proving_ground, "browser");
+    settings["session"]["source"] = json!({
+        "kind": "state_file",
+        "path": state_path,
+        "domains": ["login.test"],
+    });
+    settings["session"]["recovery"] = json!({ "human_pause": true });
+
+    let seeds = [
+        order_seed(&proving_ground, "O-01", "account"),
+        order_seed(&proving_ground, "O-02", "account"),
+        order_seed(&proving_ground, "O-03", "account"),
+    ];
+    let labels = json!({ "account": {} });
+
+    let before = start_and_kill_at(&env, "reval-reimport", &seeds, &labels, &settings, 2);
+    assert_eq!(before.len(), 2, "before kill: {before:?}");
+
+    // Revoke step-0 login and refresh the state_file on disk with a step-1 cookie.
+    proving_ground.set_time_step(1).unwrap();
+    let step1_cookie = login3_cookie(&proving_ground, &username, &password);
+    write_state_file(&state_path, &step1_cookie);
+
+    let (finished, pauses, after) = resume_and_finish(&env, "reval-reimport", &settings, None);
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert!(
+        pauses.is_empty(),
+        "Step 2 (reimport) must recover before human_pause: {pauses:?}"
+    );
+    assert_eq!(after.len(), 2, "handled after resume: {after:?}");
+    assert_eq!(after[0]["session"]["id"], json!("session-1"));
+    assert_eq!(after[0]["session"]["revalidate"], json!(true));
+    assert_eq!(after[1]["session"]["id"], json!("session-1"));
+    assert_eq!(after[1]["session"]["revalidate"], json!(false));
+    assert_eq!(
+        committed_orders(&env, "reval-reimport"),
+        vec!["O-01", "O-02", "O-03"]
     );
 }

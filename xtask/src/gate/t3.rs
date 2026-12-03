@@ -325,6 +325,13 @@ pub(crate) enum Command {
     /// ADR 0064 `resume-audit.tsv`) and promotes clean passes into Level 1
     /// (`subblocks.tsv`).
     PhaseRecord(PhaseRecordArguments),
+    /// Verifies that every active automated Journey variant ran and passed in
+    /// Phases 1–2 JUnit XMLs and validates Journey result documents.
+    VerifyJourneys(super::t3_verify::VerifyJourneysArguments),
+    /// Verifies that every Rust, TypeScript, and Python conformance suite ran
+    /// and passed in Phases 1–2 JUnit XMLs and validates Client conformance
+    /// case logs.
+    VerifyConformance(super::t3_verify::VerifyConformanceArguments),
 }
 
 /// Loads `T3State` from `path`, returning an empty default state when absent.
@@ -469,6 +476,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::PhasePlan(args) => return run_phase_plan(&args, environment),
         Command::PhaseRecord(args) => return run_phase_record(&args, environment),
+        Command::VerifyJourneys(args) => {
+            return super::t3_verify::run_verify_journeys(&args, environment);
+        }
+        Command::VerifyConformance(args) => {
+            return super::t3_verify::run_verify_conformance(&args, environment);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

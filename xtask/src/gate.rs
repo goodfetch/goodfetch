@@ -94,6 +94,7 @@ pub(crate) mod subblock_cache;
 mod subblock_exec;
 pub(crate) mod subblock_key;
 pub(crate) mod t3;
+mod t3_verify;
 mod target_pool;
 mod verdict;
 

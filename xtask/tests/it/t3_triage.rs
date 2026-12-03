@@ -10,6 +10,9 @@
 //! Repository tooling: declares no Feature.
 #![cfg(unix)]
 
+use std::path::Path;
+use std::process::Command;
+
 use serde_json::Value;
 
 use crate::affected::repository;
@@ -483,9 +486,6 @@ fn t3_deterministic_phase_plan_and_record_resumes_l1_l2_and_audits_fail_to_pass(
 
 #[test]
 fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
-    use std::path::Path;
-    use std::process::Command;
-
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root");
@@ -584,4 +584,139 @@ fn t3_run_sources_output_value_and_parses_phase_plan_and_checkpoint_outputs() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn seed_conformance_verify_fixture(ws: &Workspace) {
+    let listings = ws.path().join("target/t3-listings");
+    let p1_junit = ws.path().join("target/t3-junit/nextest-t3");
+    let p2_junit = ws.path().join("target/t3-junit/ts-python");
+    let case_logs = ws.path().join("target/case-logs");
+    for dir in [&listings, &p1_junit, &p2_junit, &case_logs] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let vitest_file = ws.path().join("conformance/mcp/tests/conformance.test.ts");
+    let sdk_ts_file = ws.path().join("sdks/typescript/collie/tests/start.test.ts");
+    std::fs::write(
+        listings.join("vitest.json"),
+        serde_json::to_vec(&serde_json::json!([
+            {
+                "name": "MCP conformance > checks protocol",
+                "file": vitest_file,
+                "tags": ["hermetic"],
+                "mode": "run"
+            },
+            {
+                "name": "Client SDK > starts engine",
+                "file": sdk_ts_file,
+                "tags": ["hermetic", "client_case/hello"],
+                "mode": "run"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        listings.join("pytest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "tests": [
+                {
+                    "id": "conformance/mcp/python/tests/test_mcp.py::test_handshake",
+                    "client_case": [],
+                    "skipped": false
+                },
+                {
+                    "id": "sdks/python/collie/tests/integration/test_start.py::test_hello",
+                    "client_case": [{"id": "hello", "mode": "attached"}],
+                    "skipped": false
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        p1_junit.join("nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"5\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-conformance::it\"><testcase name=\"gate::passes\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-mcp\"><testcase name=\"revisions::ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie::it\"><testcase name=\"client_conformance::hello\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"client_conformance::crawl\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie-client::it\"><testcase name=\"start::connects\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        p2_junit.join("vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"0\">\n",
+            "  <testsuite name=\"conformance/mcp/tests/conformance.test.ts\">\n",
+            "    <testcase classname=\"conformance/mcp/tests/conformance.test.ts\" name=\"MCP conformance &gt; checks protocol\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "  <testsuite name=\"sdks/typescript/collie/tests/start.test.ts\">\n",
+            "    <testcase classname=\"sdks/typescript/collie/tests/start.test.ts\" name=\"Client SDK &gt; starts engine\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        p2_junit.join("pytest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"0\">\n",
+            "  <testsuite name=\"pytest\">\n",
+            "    <testcase classname=\"conformance.mcp.python.tests.test_mcp\" name=\"test_handshake\" time=\"0.01\"/>\n",
+            "    <testcase classname=\"sdks.python.collie.tests.integration.test_start\" name=\"test_hello\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let valid_entry = r#"{"case":"hello","capability":"handshake","mode":"attached","platform":{"os":"linux","arch":"x86_64"},"runtime":"rust","checks":[{"name":"the test passed","passed":true}]}"#;
+    for file in ["nextest.jsonl", "vitest.jsonl", "pytest.jsonl"] {
+        std::fs::write(case_logs.join(file), format!("{valid_entry}\n")).unwrap();
+    }
+}
+
+#[test]
+fn t3_verify_conformance_checks_phases_1_2_junits_and_case_logs() {
+    let ws = Workspace::from_fixture("empty");
+    seed_conformance_verify_fixture(&ws);
+
+    let verify_args = [
+        "gate",
+        "t3",
+        "verify-conformance",
+        "--listings",
+        "target/t3-listings",
+        "--junit",
+        "target/t3-junit/nextest-t3",
+        "--junit",
+        "target/t3-junit/ts-python",
+        "--case-logs",
+        "target/case-logs",
+        "--require-case-logs",
+    ];
+    let ok = ws.xtask(&verify_args);
+    assert_eq!(
+        ok.code, 0,
+        "verify-conformance should pass:\nstdout:\n{}\nstderr:\n{}",
+        ok.stdout, ok.stderr
+    );
+    assert!(ok.stdout.contains("verified_conformance_tests=9"));
+    assert!(ok.stdout.contains("verified_case_log_entries=3"));
+
+    // A failed check in a case log fails verification.
+    let bad_entry = r#"{"case":"hello","capability":"handshake","mode":"attached","platform":{"os":"linux","arch":"x86_64"},"runtime":"rust","checks":[{"name":"the test passed","passed":false}]}"#;
+    std::fs::write(
+        ws.path().join("target/case-logs/vitest.jsonl"),
+        format!("{bad_entry}\n"),
+    )
+    .unwrap();
+    let red = ws.xtask(&verify_args);
+    assert_ne!(red.code, 0, "failed case-log check must fail verification");
 }

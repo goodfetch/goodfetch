@@ -1160,20 +1160,20 @@ fn local_record_backs_scoped_origin(
         if rec.host != head.host || !rec.closed {
             return false;
         }
-        let Some(anc_outcome) = rec.units.get(unit_key) else {
+        let Some(ancestor_outcome) = rec.units.get(unit_key) else {
             return false;
         };
-        if !anc_outcome.status.is_pass()
-            || anc_outcome.by == Layer::Hosted
-            || past_max_age(head.now, anc_outcome.at)
-            || !is_valid_commit_sha(&anc_outcome.origin)
+        if !ancestor_outcome.status.is_pass()
+            || ancestor_outcome.by == Layer::Hosted
+            || past_max_age(head.now, ancestor_outcome.at)
+            || !is_valid_commit_sha(&ancestor_outcome.origin)
         {
             return false;
         }
-        if anc_outcome.origin != commit {
-            pending.push(&anc_outcome.origin);
+        if ancestor_outcome.origin != commit {
+            pending.push(&ancestor_outcome.origin);
         }
-        if let Some(prev) = anc_outcome.scoped_from.as_deref() {
+        if let Some(prev) = ancestor_outcome.scoped_from.as_deref() {
             if !is_valid_commit_sha(prev) {
                 return false;
             }

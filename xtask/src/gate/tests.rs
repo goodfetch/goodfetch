@@ -6150,7 +6150,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
     reason = "comprehensive table of scoped_ancestor activation and fail-closed gates"
 )]
 fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
-    let anc = "a".repeat(40);
+    let ancestor = "a".repeat(40);
     let mid = "b".repeat(40);
     let head_sha = "c".repeat(40);
     let members = BTreeSet::from(["goodfetch-crawl".to_owned()]);
@@ -6176,13 +6176,13 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         change_selects_docs: false,
     };
 
-    let green_anc = GateRun {
-        head: anc.clone(),
+    let green_ancestor = GateRun {
+        head: ancestor.clone(),
         base: BASE.to_owned(),
         host: HOST.to_owned(),
         units: BTreeMap::from([
-            (unit(Step::CrossCompile, None), green(&anc)),
-            (unit(Step::Lint, None), green(&anc)),
+            (unit(Step::CrossCompile, None), green(&ancestor)),
+            (unit(Step::Lint, None), green(&ancestor)),
         ]),
         earned: BTreeMap::new(),
         closed: true,
@@ -6210,12 +6210,12 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         earned: BTreeMap::new(),
         closed: true,
     };
-    let clean_touched = BTreeMap::from([(anc.clone(), Touched::default())]);
+    let clean_touched = BTreeMap::from([(ancestor.clone(), Touched::default())]);
 
     // 1. Activates in Quick and T2 (and walks past nearer closed `not-run`).
     let chain = [
         LocalAncestor::Record(mid_not_run),
-        LocalAncestor::Record(green_anc.clone()),
+        LocalAncestor::Record(green_ancestor.clone()),
     ];
     let earlier = Earlier {
         previous: &chain,
@@ -6227,7 +6227,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         for step in [Step::CrossCompile, Step::Lint] {
             assert_eq!(
                 scoped_ancestor(step, &head_sha, &h, &earlier, &clean_touched),
-                Some((anc.clone(), green(&anc).at)),
+                Some((ancestor.clone(), green(&ancestor).at)),
                 "expected scoped ancestor for {step:?} in {form:?}"
             );
         }
@@ -6291,7 +6291,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
             head: mid.clone(),
             why: "bad mac".to_owned(),
         },
-        LocalAncestor::Record(green_anc.clone()),
+        LocalAncestor::Record(green_ancestor.clone()),
     ];
     assert_eq!(
         scoped_ancestor(
@@ -6308,23 +6308,23 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         None
     );
 
-    let mut unclosed = green_anc.clone();
+    let mut unclosed = green_ancestor.clone();
     unclosed.closed = false;
-    let mut wrong_host = green_anc.clone();
+    let mut wrong_host = green_ancestor.clone();
     wrong_host.host = "other-host".to_owned();
-    let mut expired = green_anc.clone();
+    let mut expired = green_ancestor.clone();
     expired.units.get_mut("lint").unwrap().at = NOW - MAX_AGE - 1;
-    let mut failed = green_anc.clone();
+    let mut failed = green_ancestor.clone();
     failed.units.get_mut("lint").unwrap().status = Status::Fail;
-    let mut waived = green_anc.clone();
+    let mut waived = green_ancestor.clone();
     waived.units.get_mut("lint").unwrap().status = Status::Waived;
-    let mut hosted_lint = green_anc.clone();
+    let mut hosted_lint = green_ancestor.clone();
     hosted_lint.units.get_mut("lint").unwrap().by = Layer::Hosted;
-    let mut missing_carried_origin = green_anc.clone();
+    let mut missing_carried_origin = green_ancestor.clone();
     let absent_origin = "d".repeat(40);
     missing_carried_origin.units.get_mut("lint").unwrap().origin = absent_origin.clone();
     let touched_with_absent = BTreeMap::from([
-        (anc.clone(), Touched::default()),
+        (ancestor.clone(), Touched::default()),
         (absent_origin, Touched::default()),
     ]);
 
@@ -6354,15 +6354,15 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         );
     }
 
-    // Self-origin (`anc == head`) rejected.
+    // Self-origin (`ancestor == head`) rejected.
     assert_eq!(
-        scoped_ancestor(Step::Lint, &anc, &h_t2, &earlier, &clean_touched),
+        scoped_ancestor(Step::Lint, &ancestor, &h_t2, &earlier, &clean_touched),
         None
     );
 
     // `gate_input` or step-touched rejects scoping.
     let gate_input_touched = BTreeMap::from([(
-        anc.clone(),
+        ancestor.clone(),
         Touched {
             gate_input: Some("Cargo.toml".to_owned()),
             ..Touched::default()
@@ -6373,7 +6373,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         None
     );
     let step_touched = BTreeMap::from([(
-        anc.clone(),
+        ancestor.clone(),
         Touched {
             steps: BTreeSet::from([Step::CrossCompile]),
             ..Touched::default()
@@ -6392,7 +6392,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
 
     // 4. `plan::plan` refuses to reuse a `scoped_from` outcome in `Form::All`
     //    (T3), `Form::Batch`, and `Layer::Release`.
-    let mut scoped_run = green_anc;
+    let mut scoped_run = green_ancestor;
     scoped_run
         .units
         .get_mut("cross-compile")
@@ -6467,7 +6467,7 @@ fn runs_round_trips_signed_scoped_from_and_rejects_tamper() {
     reason = "round-trip test across plan rendering, DAG scope parsing, and step argument generation"
 )]
 fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
-    let anc = "a".repeat(40);
+    let ancestor = "a".repeat(40);
     let planned = [
         Planned {
             step: Step::CrossCompile,
@@ -6477,7 +6477,7 @@ fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
             carried: BTreeMap::new(),
             earned: BTreeMap::new(),
             scope: Some(StepScope {
-                ancestor: anc.clone(),
+                ancestor: ancestor.clone(),
                 ancestor_at: NOW - 60,
                 kind: StepScopeKind::CrossCompile {
                     packages: BTreeSet::from([
@@ -6497,7 +6497,7 @@ fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
             carried: BTreeMap::new(),
             earned: BTreeMap::new(),
             scope: Some(StepScope {
-                ancestor: anc.clone(),
+                ancestor: ancestor.clone(),
                 ancestor_at: NOW - 60,
                 kind: StepScopeKind::Lint {
                     clippy_crates: Some(BTreeSet::from(["goodfetch-crawl".to_owned()])),
@@ -6511,7 +6511,7 @@ fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
     ];
 
     let text = render(
-        Some(&anc),
+        Some(&ancestor),
         None,
         &"b".repeat(40),
         &BTreeSet::new(),
@@ -6545,7 +6545,7 @@ fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
         members: Vec::new(),
         all_plan_members: Vec::new(),
         plan_members_raw: None,
-        previous: anc.clone(),
+        previous: ancestor.clone(),
         planned_head: "b".repeat(40),
         perf_base: None,
         earned_file: None,

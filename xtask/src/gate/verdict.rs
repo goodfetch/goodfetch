@@ -704,7 +704,7 @@ impl<'a> Earlier<'a> {
             runs::read_for_host_or_legacy(records, ancestor, host, key)
                 .map_err(|error| format!("{error:#}"))
         });
-        let (record_host, record_closed, anc_outcome) = {
+        let (record_host, record_closed, hit_outcome) = {
             let record = record_entry.as_ref().map_err(Clone::clone)?;
             (
                 record.host.clone(),
@@ -721,50 +721,50 @@ impl<'a> Earlier<'a> {
         if !record_closed {
             return Err(format!("the record of {} is unclosed", short(ancestor)));
         }
-        let Some(anc) = anc_outcome else {
+        let Some(hit) = hit_outcome else {
             return Err(format!(
                 "the record of {} has no result for {unit}",
                 short(ancestor)
             ));
         };
-        if !anc.status.is_pass() {
+        if !hit.status.is_pass() {
             return Err(format!(
                 "the record of {} recorded {} for {unit} (only pass may back a scoped run)",
                 short(ancestor),
-                anc.status.as_str()
+                hit.status.as_str()
             ));
         }
-        if anc.by == Layer::Hosted {
+        if hit.by == Layer::Hosted {
             return Err(format!(
                 "the record of {} carried a hosted {unit} result (only same-host local passes may back a scoped run)",
                 short(ancestor)
             ));
         }
-        if super::plan::past_max_age(now, anc.at) {
+        if super::plan::past_max_age(now, hit.at) {
             return Err(format!(
                 "the green result of {unit} on {} is older than a day",
                 short(ancestor)
             ));
         }
-        let anc_tree = git::line(
+        let hit_tree = git::line(
             self.root,
-            &["rev-parse", "--verify", &format!("{}^{{tree}}", anc.origin)],
+            &["rev-parse", "--verify", &format!("{}^{{tree}}", hit.origin)],
         )
         .map_err(|error| format!("{error:#}"))?;
-        if anc_tree != anc.tree {
+        if hit_tree != hit.tree {
             return Err(format!(
-                "the tree of {} is {anc_tree}, not {}",
-                short(&anc.origin),
-                anc.tree
+                "the tree of {} is {hit_tree}, not {}",
+                short(&hit.origin),
+                hit.tree
             ));
         }
         origins.insert(ancestor.to_owned());
-        if anc.origin != ancestor {
-            self.holds(ancestor, unit, &anc)?;
-            origins.insert(anc.origin.clone());
+        if hit.origin != ancestor {
+            self.holds(ancestor, unit, &hit)?;
+            origins.insert(hit.origin.clone());
         }
-        if let Some(prev_ancestor) = &anc.scoped_from {
-            self.verify_scoped_ancestor(&anc.origin, unit, prev_ancestor, now, visited, origins)?;
+        if let Some(prev_ancestor) = &hit.scoped_from {
+            self.verify_scoped_ancestor(&hit.origin, unit, prev_ancestor, now, visited, origins)?;
         }
         Ok(())
     }

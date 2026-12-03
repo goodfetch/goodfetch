@@ -2,9 +2,18 @@
 //! compaction (`xtask gate cache-gc`, spec `#4371` / `#4373`).
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
 
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -464,7 +473,7 @@ esac
     );
     let just_path = stand_in_bin.join("just");
     std::fs::write(&just_path, just_script).unwrap();
-    std::fs::set_permissions(&just_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&just_path);
 }
 
 fn write_l1_dep_info(workspace: &Workspace) {
@@ -921,7 +930,7 @@ exec "{real_cargo}" "$@"
     );
     let cargo_path = stand_in_bin.join("cargo");
     std::fs::write(&cargo_path, cargo_script).unwrap();
-    std::fs::set_permissions(&cargo_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&cargo_path);
 }
 
 const L2_JUST_BODY: &str = r#"
@@ -1082,7 +1091,7 @@ case "$cmd" in
         .replace("__TESTS_LOG__", &tests_log.display().to_string());
     let just_path = fx.stand_in_bin.join("just");
     std::fs::write(&just_path, format!("{header}{body}")).unwrap();
-    std::fs::set_permissions(&just_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&just_path);
     (fx, tests_log)
 }
 

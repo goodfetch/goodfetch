@@ -1008,6 +1008,9 @@ impl PageContext {
                 }
             }
             (Answer::Fulfill(fulfillment), _) => {
+                if held.navigation {
+                    *lock(&self.document) = Arc::from(held.url());
+                }
                 self.note_routed_document_date(held, &fulfillment).await;
                 self.fulfill(&id, fulfillment).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
@@ -1246,21 +1249,74 @@ impl PageContext {
         }
     }
 
+    /// Suppresses Chromium's implicit same-origin main-frame `GET /favicon.ico`
+    /// probe on headless non-stealth pool pages after running Step 3 egress
+    /// checks, returning `Some(...)` when the request was handled (#2100).
+    async fn suppress_default_favicon(
+        &self,
+        held: &Held,
+        fetch: bool,
+    ) -> Option<Result<(), CallError>> {
+        if held.navigation
+            || fetch
+            || !self.state.suppress_favicon
+            || !self.sender.is_pages()
+            || held.paused.frame() != self.driver.main_frame().as_str()
+            || !held.method().eq_ignore_ascii_case("GET")
+            || held.paused.redirected()
+            || !is_default_favicon(
+                held.url(),
+                held.paused.kind(false),
+                &Arc::clone(&*lock(&self.document)),
+            )
+        {
+            return None;
+        }
+        // Step 3 (egress + domain policy + literal private-IP check) still
+        // runs before suppressing Chromium's implicit `/favicon.ico` probe,
+        // so disallowed or private-address probes still record
+        // `egress_refused` while allowed probes skip Step 4 filter lists
+        // and leave no refusal or Run trace entry (#2100).
+        if !self.replays_url(held.url()) {
+            let refusal = match (Gate::Session {
+                policy: &self.policy,
+                kind: self.egress_kind(held),
+            })
+            .judge(held.url())
+            {
+                Err(refused) => Some(refused),
+                Ok(judged) => {
+                    let literal = match judged.url().and_then(url::Url::host) {
+                        Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                        Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+                        _ => None,
+                    };
+                    literal.and_then(|ip| {
+                        let port = judged.port().unwrap_or(80);
+                        judged
+                            .addresses(&[std::net::SocketAddr::new(ip, port)])
+                            .err()
+                    })
+                }
+            };
+            if let Some(refused) = refusal {
+                self.leave_refusal(held, refused.failure());
+                self.fail(held.paused.id(), AbortReason::BlockedByClient)
+                    .await;
+                return Some(Err(refused.error()));
+            }
+        }
+        self.fail(held.paused.id(), AbortReason::BlockedByClient)
+            .await;
+        Some(Ok(()))
+    }
+
     async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
         if !held.navigation && self.state.blocked_by_hook(held.url()) {
             return Err(self.blocked(held).await);
         }
-        if !held.navigation
-            && !fetch
-            && self.state.suppress_favicon
-            && is_default_favicon(held.url(), held.paused.kind(false))
-        {
-            // Suppress Chromium's implicit `/favicon.ico` probe on headless
-            // non-stealth pool pages without leaving a refusal or Run trace
-            // entry (#2100).
-            self.fail(held.paused.id(), AbortReason::BlockedByClient)
-                .await;
-            return Ok(());
+        if let Some(handled) = self.suppress_default_favicon(held, fetch).await {
+            return handled;
         }
         let id = held.paused.id();
         let mut document = None;
@@ -3218,8 +3274,9 @@ fn charset_completeness(
 
 /// Whether a non-navigation subresource request is Chromium's implicit default
 /// `/favicon.ico` probe (`http`/`https`, path `/favicon.ico`, no query,
-/// `Other` or `Image` resource kind; #2100).
-fn is_default_favicon(url: &str, kind: ResourceKind) -> bool {
+/// `Other` or `Image` resource kind, same origin as the current main document;
+/// #2100).
+fn is_default_favicon(url: &str, kind: ResourceKind, document: &str) -> bool {
     if !matches!(kind, ResourceKind::Other | ResourceKind::Image) || !url.ends_with("/favicon.ico")
     {
         return false;
@@ -3228,6 +3285,7 @@ fn is_default_favicon(url: &str, kind: ResourceKind) -> bool {
         matches!(parsed.scheme(), "http" | "https")
             && parsed.path() == "/favicon.ico"
             && parsed.query().is_none()
+            && url::Url::parse(document).is_ok_and(|doc| doc.origin() == parsed.origin())
     })
 }
 

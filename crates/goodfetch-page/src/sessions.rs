@@ -1448,20 +1448,19 @@ impl Sessions {
             );
             let session = session_id(run.identity.id(), position);
             let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 borrowed,
                 (relay.is_some(), proxy.is_some()),
                 signing,
                 gpc.header_only(),
                 identity.mode == crate::access_mode::AccessMode::Identified,
-                false,
                 settings.clone(),
                 resolved_source.source_domains.clone(),
                 saved_identity_name.as_deref(),
                 Some((&self.approvals, context)),
                 (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            );
+            ));
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState {
                     storage: carried.storage_map(),
@@ -1820,19 +1819,21 @@ impl Sessions {
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
         let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
-        let interception = session_interception(
-            (&session, run),
-            borrowed,
-            (relay.is_some(), proxy.is_some()),
-            signing,
-            gpc.header_only(),
-            identity.mode == crate::access_mode::AccessMode::Identified,
-            suppress_favicon,
-            own.clone(),
-            resolved.source_domains.clone(),
-            saved_identity_name.as_deref(),
-            Some((&self.approvals, context)),
-            (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+        let interception = Arc::new(
+            session_interception(
+                (&session, run),
+                borrowed,
+                (relay.is_some(), proxy.is_some()),
+                signing,
+                gpc.header_only(),
+                identity.mode == crate::access_mode::AccessMode::Identified,
+                own.clone(),
+                resolved.source_domains.clone(),
+                saved_identity_name.as_deref(),
+                Some((&self.approvals, context)),
+                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+            )
+            .with_suppress_favicon(suppress_favicon),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState {
@@ -2139,12 +2140,11 @@ impl Sessions {
                 TaskStarter::clone(&owner),
             );
             let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 None,
                 (false, false),
                 None,
-                false,
                 false,
                 false,
                 settings.clone(),
@@ -2152,7 +2152,7 @@ impl Sessions {
                 None,
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
-            );
+            ));
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
@@ -4331,20 +4331,19 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let interception = session_interception(
+    let interception = Arc::new(session_interception(
         (&session, run),
         borrowed.as_ref(),
         (relay.is_some(), proxy.is_some()),
         signing,
         gpc.header_only(),
         identified,
-        false,
         settings.clone(),
         None,
         reopened_source.saved_identity_name.as_deref(),
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-    );
+    ));
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -5605,7 +5604,6 @@ fn session_interception(
     signing: Option<Arc<RequestSigner>>,
     send_gpc_header: bool,
     identified: bool,
-    suppress_favicon: bool,
     own_settings: Values,
     source_domains: Option<Arc<SourceDomains>>,
     saved_identity_name: Option<&str>,
@@ -5615,7 +5613,7 @@ fn session_interception(
         Option<&FingerprintPlan>,
         &SessionEmulation,
     ),
-) -> Arc<SessionInterception> {
+) -> SessionInterception {
     let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
     let replay_script = run
         .engine
@@ -5664,20 +5662,17 @@ fn session_interception(
             caller_actor_label(context, run.identity.is_recipe_run()),
         )
     });
-    Arc::new(
-        SessionInterception::new(
-            session.clone(),
-            lookups,
-            signing,
-            send_gpc_header,
-            identified,
-            own_settings,
-        )
-        .with_caching(caching)
-        .with_source_domains(source_domains, approval_ctx)
-        .with_replay_script(replay_script)
-        .with_suppress_favicon(suppress_favicon),
+    SessionInterception::new(
+        session.clone(),
+        lookups,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
     )
+    .with_caching(caching)
+    .with_source_domains(source_domains, approval_ctx)
+    .with_replay_script(replay_script)
 }
 
 /// Forgets what `open`, the Session `session` that ended, kept in its own

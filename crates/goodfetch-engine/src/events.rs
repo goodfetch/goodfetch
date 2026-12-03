@@ -20,6 +20,10 @@
 //! Each event's payload is encoded once, as it is published, and every
 //! subscription that takes it shares it (ADR 0140's E1).
 //!
+//! Size: one concern, the engine's event stream actor (`Stream`), its
+//! retained lossless window, per-subscription delivery queues, and streaming
+//! call credits (`Credits`).
+//!
 //! Also the credits a Client grants a streaming call, which the protocol
 //! server adds and the call takes.
 

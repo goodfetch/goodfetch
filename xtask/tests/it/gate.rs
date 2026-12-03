@@ -4526,3 +4526,250 @@ fn r6_narrowed_policy_files_in_t2_and_literal_reader_widening() {
     assert_eq!(action(&after_widened, "t2-suite").0, "part");
     assert!(members(&after_widened, "t2-suite").contains("goodfetch-engine"));
 }
+
+#[cfg(unix)]
+fn write_stand_in_git_wrapper(
+    bin_dir: &Path,
+    changed_path: &str,
+    fake_base: &str,
+    fake_head: &str,
+    fake_base_tree: &str,
+) {
+    let real_git = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .expect("locate real git");
+    assert!(real_git.status.success(), "git must be on PATH");
+    let real_git = String::from_utf8(real_git.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+real_git={real_git:?}
+changed_path={changed_path:?}
+base={fake_base:?}
+head={fake_head:?}
+base_tree={fake_base_tree:?}
+case "${{1:-}}" in
+  status) exit 0 ;;
+  rev-parse)
+    arg="${{*: -1}}"
+    case "$arg" in
+      HEAD|'HEAD^{{commit}}'|"$head"|"$head"'^{{commit}}') printf '%s\n' "$head"; exit 0 ;;
+      "$base"|"$base"'^{{commit}}') printf '%s\n' "$base"; exit 0 ;;
+      'HEAD^{{tree}}'|"$head"'^{{tree}}') exec "$real_git" rev-parse --verify 'HEAD^{{tree}}' ;;
+      "$base"'^{{tree}}') printf '%s\n' "$base_tree"; exit 0 ;;
+    esac
+    ;;
+  merge-base)
+    if [[ "${{2:-}}" == "--is-ancestor" ]]; then exit 0; fi
+    printf '%s\n' "$base"; exit 0 ;;
+  diff) printf '%s\0' "$changed_path"; exit 0 ;;
+  show) path="${{2#*:}}"; exec "$real_git" show "HEAD:$path" ;;
+esac
+exec "$real_git" "$@"
+"#
+    );
+    write_executable(&bin_dir.join("git"), &script);
+}
+
+#[cfg(unix)]
+fn write_real_workspace_dep_info(repo_root: &Path, target_dir: &Path) {
+    let meta = std::process::Command::new("cargo")
+        .current_dir(repo_root)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata");
+    assert!(meta.status.success(), "cargo metadata must succeed");
+    let json: serde_json::Value = serde_json::from_slice(&meta.stdout).unwrap();
+    let deps = target_dir.join("debug/deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    for (pkg_idx, pkg) in json["packages"].as_array().unwrap().iter().enumerate() {
+        for (tgt_idx, target) in pkg["targets"].as_array().unwrap().iter().enumerate() {
+            let src_path = target["src_path"].as_str().unwrap();
+            let name = target["name"].as_str().unwrap();
+            let file = deps.join(format!("{}-{pkg_idx}_{tgt_idx}.d", name.replace('-', "_")));
+            std::fs::write(&file, format!("{}: {src_path}\n", file.display())).unwrap();
+        }
+    }
+}
+
+/// Runs `xtask gate plan --dry-run` against the real Goodfetch workspace with a
+/// stand-in `git` wrapper that synthesizes a single changed file since a green
+/// ancestor, exercising real `cargo -Z unstable-options --unit-graph` parity
+/// checks (`SC1`, spec `#4360`) without mutating the repository or running
+/// subprocesses inside `-P quick`.
+#[cfg(unix)]
+fn plan_real_workspace_with_changed_path(changed_path: &str) -> Outcome {
+    const FAKE_BASE: &str = "1111111111111111111111111111111111111111";
+    const FAKE_HEAD: &str = "2222222222222222222222222222222222222222";
+    const FAKE_BASE_TREE: &str = "3333333333333333333333333333333333333333";
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask manifest dir has repo root parent");
+    let temp = tempfile::tempdir().unwrap();
+    let records_dir = temp.path().join("records");
+    let target_dir = temp.path().join("target");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&records_dir).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_real_workspace_dep_info(repo_root, &target_dir);
+    write_stand_in_git_wrapper(&bin_dir, changed_path, FAKE_BASE, FAKE_HEAD, FAKE_BASE_TREE);
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&orig_path));
+    let joined_path = std::env::join_paths(paths).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .env("PATH", joined_path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "gate",
+            "plan",
+            "--form",
+            "t2",
+            "--dry-run",
+            "--assume-green",
+            FAKE_BASE,
+            "--records",
+            records_dir.to_str().unwrap(),
+            "--now",
+            NOW,
+            "--target-dir",
+            target_dir.to_str().unwrap(),
+            "--environment",
+            "CI=",
+        ])
+        .output()
+        .expect("run xtask gate plan");
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn plan_kv(stdout: &str) -> BTreeMap<&str, &str> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect()
+}
+
+/// SC1 (`#4360`): touching leaf crate `goodfetch-bench` exercises `cross-compile`
+/// (`test --no-run`, host `check --all-targets`, musl, Windows) and `lint`
+/// (`clippy --all-targets --all-features`) unit-graph parity on the real workspace,
+/// narrowing or failing closed cleanly with a `Gate (SC1)` diagnostic.
+#[cfg(unix)]
+#[test]
+fn unit_graph_parity_resolves_leaf_crate_cross_compile_and_lint() {
+    let outcome = plan_real_workspace_with_changed_path("goodfetch-bench/src/lib.rs");
+    assert_eq!(outcome.code, 0, "stderr:\n{}", outcome.stderr);
+    let kv = plan_kv(&outcome.stdout);
+    if let Some(&packages) = kv.get("cross-compile.scope.packages") {
+        assert_eq!(packages, "goodfetch-bench");
+        assert_eq!(
+            kv.get("cross-compile.scope.skip_benches_examples").copied(),
+            Some("true")
+        );
+    } else {
+        assert!(
+            outcome
+                .stderr
+                .contains("Gate (SC1): cross-compile fails closed to --workspace"),
+            "expected SC1 fail-closed diagnostic when cross-compile does not narrow:\n{}",
+            outcome.stderr
+        );
+    }
+    assert_eq!(
+        kv.get("lint.scope.skip_clippy_excluded").copied(),
+        Some("true")
+    );
+    assert_eq!(kv.get("lint.scope.skip_codegen").copied(), Some("true"));
+    assert_eq!(kv.get("lint.scope.skip_compat").copied(), Some("true"));
+    assert!(
+        matches!(
+            kv.get("lint.scope.clippy_mode").copied(),
+            Some("crates" | "workspace")
+        ),
+        "expected lint clippy scope to resolve cleanly:\n{}",
+        outcome.stdout
+    );
+}
+
+/// SC1 (`#4360`): touching `goodfetch-crawl` narrows `lint` clippy to its
+/// 5-crate reverse-dependant closure with dynamic workspace-member feature
+/// unification (`goodfetch-collie/*`) and verifies all four `cross-compile`
+/// probes (narrowing or failing closed cleanly with a `Gate (SC1)` diagnostic).
+#[cfg(unix)]
+#[test]
+fn unit_graph_parity_narrows_goodfetch_crawl_closure_with_workspace_features() {
+    const CRAWL_CLOSURE: &str = "goodfetch-bench goodfetch-crawl goodfetch-foxhound goodfetch-foxhound-compile-fail goodfetch-partitioned-crawl";
+    let outcome =
+        plan_real_workspace_with_changed_path("crates/foxhound/goodfetch-crawl/src/lib.rs");
+    assert_eq!(outcome.code, 0, "stderr:\n{}", outcome.stderr);
+    let kv = plan_kv(&outcome.stdout);
+    assert_eq!(
+        kv.get("lint.scope.clippy_mode").copied(),
+        Some("crates"),
+        "expected lint clippy to narrow on goodfetch-crawl closure:\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert_eq!(
+        kv.get("lint.scope.clippy_crates").copied(),
+        Some(CRAWL_CLOSURE)
+    );
+    if let Some(&features) = kv.get("lint.scope.clippy_features")
+        && features != "-"
+    {
+        assert!(
+            features
+                .split_whitespace()
+                .all(|f| f.starts_with("goodfetch-collie/")),
+            "expected only workspace-member extra features, got `{features}`"
+        );
+    }
+    if let Some(&packages) = kv.get("cross-compile.scope.packages") {
+        assert_eq!(packages, CRAWL_CLOSURE);
+    } else {
+        assert!(
+            outcome
+                .stderr
+                .contains("Gate (SC1): cross-compile fails closed to --workspace"),
+            "expected SC1 fail-closed diagnostic when cross-compile does not narrow:\n{}",
+            outcome.stderr
+        );
+    }
+}
+
+/// SC1 (`#4360`): touching `xtask` fails closed to `--workspace` in both
+/// `cross-compile` and `lint` (never narrowing to `-p xtask` alone).
+#[cfg(unix)]
+#[test]
+fn unit_graph_parity_fails_closed_for_xtask() {
+    let outcome = plan_real_workspace_with_changed_path("xtask/src/main.rs");
+    assert_eq!(outcome.code, 0, "stderr:\n{}", outcome.stderr);
+    let kv = plan_kv(&outcome.stdout);
+    assert!(
+        !kv.contains_key("cross-compile.scope.packages"),
+        "xtask change must fail closed to --workspace for cross-compile:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        matches!(
+            kv.get("lint.scope.clippy_mode").copied(),
+            None | Some("workspace")
+        ),
+        "xtask change must fail closed to --workspace for lint:\n{}",
+        outcome.stdout
+    );
+}

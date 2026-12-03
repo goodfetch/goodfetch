@@ -6831,16 +6831,14 @@ fn verify_validates_scoped_ancestor_provenance_and_rejects_all_fail_closed_cases
 }
 
 #[test]
-fn resolve_cross_compile_and_lint_scopes_verify_unit_graph_parity_and_fail_closed() {
+fn resolve_lint_scope_with_empty_crates_skips_clippy_and_exclusive_checks() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask manifest dir has repo root parent");
     let cargo_os = std::ffi::OsStr::new("cargo");
-    let ws_crates = crate::affected::WorkspaceMembers::read(cargo_os, root)
-        .expect("read workspace members")
-        .crate_names();
+    let ws_crates = BTreeSet::from(["goodfetch-crawl".to_owned(), "xtask".to_owned()]);
 
-    // 1. `resolve_lint_scope` with empty crates skips clippy + exclusive checks cleanly.
+    // `resolve_lint_scope` with empty crates skips clippy + exclusive checks without spawning cargo.
     let empty_lint = super::resolve_lint_scope(
         (cargo_os, root, &ws_crates),
         BTreeSet::new(),
@@ -6856,47 +6854,4 @@ fn resolve_cross_compile_and_lint_scopes_verify_unit_graph_parity_and_fail_close
             ..
         }) if c.is_empty()
     ));
-
-    // 2. `resolve_lint_scope` on `goodfetch-crawl` runs `clippy --all-targets --all-features`
-    // unit-graph parity and either narrows or fails closed to `clippy_crates: None`.
-    let crawl = BTreeSet::from(["goodfetch-crawl".to_owned()]);
-    let lint_crawl = super::resolve_lint_scope(
-        (cargo_os, root, &ws_crates),
-        crawl.clone(),
-        (false, false, false),
-    );
-    assert!(
-        matches!(
-            lint_crawl,
-            Some(super::StepScopeKind::Lint {
-                skip_clippy_excluded: true,
-                skip_codegen: true,
-                skip_compat: true,
-                ..
-            })
-        ),
-        "expected lint scope for goodfetch-crawl, got {lint_crawl:?}"
-    );
-
-    // 3. `resolve_cross_compile_scope` on `xtask` fails closed (`None`) on reqwest divergence.
-    let xtask_only = BTreeSet::from(["xtask".to_owned()]);
-    let cc_xtask =
-        super::resolve_cross_compile_scope((cargo_os, root, &ws_crates), xtask_only, false);
-    assert_eq!(
-        cc_xtask, None,
-        "xtask must fail closed to --workspace on unit-graph divergence"
-    );
-
-    // 4. `resolve_cross_compile_scope` on `goodfetch-crawl` verifies host, musl, and windows
-    // targets deterministically (either matching across all 4 probes or failing closed cleanly).
-    let cc_crawl = super::resolve_cross_compile_scope((cargo_os, root, &ws_crates), crawl, false);
-    if let Some(super::StepScopeKind::CrossCompile {
-        packages,
-        skip_benches_examples,
-        ..
-    }) = cc_crawl
-    {
-        assert_eq!(packages, BTreeSet::from(["goodfetch-crawl".to_owned()]));
-        assert!(skip_benches_examples);
-    }
 }

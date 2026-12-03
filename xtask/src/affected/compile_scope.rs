@@ -613,7 +613,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{CompileScope, ScopeEvidence, UnitGraphParity, classify, verify_unit_graph_parity};
+    use super::{CompileScope, ScopeEvidence, classify};
     use crate::affected::RepoPath;
     use crate::affected::workspace::{Crate, Ecosystem, Kennel, Package, Workspace};
 
@@ -952,91 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn unit_graph_parity_matches_goodfetch_crawl_and_fails_closed_on_reqwest_divergence() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask manifest dir has repo root parent");
-        let cargo_os = std::ffi::OsStr::new("cargo");
-        let workspace_crates = crate::affected::WorkspaceMembers::read(cargo_os, root)
-            .expect("read workspace members")
-            .crate_names();
-
-        // 1. Leaf crate `goodfetch-crawl` matches `--workspace` with zero diffs.
-        let crawl_only = names(&["goodfetch-crawl"]);
-        let parity = verify_unit_graph_parity(
-            cargo_os,
-            root,
-            &["check", "--all-targets"],
-            &crawl_only,
-            &workspace_crates,
-        )
-        .expect("unit-graph parity for goodfetch-crawl");
-        assert_eq!(
-            parity,
-            UnitGraphParity::Matched {
-                extra_features: Vec::new()
-            },
-            "expected zero-diff unit-graph parity for goodfetch-crawl"
-        );
-
-        // 2. Reverse-dependant closure of `goodfetch-crawl` dynamically unifies
-        // workspace-member optional features (`goodfetch-collie/*`) and re-verifies 0-diff parity.
-        let crawl_closure = names(&[
-            "goodfetch-bench",
-            "goodfetch-crawl",
-            "goodfetch-foxhound",
-            "goodfetch-foxhound-compile-fail",
-            "goodfetch-partitioned-crawl",
-        ]);
-        let closure_parity = verify_unit_graph_parity(
-            cargo_os,
-            root,
-            &["check", "--all-targets"],
-            &crawl_closure,
-            &workspace_crates,
-        )
-        .expect("unit-graph parity for goodfetch-crawl closure");
-        match closure_parity {
-            UnitGraphParity::Matched { extra_features } => {
-                assert!(
-                    extra_features
-                        .iter()
-                        .all(|f| f.starts_with("goodfetch-collie/")),
-                    "expected only workspace-member extra features, got {extra_features:?}"
-                );
-            }
-            UnitGraphParity::Diverged { divergences } => {
-                panic!(
-                    "expected exact parity after dynamic feature unification, got {divergences:?}"
-                );
-            }
-        }
-
-        // 3. `-p xtask` diverges on non-workspace `reqwest` (excluded from
-        // goodfetch-dev-workspace-hack), proving fail-closed detection.
-        let xtask_only = names(&["xtask"]);
-        let xtask_parity = verify_unit_graph_parity(
-            cargo_os,
-            root,
-            &["check", "--all-targets"],
-            &xtask_only,
-            &workspace_crates,
-        )
-        .expect("unit-graph parity for xtask");
-        match xtask_parity {
-            UnitGraphParity::Diverged { divergences } => {
-                assert!(
-                    divergences.iter().any(|d| d.pkg_id.contains("reqwest")),
-                    "expected reqwest divergence for `-p xtask`, got {divergences:?}"
-                );
-            }
-            UnitGraphParity::Matched { .. } => {
-                // If hakari ever starts unifying reqwest, exact parity is also valid.
-            }
-        }
-    }
-
-    #[test]
     fn collie_client_and_its_transitive_deps_trigger_clippy_excluded() {
         let mut ws = workspace_fixture();
         ws.crates.push(crate_entry(
@@ -1081,60 +996,5 @@ mod tests {
                 run_compat: false,
             }
         );
-    }
-
-    #[test]
-    fn unit_graph_parity_covers_clippy_all_features_test_no_run_and_cross_targets() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask manifest dir has repo root parent");
-        let cargo_os = std::ffi::OsStr::new("cargo");
-        let workspace_crates = crate::affected::WorkspaceMembers::read(cargo_os, root)
-            .expect("read workspace members")
-            .crate_names();
-
-        let crawl_only = names(&["goodfetch-crawl"]);
-        let crawl_closure = names(&[
-            "goodfetch-bench",
-            "goodfetch-crawl",
-            "goodfetch-foxhound",
-            "goodfetch-foxhound-compile-fail",
-            "goodfetch-partitioned-crawl",
-        ]);
-        let xtask_only = names(&["xtask"]);
-
-        // 1. `clippy --all-targets --all-features` and `test --no-run` must succeed cleanly
-        // (returning `Ok(Matched | Diverged)`, never `Err`) on leaf, closure, and xtask.
-        for cargo_args in [
-            &["clippy", "--all-targets", "--all-features"][..],
-            &["test", "--no-run"][..],
-            &[
-                "check",
-                "--target",
-                "x86_64-unknown-linux-musl",
-                "--all-targets",
-            ][..],
-            &[
-                "check",
-                "--target",
-                "x86_64-pc-windows-msvc",
-                "--all-targets",
-            ][..],
-        ] {
-            for (label, set) in [
-                ("goodfetch-crawl", &crawl_only),
-                ("crawl_closure", &crawl_closure),
-                ("xtask", &xtask_only),
-            ] {
-                let res =
-                    verify_unit_graph_parity(cargo_os, root, cargo_args, set, &workspace_crates);
-                assert!(
-                    res.is_ok(),
-                    "unit-graph parity errored for `{}` on `{label}`: {:?}",
-                    cargo_args.join(" "),
-                    res.err()
-                );
-            }
-        }
     }
 }

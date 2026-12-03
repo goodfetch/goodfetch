@@ -2854,9 +2854,46 @@ async fn launch_partitions(
     })
     .await;
 
-    let mut started_partitions = Vec::with_capacity(map.slots.len());
-    for res in results {
-        started_partitions.push(res.expect("invariant: every partition launch completed")?);
+    collect_launched_partitions(peer, &map.slots, results).await
+}
+
+async fn collect_launched_partitions(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[PartitionSlot],
+    results: Vec<Option<Result<StartedPartition, CallError>>>,
+) -> Result<Vec<StartedPartition>, CallError> {
+    let mut started_partitions = Vec::with_capacity(slots.len());
+    let mut succeeded_slots = Vec::with_capacity(slots.len());
+    let mut first_error = None;
+    for (res, slot) in results.into_iter().zip(slots) {
+        match res.expect("invariant: every partition launch completed") {
+            Ok(started) => {
+                succeeded_slots.push(slot);
+                started_partitions.push(started);
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        for slot in succeeded_slots {
+            let _ = peer
+                .call_member_rpc(
+                    slot.member.clone(),
+                    slot.peer_address.clone(),
+                    RUN_ABORT.name.to_owned(),
+                    serde_json::to_value(&RunAbortParams {
+                        run_id: slot.run_id.clone(),
+                        forwarded: false,
+                    })
+                    .expect("invariant: RunAbortParams encodes"),
+                )
+                .await;
+        }
+        return Err(error);
     }
     Ok(started_partitions)
 }

@@ -1223,8 +1223,8 @@ fn proxy_tiers(env: &TestEnv, run_id: &str) -> BTreeMap<String, String> {
 /// requests are samples, whose comparison moves the Label to
 /// `browser_fetch`; every page commits its Record, the refused one once
 /// retried, and the proxy tier stays where it was. Where the browser's
-/// run of such a sample is refused too, the proxy tier moves up and the
-/// request ends `blocked`.
+/// run of such a sample is refused too, without a proxy ladder configured
+/// the domain stays at `none` and the request ends `blocked`.
 ///
 /// Covers: setting:fetch.http_from, story:6-251
 #[test]

@@ -354,9 +354,10 @@ fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
 
 /// The calendar's months, alike and paging on without end, close as a
 /// trap once 100 of them after the first brought no new page and no URL
-/// outside it: the next month is not added, with `trap_path`, and the Run
-/// is `unverified`, naming the count. The agenda's 100 months, one short
-/// of it, close nothing, and the Run is `complete`.
+/// outside it: `month(101)` is admitted and fetched before the HTTP run
+/// commits (issue #1775), then `month(102)` is refused with `trap_path`,
+/// and the Run is `unverified`, naming the count. The agenda's 100 months,
+/// one short of it, close nothing, and the Run is `complete`.
 ///
 /// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue
 #[test]
@@ -676,9 +677,10 @@ fn equivalent_forms_merge_only_on_evidence() {
 
 /// One redirect is evidence enough of an equivalent form (ADR 0120): a
 /// crawl whose seed `/moved/old` redirects to `/moved/old/` learns the
-/// trailing slash's form from that hop alone, so of the two URLs of the
-/// next page its target links, the slashed one is a `duplicate` the
-/// crawl never fetches.
+/// trailing slash's form when its HTTP run commits (issue #1775), so of
+/// the two URLs of the next page its target links, the slashed one is
+/// answered `"added"` during the handler and then merged before fetch at
+/// batch end.
 ///
 /// Covers: story:6-217, operation:crawl_request.enqueue, setting:fetch.tier
 #[test]

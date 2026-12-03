@@ -1767,6 +1767,28 @@ impl On<'_> {
     /// `http` run differed runs once more on `browser_fetch`, and one whose
     /// replay differed from the transport replays once more from the
     /// browser ([`Self::replays`]).
+    /// Converts an `IpBlock` failure from a sample's initial HTTP run into an
+    /// unhandled `HttpRun` so the sample falls through to `browser_sample()`
+    /// and `aside()` without running the handler on the 403.
+    fn sample_ip_blocked_fallback(answer: Answer) -> Result<HttpRun, Answer> {
+        if matches!(
+            &answer,
+            Answer::Failed(f) if f.block_cause() == Some(&BlockCause::IpBlock)
+        ) {
+            Ok(HttpRun {
+                answer,
+                escalated: None,
+                document: true,
+                encoding: None,
+                url: None,
+                removed_fields: RemovedFields::EMPTY,
+                lesson: None,
+            })
+        } else {
+            Err(answer)
+        }
+    }
+
     async fn sample(
         &self,
         tiering: &Tiering,
@@ -1785,6 +1807,7 @@ impl On<'_> {
                 Chosen::Sample(None),
             )
             .await
+            .or_else(Self::sample_ip_blocked_fallback)
         {
             Ok(ran) => ran,
             Err(answer) => return (answer, None),
@@ -2340,7 +2363,7 @@ impl On<'_> {
     ) -> Option<Result<HttpRun, Answer>> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
-        match self.found(tiering, page_id, facts, (choice, how)).await {
+        match self.found(tiering, page_id, facts).await {
             Found::Unreadable(call) => {
                 tiers.close(page_id);
                 record_tier(
@@ -2416,18 +2439,11 @@ impl On<'_> {
         }
     }
 
-    /// What the run `how` names on `choice` finds of its served page
-    /// `page_id`, whose `facts` it read as it was served, before the
-    /// Frontier learns from it or its handler runs, checked in one order on
-    /// every document tier, a tier race's first request included
-    /// ([`Found`]).
-    async fn found(
-        &self,
-        tiering: &Tiering,
-        page_id: &PageId,
-        facts: &PageFacts,
-        (choice, how): (&TierChoice, Chosen),
-    ) -> Found {
+    /// What an attempt finds of its served page `page_id`, whose `facts` it
+    /// read as it was served, before the Frontier learns from it or its
+    /// handler runs, checked in one order on every document tier, a tier
+    /// race's first request included ([`Found`]).
+    async fn found(&self, tiering: &Tiering, page_id: &PageId, facts: &PageFacts) -> Found {
         if let Some(call) = facts.escalated {
             return Found::Unreadable(call);
         }
@@ -2435,16 +2451,14 @@ impl On<'_> {
             let checks_the_browser = block.checks_the_browser();
             let cause = BlockCause::from(block.cause);
             if checks_the_browser
-                || (!matches!(how, Chosen::Sample(_))
-                    && matches!(
-                        cause,
-                        BlockCause::IpBlock
-                            | BlockCause::RateLimit
-                            | BlockCause::PaymentRequired
-                            | BlockCause::ConsentRequired
-                            | BlockCause::Decoy
-                    ))
-                || escalation::on_block(&cause, &self.met(choice, how)) == Action::Sample
+                || matches!(
+                    cause,
+                    BlockCause::IpBlock
+                        | BlockCause::RateLimit
+                        | BlockCause::PaymentRequired
+                        | BlockCause::ConsentRequired
+                        | BlockCause::Decoy
+                )
             {
                 return Found::Blocked(cause, error);
             }

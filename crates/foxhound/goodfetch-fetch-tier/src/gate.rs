@@ -906,6 +906,24 @@ impl RunHandOver {
             tracing::warn!(%error, run_id = %self.run.identity.id(), "a response's latency was not recorded for its domain");
         }
     }
+
+    /// Records `reading`'s Crawl-delay for `key` in the shared Politeness
+    /// while `site_preferences.respect_robots_txt` is on (ADR 0086).
+    pub async fn record_crawl_delay(&self, key: &str, reading: Option<&Reading>) {
+        if let (Some(reading), Some(crawl_delays)) = (reading, &self.crawl_delays)
+            && self.site_preferences.respects_robots_txt()
+            && let Err(error) = crawl_delays
+                .read(
+                    key,
+                    reading.location().as_str(),
+                    reading.shared_copy(),
+                    self.site_preferences.crawl_delay_asked(reading),
+                )
+                .await
+        {
+            tracing::warn!(%error, run_id = %self.run.identity.id(), "a host's Crawl-delay was not recorded for its domain");
+        }
+    }
 }
 
 /// The navigation gate of the pages one attempt handed over.
@@ -1395,19 +1413,7 @@ impl Gate {
         } else {
             None
         };
-        if let (Some(reading), Some(crawl_delays)) = (&reading, &hand_over.crawl_delays)
-            && preferences.respects_robots_txt()
-            && let Err(error) = crawl_delays
-                .read(
-                    &key,
-                    reading.location().as_str(),
-                    reading.shared_copy(),
-                    preferences.crawl_delay_asked(reading),
-                )
-                .await
-        {
-            tracing::warn!(%error, run_id = %run.id(), "a host's Crawl-delay was not recorded for its domain");
-        }
+        hand_over.record_crawl_delay(&key, reading.as_ref()).await;
         let allowed = preferences
             .judged(Request::Navigation, url, reading.as_ref(), |location| {
                 self.0.site_file(location)

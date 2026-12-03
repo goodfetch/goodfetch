@@ -161,8 +161,9 @@ fn a_label_with_a_session_source_keeps_its_cookies_in_its_own_pool_and_labels_wi
 }
 
 /// A 403 the engine meets on a pool Session's page retires that Session:
-/// its replacement is a new Session at the next proxy tier, whose browser
-/// context holds none of the cookies the blocked one held.
+/// without a proxy ladder configured, its replacement is a fresh Session at
+/// `none`, whose browser context holds none of the cookies the blocked one
+/// held.
 ///
 /// Covers: story:5-138
 #[test]

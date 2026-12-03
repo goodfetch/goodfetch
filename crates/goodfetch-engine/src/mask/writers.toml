@@ -448,6 +448,11 @@ count = 3
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, and transferred Partition domain state metadata"
 
 [[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j009.rs"
+count = 1
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test project configuration inside TestEnv"
+
+[[writer]]
 path = "crates/goodfetch-test-client/src/journey_steps/j051.rs"
 count = 5
 how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures, temp config files, and mock plugin payloads inside TestEnv"

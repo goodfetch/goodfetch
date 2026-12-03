@@ -238,6 +238,7 @@ if ((modules)); then
   cargo run --quiet --bin xtask -- wording </dev/null || static=1
   cargo run --quiet --bin xtask -- register check </dev/null || static=1
   cargo run --quiet --bin xtask -- no-retry </dev/null || static=1
+  cargo run --quiet --bin xtask -- test-tiers </dev/null || static=1
   if ((cdp_protocol)); then
     cargo run --quiet --bin xtask -- chromium protocol check </dev/null || static=1
   fi

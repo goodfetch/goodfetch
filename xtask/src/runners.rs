@@ -359,7 +359,21 @@ fn is_heavy_bench_valgrind(binary: &str, name: &str) -> bool {
 }
 
 fn is_heavy_xtask_harness(binary: &str, name: &str) -> bool {
-    binary == "xtask::it" && has_segment_prefix(name, &["stress::", "gate_hardening::"])
+    binary == "xtask::it"
+        && has_segment_prefix(
+            name,
+            &[
+                "stress::",
+                "gate_hardening::",
+                "pre_merge::",
+                "merge_pr::",
+                "subblock_resume::",
+                "gate::",
+                "quick::",
+                "test_recipe::",
+                "t3_triage::",
+            ],
+        )
 }
 
 fn is_heavy_nextest_name(name: &str) -> bool {
@@ -613,6 +627,13 @@ mod tests {
             "goodfetch-bench::it http_parse::parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available",
             "xtask::it stress::a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build",
             "xtask::it gate_hardening::every_gate_step_turns_red_on_a_planted_break",
+            "xtask::it pre_merge::runs_chunked_t2_suite",
+            "xtask::it merge_pr::surfaces_resume_audit_in_commit_body",
+            "xtask::it subblock_resume::l2_nextest_resume_fail_to_pass_blocks_l1_emits_audit_and_ingests_raw_attempts",
+            "xtask::it gate::plan_reuses_green_steps",
+            "xtask::it quick::a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick",
+            "xtask::it test_recipe::runs_selected_packages",
+            "xtask::it t3_triage::classifies_flaky_and_bisects_deterministic",
         ];
         for raw in nextest_heavy {
             let id = TestId::parse(Runner::Nextest, raw).unwrap();

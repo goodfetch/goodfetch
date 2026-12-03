@@ -945,11 +945,14 @@ const L2_JUST_BODY: &str = r#"
   _gate-inventory)
     echo "$*" >> "__INV_LOG__"
     shift
+    inv_step=""
     ev_dirs=()
     while [[ $# -gt 0 ]]; do
-      if [[ "$1" == "--evidence-dir" ]]; then ev_dirs+=("$2"); shift 2; else shift; fi
+      if [[ "$1" == "--step" ]]; then inv_step="$2"; shift 2
+      elif [[ "$1" == "--evidence-dir" ]]; then ev_dirs+=("$2"); shift 2
+      else shift; fi
     done
-    if [[ ${#ev_dirs[@]} -gt 0 && "${L2_VERIFY_INVENTORY_CRATE_A:-0}" == "1" ]]; then
+    if [[ "$inv_step" == "t2-suite" && ${#ev_dirs[@]} -gt 0 && "${L2_VERIFY_INVENTORY_CRATE_A:-0}" == "1" ]]; then
       combined=""
       for d in "${ev_dirs[@]}"; do
         [[ -f "$d/nextest.xml" ]] && combined+="$(cat "$d/nextest.xml")"
@@ -988,7 +991,7 @@ const L2_JUST_BODY: &str = r#"
       if [[ -n "${GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE:-}" && -f "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE" ]]; then
         filter_content=$(cat "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE")
       fi
-      fail_csv=",${L2_FAIL_TESTS:-},"; only_csv=",${L2_EMIT_ONLY_TESTS:-},"; failures=0; rc=0
+      fail_csv=",${L2_FAIL_TESTS:-},"; fail_once_csv=",${L2_FAIL_ONCE_TESTS:-},"; only_csv=",${L2_EMIT_ONLY_TESTS:-},"; failures=0; rc=0
       {
         echo '<?xml version="1.0" encoding="UTF-8"?><testsuites>'
         for krate in "${crates[@]}"; do
@@ -1008,7 +1011,16 @@ const L2_JUST_BODY: &str = r#"
             echo "crate-a:${ran_tests[*]}" >> "__TESTS_LOG__"
             echo "  <testsuite name=\"crate-a::unit\" tests=\"${#ran_tests[@]}\">"
             for t in "${ran_tests[@]}"; do
+              should_fail=0
               if [[ "$fail_csv" == *",$t,"* ]]; then
+                should_fail=1
+              elif [[ "$fail_once_csv" == *",$t,"* && -n "${L2_FAIL_ONCE_STATE_FILE:-}" ]]; then
+                if [[ ! -f "$L2_FAIL_ONCE_STATE_FILE" ]] || ! grep -qx "$t" "$L2_FAIL_ONCE_STATE_FILE"; then
+                  echo "$t" >> "$L2_FAIL_ONCE_STATE_FILE"
+                  should_fail=1
+                fi
+              fi
+              if (( should_fail == 1 )); then
                 failures=$((failures + 1))
                 echo "    <testcase name=\"$t\" classname=\"crate-a::unit\" time=\"0.01\"><failure message=\"boom\">fail $t</failure></testcase>"
               else
@@ -1332,5 +1344,183 @@ fn l2_nextest_resume_after_partial_run_promotes_to_l1_and_bypasses_on_no_resume_
     assert!(
         run4_tests.contains("crate-a:t1 t2 t3 t4"),
         "code edit changing content_key must invalidate journal and run all 4 tests fresh: {run4_tests}"
+    );
+}
+
+#[test]
+fn t2_isolated_new_failures_up_to_two_trigger_1x_retry_pass_logs_flaky_candidate_and_blocks_l1() {
+    let (fx, tests_log) = setup_l2_workspace();
+    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+    let fail_once_state = fx
+        .records
+        .parent()
+        .unwrap()
+        .join("fail-once-state.txt")
+        .display()
+        .to_string();
+
+    // Single `t2` run: attempt 1 fails on 2 isolated new failures (t3, t4);
+    // targeted 1x retry runs ONLY t3 & t4 and passes them.
+    let (code, out, err, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000000"),
+            ("L2_FAIL_ONCE_TESTS", "t3,t4"),
+            ("L2_FAIL_ONCE_STATE_FILE", &fail_once_state),
+            ("L2_VERIFY_INVENTORY_CRATE_A", "1"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "isolated 1x retry passing on attempt 2 must pass t2-suite:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    let log_lines: Vec<String> = std::fs::read_to_string(&tests_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec!["crate-a:t1 t2 t3 t4", "crate-a:t3 t4"],
+        "expected attempt 1 (all 4) then exactly one targeted retry of ONLY t3 & t4: {log_lines:?}"
+    );
+    assert!(
+        err.contains("isolated new-failure (2 test(s)) in nextest:crate-a")
+            && err.contains("crate-a::unit t3")
+            && err.contains("crate-a::unit t4")
+            && err.contains("1x targeted retry PASSED for nextest:crate-a"),
+        "expected clear stderr diagnostics naming retried tests and flaky-candidate pass:\n{err}"
+    );
+
+    // Both raw attempt XMLs must be preserved in `<ev_dir>/raw-attempts/`.
+    let ev_root = fx.workspace.path().join("target/gate-evidence");
+    let retried_dir = std::fs::read_dir(&ev_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("retried-nextest-crate-a"))
+        })
+        .expect("expected merged retried-nextest-crate-a evidence dir");
+    assert!(
+        retried_dir
+            .join("raw-attempts/nextest-attempt-1.xml")
+            .is_file()
+            && retried_dir
+                .join("raw-attempts/nextest-attempt-2.xml")
+                .is_file(),
+        "expected BOTH raw attempt XMLs in {}",
+        retried_dir.display()
+    );
+
+    // Signed resume-audit.tsv must record both FAIL -> PASS transitions.
+    let audit_text = std::fs::read_to_string(fx.records.join("resume-audit.tsv")).unwrap();
+    assert!(
+        audit_text.contains("crate-a::unit t3") && audit_text.contains("crate-a::unit t4"),
+        "signed resume-audit.tsv must list both retried FAIL->PASS tests:\n{audit_text}"
+    );
+
+    // L1 cross-commit cache promotion must be blocked for retried crate-a, while clean siblings cache.
+    let subblocks_tsv =
+        std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap_or_default();
+    assert!(
+        !subblocks_tsv.contains("nextest:crate-a"),
+        "retried crate-a must NOT be promoted into subblocks.tsv:\n{subblocks_tsv}"
+    );
+    assert!(
+        subblocks_tsv.contains("nextest:crate-b") && subblocks_tsv.contains("nextest:crate-c"),
+        "clean sibling crates must still promote into subblocks.tsv:\n{subblocks_tsv}"
+    );
+
+    assert_l2_results_scan_and_verify(&fx);
+}
+
+#[test]
+fn t2_three_new_failures_never_retry_and_fail_immediately() {
+    let (fx, tests_log) = setup_l2_workspace();
+    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+    let fail_once_state = fx
+        .records
+        .parent()
+        .unwrap()
+        .join("fail-once-three.txt")
+        .display()
+        .to_string();
+
+    // 3 new failures (t2, t3, t4) exceed the <= 2 cap -> MUST fail immediately with 0 retries.
+    let (code, out, err, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000000"),
+            ("L2_FAIL_ONCE_TESTS", "t2,t3,t4"),
+            ("L2_FAIL_ONCE_STATE_FILE", &fail_once_state),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "3 new failures must fail immediately without retry:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    let log_lines: Vec<String> = std::fs::read_to_string(&tests_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec!["crate-a:t1 t2 t3 t4"],
+        "3 new failures must execute attempt 1 only (zero retries): {log_lines:?}"
+    );
+    assert!(
+        !fx.records.join("resume-audit.tsv").exists(),
+        "non-retried failure must not write resume-audit.tsv"
+    );
+}
+
+#[test]
+fn t2_persistent_single_failure_retries_at_most_once_and_fails_immediately() {
+    let (fx, tests_log) = setup_l2_workspace();
+    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+
+    // 1 persistent failure (t3) fails on attempt 1 AND attempt 2 -> at most 1x retry, then fail.
+    let (code, out, err, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000000"),
+            ("L2_FAIL_TESTS", "t3"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "persistent failure staying red on attempt 2 must fail:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    let log_lines: Vec<String> = std::fs::read_to_string(&tests_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec!["crate-a:t1 t2 t3 t4", "crate-a:t3"],
+        "persistent failure must execute attempt 1 + at most 1x retry of ONLY t3: {log_lines:?}"
+    );
+    assert!(
+        err.contains("isolated new-failure (1 test(s)) in nextest:crate-a [crate-a::unit t3]")
+            && err.contains("1x targeted retry FAILED (stayed red) for nextest:crate-a"),
+        "expected stderr diagnostic for 1x retry staying red:\n{err}"
+    );
+    assert!(
+        !fx.records.join("resume-audit.tsv").exists(),
+        "persistent red retry (FAIL -> FAIL) must not write resume-audit.tsv"
     );
 }

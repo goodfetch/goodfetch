@@ -160,6 +160,11 @@ pub(super) struct RunnerListing {
     pub(super) quarantined: BTreeSet<String>,
 }
 
+/// Maximum count of new (non-`ci/known-failures.toml`) failing tests in a
+/// `t2-suite` sub-block eligible for a single (`1×`) automatic targeted retry
+/// (owner decision of 2026-12-03, ADR 0064 amendment).
+pub(super) const ISOLATED_RETRY_MAX_NEW_FAILURES: usize = 2;
+
 /// Payload for a partial Level 2 resume plan (boxed to keep [`L2Plan`] compact).
 pub(super) struct L2ResumePlan {
     pub(super) spec: SubblockSpec,
@@ -168,6 +173,78 @@ pub(super) struct L2ResumePlan {
     pub(super) passed_count: usize,
     pub(super) remaining_count: usize,
     pub(super) filter_plan: ResumeFilterPlan,
+}
+
+/// Planned `1×` targeted retry for `1..=2` isolated `new-failure` tests in a
+/// `t2-suite` sub-block, reusing the exact Level 2 per-test filter handoff.
+pub(super) struct IsolatedRetryPlan {
+    pub(super) spec: SubblockSpec,
+    pub(super) jkey: JournalKey,
+    pub(super) content_key: ContentKey,
+    pub(super) new_failures: Vec<String>,
+    pub(super) filter_plan: ResumeFilterPlan,
+}
+
+/// Clean or known-failure-only sibling crate preserved when a `t2-suite`
+/// nextest chunk splits for an isolated `1×` retry.
+pub(super) struct SiblingCrateEvidence {
+    pub(super) krate: String,
+    pub(super) xml: String,
+    pub(super) had_failure: bool,
+}
+
+/// Complete retry plan for a failed `t2-suite` nextest chunk with `1..=2`
+/// isolated new failures.
+pub(super) struct NextestChunkRetryPlan {
+    pub(super) retries: Vec<(String, IsolatedRetryPlan)>,
+    pub(super) siblings: Vec<SiblingCrateEvidence>,
+}
+
+/// Clean or known-failure-only sibling package preserved when a `t2-suite`
+/// non-Rust invocation splits for an isolated `1×` retry.
+pub(super) struct SiblingPackageEvidence {
+    pub(super) package: Option<String>,
+    pub(super) xml: String,
+    pub(super) had_failure: bool,
+}
+
+/// Complete retry plan for a failed `t2-suite` non-Rust (`vitest`, `playwright`,
+/// `pytest`) invocation with `1..=2` isolated new failures.
+pub(super) struct NonRustRetryPlan {
+    pub(super) retries: Vec<(Option<String>, IsolatedRetryPlan)>,
+    pub(super) siblings: Vec<SiblingPackageEvidence>,
+}
+
+/// Filters `failed_tests` against `ci/known-failures.toml` and decides whether
+/// a `t2-suite` sub-block is eligible for at most one (`1×`) isolated targeted
+/// retry: returns `Some(new_failures)` iff `!already_retried` and
+/// `1 <= new_failures.len() <= ISOLATED_RETRY_MAX_NEW_FAILURES`.
+pub(super) fn select_isolated_new_failures(
+    runner: JournalRunner,
+    failed_tests: &[String],
+    known_failures: &[crate::known_failures::Entry],
+    already_retried: bool,
+) -> Option<Vec<String>> {
+    if already_retried {
+        return None;
+    }
+    let runner_name = runner.as_str();
+    let known: BTreeSet<&str> = known_failures
+        .iter()
+        .filter(|entry| entry.runner == runner_name)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let new_failures: Vec<String> = failed_tests
+        .iter()
+        .filter(|id| !id.trim().is_empty() && !known.contains(id.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if new_failures.is_empty() || new_failures.len() > ISOLATED_RETRY_MAX_NEW_FAILURES {
+        return None;
+    }
+    Some(new_failures)
 }
 
 /// Planned Level 2 per-test resume action for one sub-block.
@@ -1518,6 +1595,454 @@ impl SubblockSession {
         )?;
         Ok(Some(report))
     }
+
+    fn read_known_failures(&self) -> Option<Vec<crate::known_failures::Entry>> {
+        crate::known_failures::read(&self.root).ok()
+    }
+
+    fn read_quarantined_for(&self, runner: JournalRunner) -> Result<BTreeSet<String>> {
+        let Some(suite_runner) = runner.to_suite_runner() else {
+            return Ok(BTreeSet::new());
+        };
+        if !self.root.join(quarantine::LIST).is_file() {
+            return Ok(BTreeSet::new());
+        }
+        Ok(quarantine::read(&self.root)?
+            .into_iter()
+            .filter(|entry| entry.runner == suite_runner)
+            .map(|entry| entry.test.as_str().to_owned())
+            .collect())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "building an isolated retry filter plan binds spec, runner, passed/failed IDs, package coords, and filter dir"
+    )]
+    fn build_isolated_retry_plan(
+        &self,
+        spec: SubblockSpec,
+        runner: JournalRunner,
+        passed_tests: &BTreeSet<String>,
+        new_failures: Vec<String>,
+        package: Option<&str>,
+        package_paths: &[String],
+        filter_dir: &Path,
+    ) -> Result<IsolatedRetryPlan> {
+        let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+        let jkey = JournalKey::new(&self.head, &self.host, &spec.step, computed.subblock_id)?;
+        let quarantined = self.read_quarantined_for(runner)?;
+        let empty_locations = BTreeMap::new();
+        let expected: BTreeSet<String> = passed_tests
+            .iter()
+            .chain(new_failures.iter())
+            .cloned()
+            .collect();
+        std::fs::create_dir_all(filter_dir).with_context(|| {
+            format!(
+                "creating isolated retry filter dir {}",
+                filter_dir.display()
+            )
+        })?;
+        let empty_passed = BTreeSet::new();
+        let filter_passed = if runner == JournalRunner::Playwright {
+            passed_tests
+        } else {
+            &empty_passed
+        };
+        let filter_plan = journal::build_resume_filters(&FilterBuildContext {
+            runner,
+            expected: &expected,
+            passed: filter_passed,
+            remaining: &new_failures,
+            quarantined: &quarantined,
+            package,
+            package_paths,
+            vitest_locations: &empty_locations,
+            filter_dir: Some(filter_dir),
+            limits: Limits::of_host(self.variables_bytes)?,
+        })?;
+        Ok(IsolatedRetryPlan {
+            spec,
+            jkey,
+            content_key: computed.content_key,
+            new_failures,
+            filter_plan,
+        })
+    }
+
+    /// Inspects a failed `t2-suite` nextest chunk's JUnit XML and returns an
+    /// isolated `1×` targeted retry plan iff total `new_failures` across the
+    /// chunk is in `1..=2` and no failing crate has already spent its in-run
+    /// retry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inspecting a nextest chunk for isolated retry binds step coordinates, crates, XML path, filter root, and spent-retry set"
+    )]
+    pub(super) fn inspect_nextest_chunk_isolated_retries(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        chunk_crates: &[String],
+        xml_path: &Path,
+        filter_root: &Path,
+        retried_subblocks: &BTreeSet<String>,
+    ) -> Result<Option<NextestChunkRetryPlan>> {
+        if step != "t2-suite" || chunk_crates.is_empty() || !xml_path.is_file() {
+            return Ok(None);
+        }
+        let Some(known) = self.read_known_failures() else {
+            return Ok(None);
+        };
+        let Ok(xml_text) = std::fs::read_to_string(xml_path) else {
+            return Ok(None);
+        };
+        let Ok(split) = junit::split_nextest_by_crate(&xml_text) else {
+            return Ok(None);
+        };
+
+        let mut total_new_failures = 0_usize;
+        let mut retry_targets: Vec<(String, BTreeSet<String>, Vec<String>)> = Vec::new();
+        let mut siblings = Vec::new();
+
+        for krate in chunk_crates {
+            let crate_xml = split.get(krate).cloned().unwrap_or_else(empty_junit_xml);
+            let Ok(cases) = junit::test_cases("nextest", &crate_xml) else {
+                return Ok(None);
+            };
+            let mut failed = Vec::new();
+            let mut passed = BTreeSet::new();
+            for case in cases {
+                match case.ending {
+                    Ending::Failed => failed.push(case.test),
+                    Ending::Passed => {
+                        passed.insert(case.test);
+                    }
+                    Ending::Skipped => {}
+                }
+            }
+            let subblock_key = format!("nextest:{krate}");
+            let already = retried_subblocks.contains(&subblock_key);
+            if let Some(new_fails) =
+                select_isolated_new_failures(JournalRunner::Nextest, &failed, &known, already)
+            {
+                total_new_failures += new_fails.len();
+                retry_targets.push((krate.clone(), passed, new_fails));
+            } else {
+                // If this crate had new failures (either >2 or already retried), fail closed: no retry for the chunk.
+                let new_count = count_new_failures(JournalRunner::Nextest, &failed, &known);
+                if new_count > 0 {
+                    return Ok(None);
+                }
+                siblings.push(SiblingCrateEvidence {
+                    krate: krate.clone(),
+                    xml: crate_xml,
+                    had_failure: !failed.is_empty(),
+                });
+            }
+        }
+
+        if total_new_failures == 0
+            || total_new_failures > ISOLATED_RETRY_MAX_NEW_FAILURES
+            || retry_targets.is_empty()
+        {
+            return Ok(None);
+        }
+
+        let mut retries = Vec::with_capacity(retry_targets.len());
+        for (krate, passed, new_fails) in retry_targets {
+            let spec = self.spec_for(
+                step,
+                SubblockKind::Nextest {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            let filter_dir = filter_root.join(format!("retry-nextest-{}", krate.replace('/', "_")));
+            let plan = self.build_isolated_retry_plan(
+                spec,
+                JournalRunner::Nextest,
+                &passed,
+                new_fails,
+                Some(krate.as_str()),
+                &[],
+                &filter_dir,
+            )?;
+            retries.push((krate, plan));
+        }
+
+        Ok(Some(NextestChunkRetryPlan { retries, siblings }))
+    }
+
+    /// Inspects a failed `t2-suite` non-Rust (`vitest`, `playwright`, `pytest`)
+    /// JUnit XML and returns an isolated `1×` targeted retry plan iff total
+    /// `new_failures` is in `1..=2` and no failing package has already spent its
+    /// in-run retry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inspecting non-Rust JUnit for isolated retry binds step coordinates, runner, packages, XML path, filter root, and spent-retry set"
+    )]
+    pub(super) fn inspect_non_rust_isolated_retries(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        runner: Runner,
+        packages: Option<&[String]>,
+        xml_path: &Path,
+        filter_root: &Path,
+        retried_subblocks: &BTreeSet<String>,
+    ) -> Result<Option<NonRustRetryPlan>> {
+        if step != "t2-suite" || !xml_path.is_file() {
+            return Ok(None);
+        }
+        let Some(known) = self.read_known_failures() else {
+            return Ok(None);
+        };
+        let Ok(xml_text) = std::fs::read_to_string(xml_path) else {
+            return Ok(None);
+        };
+        if xml_text.trim().is_empty() {
+            return Ok(None);
+        }
+        let jrunner = JournalRunner::from(runner);
+        let split: BTreeMap<Option<String>, String> = if let Some([single]) = packages {
+            let pkg_opt = (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
+            BTreeMap::from([(pkg_opt, xml_text)])
+        } else {
+            let Ok(map) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)
+            else {
+                return Ok(None);
+            };
+            map
+        };
+
+        let mut total_new_failures = 0_usize;
+        let mut retry_targets: Vec<(Option<String>, BTreeSet<String>, Vec<String>)> = Vec::new();
+        let mut siblings = Vec::new();
+
+        for (pkg_opt, pkg_xml) in split {
+            let Ok(cases) = junit::test_cases(runner.name(), &pkg_xml) else {
+                return Ok(None);
+            };
+            let mut failed = Vec::new();
+            let mut passed = BTreeSet::new();
+            for case in cases {
+                match case.ending {
+                    Ending::Failed => failed.push(case.test),
+                    Ending::Passed => {
+                        passed.insert(case.test);
+                    }
+                    Ending::Skipped => {}
+                }
+            }
+            let subblock_key = format!(
+                "{}:{}",
+                runner.name(),
+                pkg_opt.as_deref().unwrap_or("::unowned")
+            );
+            let already = retried_subblocks.contains(&subblock_key);
+            if let Some(new_fails) = select_isolated_new_failures(jrunner, &failed, &known, already)
+            {
+                total_new_failures += new_fails.len();
+                retry_targets.push((pkg_opt, passed, new_fails));
+            } else {
+                if count_new_failures(jrunner, &failed, &known) > 0 {
+                    return Ok(None);
+                }
+                siblings.push(SiblingPackageEvidence {
+                    package: pkg_opt,
+                    xml: pkg_xml,
+                    had_failure: !failed.is_empty(),
+                });
+            }
+        }
+
+        if total_new_failures == 0
+            || total_new_failures > ISOLATED_RETRY_MAX_NEW_FAILURES
+            || retry_targets.is_empty()
+        {
+            return Ok(None);
+        }
+
+        let mut retries = Vec::with_capacity(retry_targets.len());
+        for (pkg_opt, passed, new_fails) in retry_targets {
+            let spec = self.spec_for(
+                step,
+                non_rust_kind(runner, pkg_opt.clone()),
+                suite,
+                Some(nextest_profile),
+            );
+            let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
+            let filter_dir = filter_root.join(format!("retry-{}-{pkg_slug}", runner.name()));
+            let pkg_paths: Vec<String> = pkg_opt.iter().cloned().collect();
+            let plan = self.build_isolated_retry_plan(
+                spec,
+                jrunner,
+                &passed,
+                new_fails,
+                pkg_opt.as_deref(),
+                &pkg_paths,
+                &filter_dir,
+            )?;
+            retries.push((pkg_opt, plan));
+        }
+
+        Ok(Some(NonRustRetryPlan { retries, siblings }))
+    }
+
+    /// Inspects a single already-journaled `t2-suite` sub-block (used after a
+    /// resumed L2 batch fails) for `1..=2` isolated `new_failures`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inspecting a journaled sub-block for isolated retry binds spec, journal keys, runner, package coords, filter dir, and spent-retry flag"
+    )]
+    pub(super) fn inspect_journal_isolated_retry(
+        &self,
+        spec: SubblockSpec,
+        jkey: &JournalKey,
+        content_key: &ContentKey,
+        runner: JournalRunner,
+        package: Option<&str>,
+        package_paths: &[String],
+        filter_dir: &Path,
+        already_retried: bool,
+    ) -> Result<Option<IsolatedRetryPlan>> {
+        if spec.step != "t2-suite" || already_retried {
+            return Ok(None);
+        }
+        let Some(known) = self.read_known_failures() else {
+            return Ok(None);
+        };
+        let seed = self.journal_order_seed(spec.suite, runner);
+        let JournalLoad::Valid(journal) =
+            self.journal_store
+                .load_for_content_key(&self.key, jkey, content_key, seed)
+        else {
+            return Ok(None);
+        };
+        let mut failed = Vec::new();
+        let mut passed = BTreeSet::new();
+        for (id, outcome) in journal.latest_outcomes() {
+            match outcome {
+                TestOutcome::Fail => failed.push(id.to_owned()),
+                TestOutcome::Pass => {
+                    passed.insert(id.to_owned());
+                }
+                TestOutcome::Skip => {}
+            }
+        }
+        let Some(new_fails) =
+            select_isolated_new_failures(runner, &failed, &known, already_retried)
+        else {
+            return Ok(None);
+        };
+        let plan = self.build_isolated_retry_plan(
+            spec,
+            runner,
+            &passed,
+            new_fails,
+            package,
+            package_paths,
+            filter_dir,
+        )?;
+        Ok(Some(plan))
+    }
+
+    /// Inspects a failed `t2-suite` rustdoc log and returns isolated `1×`
+    /// targeted retry plans iff no compile error occurred, total `new_failures`
+    /// across `crates` is in `1..=2`, and no failing crate was already retried.
+    pub(super) fn inspect_rustdoc_isolated_retries(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        crates: &[String],
+        log_text: &str,
+        retried_subblocks: &BTreeSet<String>,
+    ) -> Result<Option<Vec<(String, IsolatedRetryPlan)>>> {
+        if step != "t2-suite"
+            || crates.is_empty()
+            || log_text.contains("could not compile")
+            || log_text.contains("error: could not compile")
+        {
+            return Ok(None);
+        }
+        let Some(known) = self.read_known_failures() else {
+            return Ok(None);
+        };
+        let mut total_new_failures = 0_usize;
+        let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+        for krate in crates {
+            let outcomes = parse_rustdoc_outcomes_for_crate(log_text, krate);
+            let failed: Vec<String> = outcomes
+                .into_iter()
+                .filter(|o| o.outcome == TestOutcome::Fail)
+                .map(|o| o.test_id)
+                .collect();
+            let subblock_key = format!("rustdoc:{krate}");
+            let already = retried_subblocks.contains(&subblock_key);
+            if let Some(new_fails) =
+                select_isolated_new_failures(JournalRunner::Rustdoc, &failed, &known, already)
+            {
+                total_new_failures += new_fails.len();
+                targets.push((krate.clone(), new_fails));
+            } else if count_new_failures(JournalRunner::Rustdoc, &failed, &known) > 0 {
+                return Ok(None);
+            }
+        }
+        if total_new_failures == 0
+            || total_new_failures > ISOLATED_RETRY_MAX_NEW_FAILURES
+            || targets.is_empty()
+        {
+            return Ok(None);
+        }
+        let limits = Limits::of_host(self.variables_bytes)?;
+        let mut out = Vec::with_capacity(targets.len());
+        for (krate, new_fails) in targets {
+            let spec = self.spec_for(
+                step,
+                SubblockKind::Rustdoc {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+            let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
+            let filter_plan = journal::build_rustdoc_filters(&new_fails, Some(&krate), limits)?;
+            out.push((
+                krate,
+                IsolatedRetryPlan {
+                    spec,
+                    jkey,
+                    content_key: computed.content_key,
+                    new_failures: new_fails,
+                    filter_plan,
+                },
+            ));
+        }
+        Ok(Some(out))
+    }
+}
+
+fn count_new_failures(
+    runner: JournalRunner,
+    failed_tests: &[String],
+    known_failures: &[crate::known_failures::Entry],
+) -> usize {
+    let runner_name = runner.as_str();
+    let known: BTreeSet<&str> = known_failures
+        .iter()
+        .filter(|entry| entry.runner == runner_name)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    failed_tests
+        .iter()
+        .filter(|id| !id.trim().is_empty() && !known.contains(id.as_str()))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 /// Writes one [`FilterBatch`]'s filter/args files under `batch_dir` and returns
@@ -2006,6 +2531,20 @@ pub(super) fn stage_single_runner_evidence(
     runner: &str,
     xml_text: &str,
 ) -> Result<()> {
+    stage_single_runner_evidence_with_status(dest_dir, step, chunk, runner, xml_text, 0)
+}
+
+/// Stages a single-runner `manifest.json` + `<runner>.xml` directory with an
+/// explicit `exit_status` (used when preserving sibling crates/packages during
+/// isolated `t2-suite` retries).
+pub(super) fn stage_single_runner_evidence_with_status(
+    dest_dir: &Path,
+    step: &str,
+    chunk: &str,
+    runner: &str,
+    xml_text: &str,
+    exit_status: i32,
+) -> Result<()> {
     std::fs::create_dir_all(dest_dir)
         .with_context(|| format!("creating {}", dest_dir.display()))?;
     let xml_name = format!("{runner}.xml");
@@ -2016,10 +2555,10 @@ pub(super) fn stage_single_runner_evidence(
         invocation_id: format!("l1-{step}-{chunk}"),
         step: step.to_owned(),
         chunk: Some(chunk.to_owned()),
-        exit_status: 0,
+        exit_status,
         runners: vec![RunnerEvidence {
             runner: runner.to_owned(),
-            exit_status: 0,
+            exit_status,
             junit_paths: vec![xml_name],
         }],
         non_test_failures: Vec::new(),
@@ -2260,5 +2799,101 @@ mod tests {
         assert_eq!(partitioned["goodfetch-engine"].len(), 1);
         assert_eq!(partitioned["goodfetch-collie"].len(), 1);
         assert_eq!(partitioned.len(), 2);
+    }
+
+    #[test]
+    fn select_isolated_new_failures_enforces_bounds_known_failures_and_single_retry_cap() {
+        let known = crate::known_failures::parse(
+            r#"
+[[failure]]
+runner = "nextest"
+id = "crate-a::unit known_red"
+issue = 4371
+recorded_at = "2026-12-03"
+reason = "pre-existing tracked failure"
+
+[[failure]]
+runner = "vitest"
+id = "crate-a::unit t1"
+issue = 4371
+recorded_at = "2026-12-03"
+reason = "different runner must not exclude nextest"
+"#,
+        )
+        .unwrap();
+
+        // 0 failures (e.g. compile/crash) -> no retry.
+        assert_eq!(
+            select_isolated_new_failures(JournalRunner::Nextest, &[], &known, false),
+            None
+        );
+
+        // Known-only failure -> no retry (ratchet already waives it).
+        assert_eq!(
+            select_isolated_new_failures(
+                JournalRunner::Nextest,
+                &["crate-a::unit known_red".to_owned()],
+                &known,
+                false,
+            ),
+            None
+        );
+
+        // 1..=2 new failures (ignoring known failures and deduplicating) -> eligible.
+        assert_eq!(
+            select_isolated_new_failures(
+                JournalRunner::Nextest,
+                &[
+                    "crate-a::unit t1".to_owned(),
+                    "crate-a::unit known_red".to_owned(),
+                    "crate-a::unit t1".to_owned(),
+                ],
+                &known,
+                false,
+            ),
+            Some(vec!["crate-a::unit t1".to_owned()])
+        );
+        assert_eq!(
+            select_isolated_new_failures(
+                JournalRunner::Nextest,
+                &[
+                    "crate-a::unit t2".to_owned(),
+                    "crate-a::unit t1".to_owned(),
+                    "crate-a::unit known_red".to_owned(),
+                ],
+                &known,
+                false,
+            ),
+            Some(vec![
+                "crate-a::unit t1".to_owned(),
+                "crate-a::unit t2".to_owned(),
+            ])
+        );
+
+        // 3 new failures -> exceeds cap (2), fails immediately with no retry.
+        assert_eq!(
+            select_isolated_new_failures(
+                JournalRunner::Nextest,
+                &[
+                    "crate-a::unit t1".to_owned(),
+                    "crate-a::unit t2".to_owned(),
+                    "crate-a::unit t3".to_owned(),
+                ],
+                &known,
+                false,
+            ),
+            None
+        );
+
+        // Prior in-run retry already spent -> never retry more than 1x.
+        assert_eq!(
+            select_isolated_new_failures(
+                JournalRunner::Nextest,
+                &["crate-a::unit t1".to_owned()],
+                &known,
+                true,
+            ),
+            None
+        );
     }
 }

@@ -38,9 +38,9 @@ use super::plan::{Layer, StepScopeKind};
 use super::steps::{Form, Kind, Stage};
 use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{
-    L2Plan, ReusedTimestamps, SessionParams, SideDestinations, SubblockSession,
+    IsolatedRetryPlan, L2Plan, ReusedTimestamps, SessionParams, SideDestinations, SubblockSession,
     materialize_filter_invocations, non_rust_kind, parse_smoke_selection_by_runner,
-    parse_stress_selection_by_group, subblock_suite_for,
+    parse_stress_selection_by_group, stage_single_runner_evidence_with_status, subblock_suite_for,
 };
 use super::subblock_key::{StressTier, SubblockKind};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
@@ -1647,7 +1647,8 @@ impl ProcessStepExecutor {
                 Some(&doc_log),
             )?;
             let interrupted = self.interrupted();
-            if let Ok(log_text) = std::fs::read_to_string(&doc_log)
+            let log_text = std::fs::read_to_string(&doc_log).unwrap_or_default();
+            if !log_text.is_empty()
                 && let Ok(guard) = self.subblock.lock()
                 && let Some(session) = guard.as_ref()
                 && let Ok(Some(rep)) = session.record_rustdoc_journal_from_log(
@@ -1668,6 +1669,22 @@ impl ProcessStepExecutor {
                 return Ok(true);
             }
             if doc_status != 0 {
+                if step_name == "t2-suite"
+                    && let Some(retried_ok) = self.maybe_retry_isolated_rustdoc(
+                        step_name,
+                        suite,
+                        nextest_profile,
+                        std::slice::from_ref(&krate.to_owned()),
+                        &log_text,
+                        base_env,
+                        state,
+                    )?
+                {
+                    l1_allowed = false;
+                    if retried_ok {
+                        continue;
+                    }
+                }
                 crate_failed = true;
                 record_doctest_failure(&target, doc_status, state);
                 break;
@@ -1677,6 +1694,119 @@ impl ProcessStepExecutor {
             l1_state.ran_rustdoc_crates.push(krate.to_owned());
         }
         Ok(true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retrying isolated rustdoc failures needs step coordinates, crates, log text, base env, and shared suite state"
+    )]
+    fn maybe_retry_isolated_rustdoc(
+        &self,
+        step_name: &str,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        crates: &[String],
+        log_text: &str,
+        base_env: &[(&str, &str)],
+        state: &mut ChunkedSuiteState,
+    ) -> Result<Option<bool>, FatalGateError> {
+        if step_name != "t2-suite" || log_text.is_empty() {
+            return Ok(None);
+        }
+        let retries = {
+            let Ok(guard) = self.subblock.lock() else {
+                return Ok(None);
+            };
+            let Some(session) = guard.as_ref() else {
+                return Ok(None);
+            };
+            match session.inspect_rustdoc_isolated_retries(
+                step_name,
+                suite,
+                nextest_profile,
+                crates,
+                log_text,
+                &state.retried_subblocks,
+            ) {
+                Ok(Some(plans)) => plans,
+                Ok(None) | Err(_) => return Ok(None),
+            }
+        };
+        let target = self.root.join("target");
+        let mut all_passed = true;
+        for (krate, plan) in &retries {
+            state.retried_subblocks.insert(format!("rustdoc:{krate}"));
+            let test_list = plan.new_failures.join(", ");
+            output::error(&format!(
+                "t2-suite: isolated new-failure ({} test(s)) in rustdoc:{krate} [{test_list}]; retrying 1x via L2 filter",
+                plan.new_failures.len()
+            ));
+            let batch_dir = target.join(format!(
+                "t2-l2-filters/retry-rustdoc-{}",
+                krate.replace('/', "_")
+            ));
+            let Ok(invocations) = materialize_filter_invocations(
+                JournalRunner::Rustdoc,
+                &plan.filter_plan,
+                &batch_dir,
+            ) else {
+                all_passed = false;
+                continue;
+            };
+            let mut crate_passed = true;
+            for (idx, extra) in invocations.iter().enumerate() {
+                if self.interrupted() {
+                    return Ok(Some(false));
+                }
+                let retry_log = target.join(format!(
+                    "t2-logs/{step_name}-doctests-retry-{}-b{idx}.log",
+                    krate.replace('/', "_")
+                ));
+                let doc_args = vec!["_test-doctests".to_owned(), krate.clone()];
+                let mut env_pairs: Vec<(&str, &str)> = base_env.to_vec();
+                for (k, v) in extra {
+                    env_pairs.push((k.as_str(), v.as_str()));
+                }
+                let (retry_status, _) = self.run_timed(
+                    &format!("{step_name}-doctests-retry-{krate}"),
+                    None,
+                    &doc_args,
+                    &env_pairs,
+                    Some(&retry_log),
+                )?;
+                let interrupted = self.interrupted();
+                if let Ok(retry_text) = std::fs::read_to_string(&retry_log)
+                    && let Ok(guard) = self.subblock.lock()
+                    && let Some(session) = guard.as_ref()
+                {
+                    let _ = session.record_rustdoc_journal_from_log(
+                        step_name,
+                        suite,
+                        nextest_profile,
+                        krate,
+                        &retry_text,
+                        retry_status,
+                        interrupted,
+                        SubblockSession::current_unix_secs(),
+                    );
+                }
+                if interrupted || retry_status != 0 {
+                    crate_passed = false;
+                    break;
+                }
+            }
+            if crate_passed {
+                output::error(&format!(
+                    "t2-suite: 1x targeted retry PASSED for rustdoc:{krate} [{test_list}] (logged as flaky-candidate in resume-audit.tsv; L1 cache promotion blocked)"
+                ));
+            } else {
+                output::error(&format!(
+                    "t2-suite: 1x targeted retry FAILED (stayed red) for rustdoc:{krate} [{test_list}]; failing immediately"
+                ));
+                all_passed = false;
+            }
+        }
+        Ok(Some(all_passed))
     }
 
     fn run_doctests_with_l2(
@@ -1736,8 +1866,9 @@ impl ProcessStepExecutor {
             Some(&doc_log),
         )?;
         let interrupted = self.interrupted();
+        let log_text = std::fs::read_to_string(&doc_log).unwrap_or_default();
         if (doc_status != 0 || interrupted)
-            && let Ok(log_text) = std::fs::read_to_string(&doc_log)
+            && !log_text.is_empty()
             && let Ok(guard) = self.subblock.lock()
             && let Some(session) = guard.as_ref()
         {
@@ -1759,6 +1890,30 @@ impl ProcessStepExecutor {
             return Ok(());
         }
         if doc_status != 0 {
+            if step_name == "t2-suite"
+                && self
+                    .maybe_retry_isolated_rustdoc(
+                        step_name,
+                        suite,
+                        nextest_profile,
+                        &fresh_crates,
+                        &log_text,
+                        &base_env,
+                        state,
+                    )?
+                    .unwrap_or(false)
+            {
+                // Promote only clean sibling crates; retried crates stay blocked from L1.
+                for krate in fresh_crates {
+                    if !state
+                        .retried_subblocks
+                        .contains(&format!("rustdoc:{krate}"))
+                    {
+                        l1_state.ran_rustdoc_crates.push(krate);
+                    }
+                }
+                return Ok(());
+            }
             record_doctest_failure(&target, doc_status, state);
         } else {
             l1_state.ran_rustdoc_crates.extend(fresh_crates);
@@ -2231,6 +2386,7 @@ impl ProcessStepExecutor {
             ),
         );
         let log_path = target.join(format!("t2-logs/{step_name}-resume-{krate_slug}.log"));
+        let prev_raw_overall = state.raw_overall;
         let Some((last_status, any_compile_error)) = self.run_l2_nextest_batches(
             step_name,
             suite_name,
@@ -2241,6 +2397,23 @@ impl ProcessStepExecutor {
             (chunked_rust, capture_insta_refs),
             extra_env,
             &log_path,
+            paths,
+            state,
+        )?
+        else {
+            return Ok(());
+        };
+        let Some((last_status, any_compile_error)) = self.maybe_retry_resumed_nextest_crate(
+            step_name,
+            suite_name,
+            junit_rel,
+            krate,
+            plan,
+            (chunked_rust, capture_insta_refs),
+            extra_env,
+            &log_path,
+            prev_raw_overall,
+            (last_status, any_compile_error),
             paths,
             state,
         )?
@@ -3055,9 +3228,6 @@ impl ProcessStepExecutor {
             }
             return Ok(());
         }
-        if chunk_status != 0 && state.raw_overall == 0 {
-            state.raw_overall = chunk_status;
-        }
         let (chunk_compile_error, chunk_manifest_missing) = self.inspect_rust_chunk_artifacts(
             step_name,
             &chunk_label,
@@ -3068,6 +3238,9 @@ impl ProcessStepExecutor {
             state,
         );
         if !self.check_worktree_clean(&format!("{step_name} {chunk_label}")) {
+            if chunk_status != 0 && state.raw_overall == 0 {
+                state.raw_overall = chunk_status;
+            }
             if state.overall == 0 {
                 state.overall = if chunk_status == 0 { 1 } else { chunk_status };
             }
@@ -3075,26 +3248,442 @@ impl ProcessStepExecutor {
             state.breaker_reason = self.is_dirty_halted();
             return Ok(());
         }
-        self.record_chunk_l1_and_l2(
+        self.finish_rust_chunk_with_optional_retry(
             step_name,
+            suite_name,
+            junit_rel,
+            (&chunk_label, &chunk_ev_dir, &chunk_log),
             &chunk_crates,
-            &chunk_ev_dir,
             chunk_status,
             (chunk_compile_error, chunk_manifest_missing),
             journal_xml.as_deref(),
             refs_file,
+            (chunked_rust, capture_insta_refs),
+            extra_env,
+            paths,
+            state,
+            l1_state,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizing a rust chunk delegates to L1/L2 journaling, optional isolated retry, or normal chunk outcome recording"
+    )]
+    fn finish_rust_chunk_with_optional_retry(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        (chunk_label, chunk_ev_dir, chunk_log): (&str, &str, &Path),
+        chunk_crates: &[String],
+        chunk_status: i32,
+        (chunk_compile_error, chunk_manifest_missing): (bool, bool),
+        journal_xml: Option<&Path>,
+        refs_file: Option<PathBuf>,
+        (chunked_rust, capture_insta_refs): (bool, bool),
+        extra_env: &[(&str, &str)],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<(), FatalGateError> {
+        self.record_chunk_l1_and_l2(
+            step_name,
+            chunk_crates,
+            chunk_ev_dir,
+            chunk_status,
+            (chunk_compile_error, chunk_manifest_missing),
+            journal_xml,
+            refs_file,
             l1_state,
         );
+        if step_name == "t2-suite"
+            && chunk_status != 0
+            && !chunk_compile_error
+            && !chunk_manifest_missing
+            && let Some(xml_path) = journal_xml
+            && self.maybe_retry_isolated_nextest_chunk(
+                step_name,
+                suite_name,
+                junit_rel,
+                chunk_label,
+                chunk_ev_dir,
+                chunk_crates,
+                xml_path,
+                (chunked_rust, capture_insta_refs),
+                extra_env,
+                paths,
+                state,
+                l1_state,
+            )?
+        {
+            return Ok(());
+        }
+        if chunk_status != 0 && state.raw_overall == 0 {
+            state.raw_overall = chunk_status;
+        }
         self.record_chunk_outcome(
             step_name,
             chunk_status,
-            &chunk_ev_dir,
-            &chunk_log,
+            chunk_ev_dir,
+            chunk_log,
             chunk_compile_error,
             chunk_manifest_missing,
             paths,
             state,
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retrying an L2-resumed nextest crate forwards step coordinates, prior plan, batch flags, and state"
+    )]
+    fn maybe_retry_resumed_nextest_crate(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        krate: &str,
+        plan: &super::subblock_exec::L2ResumePlan,
+        (chunked_rust, capture_insta_refs): (bool, bool),
+        extra_env: &[(&str, &str)],
+        log_path: &Path,
+        prev_raw_overall: i32,
+        current: (i32, bool),
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<Option<(i32, bool)>, FatalGateError> {
+        if step_name != "t2-suite" || current.0 == 0 || current.1 || self.interrupted() {
+            return Ok(Some(current));
+        }
+        let target = self.root.join("target");
+        let Some(retry_plan) = self.inspect_nextest_journal_retry(
+            &plan.spec,
+            &plan.jkey,
+            &plan.content_key,
+            krate,
+            &target,
+            &state.retried_subblocks,
+        ) else {
+            return Ok(Some(current));
+        };
+        state.retried_subblocks.insert(format!("nextest:{krate}"));
+        let test_list = retry_plan.new_failures.join(", ");
+        output::error(&format!(
+            "t2-suite: isolated new-failure ({} test(s)) in nextest:{krate} [{test_list}]; retrying 1x via L2 filter",
+            retry_plan.new_failures.len()
+        ));
+        let krate_slug = krate.replace('/', "_");
+        let retry_batch_dir = target.join(format!("t2-l2-filters/retry-nextest-{krate_slug}"));
+        let Ok(retry_invocations) = materialize_filter_invocations(
+            JournalRunner::Nextest,
+            &retry_plan.filter_plan,
+            &retry_batch_dir,
+        ) else {
+            return Ok(Some(current));
+        };
+        state.raw_overall = prev_raw_overall;
+        let Some((retry_status, retry_compile_error)) = self.run_l2_nextest_batches(
+            step_name,
+            suite_name,
+            junit_rel,
+            krate,
+            (&retry_plan.spec, &retry_plan.jkey, &retry_plan.content_key),
+            &retry_invocations,
+            (chunked_rust, capture_insta_refs),
+            extra_env,
+            log_path,
+            paths,
+            state,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !retry_compile_error && retry_status == 0 {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry PASSED for nextest:{krate} [{test_list}] (logged as flaky-candidate in resume-audit.tsv & raw-attempts/; L1 cache promotion blocked)"
+            ));
+        } else {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry FAILED (stayed red) for nextest:{krate} [{test_list}]; failing immediately"
+            ));
+        }
+        Ok(Some((retry_status, retry_compile_error)))
+    }
+
+    fn inspect_nextest_journal_retry(
+        &self,
+        spec: &super::subblock_key::SubblockSpec,
+        jkey: &super::journal::JournalKey,
+        content_key: &super::subblock_key::ContentKey,
+        krate: &str,
+        target: &Path,
+        retried_subblocks: &BTreeSet<String>,
+    ) -> Option<IsolatedRetryPlan> {
+        let already = retried_subblocks.contains(&format!("nextest:{krate}"));
+        let guard = self.subblock.lock().ok()?;
+        let session = guard.as_ref()?;
+        let filter_dir = target.join(format!(
+            "t2-l2-filters/retry-nextest-{}",
+            krate.replace('/', "_")
+        ));
+        session
+            .inspect_journal_isolated_retry(
+                spec.clone(),
+                jkey,
+                content_key,
+                JournalRunner::Nextest,
+                Some(krate),
+                &[],
+                &filter_dir,
+                already,
+            )
+            .ok()
+            .flatten()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retrying an isolated t2-suite nextest chunk coordinates chunk metadata, XML, L2 retry batches, evidence replacement, and ratchet/L1 state"
+    )]
+    fn maybe_retry_isolated_nextest_chunk(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        chunk_label: &str,
+        chunk_ev_dir: &str,
+        chunk_crates: &[String],
+        xml_path: &Path,
+        (chunked_rust, capture_insta_refs): (bool, bool),
+        extra_env: &[(&str, &str)],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<bool, FatalGateError> {
+        let target = self.root.join("target");
+        let suite = subblock_suite_for(step_name, self.form, self.layer_enum());
+        let filter_root = target.join("t2-l2-filters");
+        let retry_plan = {
+            let Ok(guard) = self.subblock.lock() else {
+                return Ok(false);
+            };
+            let Some(session) = guard.as_ref() else {
+                return Ok(false);
+            };
+            match session.inspect_nextest_chunk_isolated_retries(
+                step_name,
+                suite,
+                "t2",
+                chunk_crates,
+                xml_path,
+                &filter_root,
+                &state.retried_subblocks,
+            ) {
+                Ok(Some(plan)) => plan,
+                Ok(None) | Err(_) => return Ok(false),
+            }
+        };
+
+        // Replace the raw attempt-1 chunk dir with clean sibling dirs + merged retry dirs
+        // so inventory, ratchet, circuit breaker, and results ingest read only canonical evidence.
+        if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+            dirs.retain(|d| d != chunk_ev_dir);
+        }
+        let _ = std::fs::remove_dir_all(self.root.join(chunk_ev_dir));
+        let _ = std::fs::remove_file(paths.t2_junit_dir.join(format!("{chunk_label}.xml")));
+
+        self.stage_nextest_retry_siblings(
+            step_name,
+            chunk_label,
+            &retry_plan.siblings,
+            paths,
+            state,
+            l1_state,
+        )?;
+        for (krate, plan) in &retry_plan.retries {
+            self.run_one_isolated_nextest_retry(
+                step_name,
+                suite_name,
+                junit_rel,
+                krate,
+                plan,
+                &filter_root,
+                (chunked_rust, capture_insta_refs),
+                extra_env,
+                paths,
+                state,
+            )?;
+            if self.interrupted() {
+                return Ok(true);
+            }
+        }
+        Ok(true)
+    }
+
+    fn stage_nextest_retry_siblings(
+        &self,
+        step_name: &str,
+        chunk_label: &str,
+        siblings: &[super::subblock_exec::SiblingCrateEvidence],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<(), FatalGateError> {
+        let target = self.root.join("target");
+        for sibling in siblings {
+            let slug = format!("kept-nextest-{}", sibling.krate.replace('/', "_"));
+            let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
+            let ev_abs = self.root.join(&ev_rel);
+            let status = if sibling.had_failure { 100 } else { 0 };
+            stage_single_runner_evidence_with_status(
+                &ev_abs,
+                step_name,
+                &slug,
+                "nextest",
+                &sibling.xml,
+                status,
+            )
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "failed staging sibling evidence for {}: {err:#}",
+                    sibling.krate
+                ),
+            })?;
+            if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+                dirs.push(ev_rel.clone());
+            }
+            let _ = std::fs::copy(
+                ev_abs.join("nextest.xml"),
+                paths.t2_junit_dir.join(format!("{slug}.xml")),
+            );
+            if sibling.had_failure {
+                let sibling_log = target.join(format!("t2-logs/{step_name}-{chunk_label}.log"));
+                self.record_chunk_outcome(
+                    step_name,
+                    status,
+                    &ev_rel,
+                    &sibling_log,
+                    false,
+                    false,
+                    paths,
+                    state,
+                )?;
+            } else {
+                l1_state.ran_nextest_chunks.push(RanNextestChunk {
+                    crates: vec![sibling.krate.clone()],
+                    ev_dir: ev_rel,
+                    refs_file: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "executing a single isolated nextest retry runs the 1x filtered batch, merges raw attempts, and records outcome"
+    )]
+    fn run_one_isolated_nextest_retry(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        krate: &str,
+        plan: &IsolatedRetryPlan,
+        filter_root: &Path,
+        (chunked_rust, capture_insta_refs): (bool, bool),
+        extra_env: &[(&str, &str)],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        let target = self.root.join("target");
+        state.retried_subblocks.insert(format!("nextest:{krate}"));
+        let krate_slug = krate.replace('/', "_");
+        let test_list = plan.new_failures.join(", ");
+        output::error(&format!(
+            "t2-suite: isolated new-failure ({} test(s)) in nextest:{krate} [{test_list}]; retrying 1x via L2 filter",
+            plan.new_failures.len()
+        ));
+        let batch_dir = filter_root.join(format!("retry-nextest-{krate_slug}"));
+        let invocations =
+            materialize_filter_invocations(JournalRunner::Nextest, &plan.filter_plan, &batch_dir)
+                .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "failed writing isolated retry filter files for nextest:{krate}: {err:#}"
+                ),
+            })?;
+        let retry_log = target.join(format!("t2-logs/{step_name}-retry-{krate_slug}.log"));
+        let Some((retry_status, retry_compile_error)) = self.run_l2_nextest_batches(
+            step_name,
+            suite_name,
+            junit_rel,
+            krate,
+            (&plan.spec, &plan.jkey, &plan.content_key),
+            &invocations,
+            (chunked_rust, capture_insta_refs),
+            extra_env,
+            &retry_log,
+            paths,
+            state,
+        )?
+        else {
+            return Ok(());
+        };
+        let merged_slug = format!("retried-nextest-{krate_slug}");
+        let merged_ev_rel = self.next_evidence_dir_rel(step_name, Some(&merged_slug));
+        let Some(merge_report) = self.merge_nextest_l2_evidence(
+            step_name,
+            krate,
+            &plan.jkey,
+            &plan.content_key,
+            &merged_slug,
+            &merged_ev_rel,
+            None,
+            paths,
+        )?
+        else {
+            return Ok(());
+        };
+        let merged_status = if !retry_compile_error
+            && retry_status == 0
+            && merge_report.failures == 0
+            && merge_report.errors == 0
+        {
+            0
+        } else if !retry_compile_error && retry_status == 0 && merge_report.errors == 0 {
+            100
+        } else if retry_status != 0 {
+            retry_status
+        } else {
+            100
+        };
+        if !retry_compile_error && retry_status == 0 {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry PASSED for nextest:{krate} [{test_list}] (logged as flaky-candidate in resume-audit.tsv & raw-attempts/; L1 cache promotion blocked)"
+            ));
+        } else {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry FAILED (stayed red) for nextest:{krate} [{test_list}]; failing immediately"
+            ));
+        }
+        // Never push retried crate to `l1_state.ran_nextest_chunks` (ADR 0064).
+        self.record_chunk_outcome(
+            step_name,
+            merged_status,
+            &merged_ev_rel,
+            &retry_log,
+            retry_compile_error,
+            false,
+            paths,
+            state,
+        )?;
+        if merged_status != 0 && state.raw_overall == 0 {
+            state.raw_overall = merged_status;
+        }
+        Ok(())
     }
 
     #[expect(
@@ -3307,6 +3896,7 @@ impl ProcessStepExecutor {
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
             scope: scope.clone(),
             ran_non_rust,
+            retried_subblocks: Arc::new(Mutex::new(BTreeSet::new())),
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
         let summary = schedule_dag_with_pool(
@@ -3700,6 +4290,7 @@ struct ChunkedSuiteState {
     any_waived: bool,
     breaker_reason: Option<String>,
     doctests_failed: bool,
+    retried_subblocks: BTreeSet<String>,
 }
 
 impl ChunkedSuiteState {
@@ -3782,6 +4373,7 @@ struct NonRustSubExecutor {
     step_evidence_dirs: Arc<Mutex<Vec<String>>>,
     scope: NonRustScope,
     ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
+    retried_subblocks: Arc<Mutex<BTreeSet<String>>>,
 }
 
 enum NonRustL1Record {
@@ -4136,7 +4728,11 @@ impl NonRustSubExecutor {
         &self,
         runner: Runner,
         pkg_opt: Option<&str>,
-        plan: &super::subblock_exec::L2ResumePlan,
+        (spec, jkey, content_key): (
+            &super::subblock_key::SubblockSpec,
+            &super::journal::JournalKey,
+            &super::subblock_key::ContentKey,
+        ),
         invocations: &[Vec<(String, String)>],
         base_env: &[(String, String)],
         (label, log_path, junit_abs, prefix): (&str, &Path, Option<&Path>, Option<&str>),
@@ -4192,9 +4788,9 @@ impl NonRustSubExecutor {
                 && let Some(session) = guard.as_ref()
             {
                 let _ = session.record_subblock_junit_attempt(
-                    &plan.spec,
-                    &plan.jkey,
-                    &plan.content_key,
+                    spec,
+                    jkey,
+                    content_key,
                     jrunner,
                     xml_path,
                     rc,
@@ -4254,12 +4850,428 @@ impl NonRustSubExecutor {
                 invocations.len()
             ),
         );
-        let Some(batch_failed) =
-            self.run_non_rust_l2_batches(runner, pkg_opt, plan, &invocations, base_env, io)?
+        let Some(batch_failed) = self.run_non_rust_l2_batches(
+            runner,
+            pkg_opt,
+            (&plan.spec, &plan.jkey, &plan.content_key),
+            &invocations,
+            base_env,
+            io,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((batch_failed, did_isolated_retry)) = self.maybe_retry_resumed_non_rust_package(
+            runner,
+            pkg_opt,
+            plan,
+            base_env,
+            io,
+            batch_failed,
+        )?
         else {
             return Ok(None);
         };
         let merged_slug = format!("resumed-{}-{pkg_slug}", runner.name());
+        let merged_ev_rel = self
+            .parent
+            .next_evidence_dir_rel(&self.step_name, Some(&merged_slug));
+        let Some(report) = self.merge_non_rust_journal_evidence(
+            runner,
+            &plan.jkey,
+            &plan.content_key,
+            &merged_slug,
+            &merged_ev_rel,
+            &docs_counts_dir,
+        )?
+        else {
+            return Ok(None);
+        };
+        let merged_rc = if batch_failed == 0 && report.failures == 0 && report.errors == 0 {
+            0
+        } else if batch_failed != 0 {
+            batch_failed
+        } else {
+            1
+        };
+        let l1_record = if report.l1_promotion_allowed && !did_isolated_retry {
+            NonRustL1Record::Explicit(Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]))
+        } else {
+            NonRustL1Record::Skip
+        };
+        let unit_res = self.finalize_unit(
+            request,
+            runner.name(),
+            label,
+            Some(&merged_ev_rel),
+            log_path.to_path_buf(),
+            junit_abs,
+            merged_rc,
+            0,
+            l1_record,
+        )?;
+        Ok(Some(unit_res))
+    }
+
+    fn merge_non_rust_journal_evidence(
+        &self,
+        runner: Runner,
+        jkey: &super::journal::JournalKey,
+        content_key: &super::subblock_key::ContentKey,
+        merged_slug: &str,
+        merged_ev_rel: &str,
+        docs_counts_dir: &Path,
+    ) -> Result<Option<super::journal::MergeJunitReport>, FatalGateError> {
+        let report = {
+            let guard = self.parent.subblock.lock().map_err(|_| FatalGateError {
+                exit_code: 1,
+                message: "sub-block session lock poisoned".to_owned(),
+            })?;
+            let Some(session) = guard.as_ref() else {
+                return Ok(None);
+            };
+            session
+                .merge_subblock_journal(
+                    jkey,
+                    content_key,
+                    JournalRunner::from(runner),
+                    &self.parent.root.join(merged_ev_rel),
+                    Some(merged_slug),
+                    Some(merged_slug),
+                    None,
+                    None,
+                    Some(docs_counts_dir),
+                )
+                .map_err(|err| FatalGateError {
+                    exit_code: 1,
+                    message: format!(
+                        "failed merging resumed L2 {} journal: {err:#}",
+                        runner.name()
+                    ),
+                })?
+        };
+        if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
+            dirs.push(merged_ev_rel.to_owned());
+        }
+        Ok(Some(report))
+    }
+
+    fn maybe_retry_resumed_non_rust_package(
+        &self,
+        runner: Runner,
+        pkg_opt: Option<&str>,
+        plan: &super::subblock_exec::L2ResumePlan,
+        base_env: &[(String, String)],
+        io: (&str, &Path, Option<&Path>, Option<&str>),
+        current_rc: i32,
+    ) -> Result<Option<(i32, bool)>, FatalGateError> {
+        if self.step_name != "t2-suite" || current_rc == 0 || self.parent.interrupted() {
+            return Ok(Some((current_rc, false)));
+        }
+        let Some(retry_plan) = self.inspect_non_rust_journal_retry(
+            runner,
+            pkg_opt,
+            &plan.spec,
+            &plan.jkey,
+            &plan.content_key,
+        ) else {
+            return Ok(Some((current_rc, false)));
+        };
+        self.mark_retried(runner, pkg_opt);
+        let jrunner = JournalRunner::from(runner);
+        let pkg_display = pkg_opt.unwrap_or("::unowned");
+        let pkg_slug = pkg_opt.unwrap_or("unowned").replace('/', "_");
+        let test_list = retry_plan.new_failures.join(", ");
+        output::error(&format!(
+            "t2-suite: isolated new-failure ({} test(s)) in {}:{pkg_display} [{test_list}]; retrying 1x via L2 filter",
+            retry_plan.new_failures.len(),
+            runner.name()
+        ));
+        let retry_batch_dir = self
+            .parent
+            .root
+            .join("target/t2-l2-filters")
+            .join(format!("retry-{}-{pkg_slug}", runner.name()));
+        let Ok(retry_invocations) =
+            materialize_filter_invocations(jrunner, &retry_plan.filter_plan, &retry_batch_dir)
+        else {
+            return Ok(Some((current_rc, true)));
+        };
+        let Some(retry_rc) = self.run_non_rust_l2_batches(
+            runner,
+            pkg_opt,
+            (&retry_plan.spec, &retry_plan.jkey, &retry_plan.content_key),
+            &retry_invocations,
+            base_env,
+            io,
+        )?
+        else {
+            return Ok(None);
+        };
+        if retry_rc == 0 {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry PASSED for {}:{pkg_display} [{test_list}] (logged as flaky-candidate in resume-audit.tsv & raw-attempts/; L1 cache promotion blocked)",
+                runner.name()
+            ));
+        } else {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry FAILED (stayed red) for {}:{pkg_display} [{test_list}]; failing immediately",
+                runner.name()
+            ));
+        }
+        Ok(Some((retry_rc, true)))
+    }
+
+    fn mark_retried(&self, runner: Runner, pkg_opt: Option<&str>) {
+        if let Ok(mut set) = self.retried_subblocks.lock() {
+            set.insert(format!(
+                "{}:{}",
+                runner.name(),
+                pkg_opt.unwrap_or("::unowned")
+            ));
+        }
+    }
+
+    fn inspect_non_rust_journal_retry(
+        &self,
+        runner: Runner,
+        pkg_opt: Option<&str>,
+        spec: &super::subblock_key::SubblockSpec,
+        jkey: &super::journal::JournalKey,
+        content_key: &super::subblock_key::ContentKey,
+    ) -> Option<IsolatedRetryPlan> {
+        let key = format!("{}:{}", runner.name(), pkg_opt.unwrap_or("::unowned"));
+        let already = self
+            .retried_subblocks
+            .lock()
+            .is_ok_and(|set| set.contains(&key));
+        let guard = self.parent.subblock.lock().ok()?;
+        let session = guard.as_ref()?;
+        let pkg_slug = pkg_opt.unwrap_or("unowned").replace('/', "_");
+        let filter_dir = self
+            .parent
+            .root
+            .join("target/t2-l2-filters")
+            .join(format!("retry-{}-{pkg_slug}", runner.name()));
+        let pkg_paths: Vec<String> = pkg_opt.map(str::to_owned).into_iter().collect();
+        session
+            .inspect_journal_isolated_retry(
+                spec.clone(),
+                jkey,
+                content_key,
+                JournalRunner::from(runner),
+                pkg_opt,
+                &pkg_paths,
+                &filter_dir,
+                already,
+            )
+            .ok()
+            .flatten()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retrying isolated t2-suite non-Rust failures coordinates runner, packages, evidence dir replacement, XML, base env, and IO"
+    )]
+    fn maybe_retry_isolated_non_rust(
+        &self,
+        request: &StepExecutionRequest,
+        runner: Runner,
+        packages: Option<&[String]>,
+        ev_dir: &str,
+        xml_path: &Path,
+        base_env: &[(String, String)],
+        io: (&str, &Path, Option<&Path>, Option<&str>),
+        elapsed: u64,
+    ) -> Result<Option<RawExecutionResult>, FatalGateError> {
+        if self.step_name != "t2-suite"
+            || !self
+                .parent
+                .require_evidence_manifest(&self.step_name, ev_dir)
+            || !self
+                .parent
+                .check_worktree_clean(&format!("{} {}", self.step_name, runner.name()))
+        {
+            return Ok(None);
+        }
+        let (label, log_path, junit_abs, prefix) = io;
+        let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
+        let filter_root = self.parent.root.join("target/t2-l2-filters");
+        let retried_snapshot = self
+            .retried_subblocks
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let retry_plan = {
+            let Ok(guard) = self.parent.subblock.lock() else {
+                return Ok(None);
+            };
+            let Some(session) = guard.as_ref() else {
+                return Ok(None);
+            };
+            match session.inspect_non_rust_isolated_retries(
+                &self.step_name,
+                suite,
+                "t2",
+                runner,
+                packages,
+                xml_path,
+                &filter_root,
+                &retried_snapshot,
+            ) {
+                Ok(Some(plan)) => plan,
+                Ok(None) | Err(_) => return Ok(None),
+            }
+        };
+
+        // Replace raw attempt-1 evidence dir with clean sibling dirs + merged retry dirs.
+        if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
+            dirs.retain(|d| d != ev_dir);
+        }
+        let _ = std::fs::remove_dir_all(self.parent.root.join(ev_dir));
+
+        let mut acc = NonRustL2Acc::default();
+        self.stage_non_rust_retry_siblings(
+            request,
+            runner,
+            &retry_plan.siblings,
+            (label, log_path, junit_abs),
+            &mut acc,
+        )?;
+        for (pkg_opt, plan) in &retry_plan.retries {
+            let Some(unit_res) = self.run_one_isolated_non_rust_retry(
+                request,
+                runner,
+                pkg_opt.as_deref(),
+                plan,
+                &filter_root,
+                base_env,
+                (label, log_path, junit_abs, prefix),
+            )?
+            else {
+                return Ok(Some(interrupted_result(143, elapsed, Some(log_path), true)));
+            };
+            acc.merge(unit_res);
+        }
+
+        Ok(Some(acc.finish(
+            elapsed,
+            log_path,
+            request.node.junit_path.clone(),
+        )))
+    }
+
+    fn stage_non_rust_retry_siblings(
+        &self,
+        request: &StepExecutionRequest,
+        runner: Runner,
+        siblings: &[super::subblock_exec::SiblingPackageEvidence],
+        (label, log_path, junit_abs): (&str, &Path, Option<&Path>),
+        acc: &mut NonRustL2Acc,
+    ) -> Result<(), FatalGateError> {
+        for sibling in siblings {
+            let pkg_slug = sibling
+                .package
+                .as_deref()
+                .unwrap_or("unowned")
+                .replace('/', "_");
+            let slug = format!("kept-{}-{pkg_slug}", runner.name());
+            let kept_rel = self
+                .parent
+                .next_evidence_dir_rel(&self.step_name, Some(&slug));
+            let kept_abs = self.parent.root.join(&kept_rel);
+            let status = i32::from(sibling.had_failure);
+            stage_single_runner_evidence_with_status(
+                &kept_abs,
+                &self.step_name,
+                &slug,
+                runner.name(),
+                &sibling.xml,
+                status,
+            )
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "failed staging sibling {} evidence for {}: {err:#}",
+                    runner.name(),
+                    sibling.package.as_deref().unwrap_or("::unowned")
+                ),
+            })?;
+            if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
+                dirs.push(kept_rel.clone());
+            }
+            let l1_record = if sibling.had_failure {
+                NonRustL1Record::Skip
+            } else {
+                NonRustL1Record::Explicit(Some(vec![
+                    sibling
+                        .package
+                        .clone()
+                        .unwrap_or_else(|| "::unowned".to_owned()),
+                ]))
+            };
+            let sib_res = self.finalize_unit(
+                request,
+                runner.name(),
+                label,
+                Some(&kept_rel),
+                log_path.to_path_buf(),
+                junit_abs,
+                status,
+                0,
+                l1_record,
+            )?;
+            acc.merge(sib_res);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "executing a single isolated non-Rust retry runs the 1x filtered batch, merges raw attempts, and finalizes unit"
+    )]
+    fn run_one_isolated_non_rust_retry(
+        &self,
+        request: &StepExecutionRequest,
+        runner: Runner,
+        pkg_opt: Option<&str>,
+        plan: &IsolatedRetryPlan,
+        filter_root: &Path,
+        base_env: &[(String, String)],
+        (label, log_path, junit_abs, prefix): (&str, &Path, Option<&Path>, Option<&str>),
+    ) -> Result<Option<RawExecutionResult>, FatalGateError> {
+        let jrunner = JournalRunner::from(runner);
+        let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
+        self.mark_retried(runner, pkg_opt);
+        let pkg_display = pkg_opt.unwrap_or("::unowned");
+        let pkg_slug = pkg_opt.unwrap_or("unowned").replace('/', "_");
+        let test_list = plan.new_failures.join(", ");
+        output::error(&format!(
+            "t2-suite: isolated new-failure ({} test(s)) in {}:{pkg_display} [{test_list}]; retrying 1x via L2 filter",
+            plan.new_failures.len(),
+            runner.name()
+        ));
+        let batch_dir = filter_root.join(format!("retry-{}-{pkg_slug}", runner.name()));
+        let invocations = materialize_filter_invocations(jrunner, &plan.filter_plan, &batch_dir)
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "failed writing isolated retry {} filter files: {err:#}",
+                    runner.name()
+                ),
+            })?;
+        let Some(retry_rc) = self.run_non_rust_l2_batches(
+            runner,
+            pkg_opt,
+            (&plan.spec, &plan.jkey, &plan.content_key),
+            &invocations,
+            base_env,
+            (label, log_path, junit_abs, prefix),
+        )?
+        else {
+            return Ok(None);
+        };
+        let merged_slug = format!("retried-{}-{pkg_slug}", runner.name());
         let merged_ev_rel = self
             .parent
             .next_evidence_dir_rel(&self.step_name, Some(&merged_slug));
@@ -4286,7 +5298,7 @@ impl NonRustSubExecutor {
                 .map_err(|err| FatalGateError {
                     exit_code: 1,
                     message: format!(
-                        "failed merging resumed L2 {} journal: {err:#}",
+                        "failed merging isolated retry {} journal: {err:#}",
                         runner.name()
                     ),
                 })?
@@ -4294,18 +5306,25 @@ impl NonRustSubExecutor {
         if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
             dirs.push(merged_ev_rel.clone());
         }
-        let merged_rc = if batch_failed == 0 && report.failures == 0 && report.errors == 0 {
+        let merged_rc = if retry_rc == 0 && report.failures == 0 && report.errors == 0 {
             0
-        } else if batch_failed != 0 {
-            batch_failed
+        } else if retry_rc != 0 {
+            retry_rc
         } else {
             1
         };
-        let l1_record = if report.l1_promotion_allowed {
-            NonRustL1Record::Explicit(Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]))
+        if retry_rc == 0 {
+            output::error(&format!(
+                "t2-suite: 1x targeted retry PASSED for {}:{pkg_display} [{test_list}] (logged as flaky-candidate in resume-audit.tsv & raw-attempts/; L1 cache promotion blocked)",
+                runner.name()
+            ));
         } else {
-            NonRustL1Record::Skip
-        };
+            output::error(&format!(
+                "t2-suite: 1x targeted retry FAILED (stayed red) for {}:{pkg_display} [{test_list}]; failing immediately",
+                runner.name()
+            ));
+        }
+        // Never promote retried package into L1 cache (ADR 0064).
         let unit_res = self.finalize_unit(
             request,
             runner.name(),
@@ -4315,9 +5334,84 @@ impl NonRustSubExecutor {
             junit_abs,
             merged_rc,
             0,
-            l1_record,
+            NonRustL1Record::Skip,
         )?;
         Ok(Some(unit_res))
+    }
+
+    fn record_fresh_non_rust_attempt(
+        &self,
+        unit: &str,
+        ev_dir: Option<&str>,
+        junit_abs: Option<&Path>,
+        raw_status: i32,
+        interrupted: bool,
+    ) -> Option<PathBuf> {
+        let runner = Runner::from_name(unit)?;
+        if !self.parent.has_subblock_session() {
+            return None;
+        }
+        let ev_xml = ev_dir.map(|d| {
+            self.parent
+                .root
+                .join(d)
+                .join(format!("{}.xml", runner.name()))
+        });
+        let xml_path = ev_xml
+            .as_deref()
+            .filter(|p| p.is_file())
+            .or_else(|| junit_abs.filter(|p| p.is_file()))?;
+        let packages = self.scope_packages_for(runner);
+        self.record_non_rust_journal_attempt(
+            runner,
+            packages.as_deref(),
+            xml_path,
+            raw_status,
+            interrupted,
+        );
+        Some(xml_path.to_path_buf())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "helper isolates fresh non-Rust retry env setup from NonRustSubExecutor::execute"
+    )]
+    fn maybe_retry_fresh_non_rust_unit(
+        &self,
+        request: &StepExecutionRequest,
+        unit: &str,
+        raw_status: i32,
+        ev_dir: Option<&str>,
+        xml_src: Option<&Path>,
+        io: (&str, &Path, Option<&Path>, Option<&str>),
+        elapsed: u64,
+    ) -> Result<Option<RawExecutionResult>, FatalGateError> {
+        if self.step_name != "t2-suite" || raw_status == 0 {
+            return Ok(None);
+        }
+        let (Some(runner), Some(ev_dir_str), Some(xml_path)) =
+            (Runner::from_name(unit), ev_dir, xml_src)
+        else {
+            return Ok(None);
+        };
+        let packages = self.scope_packages_for(runner);
+        let mut retry_base_env = self.extra_env.clone();
+        retry_base_env.extend(request.node.env_overrides.iter().cloned());
+        if runner == Runner::Vitest
+            && let Some(filter) = &self.parent.vitest_t2_tags_filter
+        {
+            retry_base_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+        }
+        self.maybe_retry_isolated_non_rust(
+            request,
+            runner,
+            packages.as_deref(),
+            ev_dir_str,
+            xml_path,
+            &retry_base_env,
+            io,
+            elapsed,
+        )
     }
 
     fn run_fresh_non_rust_packages(
@@ -4354,7 +5448,7 @@ impl NonRustSubExecutor {
             .collect();
         let mut cmd_args = vec!["test".to_owned(), suite_arg.to_owned(), only_flag];
         cmd_args.extend(fresh_explicit.iter().cloned());
-        let (raw_status, _) =
+        let (raw_status, elapsed) =
             self.parent
                 .run_timed(label, prefix, &cmd_args, &env_pairs, Some(log_path))?;
         let xml_src = resolve_existing_xml(
@@ -4378,6 +5472,22 @@ impl NonRustSubExecutor {
         if self.parent.interrupted() {
             return Ok(None);
         }
+        if self.step_name == "t2-suite"
+            && raw_status != 0
+            && let Some(ref xml_path) = xml_src
+            && let Some(retried) = self.maybe_retry_isolated_non_rust(
+                request,
+                runner,
+                pkg_slice.as_deref(),
+                &ev_dir,
+                xml_path,
+                base_env,
+                (label, log_path, junit_abs, prefix),
+                elapsed,
+            )?
+        {
+            return Ok(Some(retried));
+        }
         self.finalize_unit(
             request,
             runner.name(),
@@ -4386,7 +5496,7 @@ impl NonRustSubExecutor {
             log_path.to_path_buf(),
             junit_abs,
             raw_status,
-            0,
+            elapsed,
             NonRustL1Record::Explicit(pkg_slice),
         )
         .map(Some)
@@ -4609,30 +5719,13 @@ impl StepExecutor for NonRustSubExecutor {
             Some(&log_path),
         )?;
         let interrupted = self.parent.interrupted();
-        if let Some(runner) = Runner::from_name(unit)
-            && self.parent.has_subblock_session()
-        {
-            let ev_xml = ev_dir.as_deref().map(|d| {
-                self.parent
-                    .root
-                    .join(d)
-                    .join(format!("{}.xml", runner.name()))
-            });
-            let xml_src = ev_xml
-                .as_deref()
-                .filter(|p| p.is_file())
-                .or_else(|| junit_abs.as_deref().filter(|p| p.is_file()));
-            if let Some(xml_path) = xml_src {
-                let packages = self.scope_packages_for(runner);
-                self.record_non_rust_journal_attempt(
-                    runner,
-                    packages.as_deref(),
-                    xml_path,
-                    raw_status,
-                    interrupted,
-                );
-            }
-        }
+        let fresh_xml_src = self.record_fresh_non_rust_attempt(
+            unit,
+            ev_dir.as_deref(),
+            junit_abs.as_deref(),
+            raw_status,
+            interrupted,
+        );
         if interrupted {
             return Ok(interrupted_result(
                 raw_status,
@@ -4640,6 +5733,17 @@ impl StepExecutor for NonRustSubExecutor {
                 Some(&log_path),
                 unit != "docs-samples-check",
             ));
+        }
+        if let Some(retried) = self.maybe_retry_fresh_non_rust_unit(
+            request,
+            unit,
+            raw_status,
+            ev_dir.as_deref(),
+            fresh_xml_src.as_deref(),
+            (&label, &log_path, junit_abs.as_deref(), prefix),
+            elapsed,
+        )? {
+            return Ok(retried);
         }
 
         self.finalize_unit(

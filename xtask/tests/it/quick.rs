@@ -631,8 +631,10 @@ echo "cargo $*" >>"{calls}"
 
 /// The hook's static steps for a push of `head` to `spec/<n>`: the floor
 /// guard and the scan for secrets over what the push adds to `origin/main`,
-/// then the fast `xtask` static checks.
-fn spec_static_steps(head: &str) -> [String; 9] {
+/// then the fast `xtask` static checks (`modules`, `received-requests`,
+/// `mask-writers`, `interrupted-locks`, `wording`, `register check`,
+/// `no-retry`, and `test-tiers`).
+fn spec_static_steps(head: &str) -> [String; 10] {
     [
         format!("floor-guard origin/main {head} base=unset"),
         format!("commit-leaks  {head} base=unset"),
@@ -643,6 +645,7 @@ fn spec_static_steps(head: &str) -> [String; 9] {
         "cargo run --quiet --bin xtask -- wording".to_owned(),
         "cargo run --quiet --bin xtask -- register check".to_owned(),
         "cargo run --quiet --bin xtask -- no-retry".to_owned(),
+        "cargo run --quiet --bin xtask -- test-tiers".to_owned(),
     ]
 }
 
@@ -886,6 +889,7 @@ fn a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick
 #[case::the_module_check("modules")]
 #[case::the_received_requests_check("received-requests")]
 #[case::the_mask_writers_check("mask-writers")]
+#[case::the_test_tiers_check("test-tiers")]
 fn a_push_to_a_spec_branch_whose_static_step_fails_is_refused(#[case] failing: &str) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in_failing(&workspace, Some(failing));

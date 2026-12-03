@@ -40406,6 +40406,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder).",
+      "name": "human_pause",
+      "product": "collie",
+      "type": "needs_you_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).",
       "name": "human_pause_ended",
       "product": "collie",

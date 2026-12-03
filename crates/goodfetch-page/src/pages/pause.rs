@@ -8,35 +8,41 @@
 //! the page/browser/Run ends, records how it ended in `trace/pauses.jsonl`
 //! and (for a person's answer or a browser close) in the Audit log, and runs
 //! the deferred Page check on the page left when the pause ends.
+//!
+//! Size: one concern — the `page.pause` and `page.pause_answer` handlers, their
+//! active-pause Needs you registry, wait/resolution loop, and Run trace / Audit
+//! recording all share `ActivePauses`, `CompiledUntil`, and `PauseGap`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::ModelScopeHold;
 use goodfetch_engine::governor::PageHold;
+use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form, WaitedFor,
 };
+use goodfetch_protocol::needs_you::NeedsYouItem;
 use goodfetch_protocol::page::functions::World;
 use goodfetch_protocol::page::pause::{
-    ApprovalAnswered, HUMAN_PAUSE_DECLINED, HumanPauseDeclinedDetails, HumanPauseResult,
-    NEEDS_YOU_ANSWER_APPROVAL, NeedsYouAnswerApprovalParams, PAGE_PAUSE, PAGE_PAUSE_ANSWER,
-    PagePauseAnswerParams, PagePauseAnswered, PagePauseParams, PauseAnswer, PauseResolvedBy,
-    PauseUntil,
+    ApprovalAnswered, HUMAN_PAUSE_DECLINED, HUMAN_PAUSE_KIND, HumanPauseDeclinedDetails,
+    HumanPauseResult, NEEDS_YOU_ANSWER_APPROVAL, NeedsYouAnswerApprovalParams, PAGE_PAUSE,
+    PAGE_PAUSE_ANSWER, PagePauseAnswerParams, PagePauseAnswered, PagePauseParams, PauseAnswer,
+    PauseResolvedBy, PauseUntil,
 };
 use goodfetch_protocol::page::waits::{ElementState, LoadState};
 use goodfetch_protocol::page::{PageId, SessionId};
-use goodfetch_protocol::run::{HumanPause, PauseOrigin};
+use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin};
 use goodfetch_protocol::schedule::{SCHEDULE_PAUSE_TIMEOUT, SchedulePauseTimeout};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
 use jiff::Timestamp;
-use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Pages, in_call, pattern_of};
 use crate::browser_run::BrowserRun;
@@ -56,21 +62,76 @@ struct AnswerRequest {
     reply: oneshot::Sender<PagePauseAnswered>,
 }
 
+/// One active Human pause waiting on a page, held both to deliver
+/// `page.pause_answer` and to list the pause in "Needs you" (ADRs 0031, 0092
+/// and 0102; ticket #1067).
+struct ActivePauseEntry {
+    sender: mpsc::Sender<AnswerRequest>,
+    item: NeedsYouItem,
+}
+
+struct ActivePausesState {
+    pending: BTreeMap<PageId, ActivePauseEntry>,
+    next_id: u64,
+}
+
+struct ActivePausesShared {
+    state: Mutex<ActivePausesState>,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for ActivePausesShared {
+    fn default() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            state: Mutex::new(ActivePausesState {
+                pending: BTreeMap::new(),
+                next_id: 1,
+            }),
+            changed,
+        }
+    }
+}
+
 /// The Human pauses currently waiting on open pages, by Page ID, so
 /// `page.pause_answer` can deliver a person's answer directly to the waiting
-/// pause. Clones share the table.
+/// pause and `needs_you.list` / `needs_you.changed` list every active pause.
+/// Clones share the table.
 #[derive(Clone, Default)]
-pub(super) struct ActivePauses(Arc<Mutex<BTreeMap<PageId, mpsc::Sender<AnswerRequest>>>>);
+pub(super) struct ActivePauses(Arc<ActivePausesShared>);
 
 impl ActivePauses {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<PageId, mpsc::Sender<AnswerRequest>>> {
-        self.0.lock()
+    /// Registers this table as a "Needs you" source so every active Human pause
+    /// appears in `needs_you.list` and emits `needs_you.changed` (#1067).
+    pub(crate) fn needs_you_source(&self) -> NeedsYouSource {
+        NeedsYouSource::new(PauseNeedsYou(Arc::clone(&self.0)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ActivePausesState> {
+        self.0.state.lock()
+    }
+
+    fn notify_changed(&self) {
+        self.0.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Registers a waiting pause for `page_id` until the returned guard drops.
-    fn register(&self, page_id: PageId) -> (mpsc::Receiver<AnswerRequest>, PauseSlot) {
+    fn register(
+        &self,
+        page_id: PageId,
+        mut item: NeedsYouItem,
+    ) -> (mpsc::Receiver<AnswerRequest>, PauseSlot) {
         let (tx, rx) = mpsc::channel(8);
-        self.lock().insert(page_id.clone(), tx);
+        {
+            let mut state = self.lock();
+            let seq = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            item.id = format!("human-pause-{seq}");
+            state
+                .pending
+                .insert(page_id.clone(), ActivePauseEntry { sender: tx, item });
+        }
+        self.notify_changed();
         (
             rx,
             PauseSlot {
@@ -82,7 +143,37 @@ impl ActivePauses {
 
     /// Finds the sender for the pause waiting on `page_id`, if any.
     fn sender(&self, page_id: &PageId) -> Option<mpsc::Sender<AnswerRequest>> {
-        self.lock().get(page_id).cloned()
+        self.lock()
+            .pending
+            .get(page_id)
+            .map(|entry| entry.sender.clone())
+    }
+}
+
+struct PauseNeedsYou(Arc<ActivePausesShared>);
+
+impl Primitives for PauseNeedsYou {
+    fn dismissable(&self) -> bool {
+        false
+    }
+
+    fn items<'a>(
+        &'a self,
+        _context: &'a SourceContext,
+    ) -> Answering<'a, Result<Vec<NeedsYouItem>, goodfetch_engine::needs_you::SourceError>> {
+        let items = {
+            let state = self.0.state.lock();
+            state
+                .pending
+                .values()
+                .map(|entry| entry.item.clone())
+                .collect::<Vec<_>>()
+        };
+        Box::pin(async move { Ok(items) })
+    }
+
+    fn changes(&self, _context: &SourceContext) -> Changes {
+        Changes::of(self.0.changed.subscribe())
     }
 }
 
@@ -95,7 +186,76 @@ struct PauseSlot {
 
 impl Drop for PauseSlot {
     fn drop(&mut self) {
-        self.pauses.lock().remove(&self.page_id);
+        let removed = self.pauses.lock().pending.remove(&self.page_id).is_some();
+        if removed {
+            self.pauses.notify_changed();
+        }
+    }
+}
+
+/// Whether `finish_pause` runs `judge_after_pause` when a person ends the
+/// pause, or lets the caller (such as the Challenge ladder) judge the page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseJudge {
+    AfterPause,
+    CallerJudges,
+}
+
+/// The `details.step` value shown in "Needs you" for an engine-raised Human
+/// pause (spec #599, ticket #1067).
+const fn needs_you_step(raised_by: &PauseOrigin) -> Option<&'static str> {
+    match raised_by {
+        PauseOrigin::Program => None,
+        PauseOrigin::Engine { step } => Some(match step {
+            EngineStep::LoginRecovery => "login_recovery",
+            EngineStep::ChallengeLadder => "challenge",
+            EngineStep::Approval => "approval",
+            EngineStep::BrowserOffline => "browser_offline",
+        }),
+    }
+}
+
+fn pause_needs_you_item(
+    id: String,
+    page: &OpenPage,
+    page_id: &PageId,
+    (reason, until): (Option<&str>, Option<&str>),
+    raised_by: &PauseOrigin,
+    (since, deadline): (SystemTime, Option<SystemTime>),
+) -> NeedsYouItem {
+    let summary = reason.map_or_else(
+        || {
+            format!(
+                "Page `{}` of Session `{}` waits in a Human pause.",
+                page_id.0, page.session.0
+            )
+        },
+        str::to_owned,
+    );
+    let mut details = Map::new();
+    details.insert("session".to_owned(), json!(page.session.0));
+    details.insert("page".to_owned(), json!(page_id.0));
+    details.insert("raised_by".to_owned(), json!(raised_by));
+    if let Some(step) = needs_you_step(raised_by) {
+        details.insert("step".to_owned(), json!(step));
+    }
+    if let Some(until) = until {
+        details.insert("until".to_owned(), json!(until));
+    }
+    if let Some(deadline) = deadline {
+        let formatted = Timestamp::try_from(deadline)
+            .map_or_else(|_| Timestamp::UNIX_EPOCH.to_string(), |ts| ts.to_string());
+        details.insert("deadline".to_owned(), json!(formatted));
+    }
+    NeedsYouItem {
+        id,
+        kind: HUMAN_PAUSE_KIND.to_owned(),
+        since,
+        run: Some(page.run.identity.id().clone()),
+        schedule: None,
+        summary,
+        actions: vec![PAGE_PAUSE_ANSWER.name.to_owned()],
+        details,
     }
 }
 
@@ -348,6 +508,30 @@ impl Pages {
         form: Form,
         raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
+        self.pause_inner(params, form, raised_by, PauseJudge::AfterPause)
+            .await
+    }
+
+    /// Waits for a person on `params.page_id` without running
+    /// `judge_after_pause` when the pause ends, leaving the Page check to the
+    /// caller (used by the Challenge ladder, #1067).
+    pub(super) async fn pause_without_rejudge(
+        &self,
+        params: PagePauseParams,
+        form: Form,
+        raised_by: PauseOrigin,
+    ) -> Result<HumanPauseResult, CallError> {
+        self.pause_inner(params, form, raised_by, PauseJudge::CallerJudges)
+            .await
+    }
+
+    async fn pause_inner(
+        &self,
+        params: PagePauseParams,
+        form: Form,
+        raised_by: PauseOrigin,
+        judge: PauseJudge,
+    ) -> Result<HumanPauseResult, CallError> {
         let compiled_until = params.until.map(CompiledUntil::compile).transpose()?;
         let page = self.sessions.page(&params.page_id).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
@@ -408,6 +592,7 @@ impl Pages {
             started,
             &gap,
             call_result,
+            judge,
         )
         .await
     }
@@ -461,7 +646,8 @@ impl Pages {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper finishing a Human pause and recording its trace and audit entries"
+        clippy::too_many_lines,
+        reason = "internal helper finishing a Human pause and recording its trace and audit entries across all five PauseOutcome variants"
     )]
     async fn finish_pause(
         &self,
@@ -472,6 +658,7 @@ impl Pages {
         started: tokio::time::Instant,
         gap: &PauseGap,
         call_result: Result<PauseOutcome, CallError>,
+        judge: PauseJudge,
     ) -> Result<HumanPauseResult, CallError> {
         match call_result {
             Ok(PauseOutcome::Condition { waited }) => {
@@ -486,7 +673,9 @@ impl Pages {
                     json!({}),
                 )
                 .await;
-                self.judge_after_pause(page, page_id).await?;
+                if judge == PauseJudge::AfterPause {
+                    self.judge_after_pause(page, page_id).await?;
+                }
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
@@ -512,7 +701,9 @@ impl Pages {
                     (&person, None),
                 )
                 .await;
-                self.judge_after_pause(page, page_id).await?;
+                if judge == PauseJudge::AfterPause {
+                    self.judge_after_pause(page, page_id).await?;
+                }
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
@@ -694,6 +885,14 @@ async fn wait_for_resolution(
     let since = page.run.identity.point_in_time();
     let pause_started = page.clock.now();
     let deadline_at = deadline.map(|limit| since + limit.duration());
+    let needs_you_item = pause_needs_you_item(
+        String::new(),
+        page,
+        page_id,
+        (reason.as_deref(), until_for_progress.as_deref()),
+        &raised_by,
+        (since, deadline_at),
+    );
     let _progress_held = page.run.progress.pause(HumanPause {
         session: page.session.0.clone(),
         page: page_id.0.clone(),
@@ -703,7 +902,7 @@ async fn wait_for_resolution(
         since,
         deadline: deadline_at,
     });
-    let (mut answers, _slot) = pauses.register(page_id.clone());
+    let (mut answers, _slot) = pauses.register(page_id.clone(), needs_you_item);
 
     let mut until_fut = std::pin::pin!(async {
         if let Some(until) = compiled_until {

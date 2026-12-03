@@ -2193,6 +2193,7 @@ pub const ENTRIES: Entries = Entries {
         session::LOGIN_IMPORTED,
         session::LOGIN_BORROWED,
         pause::APPROVAL_REQUESTED,
+        pause::HUMAN_PAUSE,
     ],
 };
 

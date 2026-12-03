@@ -18,16 +18,27 @@
 )]
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration tests read Run trace files and poll on the test thread, never an async worker (ADR 0060)"
+    reason = "integration tests read Run trace files, start a real Collie Daemon, and poll on the test thread, never an async worker (ADR 0060)"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "each real-Chrome Daemon test drives a full multi-step Challenge ladder scenario end to end"
 )]
 
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
-use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, DaemonEndpoint, ProvingGround, RuntimeFile, TestEnv, browser_cache, cli,
+};
 use serde_json::{Map, Value, json};
 
+use crate::COLLIE;
+use crate::daemon::{StopsTheDaemon, runtime_file};
 use crate::page::{opened, started_with};
 
 const SEED: u64 = 1058;
@@ -398,4 +409,499 @@ fn challenge_timeout_settings_validate_and_override_per_session() {
     );
     let _ = engine.ask(7, "run.finish", &json!({ "run_id": "sess-to" }));
     let _ = engine.finish();
+}
+
+/// Starts a real Collie Daemon in `env` with `cache` and `proving_ground`
+/// reaching configuration, and returns its endpoint and bearer token (Live view
+/// is enabled by default on a Daemon, so it serves as a configured human
+/// channel for #1067).
+fn start_daemon<'a>(
+    env: &'a TestEnv,
+    cache: &Path,
+    proving_ground: &ProvingGround,
+) -> (StopsTheDaemon<'a>, DaemonEndpoint, String) {
+    env.user_configuration(&proving_ground.description().reaching());
+    let stops = StopsTheDaemon::of(env, COLLIE);
+    let output = cli(env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(
+        output.exit,
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        output.stdout,
+        output.stderr
+    );
+    let found = RuntimeFile::read(&runtime_file(env)).unwrap();
+    (stops, found.endpoint, found.token)
+}
+
+/// Polls `needs_you.list` on a person's `DaemonClient` until a `human_pause`
+/// item matching `predicate` appears.
+fn wait_for_human_pause_item(
+    person: &mut DaemonClient,
+    next_id: &mut i64,
+    label: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let start = Instant::now();
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(30) {
+        *next_id += 1;
+        let listed = person.call(
+            *next_id,
+            "needs_you.list",
+            &json!({ "kinds": ["human_pause"] }),
+        );
+        last = listed.clone();
+        if let Some(items) = listed["result"]["items"].as_array()
+            && let Some(found) = items.iter().find(|item| predicate(item))
+        {
+            return found.clone();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for human_pause item ({label}); last list: {last}");
+}
+
+/// Solves `3.protection.test/turnstile` directly against the Proving ground
+/// HTTP address (simulating a person completing the Turnstile widget in the
+/// paused browser) and returns the `turnstile` cookie value issued by the
+/// Proving ground.
+fn solve_proving_ground_turnstile(proving_ground: &ProvingGround) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let addr = proving_ground.address();
+    let html = ureq::get(format!("http://{addr}/turnstile"))
+        .header("Host", "3.protection.test")
+        .call()
+        .expect("GET /turnstile succeeds")
+        .body_mut()
+        .read_to_string()
+        .expect("GET /turnstile body is UTF-8");
+    let marker = "data-sitekey=\"";
+    let start = html.find(marker).expect("turnstile sitekey present") + marker.len();
+    let end = html[start..].find('"').expect("sitekey quote closes") + start;
+    let site_key = &html[start..end];
+
+    let mut digest = Sha256::new();
+    for part in [
+        SEED.to_string().as_str(),
+        site_key,
+        "3.protection.test",
+        "/turnstile",
+        "1",
+    ] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    let mac = data_encoding::HEXLOWER.encode(&digest.finalize());
+    let token = format!("0.{:016x}.{mac}", 1_u64);
+
+    let reply = ureq::post(format!("http://{addr}/turnstile"))
+        .header("Host", "3.protection.test")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(format!("cf-turnstile-response={token}"))
+        .expect("POST /turnstile succeeds");
+    let cookie_header = reply
+        .headers()
+        .get("set-cookie")
+        .expect("POST /turnstile sets turnstile cookie")
+        .to_str()
+        .expect("set-cookie is UTF-8");
+    let pair = cookie_header
+        .split(';')
+        .next()
+        .expect("cookie pair before semicolon");
+    pair.strip_prefix("turnstile=")
+        .expect("turnstile cookie prefix")
+        .to_owned()
+}
+
+/// With `session.recovery.human_pause: false` on a Daemon whose Live view human
+/// channel is enabled, a Challenge the earlier steps cannot pass raises
+/// `challenge_unsolved` at once with `steps` showing no Human pause (#1067).
+///
+/// Covers: story:8-73, error:challenge_unsolved, setting:session.recovery.human_pause
+#[test]
+fn unattended_human_pause_false_raises_challenge_unsolved_at_once_even_on_daemon() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+    let mut program = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Rust)
+            .token(&token),
+    );
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Cli)
+            .token(&token),
+    );
+
+    let started = program.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "unattended-chal",
+            "settings": {
+                "egress": { "offline": true },
+                "timeout": { "challenge_wait": 120, "human_pause": 60_000 },
+                "session": { "recovery": { "human_pause": false } },
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
+    let page = opened(&program.call(2, "run.new_page", &json!({ "run_id": "unattended-chal" })));
+    let url = proving_ground.url("5.access.test", "/corpus/interstitial");
+
+    let reply = program.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": url }),
+    );
+    let data = &reply["error"]["data"];
+    assert_eq!(data["code"], json!("challenge_unsolved"), "{reply}");
+    let steps = data["steps"].as_array().expect("steps present");
+    assert!(
+        steps
+            .iter()
+            .all(|step| step["step"] != json!("human_pause")),
+        "unattended challenge_unsolved must list no human_pause step: {steps:?}"
+    );
+    let listed = person.call(1, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+    assert_eq!(listed["result"]["items"], json!([]), "{listed}");
+
+    let _ = program.call(4, "run.finish", &json!({ "run_id": "unattended-chal" }));
+}
+
+/// With a human channel configured on a Daemon and `session.recovery.human_pause`
+/// on, the Challenge ladder enters a Human pause shown in "Needs you" with
+/// `step: "challenge"`, counts toward no `timeout.challenge`, fails the Page
+/// check when a person answers Done without clearing the challenge, and passes
+/// once a person completes the CAPTCHA (#1067).
+///
+/// Covers: story:8-72, story:8-75, story:8-77, operation:needs_you.list, operation:page.pause_answer
+#[test]
+fn human_pause_appears_in_needs_you_with_challenge_step_and_passes_only_by_page_check() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Cli)
+            .token(&token),
+    );
+    let mut person_id = 0_i64;
+
+    let mut setup = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Rust)
+            .token(&token),
+    );
+    let started = setup.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "human-chal",
+            "settings": {
+                "egress": { "offline": true },
+                "timeout": { "challenge_wait": 120, "challenge": 400, "human_pause": 60_000 },
+                "session": { "recovery": { "human_pause": true } },
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
+    let session_id = setup.call(2, "run.new_session", &json!({ "run_id": "human-chal" }))["result"]
+        ["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let page1 = opened(&setup.call(3, "session.new_page", &json!({ "session_id": session_id })));
+    let page2 = opened(&setup.call(4, "session.new_page", &json!({ "session_id": session_id })));
+
+    // 1. Answering Done without solving the challenge fails the Page check -> `challenge_unsolved`.
+    let endpoint_a = endpoint.clone();
+    let token_a = token.clone();
+    let page1_id = page1.page_id.clone();
+    let interstitial_url = proving_ground.url("5.access.test", "/corpus/interstitial");
+    let nav1 = std::thread::spawn(move || {
+        let mut caller = DaemonClient::opened(
+            &endpoint_a,
+            &Hello::needing(Product::Collie)
+                .surface(Surface::Rust)
+                .token(&token_a),
+        );
+        caller.call(
+            1,
+            "page.goto",
+            &json!({ "page_id": page1_id, "url": interstitial_url }),
+        )
+    });
+
+    let item1 = wait_for_human_pause_item(
+        &mut person,
+        &mut person_id,
+        "challenge-unsolved-done",
+        |item| item["details"]["page"] == json!(page1.page_id),
+    );
+    assert_eq!(item1["kind"], json!("human_pause"), "{item1}");
+    assert_eq!(item1["details"]["step"], json!("challenge"), "{item1}");
+    assert_eq!(item1["details"]["session"], json!(session_id), "{item1}");
+    assert!(
+        item1["actions"]
+            .as_array()
+            .is_some_and(|actions| actions.contains(&json!("page.pause_answer"))),
+        "expected page.pause_answer action in {item1}"
+    );
+    person_id += 1;
+    let progress = person.call(
+        person_id,
+        "run.progress",
+        &json!({ "run_id": "human-chal" }),
+    );
+    assert_eq!(
+        progress["result"]["pauses"][0]["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" }),
+        "{progress}"
+    );
+
+    person_id += 1;
+    let ans1 = person.call(
+        person_id,
+        "page.pause_answer",
+        &json!({ "page_id": page1.page_id, "answer": "done" }),
+    );
+    assert_eq!(ans1["result"]["accepted"], json!(true), "{ans1}");
+
+    let reply1 = nav1.join().expect("nav1 thread joins");
+    assert_eq!(
+        reply1["error"]["data"]["code"],
+        json!("challenge_unsolved"),
+        "answering Done without clearing the challenge must still fail Page check: {reply1}"
+    );
+    let steps1 = reply1["error"]["data"]["steps"]
+        .as_array()
+        .expect("steps present");
+    assert!(
+        steps1
+            .iter()
+            .any(|s| { s["step"] == json!("human_pause") && s["outcome"] == json!("not_cleared") }),
+        "expected human_pause=not_cleared in {steps1:?}"
+    );
+
+    // 2. Completing the Proving ground Turnstile widget after exceeding
+    //    `timeout.challenge` (400 ms) proves Human pause counts toward no
+    //    timeout and passes by Page check.
+    let endpoint_b = endpoint.clone();
+    let token_b = token.clone();
+    let page2_id = page2.page_id.clone();
+    let turnstile_url = proving_ground.url("3.protection.test", "/turnstile");
+    let nav2 = std::thread::spawn(move || {
+        let mut caller = DaemonClient::opened(
+            &endpoint_b,
+            &Hello::needing(Product::Collie)
+                .surface(Surface::Rust)
+                .token(&token_b),
+        );
+        caller.call(
+            1,
+            "page.goto",
+            &json!({ "page_id": page2_id, "url": turnstile_url }),
+        )
+    });
+
+    let item2 =
+        wait_for_human_pause_item(&mut person, &mut person_id, "turnstile-solved", |item| {
+            item["details"]["page"] == json!(page2.page_id)
+        });
+    assert_eq!(item2["details"]["step"], json!("challenge"), "{item2}");
+
+    // Wait longer than `timeout.challenge` (400 ms): Human pause counts toward no timeout.
+    std::thread::sleep(Duration::from_millis(550));
+
+    let turnstile_cookie = solve_proving_ground_turnstile(&proving_ground);
+    let added = setup.call(
+        5,
+        "session.add_cookies",
+        &json!({
+            "session_id": session_id,
+            "cookies": [{
+                "name": "turnstile",
+                "value": turnstile_cookie,
+                "url": proving_ground.url("3.protection.test", "/"),
+            }]
+        }),
+    );
+    assert!(added["error"].is_null(), "add_cookies failed: {added}");
+
+    person_id += 1;
+    let ans2 = person.call(
+        person_id,
+        "page.pause_answer",
+        &json!({ "page_id": page2.page_id, "answer": "done" }),
+    );
+    assert_eq!(ans2["result"]["accepted"], json!(true), "{ans2}");
+
+    let reply2 = nav2.join().expect("nav2 thread joins");
+    assert_eq!(
+        reply2["result"]["response"]["status"],
+        json!(200),
+        "expected Turnstile page to pass after person solved it: {reply2}"
+    );
+    let article = setup.call(
+        6,
+        "page.evaluate",
+        &json!({
+            "page_id": page2.page_id,
+            "function": "() => document.querySelector('article.article')?.textContent ?? ''"
+        }),
+    );
+    assert!(
+        article["result"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("The article behind the widget.")),
+        "expected article content after solving Turnstile: {article}"
+    );
+
+    let _ = setup.call(7, "run.finish", &json!({ "run_id": "human-chal" }));
+
+    let trace = ladder_trace_entries(&env, "human-chal");
+    assert!(
+        trace.iter().any(|entry| {
+            entry["step"] == json!("human_pause")
+                && entry["outcome"] == json!("passed")
+                && entry["state"] == json!("passed")
+        }),
+        "expected passed human_pause in Run trace: {trace:?}"
+    );
+}
+
+/// Declining a Challenge ladder Human pause or letting `timeout.human_pause`
+/// run out both end the ladder `unsolved` (`challenge_unsolved`, #1067).
+///
+/// Covers: story:8-72, error:challenge_unsolved, setting:timeout.human_pause
+#[test]
+fn human_pause_decline_and_timeout_end_challenge_unsolved() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Cli)
+            .token(&token),
+    );
+    let mut person_id = 0_i64;
+
+    // 1. Person declines -> `challenge_unsolved` with `human_pause=not_cleared`.
+    let mut decl = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Rust)
+            .token(&token),
+    );
+    let started = decl.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "decline-chal",
+            "settings": {
+                "egress": { "offline": true },
+                "timeout": { "challenge_wait": 100, "human_pause": 60_000 },
+                "session": { "recovery": { "human_pause": true } },
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "{started}");
+    let page = opened(&decl.call(2, "run.new_page", &json!({ "run_id": "decline-chal" })));
+    let url = proving_ground.url("5.access.test", "/corpus/interstitial");
+
+    let endpoint_d = endpoint.clone();
+    let token_d = token.clone();
+    let page_id = page.page_id.clone();
+    let url_d = url.clone();
+    let nav = std::thread::spawn(move || {
+        let mut caller = DaemonClient::opened(
+            &endpoint_d,
+            &Hello::needing(Product::Collie)
+                .surface(Surface::Rust)
+                .token(&token_d),
+        );
+        caller.call(1, "page.goto", &json!({ "page_id": page_id, "url": url_d }))
+    });
+
+    let _ = wait_for_human_pause_item(&mut person, &mut person_id, "decline", |item| {
+        item["details"]["page"] == json!(page.page_id)
+            && item["details"]["step"] == json!("challenge")
+    });
+    person_id += 1;
+    let ans = person.call(
+        person_id,
+        "page.pause_answer",
+        &json!({ "page_id": page.page_id, "answer": "decline", "note": "giving up" }),
+    );
+    assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+
+    let reply = nav.join().expect("decline thread joins");
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("challenge_unsolved"),
+        "{reply}"
+    );
+    let steps = reply["error"]["data"]["steps"].as_array().expect("steps");
+    assert!(
+        steps.iter().any(|s| {
+            s["step"] == json!("human_pause")
+                && s["outcome"] == json!("not_cleared")
+                && s["reason"] == json!("human_pause_declined")
+        }),
+        "expected declined human_pause step in {steps:?}"
+    );
+    let _ = decl.call(3, "run.finish", &json!({ "run_id": "decline-chal" }));
+
+    // 2. `timeout.human_pause` runs out -> `challenge_unsolved` with `human_pause=timed_out`.
+    let started2 = decl.call(
+        4,
+        "run.start",
+        &json!({
+            "run_id": "timeout-chal",
+            "settings": {
+                "egress": { "offline": true },
+                "timeout": { "challenge_wait": 100, "human_pause": 250 },
+                "session": { "recovery": { "human_pause": true } },
+            }
+        }),
+    );
+    assert!(started2["error"].is_null(), "{started2}");
+    let page2 = opened(&decl.call(5, "run.new_page", &json!({ "run_id": "timeout-chal" })));
+    let reply2 = decl.call(
+        6,
+        "page.goto",
+        &json!({ "page_id": page2.page_id, "url": url }),
+    );
+    assert_eq!(
+        reply2["error"]["data"]["code"],
+        json!("challenge_unsolved"),
+        "{reply2}"
+    );
+    let steps2 = reply2["error"]["data"]["steps"].as_array().expect("steps");
+    assert!(
+        steps2.iter().any(|s| {
+            s["step"] == json!("human_pause")
+                && s["outcome"] == json!("timed_out")
+                && s["reason"] == json!("timeout.human_pause")
+        }),
+        "expected timed_out human_pause step in {steps2:?}"
+    );
+    let _ = decl.call(7, "run.finish", &json!({ "run_id": "timeout-chal" }));
 }

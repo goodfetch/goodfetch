@@ -350,6 +350,10 @@ impl Sessions {
     /// `OpenPage`, governor `Permit`, `InBrowser`, or unwatched tab behind,
     /// and closes the target. Once the page commits to its Session's tables,
     /// nothing awaits before returning `Ok(Adopted)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "commits a page atomically into its Session and index with no await after disarming `unkept`"
+    )]
     pub(super) async fn take_in(&self, adopting: Adopting) -> Result<Adopted, CallError> {
         let Adopting {
             open,
@@ -417,6 +421,7 @@ impl Sessions {
         unkept.disarm();
         self.page_owners().kept(page.clone(), owner.clone());
         let popup_driver = driver.clone();
+        let headful = session_is_headful(&open, &run);
         let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
             page_check,
@@ -434,6 +439,7 @@ impl Sessions {
             proxy: open.proxy.clone(),
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
+            headful,
             admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
@@ -974,6 +980,30 @@ pub(super) fn next_page_id(state: &mut State) -> PageId {
 /// The number a Page ID gives it in the order Page IDs are given.
 fn opening_number(page: &PageId) -> Option<u64> {
     page.0.strip_prefix("page-")?.parse().ok()
+}
+
+/// Whether `open` runs a headful browser window (or a Borrowed browser) where
+/// a person can see and interact with the page directly (#1067).
+fn session_is_headful(open: &Session, run: &BrowserRun) -> bool {
+    if open.borrowed_source.is_some() {
+        return true;
+    }
+    let session_settings = crate::access_mode::SessionSettings::new(
+        &open.settings,
+        run.identity
+            .settings()
+            .map(goodfetch_engine::settings::RunSettings::resolved),
+    );
+    let (headless_value, headless_scope) =
+        session_settings.scoped(&goodfetch_protocol::page::BROWSER_HEADLESS);
+    let headless = if open.access_mode == crate::access_mode::AccessMode::Stealth
+        && headless_scope.layer() == goodfetch_protocol::settings::SettingsLayer::Default
+    {
+        false
+    } else {
+        headless_value.as_bool().unwrap_or(true)
+    };
+    !headless
 }
 
 impl Session {

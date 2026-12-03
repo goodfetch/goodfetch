@@ -20,9 +20,14 @@ use std::sync::Arc;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
+use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, Form};
 use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeStepOutcome};
+use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
 use goodfetch_protocol::page::waits::LoadState;
-use goodfetch_protocol::page::{Navigated, PageId, PageResponse, SessionId, WaitUntil};
+use goodfetch_protocol::page::{
+    Navigated, PAGE_CRASHED, PageId, PageResponse, SessionId, WaitUntil,
+};
+use goodfetch_protocol::run::{EngineStep, PauseOrigin};
 
 use super::arrival;
 use super::blocked;
@@ -30,14 +35,16 @@ use super::blocking_off::ChallengeRetryResult;
 use super::{DetectedNavigation, Pages};
 use crate::blocks::Block;
 use crate::browser_run::BrowserRun;
+use crate::cdp::driver::Arrived;
 use crate::challenge_ladder::{
     BoundedWindow, ChallengeLadder, ChallengeTimeouts, LadderEvent, LadderState, PresentSteps,
+    resolve_human_pause_present,
 };
 use crate::interception::Lists;
 use crate::page_events::PageEvents;
-use crate::page_navigation::Destination;
+use crate::page_navigation::{self, Destination};
 use crate::recovery;
-use crate::sessions::OpenPage;
+use crate::sessions::{OpenPage, PageEvent};
 use crate::trace;
 
 /// The challenged document that triggered the Challenge ladder.
@@ -127,6 +134,10 @@ impl Pages {
     /// Runs the Challenge ladder for `initial` on `page_id`, returning the
     /// cleared navigation and its consent-detected flag on pass, or
     /// `challenge_unsolved` (or lifecycle cancellation) on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates page identity, navigation destination, initial block, event stream, and caller form across ladder steps"
+    )]
     pub(super) async fn run_challenge_ladder(
         &self,
         page_id: &PageId,
@@ -135,6 +146,7 @@ impl Pages {
         wait_until: WaitUntil,
         initial: ChallengeInitial,
         events: Option<&Events>,
+        form: Form,
     ) -> Result<(Navigated, bool), CallError> {
         let Some(_in_ladder) = page.owner.challenge().enter() else {
             page.owner.interception().discard_cached_navigation();
@@ -153,7 +165,15 @@ impl Pages {
             .map(|(_, values)| values)
             .unwrap_or_default();
         let timeouts = ChallengeTimeouts::resolve(page.run.identity.settings(), &session_own);
-        let present = PresentSteps::default();
+        let present = PresentSteps {
+            human_paused: resolve_human_pause_present(
+                page.run.identity.settings(),
+                &session_own,
+                page.headful,
+                page.run.engine.has_live_view(),
+            ),
+            ..PresentSteps::default()
+        };
         let mut ladder = ChallengeLadder::new(
             initial.block.cause.clone(),
             initial.response.url.clone(),
@@ -203,6 +223,27 @@ impl Pages {
                 )
                 .await?;
             if let Some(passed) = outcome {
+                cancel_trace.finish();
+                return Ok(passed);
+            }
+        }
+
+        // Step 6 (`human_paused`): wait for a person when a human channel is
+        // configured and `session.recovery.human_pause` is on (ADRs 0006,
+        // 0035, 0092 and 0102; ticket #1067).
+        if ladder.state() == LadderState::HumanPaused {
+            cancel_trace.set_step(ChallengeStep::HumanPause, &ladder);
+            if let Some(passed) = self
+                .run_human_pause(
+                    page_id,
+                    page,
+                    (destination, wait_until),
+                    (events, form),
+                    &mut ladder,
+                    &mut cancel_trace,
+                )
+                .await?
+            {
                 cancel_trace.finish();
                 return Ok(passed);
             }
@@ -514,4 +555,261 @@ impl Pages {
         .await;
         Ok(())
     }
+
+    /// Runs step 6 (`human_paused`): raises a Human pause shown in "Needs you"
+    /// with `step: "challenge"`, waits for a person with every enclosing clock
+    /// and `timeout.challenge` stopped, and then judges the resulting page
+    /// through the Page check (ADRs 0006, 0035, 0092 and 0102; ticket #1067).
+    async fn run_human_pause(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until): (Destination<'_>, WaitUntil),
+        (events, form): (Option<&Events>, Form),
+        ladder: &mut ChallengeLadder,
+        cancel_trace: &mut CancelTrace,
+    ) -> Result<Option<(Navigated, bool)>, CallError> {
+        let params = PagePauseParams {
+            page_id: page_id.clone(),
+            reason: Some(format!(
+                "Challenge (`{}`) on `{}`; complete it and answer Done to continue.",
+                ladder.block_cause().as_str(),
+                ladder.url(),
+            )),
+            until: None,
+            timeout: None,
+        };
+        let paused = Box::pin(self.pause_without_rejudge(
+            params,
+            form,
+            PauseOrigin::Engine {
+                step: EngineStep::ChallengeLadder,
+            },
+        ))
+        .await;
+        match paused {
+            Ok(_) => {
+                self.rejudge_after_human_pause(
+                    page_id,
+                    page,
+                    (destination, wait_until),
+                    events,
+                    ladder,
+                    cancel_trace,
+                )
+                .await
+            }
+            Err(error) if error.code() == DEADLINE_EXCEEDED.name => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::TimedOut,
+                    "timeout.human_pause",
+                );
+                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                Ok(None)
+            }
+            Err(error) if error.code() == HUMAN_PAUSE_DECLINED.name => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::NotCleared,
+                    HUMAN_PAUSE_DECLINED.name,
+                );
+                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                Ok(None)
+            }
+            Err(error) => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::Cancelled,
+                    error.code(),
+                );
+                let _ = ladder.apply(LadderEvent::CallCancelled)?;
+                cancel_trace.finish();
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Re-judges the page after a person ends the Challenge ladder's Human
+    /// pause: only the Page check declares the Challenge passed (#1067).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles unjudged post-pause document or fresh reload plus block detection, Page check, and ladder state transition"
+    )]
+    async fn rejudge_after_human_pause(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until): (Destination<'_>, WaitUntil),
+        events: Option<&Events>,
+        ladder: &mut ChallengeLadder,
+        cancel_trace: &mut CancelTrace,
+    ) -> Result<Option<(Navigated, bool)>, CallError> {
+        let page_events = self.events(page_id)?;
+        let (mut response, received, read_encoding) =
+            if let Some((response, received, _requested)) = page_events.take_unjudged() {
+                (response, received, true)
+            } else {
+                let arrived = page
+                    .life
+                    .call(
+                        PageEvent::Goto,
+                        page_navigation::navigate(
+                            &page.owner,
+                            page.driver.clone(),
+                            destination,
+                            wait_until,
+                            None,
+                        ),
+                    )
+                    .await;
+                let page_navigation::NavigationArrived {
+                    arrived,
+                    read_encoding,
+                } = match arrived {
+                    Ok(arrived) => arrived,
+                    Err(error) if is_fatal_lifecycle_error(&error) => {
+                        let record = ladder.record_step(
+                            ChallengeStep::HumanPause,
+                            ChallengeStepOutcome::Cancelled,
+                            error.code(),
+                        );
+                        let _ = ladder.apply(LadderEvent::CallCancelled)?;
+                        cancel_trace.finish();
+                        trace::provenance(
+                            &page.run.trace,
+                            ladder.trace_entry(page_id, &page.session, &record),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        let record = ladder.record_step(
+                            ChallengeStep::HumanPause,
+                            ChallengeStepOutcome::NotCleared,
+                            error.code(),
+                        );
+                        let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                        trace::provenance(
+                            &page.run.trace,
+                            ladder.trace_entry(page_id, &page.session, &record),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                };
+                let response = match events {
+                    Some(events) => arrival::arrived(page_id, arrived, events).await,
+                    None => match arrived {
+                        Arrived::Document(response) => response,
+                        Arrived::Download { .. } => None,
+                    },
+                };
+                let Some(response) = response else {
+                    let record = ladder.record_step(
+                        ChallengeStep::HumanPause,
+                        ChallengeStepOutcome::NotCleared,
+                        "no_document",
+                    );
+                    let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                    trace::provenance(
+                        &page.run.trace,
+                        ladder.trace_entry(page_id, &page.session, &record),
+                    )
+                    .await;
+                    return Ok(None);
+                };
+                page_events.judged(&response.request_id);
+                let received = page_events
+                    .answered_at(&response.request_id)
+                    .unwrap_or_else(|| page.clock.wall());
+                (response, received, read_encoding)
+            };
+
+        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let DetectedNavigation {
+            block,
+            consent_detected,
+            read,
+        } = self
+            .detect_navigation(page, &judging, &mut response, read_encoding)
+            .await?;
+        if let Some(new_block) = block {
+            if new_block.checks_the_browser() {
+                let cause_name = new_block.cause.as_str().to_owned();
+                ladder.update_document(new_block.cause, response.url.clone(), response.status);
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::NotCleared,
+                    format!("still_{cause_name}"),
+                );
+                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                return Ok(None);
+            }
+            cancel_trace.finish();
+            page.owner.interception().discard_cached_navigation();
+            return Err(blocked::blocked(new_block, &response, received));
+        }
+
+        match recovery::judge_with_read(&judging, &response, read).await {
+            Ok(()) => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::Passed,
+                    "page_check_passed",
+                );
+                let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                Ok(Some((
+                    Navigated {
+                        response: Some(response),
+                    },
+                    consent_detected,
+                )))
+            }
+            Err(error) => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::NotCleared,
+                    format!("page_check_{}", error.code()),
+                );
+                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                trace::provenance(
+                    &page.run.trace,
+                    ladder.trace_entry(page_id, &page.session, &record),
+                )
+                .await;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn is_fatal_lifecycle_error(error: &CallError) -> bool {
+    let code = error.code();
+    code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
 }

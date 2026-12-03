@@ -2611,13 +2611,27 @@ impl Client {
     /// [`RUN`] with `settings`.
     pub(crate) async fn start_run(&mut self, mut settings: Map<String, Value>) {
         // Keep B2's static fake `CHALLENGE_PAGE` from waiting 15 s on the
-        // wall clock while still exercising the full Challenge ladder (#1058).
+        // wall clock or pausing for a person while still exercising the full
+        // Challenge ladder (#1058, #1067).
         let timeout = settings
             .entry("timeout".to_owned())
             .or_insert_with(|| json!({}));
         if let Some(obj) = timeout.as_object_mut() {
             obj.entry("challenge_wait".to_owned())
                 .or_insert_with(|| json!(1));
+        }
+        let session = settings
+            .entry("session".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(session_obj) = session.as_object_mut() {
+            let recovery = session_obj
+                .entry("recovery".to_owned())
+                .or_insert_with(|| json!({}));
+            if let Some(recovery_obj) = recovery.as_object_mut() {
+                recovery_obj
+                    .entry("human_pause".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
         }
         self.call(
             "hello",

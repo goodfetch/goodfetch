@@ -24,26 +24,7 @@ fetch:
     uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google-adk
     uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
     uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
-    ci/lightpanda-fetch.sh
-    ci/chrome-for-testing-fetch.sh
-    ci/claude-code-fetch.sh
-    ci/local-models-fetch.sh
-    ci/toxiproxy-fetch.sh
-    ci/lychee-fetch.sh
-    ci/alpine/fetch.sh
-    ci/integrations/fetch.sh
-    ci/source-build/fetch.sh
-    ci/valkey/fetch.sh
-    ci/object-storage/fetch.sh
-    ci/rustfs/fetch.sh
-    ci/fake-gcs/fetch.sh
-    ci/azurite/fetch.sh
-    ci/postgres/fetch.sh
-    ci/mariadb/fetch.sh
-    ci/sftp/fetch.sh
-    ci/ftp/fetch.sh
-    ci/registry/fetch.sh
-    ci/pypiserver/fetch.sh
+    ci/fetch-assets.sh
 
 # Builds Rust (with the given Cargo profile), TypeScript and Python.
 build profile="dev":

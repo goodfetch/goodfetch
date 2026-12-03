@@ -97,6 +97,96 @@ default-filter = "all()"
 }
 
 #[test]
+fn unlisted_doctest_crate_fails_test_tiers_check() {
+    let nextest = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest, "mod fast;\n");
+    workspace.write(
+        "ci/just/test.just",
+        b"_test-doctests *packages:\n    #!/usr/bin/env bash\n    doctest_crates=()\n",
+    );
+    workspace.write(
+        "sample/src/lib.rs",
+        b"/// Example:\n/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn add() -> usize { 2 }\n",
+    );
+
+    let outcome = workspace.xtask(&["test-tiers"]);
+
+    assert_eq!(
+        outcome.code, 1,
+        "stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("unlisted-doctest-crate", "sample")]
+    );
+}
+
+#[test]
+fn listed_doctest_crate_and_text_only_fence_pass_test_tiers_check() {
+    let nextest = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest, "mod fast;\n");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"sample\", \"textonly\"]\nresolver = \"3\"\n",
+    );
+    workspace.write(
+        "textonly/Cargo.toml",
+        b"[package]\nname = \"textonly\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write(
+        "textonly/src/lib.rs",
+        b"/// Diagram:\n/// ```text\n/// a -> b\n/// ```\npub fn diagram() {}\n",
+    );
+    workspace.write(
+        "ci/just/test.just",
+        b"_test-doctests *packages:\n    #!/usr/bin/env bash\n    doctest_crates=(sample)\n",
+    );
+    workspace.write(
+        "sample/src/lib.rs",
+        b"/// Example:\n/// ```rust\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn add() -> usize { 2 }\n",
+    );
+
+    let outcome = workspace.xtask(&["test-tiers"]);
+
+    assert_eq!(
+        outcome.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+}
+
+#[test]
 fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

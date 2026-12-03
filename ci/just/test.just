@@ -1558,38 +1558,34 @@ _test-tools *arguments:
 _quarantine-exclude:
     {{ _xtask }} quarantine exclude
 
-# Runs Rust doctests over the selected library crates (or `--workspace` when
-# none are named), with the local Proving ground and docs-samples count
-# reporting. Hoisted once after all Rust chunks in chunked T2/pre-merge runs
-# (Spec #4301 / #4307).
+# Runs Rust doctests over the crates that carry them (`doctest_crates`),
+# intersected with any requested packages, with the local Proving ground and
+# docs-samples count reporting. Hoisted once after all Rust chunks in chunked
+# T2/pre-merge runs (Spec #4301 / #4307; scoped in Spec #4378 / #4383 GE5).
+# `xtask test-tiers` parses `doctest_crates=(...)` and fails closed if any
+# unlisted workspace library crate adds a doctest.
 [positional-arguments]
 _test-doctests *packages:
     #!/usr/bin/env bash
     set -euo pipefail
+    doctest_crates=(goodfetch-collie goodfetch-collie-client goodfetch-foxhound goodfetch-test-support)
     doc_packages=()
     if [[ $# -eq 0 ]]; then
-      doc_packages=(--workspace)
-    else
-      libraries=$(cargo metadata --no-deps --format-version 1 \
-        | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
-      for pkg in "$@"; do
-        if grep -qxF -- "$pkg" <<< "$libraries"; then doc_packages+=(-p "$pkg"); fi
+      for pkg in "${doctest_crates[@]}"; do
+        doc_packages+=(-p "$pkg")
       done
-      all_libs=true
-      while IFS= read -r lib; do
-        [[ -z "$lib" ]] && continue
-        found=false
+    else
+      for crate in "${doctest_crates[@]}"; do
         for pkg in "$@"; do
-          if [[ "$pkg" == "$lib" ]]; then found=true; break; fi
+          if [[ "$pkg" == "$crate" ]]; then
+            doc_packages+=(-p "$crate")
+            break
+          fi
         done
-        if ! $found; then all_libs=false; break; fi
-      done <<< "$libraries"
-      if $all_libs && [[ ${#doc_packages[@]} -gt 0 ]]; then
-        doc_packages=(--workspace)
-      fi
+      done
     fi
     if [[ ${#doc_packages[@]} -eq 0 ]]; then
-      echo "Doctests: no selected package has a library target"
+      echo "Doctests: no selected package carries Rust doctests"
       exit 0
     fi
     doc_env_pid=""

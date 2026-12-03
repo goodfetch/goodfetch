@@ -516,7 +516,11 @@ fn a_group_member_feeds_the_lead_daemons_run_index_and_runs_reindex_re_reports()
             .token(&runtime.token),
     );
     assert!(hello.get("result").is_some(), "{hello}");
-    let started = client.call(1, "run.start", &json!({ "run_id": "group-run-1" }));
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "group-run-1", "group_member": "worker" }),
+    );
     assert!(started.get("result").is_some(), "{started}");
     let finished = client.call(2, "run.finish", &json!({ "run_id": "group-run-1" }));
     assert!(finished.get("result").is_some(), "{finished}");

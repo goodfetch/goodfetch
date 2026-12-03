@@ -240,6 +240,10 @@ fn run_finish_reads_the_report_of_the_run_the_attached_engine_stopped(#[case] mo
     exit: 20
     ----- stdout -----
     {
+      "clean_up_rules": {
+        "published_at": "[INSTANT]",
+        "version": "sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca"
+      },
       "completeness": "incomplete",
       "completeness_reasons": [
         {
@@ -293,6 +297,7 @@ fn run_abort_prints_the_report_of_an_ended_run_one_field_per_line(#[case] mode: 
     assert_cli_snapshot!(printed(output), @r#"
     exit: 20
     ----- stdout -----
+    clean_up_rules: {"published_at":"[INSTANT]","version":"sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca"}
     completeness: incomplete
     completeness_reasons: [{"code":"stopped","message":"It stopped early: aborted by its Client."}]
     ended_at: [INSTANT]

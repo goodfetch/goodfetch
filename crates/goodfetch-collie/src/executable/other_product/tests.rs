@@ -19,6 +19,8 @@ fn named(name: &str, operation: bool) -> Named {
 
 #[rstest]
 #[case::an_operations_command(&["crawl", "start"], Some(named("crawl.start", true)))]
+#[case::a_subcommand_under_an_operation(&["sink", "deliver", "replay"], Some(named("sink.deliver.replay", false)))]
+#[case::the_parent_operation_alone(&["sink", "deliver"], Some(named("sink.deliver", true)))]
 #[case::in_a_namespace_both_carry(&["run", "add-seed", "--json"], Some(named("run.add_seed", true)))]
 #[case::after_the_colour_flag(&["--color", "never", "crawl-request", "push"], Some(named("crawl_request.push", true)))]
 #[case::a_namespace_alone(&["crawl"], Some(named("crawl", false)))]

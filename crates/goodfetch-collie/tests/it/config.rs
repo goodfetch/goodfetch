@@ -329,18 +329,37 @@ fn config_explain_names_the_layer_that_chose_the_extractor() {
     );
 }
 
-/// An extractor no built-in has is refused as any invalid setting value
-/// is, naming the setting (#788).
+/// An invalid `ExtractorName` (such as a path traversal) is refused as
+/// `setting_invalid` naming `content.extractor`, while a valid Extractor
+/// Plugin name is accepted by `config explain` (spec #596, #788, #823).
 ///
 /// Covers: story:6-11, setting:content.extractor, error:setting_invalid
 #[test]
 fn an_unknown_extractor_is_an_invalid_setting_value() {
     let env = TestEnv::new();
 
+    let (plugin_stdout, plugin_stderr, plugin_ok) = explain(
+        &env,
+        Mode::Attached,
+        &[
+            "content.extractor",
+            "--json",
+            "--set",
+            "content.extractor=readability",
+        ],
+    );
+    assert!(plugin_ok, "{plugin_stderr}");
+    let explained: Value = serde_json::from_str(&plugin_stdout).unwrap();
+    assert_eq!(
+        explained["settings"][0]["value"],
+        json!("readability"),
+        "{explained}"
+    );
+
     let (stdout, stderr, succeeded) = explain(
         &env,
         Mode::Attached,
-        &["--set", "content.extractor=readability"],
+        &["--set", "content.extractor=../readability"],
     );
 
     assert_eq!(

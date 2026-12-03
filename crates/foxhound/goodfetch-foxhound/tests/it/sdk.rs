@@ -27,6 +27,7 @@ mod enqueue;
 mod exports;
 mod foxhound_keys;
 mod headers;
+mod hooks;
 mod label_declaration;
 mod limits;
 mod live_seeds;

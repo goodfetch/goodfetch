@@ -41,16 +41,38 @@ impl AttemptRun {
         crawl: CrawlId,
         declared: Arc<[String]>,
     ) -> Self {
+        Self::for_lease(
+            run,
+            connection,
+            params.run_id.clone(),
+            params.crawl_request.id.clone(),
+            params.lease_epoch,
+            crawl,
+            declared,
+        )
+    }
+
+    /// `run` bound to one attempt's `(crawl_request_id, lease_epoch)` on
+    /// `connection`, shared by handlers and Hooks in code (ADRs 0093 and 0104).
+    pub(in crate::crawl) fn for_lease(
+        run: &Run,
+        connection: ClientConnection,
+        run_id: RunId,
+        crawl_request_id: String,
+        lease_epoch: u64,
+        crawl: CrawlId,
+        declared: Arc<[String]>,
+    ) -> Self {
         let attempt = KeyValueStoreAttempt {
-            crawl_request_id: params.crawl_request.id.clone(),
-            lease_epoch: params.lease_epoch,
+            crawl_request_id: crawl_request_id.clone(),
+            lease_epoch,
         };
         let seed_attempt = SeedAttempt {
-            crawl_request_id: params.crawl_request.id.clone(),
-            lease_epoch: params.lease_epoch,
+            crawl_request_id,
+            lease_epoch,
         };
         Self {
-            run_id: params.run_id.clone(),
+            run_id,
             key_value_store: run.key_value_store().bound_to(attempt),
             connection,
             crawl,

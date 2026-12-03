@@ -54,10 +54,12 @@ pub mod testing;
 
 pub use composition::{composition, composition_with};
 pub use crawl::{
-    AddSeed, AddSeeds, AttemptRun, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView,
-    CrawlTarget, Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export,
-    ExportDataset, KeptResponse, Label, LabelDeclaration, LinkPayload, ReadFailedRequests,
-    ReadOutcomes, ReadRecords, ReadRejectedRecords, RetryFailed, Seed, StartCrawl,
+    AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
+    BeforeRequestContext, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView, CrawlTarget,
+    Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export, ExportDataset,
+    HookOn, KeptResponse, Label, LabelDeclaration, LinkPayload, PageHookContext,
+    ReadFailedRequests, ReadOutcomes, ReadRecords, ReadRejectedRecords, RecordHookOn, RetryFailed,
+    Seed, StartCrawl,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
@@ -81,8 +83,9 @@ pub use goodfetch_protocol::foxhound::export::{
 };
 pub use goodfetch_protocol::foxhound::fetch::FetchTier;
 pub use goodfetch_protocol::foxhound::frontier::{
-    Enqueued, EnqueuedLink, EnqueuedLinks, HttpMethod, MatchedLink, NotAddedReason,
+    Enqueued, EnqueuedLink, EnqueuedLinks, HttpBody, HttpMethod, MatchedLink, NotAddedReason,
 };
+pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 /// Foxhound's Notification events, each a value of [`NotificationEvent`]
 /// (ADR 0095).
 pub use goodfetch_protocol::foxhound::notifications as notification_event;

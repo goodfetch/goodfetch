@@ -1,9 +1,10 @@
-//! The engine's Crawl requests to one connection (ADRs 0093 and 0112):
-//! the connection's one stream of `crawl_request.handle`, opened before
-//! its first crawl's start, which the reader of each of its crawl Runs, its
-//! serve or its `run.crawl_requests()`, reads its own Run's requests from.
-//! The reader that reads the stream keeps another Run's requests aside for
-//! that Run's reader; none of them spawns a task.
+//! The engine's Crawl requests and Hook calls to one connection (ADRs 0093,
+//! 0104 and 0112): the connection's streams of `crawl_request.handle` and
+//! `crawl_hook.handle`, opened before its first crawl's start, which the
+//! reader of each of its crawl Runs, its serve or its `run.crawl_requests()`,
+//! reads its own Run's requests from. The reader that reads a stream keeps
+//! another Run's requests aside for that Run's reader; none of them spawns a
+//! task.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem;
@@ -11,14 +12,21 @@ use std::pin::pin;
 
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
+use goodfetch_protocol::foxhound::hook::CRAWL_HOOK_HANDLE;
 use goodfetch_protocol::run::RunId;
 use tokio::sync::Notify;
 
 use crate::sync::{Mutex, MutexGuard};
 
-/// The Crawl requests of one connection.
+/// The Crawl requests and Hook calls of one connection.
 #[derive(Debug, Default)]
 pub(crate) struct CrawlRequests {
+    requests: Demux,
+    hooks: Demux,
+}
+
+#[derive(Debug, Default)]
+struct Demux {
     state: Mutex<State>,
     /// Told when the stream is given back or ends, and when a request is
     /// kept aside for a Run.
@@ -32,7 +40,7 @@ struct State {
     kept: HashMap<String, VecDeque<HandlerCall>>,
 }
 
-/// Where the connection's stream of Crawl requests is.
+/// Where one connection stream is.
 #[derive(Debug, Default)]
 enum Stream {
     /// Not opened yet: no crawl was started on the connection.
@@ -47,17 +55,15 @@ enum Stream {
 }
 
 impl CrawlRequests {
-    /// Opens the stream once, before the connection's first crawl starts,
-    /// so none of its requests is answered with the method error.
+    /// Opens the request and hook streams once, before the connection's first
+    /// crawl starts, so none of its requests is answered with the method error.
     ///
     /// # Errors
     ///
     /// `closed` once the connection has ended.
     pub(crate) fn open(&self, connection: &ClientConnection) -> Result<(), Error> {
-        let mut state = self.state();
-        if matches!(state.stream, Stream::Unopened) {
-            state.stream = Stream::Idle(connection.handler_requests(CRAWL_REQUEST_HANDLE.name)?);
-        }
+        self.requests.open(connection, CRAWL_REQUEST_HANDLE.name)?;
+        self.hooks.open(connection, CRAWL_HOOK_HANDLE.name)?;
         Ok(())
     }
 
@@ -69,6 +75,38 @@ impl CrawlRequests {
     /// Dropping the future loses no request: the stream it read is given
     /// back, and the requests it read are kept for their Runs.
     pub(crate) async fn next(&self, run_id: &RunId) -> Option<HandlerCall> {
+        self.requests.next(run_id).await
+    }
+
+    /// The next Hook call of the Run `run_id`, or `None` once the connection
+    /// has ended and none is kept for it.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses no call: the stream it read is given back,
+    /// and the calls it read are kept for their Runs.
+    pub(crate) async fn next_hook(&self, run_id: &RunId) -> Option<HandlerCall> {
+        self.hooks.next(run_id).await
+    }
+
+    /// Drops the requests and Hook calls kept for the Run `run_id`, whose
+    /// reader ended: each goes back to the engine as dropped by the program.
+    pub(crate) fn forget(&self, run_id: &RunId) {
+        self.requests.forget(run_id);
+        self.hooks.forget(run_id);
+    }
+}
+
+impl Demux {
+    fn open(&self, connection: &ClientConnection, method: &'static str) -> Result<(), Error> {
+        let mut state = self.state();
+        if matches!(state.stream, Stream::Unopened) {
+            state.stream = Stream::Idle(connection.handler_requests(method)?);
+        }
+        Ok(())
+    }
+
+    async fn next(&self, run_id: &RunId) -> Option<HandlerCall> {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
@@ -105,9 +143,7 @@ impl CrawlRequests {
         }
     }
 
-    /// Drops the requests kept for the Run `run_id`, whose reader ended:
-    /// each goes back to the engine as dropped by the program.
-    pub(crate) fn forget(&self, run_id: &RunId) {
+    fn forget(&self, run_id: &RunId) {
         let kept = self.state().kept.remove(run_id.as_str());
         drop(kept);
     }
@@ -120,7 +156,7 @@ impl CrawlRequests {
 /// A reader's hold on the stream, which it gives back when dropped.
 struct Reader<'a> {
     requests: Option<HandlerRequests>,
-    owner: &'a CrawlRequests,
+    owner: &'a Demux,
 }
 
 impl Reader<'_> {

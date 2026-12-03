@@ -803,6 +803,7 @@ impl Pages {
             answer: params.answer,
             person: context.person(),
             note: params.note,
+            require_condition_or_page_check: false,
             reply,
         };
         if sender.send(request).await.is_err() {
@@ -870,6 +871,7 @@ impl Pages {
             answer: pause_answer,
             person: context.person(),
             note: params.note,
+            require_condition_or_page_check: false,
             reply,
         };
         if sender.send(request).await.is_err() {
@@ -1180,11 +1182,17 @@ async fn handle_answer_request(
                 let _ = req.reply.send(AnswerReply::ConditionUnmet { until });
                 return None;
             }
-            if req.answer == PauseAnswer::HandBack
-                && !page_check_passes_now(page, page_id, blocks).await
-            {
-                let _ = req.reply.send(AnswerReply::PageCheckFailed);
-                return None;
+            if req.answer == PauseAnswer::HandBack {
+                let status = page_check_status_now(page, page_id, blocks).await;
+                let allowed = hand_back_allowed(
+                    compiled_until.is_some(),
+                    status,
+                    req.require_condition_or_page_check,
+                );
+                if !allowed {
+                    let _ = req.reply.send(AnswerReply::PageCheckFailed);
+                    return None;
+                }
             }
             let _ = req.reply.send(AnswerReply::Accepted);
             let waited = millis(page.clock.now() - pause_started);
@@ -1197,15 +1205,46 @@ async fn handle_answer_request(
     }
 }
 
-/// Checks whether `page`'s current document passes its Session's declared
-/// `session.page_check` (ADRs 0031 and 0092).
-async fn page_check_passes_now(
+/// Decides whether a `hand_back` whose `until` (when present) already holds
+/// may resolve the waiting Human pause (ADRs 0031, 0092; F-03).
+const fn hand_back_allowed(
+    has_until: bool,
+    page_check: crate::recovery::DeclaredPageCheckStatus,
+    require_condition_or_page_check: bool,
+) -> bool {
+    use crate::recovery::DeclaredPageCheckStatus;
+    match page_check {
+        DeclaredPageCheckStatus::Failed => false,
+        DeclaredPageCheckStatus::Passed => true,
+        DeclaredPageCheckStatus::NotDeclared => !require_condition_or_page_check || has_until,
+    }
+}
+
+/// Evaluates `page`'s current document against its Session's declared
+/// `session.page_check` (ADRs 0031 and 0092; F-03, F-04).
+///
+/// Returns `NotDeclared` without touching CDP when no active check is declared,
+/// and fails closed (`Failed`) when an active check is declared and
+/// `document_url` cannot be read.
+async fn page_check_status_now(
     page: &OpenPage,
     page_id: &PageId,
     blocks: &dyn crate::blocks::BlockClassifier,
-) -> bool {
-    let Ok(url) = crate::page_reads::document_url(&CdpPage::of(&page.driver)).await else {
-        return true;
+) -> crate::recovery::DeclaredPageCheckStatus {
+    let has_active = page.page_check.has_active_declared();
+    let url = if has_active {
+        crate::page_reads::document_url(&CdpPage::of(&page.driver))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let Some(url) = resolve_page_check_url(has_active, url) else {
+        return if has_active {
+            crate::recovery::DeclaredPageCheckStatus::Failed
+        } else {
+            crate::recovery::DeclaredPageCheckStatus::NotDeclared
+        };
     };
     let response = goodfetch_protocol::page::PageResponse {
         url: url.clone(),
@@ -1218,7 +1257,14 @@ async fn page_check_passes_now(
     };
     let judging =
         super::arrival::judging_unsent(page, page_id, &url, Some(PAGE_PAUSE.name), blocks);
-    crate::recovery::declared_page_check_passes(&judging, &response).await
+    crate::recovery::declared_page_check_status(&judging, &response).await
+}
+
+fn resolve_page_check_url(has_active_check: bool, url: Option<String>) -> Option<String> {
+    if !has_active_check {
+        return None;
+    }
+    url
 }
 
 /// Resolves the deadline for `page.pause` from the call's `timeout` argument,
@@ -1409,4 +1455,64 @@ async fn record_audit(page: &OpenPage, page_id: &PageId, actor: Actor, details: 
 
 fn millis(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod page_check_tests {
+    use super::{hand_back_allowed, resolve_page_check_url};
+    use crate::recovery::DeclaredPageCheckStatus;
+
+    #[test]
+    fn active_page_check_fails_closed_when_document_url_cannot_be_read() {
+        // Active check declared + document_url read failed (None) -> no URL,
+        // so page_check_status_now returns Failed (never Passed/NotDeclared).
+        assert_eq!(resolve_page_check_url(true, None), None);
+        assert_eq!(
+            resolve_page_check_url(true, Some("https://example.test/dashboard".to_owned())),
+            Some("https://example.test/dashboard".to_owned())
+        );
+        // No active check declared -> skips URL read cleanly.
+        assert_eq!(
+            resolve_page_check_url(false, Some("https://example.test".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn hand_back_allowed_enforces_control_grant_and_page_check_rules() {
+        // Any Failed page check blocks hand_back regardless of caller or until.
+        for has_until in [false, true] {
+            for require_check in [false, true] {
+                assert!(!hand_back_allowed(
+                    has_until,
+                    DeclaredPageCheckStatus::Failed,
+                    require_check
+                ));
+            }
+        }
+        // Any Passed page check allows hand_back even for ControlGrant with until: None.
+        assert!(hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::Passed,
+            true
+        ));
+        // Bare pause (no until, no declared page check): allowed for Member/Operator,
+        // refused for ControlGrant.
+        assert!(hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::NotDeclared,
+            false
+        ));
+        assert!(!hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::NotDeclared,
+            true
+        ));
+        // Pause with `until` already holding and no declared page check: allowed for ControlGrant.
+        assert!(hand_back_allowed(
+            true,
+            DeclaredPageCheckStatus::NotDeclared,
+            true
+        ));
+    }
 }

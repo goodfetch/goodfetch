@@ -194,4 +194,86 @@ describe("LiveViewChannel", () => {
       channel.disconnect();
     },
   );
+
+  test(
+    "accepts explicit undefined for optional properties under exactOptionalPropertyTypes",
+    { tags: ["story:12-60"] },
+    () => {
+      const channel = new LiveViewChannel({
+        url: "ws://127.0.0.1:1/live-view",
+        session: "ses-undef",
+        token: "tok-undef",
+        screen: { width: 800, height: 600, devicePixelRatio: 1 },
+        onConnection: undefined,
+        onControl: undefined,
+        onSession: undefined,
+      });
+      const connectionDetail: LiveViewConnectionEventDetail = {
+        status: "disconnected",
+        session: undefined,
+        tier: undefined,
+        reason: undefined,
+        error: undefined,
+      };
+      const controlDetail: LiveViewControlEventDetail = {
+        holder: "automation",
+        holderName: undefined,
+        outcome: undefined,
+        requester: undefined,
+        requestEnded: undefined,
+        idleWarning: undefined,
+        releasedReason: undefined,
+      };
+      expect(channel.status).toBe("disconnected");
+      expect(connectionDetail.status).toBe("disconnected");
+      expect(controlDetail.holder).toBe("automation");
+    },
+  );
+
+  test(
+    "resets redirect budget on opened and across disconnect/reconnect",
+    { tags: ["story:12-60"] },
+    async () => {
+      const s1 = await startWsServer();
+      const s2 = await startWsServer();
+      const s3 = await startWsServer();
+      const connections: LiveViewConnectionEventDetail[] = [];
+
+      const channel = new LiveViewChannel({
+        url: s1.url,
+        session: "ses-redir",
+        token: "tok-0",
+        screen: { width: 800, height: 600, devicePixelRatio: 1 },
+        onConnection: (detail) => connections.push(detail),
+      });
+
+      // Cycle 1: two redirects -> opened resets redirect counter.
+      channel.open();
+      await s1.waitForReceived(1);
+      s1.send({ kind: "redirect", url: s2.url, token: "tok-1", owner: "n2" });
+      await s2.waitForReceived(1);
+      s2.send({ kind: "redirect", url: s3.url, token: "tok-2", owner: "n3" });
+      await s3.waitForReceived(1);
+      s3.send({ kind: "opened", session: "ses-redir", tier: "screencast" });
+      await vi.waitFor(() => {
+        expect(connections.filter((c) => c.status === "connected")).toHaveLength(1);
+      });
+
+      // Cycle 2: disconnect & reopen, then perform two more redirects (4 total > MAX_REDIRECTS=3).
+      channel.disconnect();
+      channel.open();
+      await s3.waitForReceived(2);
+      s3.send({ kind: "redirect", url: s2.url, token: "tok-3", owner: "n2" });
+      await s2.waitForReceived(2);
+      s2.send({ kind: "redirect", url: s1.url, token: "tok-4", owner: "n1" });
+      await s1.waitForReceived(2);
+      s1.send({ kind: "opened", session: "ses-redir", tier: "screencast" });
+
+      await vi.waitFor(() => {
+        expect(connections.filter((c) => c.status === "connected")).toHaveLength(2);
+      });
+      expect(connections.some((c) => c.error?.code === "redirect_limit")).toBe(false);
+      channel.disconnect();
+    },
+  );
 });

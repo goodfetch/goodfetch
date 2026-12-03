@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
 
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 use super::ladder::{self, Candidate, Weight};
 
@@ -43,13 +43,23 @@ pub struct BrowserUse {
 }
 
 /// Every browser that joined, which clones share.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Browsers {
     table: Arc<Mutex<Table>>,
-    /// Notified whenever a browser transitions away from `PageHold::Person` so
-    /// deferred memory/storage stops act promptly once a person hands back or
-    /// leaves (ADRs 0040, 0122), with zero per-sample work.
-    person_released: Arc<Notify>,
+    /// Monotonic counter incremented whenever a browser transitions away from
+    /// `PageHold::Person` so deferred memory/storage stops act promptly once a
+    /// person hands back or leaves (ADRs 0040, 0122), without dropping
+    /// concurrent wakeups or adding per-sample work.
+    person_released: watch::Sender<u64>,
+}
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Self {
+            table: Arc::new(Mutex::default()),
+            person_released: watch::channel(0).0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -83,13 +93,14 @@ impl Browsers {
     pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
         Self {
             table: Arc::new(Mutex::owned(Table::default(), owner)),
-            person_released: Arc::new(Notify::new()),
+            person_released: watch::channel(0).0,
         }
     }
 
-    /// Signaled whenever a browser leaves `PageHold::Person`.
-    pub(crate) fn person_hold_released(&self) -> Arc<Notify> {
-        Arc::clone(&self.person_released)
+    /// Subscribes to the monotonic counter incremented whenever a browser
+    /// leaves `PageHold::Person`.
+    pub(crate) fn person_hold_released(&self) -> watch::Receiver<u64> {
+        self.person_released.subscribe()
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -194,7 +205,9 @@ impl GovernedBrowser {
             }
         };
         if released {
-            self.browsers.person_released.notify_waiters();
+            self.browsers
+                .person_released
+                .send_modify(|count| *count = count.wrapping_add(1));
         }
     }
 
@@ -235,7 +248,50 @@ impl Drop for GovernedBrowser {
                 .is_some_and(|entry| entry.usage.held == PageHold::Person)
         };
         if released {
-            self.browsers.person_released.notify_waiters();
+            self.browsers
+                .person_released
+                .send_modify(|count| *count = count.wrapping_add(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_to_back_person_releases_are_never_dropped() {
+        goodfetch_test_support::runtime().block_on(async {
+            let browsers = Browsers::default();
+            let mut rx = browsers.person_hold_released();
+            let b1 = browsers.join(1, 1001);
+            let b2 = browsers.join(2, 1002);
+            b1.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::Person,
+            });
+            b2.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::Person,
+            });
+
+            // First release advances counter to 1; simulate receiver busy while
+            // second release happens before receiver polls `changed()`.
+            b1.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::None,
+            });
+            rx.changed().await.unwrap();
+            assert_eq!(*rx.borrow_and_update(), 1);
+
+            // Second release while receiver is busy (before awaiting `changed()`).
+            b2.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::None,
+            });
+            // `changed()` must resolve immediately without losing the wakeup.
+            rx.changed().await.unwrap();
+            assert_eq!(*rx.borrow_and_update(), 2);
+        });
     }
 }

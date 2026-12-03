@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use super::grants::{GrantOpenAttempt, OpenedGrant, grant_principal};
+use super::grants::{GrantAuditTask, GrantOpenAttempt, GrantTable, OpenedGrant, grant_principal};
 use super::{
     ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
     WatchFailure, Watching,
@@ -399,83 +399,122 @@ where
 }
 
 async fn opened_with_grants(bytes: &[u8], channel: &Channel) -> Opening {
+    let origin = channel.origin.as_deref();
+    let (opening, audits) = open_frame(
+        bytes,
+        &channel.token,
+        channel.origin_matches_daemon,
+        origin,
+        channel.group_router.as_deref(),
+        |given, session, open_valid| {
+            channel
+                .live_view
+                .grants()
+                .try_open_sync(given, session, origin, open_valid)
+        },
+    );
+    channel.live_view.grants().record_audits(audits).await;
+    opening
+}
+
+fn parse_open_message(value: Value, grant: Option<OpenedGrant>) -> Opening {
+    match serde_json::from_value::<LiveViewViewerMessage>(value) {
+        Ok(LiveViewViewerMessage::Open {
+            session, screen, ..
+        }) => Opening::Open {
+            session,
+            screen,
+            grant,
+        },
+        Ok(_) => Opening::Refused(RefusalReason::HelloNotFirst),
+        Err(error) => Opening::Invalid(format!("`open` is not a Live view's: {error}")),
+    }
+}
+
+/// Validates and classifies the first viewer frame (`open`) under the Daemon
+/// token, redirect token, or a Live view grant.
+///
+/// Shared by the live WebSocket handler and [`fuzz_viewer_message`] so both
+/// run the exact same production parsing, origin, and grant checks.
+fn open_frame(
+    bytes: &[u8],
+    token: &str,
+    origin_matches_daemon: bool,
+    origin: Option<&str>,
+    group_router: Option<&dyn GroupRouter>,
+    try_grant: impl FnOnce(&str, &SessionId, bool) -> (GrantOpenAttempt, Vec<GrantAuditTask>),
+) -> (Opening, Vec<GrantAuditTask>) {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return Opening::Refused(RefusalReason::HelloNotFirst);
+        return (Opening::Refused(RefusalReason::HelloNotFirst), Vec::new());
     };
     if value.get("kind").and_then(Value::as_str) != Some("open") {
-        return Opening::Refused(RefusalReason::HelloNotFirst);
+        return (Opening::Refused(RefusalReason::HelloNotFirst), Vec::new());
     }
-    let Some(given) = value.get("token").and_then(Value::as_str) else {
-        return Opening::Refused(RefusalReason::TokenMissing);
+    let Some(given) = value
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return (Opening::Refused(RefusalReason::TokenMissing), Vec::new());
     };
-    let daemon_token_ok = same_token(given, &channel.token);
+    let daemon_token_ok = same_token(&given, token);
     let session_hint = value
         .get("session")
         .and_then(Value::as_str)
         .map(|s| SessionId(s.to_owned()));
     let redirect_token_ok = !daemon_token_ok
-        && channel.origin_matches_daemon
+        && origin_matches_daemon
         && session_hint.as_ref().is_some_and(|session| {
-            channel
-                .group_router
-                .as_deref()
-                .is_some_and(|router| router.verify_live_view_token(session, given))
+            group_router.is_some_and(|router| router.verify_live_view_token(session, &given))
         });
 
-    if (daemon_token_ok && channel.origin_matches_daemon) || redirect_token_ok {
-        return match serde_json::from_value::<LiveViewViewerMessage>(value) {
-            Ok(LiveViewViewerMessage::Open {
-                session, screen, ..
-            }) => Opening::Open {
-                session,
-                screen,
-                grant: None,
-            },
-            Ok(_) => Opening::Refused(RefusalReason::HelloNotFirst),
-            Err(error) => Opening::Invalid(format!("`open` is not a Live view's: {error}")),
-        };
+    if (daemon_token_ok && origin_matches_daemon) || redirect_token_ok {
+        return (parse_open_message(value, None), Vec::new());
     }
 
     if let Some(session) = &session_hint {
-        match channel
-            .live_view
-            .grants()
-            .open(given, session, channel.origin.as_deref())
-            .await
-        {
+        let parsed = parse_open_message(value, None);
+        let open_valid = matches!(parsed, Opening::Open { .. });
+        let (attempt, audits) = try_grant(&given, session, open_valid);
+        match attempt {
             GrantOpenAttempt::Admitted(grant) => {
-                return match serde_json::from_value::<LiveViewViewerMessage>(value) {
-                    Ok(LiveViewViewerMessage::Open {
-                        session, screen, ..
-                    }) => Opening::Open {
-                        session,
-                        screen,
-                        grant: Some(grant),
-                    },
-                    Ok(_) => {
-                        channel.live_view.grants().close(&grant.id).await;
-                        Opening::Refused(RefusalReason::HelloNotFirst)
-                    }
-                    Err(error) => {
-                        channel.live_view.grants().close(&grant.id).await;
-                        Opening::Invalid(format!("`open` is not a Live view's: {error}"))
-                    }
-                };
+                if let Opening::Open {
+                    session, screen, ..
+                } = parsed
+                {
+                    return (
+                        Opening::Open {
+                            session,
+                            screen,
+                            grant: Some(grant),
+                        },
+                        audits,
+                    );
+                }
+                return (parsed, audits);
             }
-            GrantOpenAttempt::Refused(reason) => return Opening::GrantRefused(reason),
-            GrantOpenAttempt::WrongSession => return Opening::Refused(RefusalReason::TokenWrong),
+            GrantOpenAttempt::MalformedOpen => return (parsed, audits),
+            GrantOpenAttempt::Refused(reason) => {
+                return (Opening::GrantRefused(reason), audits);
+            }
+            GrantOpenAttempt::WrongSession => {
+                return (Opening::Refused(RefusalReason::TokenWrong), audits);
+            }
             GrantOpenAttempt::NotAGrant => {}
         }
     }
 
     if daemon_token_ok {
-        return Opening::Refused(if channel.origin.is_some() {
-            RefusalReason::OriginForeign
-        } else {
-            RefusalReason::OriginMissing
-        });
+        return (
+            Opening::Refused(if origin.is_some() {
+                RefusalReason::OriginForeign
+            } else {
+                RefusalReason::OriginMissing
+            }),
+            Vec::new(),
+        );
     }
-    Opening::Refused(RefusalReason::TokenWrong)
+    (Opening::Refused(RefusalReason::TokenWrong), Vec::new())
 }
 
 fn grant_invalid_error(reason: LiveViewGrantRefusalReason) -> CallError {
@@ -499,43 +538,6 @@ async fn wait_grant_close(close_rx: Option<oneshot::Receiver<LiveViewEnd>>) -> L
             Err(_) => std::future::pending().await,
         },
         None => std::future::pending().await,
-    }
-}
-
-/// What the first message `bytes` opens, under the Daemon's `token` or a
-/// single-use redirect channel token minted by this Group member (ADR 0149).
-fn opened(bytes: &[u8], token: &str, group_router: Option<&dyn GroupRouter>) -> Opening {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return Opening::Refused(RefusalReason::HelloNotFirst);
-    };
-    if value.get("kind").and_then(Value::as_str) != Some("open") {
-        return Opening::Refused(RefusalReason::HelloNotFirst);
-    }
-    let Some(given) = value.get("token").and_then(Value::as_str) else {
-        return Opening::Refused(RefusalReason::TokenMissing);
-    };
-    let daemon_token_ok = same_token(given, token);
-    let session_hint = value
-        .get("session")
-        .and_then(Value::as_str)
-        .map(|s| SessionId(s.to_owned()));
-    let redirect_token_ok = !daemon_token_ok
-        && session_hint.as_ref().is_some_and(|session| {
-            group_router.is_some_and(|router| router.verify_live_view_token(session, given))
-        });
-    if !daemon_token_ok && !redirect_token_ok {
-        return Opening::Refused(RefusalReason::TokenWrong);
-    }
-    match serde_json::from_value::<LiveViewViewerMessage>(value) {
-        Ok(LiveViewViewerMessage::Open {
-            session, screen, ..
-        }) => Opening::Open {
-            session,
-            screen,
-            grant: None,
-        },
-        Ok(_) => Opening::Refused(RefusalReason::HelloNotFirst),
-        Err(error) => Opening::Invalid(format!("`open` is not a Live view's: {error}")),
     }
 }
 
@@ -961,10 +963,34 @@ impl VideoOutput for RelayedOutput<'_> {
 }
 
 /// The fuzz target's body (ADR 0067): reads `data` as a viewer's first
-/// message under a fixed token and as a later one; a message read must
-/// encode and read back. It panics only on a bug.
+/// message under both a fixed Daemon token and a seeded Live view grant, and
+/// as a later message; a message read must encode and read back. It panics
+/// only on a bug.
 pub fn fuzz_viewer_message(data: &[u8]) {
-    let _ = opened(data, "fuzz-token", None);
+    let now = Clock::system().now();
+    let mut table = GrantTable::default();
+    table.seed_fuzz_grant(
+        "fuzz-grant-token",
+        SessionId("s1".to_owned()),
+        "https://app.example".to_owned(),
+        now,
+    );
+    let _ = open_frame(
+        data,
+        "fuzz-token",
+        true,
+        None,
+        None,
+        |given, session, ok| table.try_open(given, session, None, now, ok),
+    );
+    let _ = open_frame(
+        data,
+        "fuzz-token",
+        false,
+        Some("https://app.example"),
+        None,
+        |given, session, ok| table.try_open(given, session, Some("https://app.example"), now, ok),
+    );
     let Ok(message) = read(data) else {
         return;
     };

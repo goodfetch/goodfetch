@@ -1459,6 +1459,8 @@ fn person_hold_ops(
     struct HoldParams {
         run_id: RunId,
         action: String,
+        #[serde(default)]
+        folder: Option<String>,
     }
 
     Contribution::new("test-person-hold").with_handler(Handler::new(
@@ -1466,7 +1468,7 @@ fn person_hold_ops(
         move |params: HoldParams, context: CallContext| {
             let browser = Arc::clone(&browser);
             async move {
-                let run = context.runs().live(params.run_id).await.unwrap();
+                let run = context.runs().live(params.run_id.clone()).await.unwrap();
                 let share = run.governor.share();
                 match params.action.as_str() {
                     "take" => {
@@ -1494,6 +1496,21 @@ fn person_hold_ops(
                             "admitted": admitted,
                             "stopping": stopping,
                         }))
+                    }
+                    "watch_essential" => {
+                        let folder =
+                            std::path::PathBuf::from(params.folder.expect("folder required"));
+                        let critical = context
+                            .runs()
+                            .watch_essential_folder(
+                                params.run_id,
+                                folder,
+                                crate::metrics::StorageHolds::from(
+                                    goodfetch_protocol::storage::SampledFolder::RunState,
+                                ),
+                            )
+                            .await;
+                        Ok::<Value, CallError>(json!({ "critical": critical }))
                     }
                     other => panic!("unexpected action `{other}`"),
                 }
@@ -1600,6 +1617,107 @@ fn a_person_held_run_on_a_critical_filesystem_admits_nothing_new_and_stops_on_re
             &json!("stopped"),
             &json!("incomplete"),
             &json!({ "kind": "resources", "resource": "storage", "folder": folder }),
+        ),
+        "{stopped_after_release}"
+    );
+}
+
+/// `watch_essential_folder` on an already-critical folder while `held_by_person`
+/// is `true` records `deferred_storage_stop` on the registry so releasing the
+/// person hold stops the Run immediately without waiting for a periodic sample
+/// (ADR 0122; F-06).
+#[test]
+fn watch_essential_folder_critical_while_person_held_stops_immediately_on_release() {
+    let env = TestEnv::new();
+    configure(&env, LEVELS);
+    let extra_folder = env.home().join("essential-critical");
+    std::fs::create_dir_all(&extra_folder).unwrap();
+    let view = DiskView::default();
+    let _home_disk = view.mount(env.home(), 100 * MB, 50 * MB);
+    let _extra_disk = view.mount(&extra_folder, 100 * MB, MB / 2);
+    let browser: Arc<crate::sync::Mutex<Option<crate::governor::GovernedBrowser>>> = Arc::default();
+    let contribution = person_hold_ops(Arc::clone(&browser));
+    let extra_str = extra_folder.display().to_string();
+
+    let (watched, admitted_while_critical, stopped_after_release) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)).with_governor(view.system()),
+        &env,
+        |mut client| {
+            let extra_str = extra_str.clone();
+            async move {
+                opened(&mut client).await;
+                call(
+                    &mut client,
+                    1,
+                    "run.start",
+                    json!({ "run_id": "held-essential" }),
+                )
+                .await;
+                call(
+                    &mut client,
+                    2,
+                    "test.person_hold",
+                    json!({ "run_id": "held-essential", "action": "take" }),
+                )
+                .await;
+                let watched = call(
+                    &mut client,
+                    3,
+                    "test.person_hold",
+                    json!({
+                        "run_id": "held-essential",
+                        "action": "watch_essential",
+                        "folder": extra_str,
+                    }),
+                )
+                .await;
+                let admitted_while_critical = call(
+                    &mut client,
+                    4,
+                    "test.person_hold",
+                    json!({ "run_id": "held-essential", "action": "try_admit" }),
+                )
+                .await;
+                // Release person hold WITHOUT triggering another periodic storage sample.
+                call(
+                    &mut client,
+                    5,
+                    "test.person_hold",
+                    json!({ "run_id": "held-essential", "action": "release" }),
+                )
+                .await;
+                let stopped_after_release = call(
+                    &mut client,
+                    6,
+                    "run.finish",
+                    json!({ "run_id": "held-essential" }),
+                )
+                .await;
+                (watched, admitted_while_critical, stopped_after_release)
+            }
+        },
+    );
+
+    drop(browser.lock().take());
+    assert_eq!(watched["result"]["critical"], json!(true), "{watched}");
+    assert_eq!(
+        (
+            &admitted_while_critical["result"]["admitted"],
+            &admitted_while_critical["result"]["stopping"],
+        ),
+        (&json!(false), &json!(false)),
+        "{admitted_while_critical}"
+    );
+    assert_eq!(
+        (
+            &stopped_after_release["result"]["lifecycle"],
+            &stopped_after_release["result"]["completeness"],
+            &stopped_after_release["result"]["stop_reason"],
+        ),
+        (
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({ "kind": "resources", "resource": "storage", "folder": extra_str }),
         ),
         "{stopped_after_release}"
     );

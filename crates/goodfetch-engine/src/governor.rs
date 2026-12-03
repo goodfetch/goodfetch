@@ -235,10 +235,11 @@ impl Governor {
         }
     }
 
-    /// Signaled whenever any browser leaves `PageHold::Person` so deferred
-    /// memory/storage stops act promptly once control is released (ADRs 0040,
-    /// 0122), adding no work per governor sample.
-    pub(crate) fn person_hold_released(&self) -> Arc<tokio::sync::Notify> {
+    /// Subscribes to the monotonic counter incremented whenever any browser
+    /// leaves `PageHold::Person` so deferred memory/storage stops act promptly
+    /// once control is released (ADRs 0040, 0122), adding no work per governor
+    /// sample.
+    pub(crate) fn person_hold_released(&self) -> watch::Receiver<u64> {
         self.shares.browsers().person_hold_released()
     }
 

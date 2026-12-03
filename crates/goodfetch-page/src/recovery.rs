@@ -268,6 +268,29 @@ pub(crate) struct Checking {
     pub(crate) login: Arc<LoginState>,
 }
 
+impl Checking {
+    /// Whether the Session has an active declared `session.page_check`.
+    pub(crate) fn has_active_declared(&self) -> bool {
+        matches!(
+            self.declared.as_ref().map(|declared| &declared.check),
+            Some(CompiledPageCheck::Active { .. })
+        )
+    }
+}
+
+/// Three-state verdict of a Session's declared `session.page_check` on the
+/// current document (ADRs 0031 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclaredPageCheckStatus {
+    /// No active `session.page_check` is declared on the Session.
+    NotDeclared,
+    /// An active `session.page_check` is declared and the current page passes it.
+    Passed,
+    /// An active `session.page_check` is declared and the current page fails it
+    /// or could not be read.
+    Failed,
+}
+
 /// One judgement: the page, its Session and Run, its Page check if it
 /// declares one, and the URL its navigation was sent to, when it named one.
 pub(crate) struct Judging<'a> {
@@ -494,16 +517,17 @@ pub(crate) async fn judge_with_read(
     verdict
 }
 
-/// Checks whether the current document of `judging`'s page passes its declared
-/// `session.page_check` (ADRs 0031 and 0092): returns `true` when no declared
-/// Page check is active or when `login_page` does not match and `expected_page`
-/// matches; returns `false` when the Page check fails or cannot be read.
-pub(crate) async fn declared_page_check_passes(
+/// Evaluates `judging`'s declared `session.page_check` on `response` (ADRs
+/// 0031 and 0092): returns [`DeclaredPageCheckStatus::NotDeclared`] when no
+/// active Page check is declared, [`DeclaredPageCheckStatus::Passed`] when
+/// `login_page` does not match and `expected_page` matches, and
+/// [`DeclaredPageCheckStatus::Failed`] when the check fails or cannot be read.
+pub(crate) async fn declared_page_check_status(
     judging: &Judging<'_>,
     response: &PageResponse,
-) -> bool {
+) -> DeclaredPageCheckStatus {
     let Some(declared) = &judging.checking.declared else {
-        return true;
+        return DeclaredPageCheckStatus::NotDeclared;
     };
     let CompiledPageCheck::Active {
         login_page,
@@ -511,7 +535,7 @@ pub(crate) async fn declared_page_check_passes(
         ..
     } = &declared.check
     else {
-        return true;
+        return DeclaredPageCheckStatus::NotDeclared;
     };
     let Ok(detected) = detect(
         judging,
@@ -524,7 +548,7 @@ pub(crate) async fn declared_page_check_passes(
     )
     .await
     else {
-        return false;
+        return DeclaredPageCheckStatus::Failed;
     };
     let matches = |matcher: &CompiledMatch| -> Option<bool> {
         match matcher {
@@ -535,14 +559,14 @@ pub(crate) async fn declared_page_check_passes(
     if let Some(login) = login_page.as_ref()
         && matches(login) != Some(false)
     {
-        return false;
+        return DeclaredPageCheckStatus::Failed;
     }
     if let Some(expected) = expected_page.as_ref()
         && matches(expected) != Some(true)
     {
-        return false;
+        return DeclaredPageCheckStatus::Failed;
     }
-    true
+    DeclaredPageCheckStatus::Passed
 }
 
 /// The verdict of the Session's own precompiled Page check (zero glob or

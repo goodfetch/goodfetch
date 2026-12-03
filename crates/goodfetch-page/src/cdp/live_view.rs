@@ -312,6 +312,7 @@ pub(crate) trait SessionPauseAnswering: Send + Sync {
         &'a self,
         session: &'a SessionId,
         person: String,
+        require_condition_or_page_check: bool,
     ) -> Watching<'a, HandBackOutcome>;
 }
 
@@ -331,8 +332,13 @@ impl LiveViewPauseResponder for SessionPauseAdapter {
         self.answering.answer_session(&self.session, answer, person)
     }
 
-    fn hand_back(&self, person: String) -> Watching<'_, HandBackOutcome> {
-        self.answering.hand_back_session(&self.session, person)
+    fn hand_back(
+        &self,
+        person: String,
+        require_condition_or_page_check: bool,
+    ) -> Watching<'_, HandBackOutcome> {
+        self.answering
+            .hand_back_session(&self.session, person, require_condition_or_page_check)
     }
 }
 

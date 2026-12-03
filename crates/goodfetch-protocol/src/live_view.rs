@@ -980,6 +980,9 @@ pub struct LiveViewGrant {
     /// The grant's identifier, passed to `session.revoke_live_view`.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub id: LiveViewGrantId,
+    /// The Session this grant opens, passed as `session` to `<goodfetch-live-view>`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
     /// The single-use secret token sent in the channel's `open` message.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub token: DaemonToken,

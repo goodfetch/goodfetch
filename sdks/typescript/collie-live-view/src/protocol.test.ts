@@ -81,6 +81,7 @@ describe("Live view channel protocol", () => {
             page: "page-1",
             reason: "sign in",
             until: "url contains /home",
+            raised_by: { by: "program" },
           }),
         ),
       ).toEqual({
@@ -90,6 +91,39 @@ describe("Live view channel protocol", () => {
           page: "page-1",
           reason: "sign in",
           until: "url contains /home",
+          raisedBy: { by: "program" },
+        },
+      });
+
+      expect(
+        parseEngineMessage(
+          JSON.stringify({
+            kind: "pause",
+            pause: "pause-agent",
+            raised_by: { by: "agent" },
+          }),
+        ),
+      ).toEqual({
+        kind: "pause",
+        pause: {
+          id: "pause-agent",
+          raisedBy: { by: "agent" },
+        },
+      });
+
+      expect(
+        parseEngineMessage(
+          JSON.stringify({
+            kind: "pause",
+            pause: "pause-engine",
+            raised_by: { by: "engine", step: "login_recovery" },
+          }),
+        ),
+      ).toEqual({
+        kind: "pause",
+        pause: {
+          id: "pause-engine",
+          raisedBy: { by: "engine", step: "login_recovery" },
         },
       });
 
@@ -114,17 +148,52 @@ describe("Live view channel protocol", () => {
         owner: "node-b",
       });
 
+      // Real engine `ErrorObject`: numeric JSON-RPC `code` + Goodfetch error code in `data.code`.
       expect(
         parseEngineMessage(
           JSON.stringify({
             kind: "error",
-            error: { code: "live_view_grant_invalid", message: "grant expired" },
+            error: {
+              code: -32000,
+              message: "Live view grant invalid (expired)",
+              data: {
+                code: "live_view_grant_invalid",
+                retryable: false,
+                reason: "expired",
+              },
+            },
           }),
         ),
       ).toEqual({
         kind: "error",
-        error: { code: "live_view_grant_invalid", message: "grant expired" },
+        error: {
+          code: "live_view_grant_invalid",
+          message: "Live view grant invalid (expired)",
+        },
       });
+
+      // Fallback to stringified numeric JSON-RPC `code` when `data.code` is absent.
+      expect(
+        parseEngineMessage(
+          JSON.stringify({
+            kind: "error",
+            error: { code: -32602, message: "invalid params" },
+          }),
+        ),
+      ).toEqual({
+        kind: "error",
+        error: { code: "-32602", message: "invalid params" },
+      });
+
+      // Rejects error objects missing both `data.code` and numeric `code`.
+      expect(
+        parseEngineMessage(
+          JSON.stringify({
+            kind: "error",
+            error: { message: "missing code" },
+          }),
+        ),
+      ).toBeNull();
 
       expect(
         parseEngineMessage(JSON.stringify({ kind: "ended", reason: "grant_expired" })),

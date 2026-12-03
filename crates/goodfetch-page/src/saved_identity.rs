@@ -21,7 +21,7 @@ use goodfetch_engine::saved_identities::{
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
 use goodfetch_engine::session_transfer::{Recipient, TransferError, export, import};
-use goodfetch_engine::settings::{SessionSourcePolicy, check_session_source_policy};
+use goodfetch_engine::settings::check_session_source_policy;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::audit::Actor;
@@ -640,17 +640,10 @@ pub(crate) async fn import_identity(
     let name = validate_name(&params.name)?;
     let requested_mode = validate_import_mode(params.access_mode.as_deref())?;
     let snapshot = context.engine().settings().snapshot().await;
-    let policy = match snapshot.resolved() {
-        Ok(resolved) => {
-            session_source_policy(resolved, context, context.surface().acts_for_model(), true)
-        }
-        Err(_) => SessionSourcePolicy {
-            daemon_with_accounts: context.has_accounts(),
-            allowed_sources: None,
-            browser_host_served: false,
-            require_cdp_url_domains: true,
-        },
-    };
+    let resolved = snapshot
+        .resolved()
+        .map_err(|error| settings_error(error, context))?;
+    let policy = session_source_policy(resolved, context, context.surface().acts_for_model(), true);
     check_session_source_policy(&params.source, SettingsLayer::Run, &policy)
         .map_err(|error| settings_error(&error, context))?;
     let source_kind = params.source.kind().to_owned();
@@ -738,15 +731,13 @@ async fn record_import_widening(
     info: &SavedIdentityInfo,
     context: &CallContext,
 ) {
-    let Some(person) = approved_by else {
-        return;
-    };
     let widened = widened_identity_domains(existing_domains, &info.domains);
     if !widened.is_empty() {
+        let person = approved_by.map_or_else(|| context.person(), str::to_owned);
         record_saved_identity_domains_widened(
             context.engine(),
             None,
-            person,
+            &person,
             &info.name,
             existing_domains,
             &info.domains,

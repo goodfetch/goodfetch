@@ -1583,6 +1583,7 @@ enum Command {
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
 enum RunStorageAction {
     WatchEssential(PathBuf, StorageHolds, oneshot::Sender<bool>),
+    DeferStop(PathBuf),
     Failed(PathBuf, oneshot::Sender<()>),
 }
 
@@ -4914,15 +4915,16 @@ impl Registry {
     /// deferred critical-storage stops and memory last-resort act immediately
     /// once a person hands back or leaves (ADRs 0040, 0122).
     fn follow_person_release(&self) {
-        let released = self.setup.governor.person_hold_released();
+        let mut released = self.setup.governor.person_hold_released();
         let registry = self.runs.clone();
         let token = self.owner.token().clone();
         self.owner.spawn(async move {
             loop {
                 tokio::select! {
                     () = token.cancelled() => return,
-                    () = released.notified() => {}
+                    changed = released.changed() => if changed.is_err() { return },
                 }
+                let _ = *released.borrow_and_update();
                 let Some(registry) = registry.upgrade() else {
                     return;
                 };
@@ -5178,10 +5180,38 @@ impl Registry {
             RunStorageAction::WatchEssential(folder, holds, done) => {
                 self.watch_essential_folder(run_id, folder, holds, done);
             }
+            RunStorageAction::DeferStop(folder) => {
+                self.defer_storage_stop(run_id, &folder);
+            }
             RunStorageAction::Failed(folder, done) => {
                 self.run_storage_failed(run_id, &folder);
                 let _ = done.send(());
             }
+        }
+    }
+
+    /// Records a deferred critical-storage stop on `run_id` while a person
+    /// still holds a page, or stops immediately if the person already released
+    /// control before the registry received this command (ADR 0122).
+    fn defer_storage_stop(&mut self, run_id: &RunId, folder: &Path) {
+        let Some(live) = self.live.get_mut(run_id) else {
+            return;
+        };
+        let Some(run) = &live.run else {
+            return;
+        };
+        if run.shared.governor.share().weight().held_by_person {
+            run.shared.governor.share().set_admissions_blocked(true);
+            live.deferred_storage_stop = Some(folder.display().to_string());
+        } else {
+            live.deferred_storage_stop = None;
+            stop_at_safe_point(
+                run,
+                StopReason::Resources {
+                    resource: goodfetch_protocol::run::Resource::Storage,
+                    folder: Some(folder.display().to_string()),
+                },
+            );
         }
     }
 
@@ -5213,6 +5243,8 @@ impl Registry {
         };
         let governor = self.setup.governor.clone();
         let owner = run.identity.owner().clone();
+        let registry = self.runs.clone();
+        let run_id = run_id.clone();
         owner.clone().spawn(async move {
             let check_folder = folder.clone();
             let critical = owner
@@ -5225,6 +5257,14 @@ impl Registry {
             if critical {
                 if run.shared.governor.share().weight().held_by_person {
                     run.shared.governor.share().set_admissions_blocked(true);
+                    if let Some(registry) = registry.upgrade() {
+                        let _ = registry
+                            .send(Command::RunStorage(
+                                run_id,
+                                RunStorageAction::DeferStop(folder),
+                            ))
+                            .await;
+                    }
                 } else {
                     stop_at_safe_point(
                         &run,

@@ -297,29 +297,24 @@ async fn prepare(shared: &Shared, cdp: &CdpPage) -> Result<(), CallError> {
 async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: ConsentEvents) {
     let owner = shared.identity.owner().clone();
     let is_main = shared.driver.is_main_session(&session);
-    let mut control_holder = is_main.then(|| shared.control_holder.clone());
+    if is_main {
+        let control_shared = Arc::clone(&shared);
+        let control_owner = owner.clone();
+        shared.identity.clone().spawn(async move {
+            drive_control_watch(
+                control_shared.control_holder.clone(),
+                control_owner.cancelled(),
+                |held| {
+                    let shared = Arc::clone(&control_shared);
+                    async move { apply_control_change(&shared, held).await }
+                },
+            )
+            .await;
+        });
+    }
     loop {
-        let control_changed = async {
-            match control_holder.as_mut() {
-                Some(rx) => rx.changed().await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             () = owner.cancelled() => return,
-            changed = control_changed => {
-                if changed.is_err() {
-                    control_holder = None;
-                    continue;
-                }
-                let held = control_holder
-                    .as_mut()
-                    .is_some_and(|rx| rx.borrow_and_update().is_some());
-                let shared = Arc::clone(&shared);
-                shared.identity.clone().spawn(async move {
-                    apply_control_change(&shared, held).await;
-                });
-            }
             event = events.next() => {
                 let Some(event) = event else {
                     break;
@@ -331,6 +326,33 @@ async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: Consent
     // The page's own target is gone: so is any wall it left.
     if is_main {
         shared.walls.new_document();
+    }
+}
+
+/// Applies Live view control transitions sequentially on one task per page,
+/// coalescing intermediate flaps through `watch::Receiver` so a quick
+/// take-then-release can never race and leave the Consent prompt runner paused
+/// (ADR 0048; F-07).
+async fn drive_control_watch<F, Fut>(
+    mut rx: watch::Receiver<Option<String>>,
+    cancelled: impl std::future::Future<Output = ()>,
+    mut apply: F,
+) where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(cancelled);
+    loop {
+        tokio::select! {
+            () = &mut cancelled => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        let held = rx.borrow_and_update().is_some();
+        apply(held).await;
     }
 }
 
@@ -968,4 +990,88 @@ async fn main_world(shared: &Shared, frame: &Frame, code: &str) -> Result<bool, 
         .cdp
         .true_in_main_world((&frame.session, frame.context), code)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, watch};
+    use tokio_util::sync::CancellationToken;
+
+    use super::drive_control_watch;
+    use crate::sync::Mutex;
+
+    #[derive(Default)]
+    struct WatchState {
+        in_flight: usize,
+        max_concurrent: usize,
+        applied: Vec<bool>,
+        snapshot: Option<String>,
+    }
+
+    /// Rapid take (`Some("alice")`) followed immediately by release (`None`)
+    /// must serialize through the single per-page watcher task so the slow
+    /// takeover snapshot can never race past release and leave the Consent
+    /// prompt runner permanently paused (F-07).
+    #[test]
+    fn control_watch_serializes_rapid_take_then_release_ending_unheld() {
+        goodfetch_test_support::runtime().block_on(async {
+            let (tx, rx) = watch::channel::<Option<String>>(None);
+            let cancel = CancellationToken::new();
+
+            let state = Arc::new(Mutex::new(WatchState::default()));
+            let entered_take = Arc::new(Notify::new());
+            let finish_take = Arc::new(Notify::new());
+            let done_release = Arc::new(Notify::new());
+
+            let driver = async {
+                // Take control, wait until the async snapshot is in flight, then release immediately.
+                tx.send_replace(Some("alice".to_owned()));
+                entered_take.notified().await;
+                tx.send_replace(None);
+                // Unblock the slow takeover snapshot; release must run strictly after it.
+                finish_take.notify_one();
+                done_release.notified().await;
+                cancel.cancel();
+            };
+
+            let watcher = drive_control_watch(rx, cancel.cancelled(), |held| {
+                let state = Arc::clone(&state);
+                let entered_take = Arc::clone(&entered_take);
+                let finish_take = Arc::clone(&finish_take);
+                let done_release = Arc::clone(&done_release);
+                async move {
+                    {
+                        let mut guard = state.lock();
+                        guard.in_flight += 1;
+                        guard.max_concurrent = guard.max_concurrent.max(guard.in_flight);
+                    }
+                    if held {
+                        // Simulate slow async `snapshot_consent_state`.
+                        entered_take.notify_one();
+                        finish_take.notified().await;
+                        state.lock().snapshot = Some("snap".to_owned());
+                    } else {
+                        state.lock().snapshot = None;
+                    }
+                    {
+                        let mut guard = state.lock();
+                        guard.applied.push(held);
+                        guard.in_flight -= 1;
+                    }
+                    if !held {
+                        done_release.notify_one();
+                    }
+                }
+            });
+
+            tokio::join!(watcher, driver);
+
+            let guard = state.lock();
+            assert_eq!(guard.max_concurrent, 1);
+            assert_eq!(guard.applied, vec![true, false]);
+            assert_eq!(guard.snapshot, None);
+        });
+    }
 }

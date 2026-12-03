@@ -2331,7 +2331,7 @@ impl Sessions {
         session_id: &SessionId,
         name: &str,
         context: &CallContext,
-    ) -> Result<Option<(String, Vec<String>)>, CallError> {
+    ) -> Result<(Option<String>, Vec<String>), CallError> {
         if open.is_profile_directory {
             return Err(CallError::new(
                 &goodfetch_protocol::page::session::SESSION_NOT_SAVABLE,
@@ -2359,13 +2359,13 @@ impl Sessions {
                 },
             ));
         }
+        let existing_domains =
+            crate::saved_identity::existing_identity_domains(name, context).await;
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.surface().acts_for_model() || is_recipe_run {
             let mut carried_preview = capture_session_carried(open).await;
             drop_unapproved_consent_domains(open, &mut carried_preview).await;
             let domains: Vec<String> = carried_preview.domains().into_iter().collect();
-            let existing_domains =
-                crate::saved_identity::existing_identity_domains(name, context).await;
             let added_domains = widened_identity_domains(&existing_domains, &domains);
             let person = self
                 .approvals
@@ -2382,9 +2382,9 @@ impl Sessions {
                     cancellation: context.cancellation().clone(),
                 })
                 .await?;
-            return Ok(Some((person, existing_domains)));
+            return Ok((Some(person), existing_domains));
         }
-        Ok(None)
+        Ok((None, existing_domains))
     }
 
     /// Saves a Session's login as a named Saved identity (`session.save_identity`,
@@ -2402,7 +2402,7 @@ impl Sessions {
         let name = crate::saved_identity::validate_name(name)?;
         let open = self.session(session_id, context).await?;
         open.life.call().await?;
-        let approved_by = self
+        let (approved_by, existing_domains) = self
             .check_savable_and_approve(&open, session_id, &name, context)
             .await?;
         let mut carried = capture_session_carried(&open).await;
@@ -2483,20 +2483,19 @@ impl Sessions {
             }),
         )
         .await?;
-        if let Some((person, existing_domains)) = approved_by {
-            let widened = widened_identity_domains(&existing_domains, &info.domains);
-            if !widened.is_empty() {
-                record_saved_identity_domains_widened(
-                    context.engine(),
-                    Some(open.run.identity.id().clone()),
-                    &person,
-                    &name,
-                    &existing_domains,
-                    &info.domains,
-                    &widened,
-                )
-                .await;
-            }
+        let widened = widened_identity_domains(&existing_domains, &info.domains);
+        if !widened.is_empty() {
+            let person = approved_by.unwrap_or_else(|| context.person());
+            record_saved_identity_domains_widened(
+                context.engine(),
+                Some(open.run.identity.id().clone()),
+                &person,
+                &name,
+                &existing_domains,
+                &info.domains,
+                &widened,
+            )
+            .await;
         }
 
         Ok(goodfetch_protocol::page::session::IdentitySaved { name })

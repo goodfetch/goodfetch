@@ -10650,6 +10650,8 @@ class LiveViewGrant(BaseModel):
     """When the grant expires and closes any open channel it authorized."""
     id: LiveViewGrantId
     """The grant's identifier, passed to `session.revoke_live_view`."""
+    session_id: SessionId
+    """The Session this grant opens, passed as `session` to `<goodfetch-live-view>`."""
     token: str
     """The single-use secret token sent in the channel's `open` message."""
     url: str

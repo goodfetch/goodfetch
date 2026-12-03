@@ -327,3 +327,137 @@ fn widening_session_source_domains_records_audit_entry_without_passkey() {
     );
     assert_eq!(entries[1]["details"]["added"], json!(["shop.test"]));
 }
+
+fn evaluate_import_and_recipe_policy(context: &crate::composition::CallContext) -> Value {
+    use crate::settings::{Layers, Recipe, Values, check_session_source_policy, resolve};
+    use goodfetch_protocol::recipe::{RECIPE_MANIFEST_VERSION, RecipeEntry, RecipeManifest};
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let Value::Object(user_map) = json!({
+        "browser": {
+            "host": { "address": "127.0.0.1:9444", "token": "env:BROWSER_HOST_TOKEN" }
+        }
+    }) else {
+        unreachable!();
+    };
+    let layers = Layers {
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            &user_map,
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let import_policy = crate::run::session_source_policy(&resolved, context, false, true);
+    let run_policy = crate::run::session_source_policy(&resolved, context, false, false);
+
+    let mut accounts_import_policy = import_policy.clone();
+    accounts_import_policy.daemon_with_accounts = true;
+    let profile_source: SessionSource = serde_json::from_value(json!({
+        "kind": "profile_directory",
+        "browser": "chrome",
+        "path": "/tmp/chrome-profile",
+        "domains": ["example.com"]
+    }))
+    .unwrap();
+    let profile_refusal =
+        check_session_source_policy(&profile_source, SettingsLayer::Run, &accounts_import_policy)
+            .expect_err("profile_directory import must be refused on Daemon with accounts")
+            .code();
+
+    let Value::Object(run_map) = json!({
+        "session": {
+            "source": { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1" }
+        }
+    }) else {
+        unreachable!();
+    };
+    let recipe = Recipe::read(
+        &RecipeManifest {
+            version: RECIPE_MANIFEST_VERSION,
+            name: "cdp-recipe".to_owned(),
+            product: Product::Collie,
+            entry: RecipeEntry::Steps("recipe.steps.json".to_owned()),
+            runtime: None,
+            settings: serde_json::Map::new(),
+            expose: std::collections::BTreeMap::new(),
+        },
+        Product::Collie,
+    )
+    .unwrap();
+    let recipe_layers = Layers {
+        recipe: Some(recipe),
+        run: Values::read(SettingsLayer::Run, &run_map, Product::Collie).unwrap(),
+        ..Layers::default()
+    };
+    let recipe_resolved = resolve(&recipe_layers, Product::Collie, Product::Collie).unwrap();
+    assert!(recipe_resolved.recipe_run());
+    let recipe_refusal = crate::run::check_run_session_source(&recipe_resolved, context)
+        .expect_err("Recipe run with cdp_url and no domains must be refused");
+
+    json!({
+        "import_browser_host_served": import_policy.browser_host_served,
+        "run_browser_host_served": run_policy.browser_host_served,
+        "profile_refusal": profile_refusal,
+        "recipe_refusal_code": recipe_refusal.code(),
+    })
+}
+
+/// `session_source_policy(..., for_import = true)` never marks
+/// `browser_host_served = true` even when `browser.host` is configured, so
+/// `identity.import` with `profile_directory` or `installed_browser` stays
+/// refused on a Daemon with accounts (ADR 0056; F-02, F-19).
+#[test]
+fn import_session_source_policy_ignores_browser_host_on_daemon_with_accounts() {
+    use crate::composition::{CallContext, Contribution, Handler};
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Reach, Stability, schema_of,
+    };
+
+    const CHECK_OP: Operation = Operation {
+        name: "test.check_import_policy",
+        description: "Checks session_source_policy for import and recipe runs.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let contribution = Contribution::new("test-session-source-policy").with_handler(Handler::new(
+        &CHECK_OP,
+        |_params: Value, context: CallContext| async move {
+            Ok::<Value, crate::CallError>(evaluate_import_and_recipe_policy(&context))
+        },
+    ));
+
+    let env = TestEnv::new();
+    attached_on(
+        &super::engine_with(Product::Collie, Some(contribution)),
+        &env,
+        |mut client| async move {
+            hello(&mut client, "cli", false).await;
+            let answer = call(&mut client, 1, "test.check_import_policy", json!({})).await;
+            assert_eq!(
+                answer["result"],
+                json!({
+                    "import_browser_host_served": false,
+                    "run_browser_host_served": true,
+                    "profile_refusal": "setting_locked",
+                    "recipe_refusal_code": "setting_invalid",
+                }),
+                "{answer}"
+            );
+        },
+    );
+}

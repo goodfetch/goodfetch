@@ -255,69 +255,78 @@ impl SessionSource {
             Self::SavedIdentity { .. } | Self::CookieHeader { .. } => &[],
         }
     }
+
+    /// Validates this `SessionSource`'s structural invariants (ADR 0056).
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable reason string when the source violates any
+    /// structural, secret-reference, or wildcard rule.
+    pub fn validate_shape(&self) -> Result<(), String> {
+        if let Self::StateFile {
+            path, upload, key, ..
+        } = self
+        {
+            match (path.as_deref(), upload.as_deref()) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "set either `path` or `upload` on `state_file`, not both".to_owned()
+                    );
+                }
+                (None, None) => {
+                    return Err(
+                        "`state_file` requires `path` or an uploaded body in `upload`".to_owned(),
+                    );
+                }
+                (Some(path), None) if path.trim().is_empty() => {
+                    return Err("`state_file.path` must not be empty".to_owned());
+                }
+                _ => {}
+            }
+            if let Some(key) = key {
+                SecretReference::parse(key).map(drop).map_err(|error| {
+                    format!(
+                        "a `state_file`'s `key` is the Secret reference of the bundle's identity or passphrase, such as `env:LOGIN_PASSPHRASE`: {error}; a passphrase is never taken in its place"
+                    )
+                })?;
+            }
+        }
+        if self.requires_domains() && self.domains().is_empty() {
+            return Err(format!(
+                "`{}` requires at least one registrable domain in `domains`, or write `[\"*\"]` explicitly to allow all domains",
+                self.kind()
+            ));
+        }
+        if let Self::CdpUrl {
+            domains: Some(domains),
+            ..
+        } = self
+            && domains.is_empty()
+        {
+            return Err(
+                "`cdp_url.domains`, when given, must list at least one registrable domain or `\"*\"`"
+                    .to_owned(),
+            );
+        }
+        for domain in self.domains() {
+            if domain == "*" {
+                continue;
+            }
+            if domain.trim().is_empty() || domain.contains('*') {
+                return Err(format!(
+                    "`{domain}` is not a registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validates a `SessionSource`'s structural invariants (ADR 0056).
 fn check_session_source_shape(value: &serde_json::Value) -> Result<(), String> {
     let source = serde_json::from_value::<SessionSource>(value.clone())
         .map_err(|error| format!("expected a Session source, one `kind` of ADR 0056's: {error}"))?;
-    if let SessionSource::StateFile {
-        ref path,
-        ref upload,
-        ref key,
-        ..
-    } = source
-    {
-        match (path.as_deref(), upload.as_deref()) {
-            (Some(_), Some(_)) => {
-                return Err("set either `path` or `upload` on `state_file`, not both".to_owned());
-            }
-            (None, None) => {
-                return Err(
-                    "`state_file` requires `path` or an uploaded body in `upload`".to_owned(),
-                );
-            }
-            (Some(path), None) if path.trim().is_empty() => {
-                return Err("`state_file.path` must not be empty".to_owned());
-            }
-            _ => {}
-        }
-        if let Some(key) = key {
-            SecretReference::parse(key).map(drop).map_err(|error| {
-                format!(
-                    "a `state_file`'s `key` is the Secret reference of the bundle's identity or passphrase, such as `env:LOGIN_PASSPHRASE`: {error}; a passphrase is never taken in its place"
-                )
-            })?;
-        }
-    }
-    if source.requires_domains() && source.domains().is_empty() {
-        return Err(format!(
-            "`{}` requires at least one registrable domain in `domains`, or write `[\"*\"]` explicitly to allow all domains",
-            source.kind()
-        ));
-    }
-    if let SessionSource::CdpUrl {
-        domains: Some(domains),
-        ..
-    } = &source
-        && domains.is_empty()
-    {
-        return Err(
-            "`cdp_url.domains`, when given, must list at least one registrable domain or `\"*\"`"
-                .to_owned(),
-        );
-    }
-    for domain in source.domains() {
-        if domain == "*" {
-            continue;
-        }
-        if domain.trim().is_empty() || domain.contains('*') {
-            return Err(format!(
-                "`{domain}` is not a registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
-            ));
-        }
-    }
-    Ok(())
+    source.validate_shape()
 }
 
 /// `session.source`'s values: a [`SessionSource`].

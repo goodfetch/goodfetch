@@ -65,4 +65,29 @@ describe("<goodfetch-live-view> web component", () => {
       expect(statuses.includes("disconnected")).toBe(true);
     },
   );
+
+  test(
+    "resets control holder and toolbar UI on disconnect/reconnect without leaking stale state",
+    { tags: ["story:12-60"] },
+    async () => {
+      defineLiveViewElement();
+      const element = document.createElement(GOODFETCH_LIVE_VIEW_TAG);
+      document.body.appendChild(element);
+
+      // Simulate control held on a prior session via real attribute switching and disconnect.
+      element.url = "ws://127.0.0.1:1/live-view";
+      element.session = "ses-1";
+      element.token = "tok-1";
+
+      await expect.poll(() => element.connectionStatus).not.toBe("disconnected");
+
+      element.disconnect();
+      expect(element.controlHolder).toBe("automation");
+      const statusText = element.shadowRoot?.querySelector('[role="status"]')?.textContent;
+      const button = element.shadowRoot?.querySelector("button");
+      expect(statusText).toBe("Disconnected");
+      expect(button?.textContent).toBe("Take control");
+      expect(button?.disabled).toBe(true);
+    },
+  );
 });

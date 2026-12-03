@@ -4,6 +4,9 @@ import { defineLiveViewElement } from "./element.ts";
 
 export {
   LiveViewChannel,
+  isLiveViewConnectionDetail,
+  isLiveViewControlDetail,
+  isLiveViewSessionDetail,
   type LiveViewChannelOptions,
   type LiveViewConnectionEventDetail,
   type LiveViewConnectionStatus,
@@ -25,7 +28,9 @@ export {
   type LiveViewControlRequestEnd,
   type LiveViewEnd,
   type LiveViewEngineMessage,
+  type LiveViewEngineStep,
   type LiveViewErrorObject,
+  type LiveViewPauseOrigin,
   type LiveViewPauseState,
   type LiveViewReleaseReason,
   type LiveViewScreen,

@@ -3176,3 +3176,26 @@ fn each_plugin_entry_names_whether_a_model_gave_it_across_the_layers() {
         ]
     );
 }
+
+/// `check_session_source` delegates structural validation to
+/// `SessionSource::validate_shape`, rejecting an invalid `state_file.key`
+/// Secret reference consistently with `SESSION_SOURCE_SHAPE`.
+#[test]
+fn check_session_source_rejects_invalid_state_file_key() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let source = SessionSource::StateFile {
+        path: Some("/tmp/state.json".to_owned()),
+        upload: None,
+        key: Some("plain-passphrase-not-a-secret-ref".to_owned()),
+        domains: Some(vec!["example.com".to_owned()]),
+        format: None,
+    };
+    let err = super::check_session_source(&source, Some(SettingsLayer::Run))
+        .expect_err("plain passphrase in state_file.key must be refused");
+    assert_eq!(err.code(), "setting_invalid", "{err}");
+    assert!(
+        err.to_string().contains("Secret reference"),
+        "expected Secret reference guidance: {err}"
+    );
+}

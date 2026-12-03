@@ -85,4 +85,57 @@ describe("<GoodfetchLiveView> React wrapper", () => {
       ]);
     },
   );
+
+  test(
+    "ignores malformed CustomEvent payloads instead of passing invalid data to callbacks",
+    { tags: ["story:12-60"] },
+    async () => {
+      const ref = createRef<GoodfetchLiveViewElement>();
+      const connections: LiveViewConnectionEventDetail[] = [];
+      const controls: LiveViewControlEventDetail[] = [];
+      const sessions: LiveViewSessionEventDetail[] = [];
+
+      mount(
+        <GoodfetchLiveView
+          ref={ref}
+          onConnection={(detail) => connections.push(detail)}
+          onControl={(detail) => controls.push(detail)}
+          onSession={(detail) => sessions.push(detail)}
+        />,
+      );
+
+      await expect.poll(() => ref.current).not.toBeNull();
+      const element = ref.current;
+      expect(element).not.toBeNull();
+
+      // Malformed frame missing required `frame`, `page`, `width`, `height`, `data`.
+      element?.dispatchEvent(
+        new CustomEvent("goodfetch-session", {
+          detail: { kind: "frame" },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      // Malformed connection with unknown status.
+      element?.dispatchEvent(
+        new CustomEvent("goodfetch-connection", {
+          detail: { status: "bogus" },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      // Malformed control with unknown holder.
+      element?.dispatchEvent(
+        new CustomEvent("goodfetch-control", {
+          detail: { holder: "stranger" },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+
+      expect(sessions).toEqual([]);
+      expect(connections).toEqual([]);
+      expect(controls).toEqual([]);
+    },
+  );
 });

@@ -3,6 +3,7 @@
 import {
   createElement,
   forwardRef,
+  useEffect,
   useLayoutEffect,
   useRef,
   type CSSProperties,
@@ -14,6 +15,9 @@ import {
   GOODFETCH_LIVE_VIEW_TAG,
   GoodfetchLiveViewElement,
   defineLiveViewElement,
+  isLiveViewConnectionDetail,
+  isLiveViewControlDetail,
+  isLiveViewSessionDetail,
   type LiveViewConnectionEventDetail,
   type LiveViewControlEventDetail,
   type LiveViewSessionEventDetail,
@@ -32,7 +36,9 @@ export {
   type LiveViewControlOutcome,
   type LiveViewControlRequestEnd,
   type LiveViewEnd,
+  type LiveViewEngineStep,
   type LiveViewErrorObject,
+  type LiveViewPauseOrigin,
   type LiveViewPauseState,
   type LiveViewReleaseReason,
   type LiveViewScreen,
@@ -80,21 +86,7 @@ function assignRef(
   }
 }
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isConnectionDetail(value: unknown): value is LiveViewConnectionEventDetail {
-  return isObjectRecord(value) && typeof value["status"] === "string";
-}
-
-function isControlDetail(value: unknown): value is LiveViewControlEventDetail {
-  return isObjectRecord(value) && typeof value["holder"] === "string";
-}
-
-function isSessionDetail(value: unknown): value is LiveViewSessionEventDetail {
-  return isObjectRecord(value) && typeof value["kind"] === "string";
-}
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
  * React wrapper for `<goodfetch-live-view>` that syncs `url`, `session`, and
@@ -108,28 +100,29 @@ export const GoodfetchLiveView: ForwardRefExoticComponent<
     const { url, session, token, className, style, onConnection, onControl, onSession } = props;
     const elementRef = useRef<GoodfetchLiveViewElement | null>(null);
     const callbacksRef = useRef<CallbackBag>({ onConnection, onControl, onSession });
-    callbacksRef.current.onConnection = onConnection;
-    callbacksRef.current.onControl = onControl;
-    callbacksRef.current.onSession = onSession;
 
-    useLayoutEffect(() => {
+    useIsomorphicLayoutEffect(() => {
+      callbacksRef.current = { onConnection, onControl, onSession };
+    }, [onConnection, onControl, onSession]);
+
+    useIsomorphicLayoutEffect(() => {
       const element = elementRef.current;
       if (element === null) {
         return undefined;
       }
 
       const handleConnection = (event: Event): void => {
-        if (event instanceof CustomEvent && isConnectionDetail(event.detail)) {
+        if (event instanceof CustomEvent && isLiveViewConnectionDetail(event.detail)) {
           callbacksRef.current.onConnection?.(event.detail);
         }
       };
       const handleControl = (event: Event): void => {
-        if (event instanceof CustomEvent && isControlDetail(event.detail)) {
+        if (event instanceof CustomEvent && isLiveViewControlDetail(event.detail)) {
           callbacksRef.current.onControl?.(event.detail);
         }
       };
       const handleSession = (event: Event): void => {
-        if (event instanceof CustomEvent && isSessionDetail(event.detail)) {
+        if (event instanceof CustomEvent && isLiveViewSessionDetail(event.detail)) {
           callbacksRef.current.onSession?.(event.detail);
         }
       };

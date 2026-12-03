@@ -166,8 +166,14 @@ pub trait LiveViewPauseResponder: Send + Sync {
 
     /// Delivers "Hand back" from `person` to any waiting Human pause on the
     /// Session, running its `until` check and Page check before ending the
-    /// pause (ADRs 0031 and 0092).
-    fn hand_back(&self, _person: String) -> Watching<'_, HandBackOutcome> {
+    /// pause (ADRs 0031 and 0092). When `require_condition_or_page_check` is
+    /// `true` (a `ControlGrant` viewer), a bare pause with neither `until` nor
+    /// a declared `session.page_check` stays waiting instead of resolving.
+    fn hand_back(
+        &self,
+        _person: String,
+        _require_condition_or_page_check: bool,
+    ) -> Watching<'_, HandBackOutcome> {
         Box::pin(async { HandBackOutcome::Resumed })
     }
 }

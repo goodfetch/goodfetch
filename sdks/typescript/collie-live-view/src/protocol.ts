@@ -23,7 +23,7 @@ export type LiveViewControlOutcome =
   | {
       readonly status: "queued";
       readonly holder: string;
-      readonly pendingRequester?: string;
+      readonly pendingRequester?: string | undefined;
     };
 
 /** Why a viewer lost control of a Session. */
@@ -46,15 +46,28 @@ export interface LiveViewTab {
   readonly paused: boolean;
 }
 
+/** The engine step that raised a Human pause. */
+export type LiveViewEngineStep =
+  | "login_recovery"
+  | "challenge_ladder"
+  | "approval"
+  | "browser_offline";
+
+/** Who raised a Human pause (`PauseOrigin` in `goodfetch-protocol`). */
+export type LiveViewPauseOrigin =
+  | { readonly by: "program" }
+  | { readonly by: "agent" }
+  | { readonly by: "engine"; readonly step: LiveViewEngineStep };
+
 /** An active Human pause on the Session. */
 export interface LiveViewPauseState {
   readonly id: string;
-  readonly page?: string;
-  readonly reason?: string;
-  readonly until?: string;
-  readonly raisedBy?: string;
-  readonly since?: string;
-  readonly deadline?: string;
+  readonly page?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly until?: string | undefined;
+  readonly raisedBy?: LiveViewPauseOrigin | undefined;
+  readonly since?: string | undefined;
+  readonly deadline?: string | undefined;
 }
 
 /** Error payload carried on a channel `error` message. */
@@ -115,7 +128,7 @@ export type LiveViewEngineMessage =
   | {
       readonly kind: "control";
       readonly holder: LiveViewControl;
-      readonly holderName?: string;
+      readonly holderName?: string | undefined;
     }
   | {
       readonly kind: "control_result";
@@ -232,6 +245,31 @@ function parseTabs(raw: unknown): readonly LiveViewTab[] | null {
   return tabs;
 }
 
+function isEngineStep(value: unknown): value is LiveViewEngineStep {
+  return (
+    value === "login_recovery" ||
+    value === "challenge_ladder" ||
+    value === "approval" ||
+    value === "browser_offline"
+  );
+}
+
+function parsePauseOrigin(raw: unknown): LiveViewPauseOrigin | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  if (raw["by"] === "program") {
+    return { by: "program" };
+  }
+  if (raw["by"] === "agent") {
+    return { by: "agent" };
+  }
+  if (raw["by"] === "engine" && isEngineStep(raw["step"])) {
+    return { by: "engine", step: raw["step"] };
+  }
+  return undefined;
+}
+
 function parsePause(raw: Record<string, unknown>): LiveViewPauseState | null {
   const id = raw["pause"];
   if (id === undefined || id === null) {
@@ -242,12 +280,12 @@ function parsePause(raw: Record<string, unknown>): LiveViewPauseState | null {
   }
   const state: {
     id: string;
-    page?: string;
-    reason?: string;
-    until?: string;
-    raisedBy?: string;
-    since?: string;
-    deadline?: string;
+    page?: string | undefined;
+    reason?: string | undefined;
+    until?: string | undefined;
+    raisedBy?: LiveViewPauseOrigin | undefined;
+    since?: string | undefined;
+    deadline?: string | undefined;
   } = { id };
   if (isString(raw["page"])) {
     state.page = raw["page"];
@@ -258,8 +296,9 @@ function parsePause(raw: Record<string, unknown>): LiveViewPauseState | null {
   if (isString(raw["until"])) {
     state.until = raw["until"];
   }
-  if (isString(raw["raised_by"])) {
-    state.raisedBy = raw["raised_by"];
+  const raisedBy = parsePauseOrigin(raw["raised_by"]);
+  if (raisedBy !== undefined) {
+    state.raisedBy = raisedBy;
   }
   if (isString(raw["since"])) {
     state.since = raw["since"];
@@ -363,10 +402,20 @@ export function parseEngineMessage(raw: string): LiveViewEngineMessage | null {
       return null;
     case "error": {
       const err = parsed["error"];
-      if (isRecord(err) && isString(err["code"]) && isString(err["message"])) {
-        return { kind: "error", error: { code: err["code"], message: err["message"] } };
+      if (!isRecord(err) || !isString(err["message"])) {
+        return null;
       }
-      return null;
+      const data = err["data"];
+      const code =
+        isRecord(data) && isString(data["code"])
+          ? data["code"]
+          : isFiniteNumber(err["code"])
+            ? String(err["code"])
+            : null;
+      if (code === null) {
+        return null;
+      }
+      return { kind: "error", error: { code, message: err["message"] } };
     }
     case "ended":
       return isEndReason(parsed["reason"]) ? { kind: "ended", reason: parsed["reason"] } : null;

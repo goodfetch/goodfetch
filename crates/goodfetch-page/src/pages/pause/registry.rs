@@ -48,6 +48,7 @@ pub(super) struct AnswerRequest {
     pub(super) answer: PauseAnswer,
     pub(super) person: String,
     pub(super) note: Option<String>,
+    pub(super) require_condition_or_page_check: bool,
     pub(super) reply: oneshot::Sender<AnswerReply>,
 }
 
@@ -341,6 +342,7 @@ impl SessionPauseAnswering for ActivePauses {
                 answer: pause_answer,
                 person,
                 note,
+                require_condition_or_page_check: false,
                 reply,
             };
             if sender.send(request).await.is_err() {
@@ -372,6 +374,7 @@ impl SessionPauseAnswering for ActivePauses {
         &'a self,
         session: &'a SessionId,
         person: String,
+        require_condition_or_page_check: bool,
     ) -> Watching<'a, HandBackOutcome> {
         Box::pin(async move {
             let Some((_, sender)) = self.by_session(session) else {
@@ -382,6 +385,7 @@ impl SessionPauseAnswering for ActivePauses {
                 answer: PauseAnswer::HandBack,
                 person,
                 note: None,
+                require_condition_or_page_check,
                 reply,
             };
             if sender.send(request).await.is_err() {

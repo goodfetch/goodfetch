@@ -1475,7 +1475,11 @@ impl super::LiveViewPauseResponder for HandBackResponder {
         Box::pin(async { Ok(()) })
     }
 
-    fn hand_back(&self, person: String) -> Watching<'_, super::HandBackOutcome> {
+    fn hand_back(
+        &self,
+        person: String,
+        _require_condition_or_page_check: bool,
+    ) -> Watching<'_, super::HandBackOutcome> {
         self.calls.lock().unwrap().push(person);
         let ok = *self.allow_resume.lock().unwrap();
         if ok {
@@ -1669,7 +1673,7 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
 
     struct NeverResolvedPause {
         answers: Arc<Mutex<Vec<String>>>,
-        hand_backs: Arc<Mutex<Vec<String>>>,
+        hand_backs: Arc<Mutex<Vec<(String, bool)>>>,
     }
 
     impl LiveViewPauseResponder for NeverResolvedPause {
@@ -1682,9 +1686,21 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
             Box::pin(async { Ok(()) })
         }
 
-        fn hand_back(&self, person: String) -> Watching<'_, HandBackOutcome> {
-            self.hand_backs.lock().unwrap().push(person);
-            Box::pin(async { HandBackOutcome::Resumed })
+        fn hand_back(
+            &self,
+            person: String,
+            require_condition_or_page_check: bool,
+        ) -> Watching<'_, HandBackOutcome> {
+            self.hand_backs
+                .lock()
+                .unwrap()
+                .push((person, require_condition_or_page_check));
+            let outcome = if require_condition_or_page_check {
+                HandBackOutcome::StillWaiting
+            } else {
+                HandBackOutcome::Resumed
+            };
+            Box::pin(async move { outcome })
         }
     }
 
@@ -1923,7 +1939,10 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
         let (c_res, ()) = tokio::join!(c_serve, c_drive);
         assert_eq!(c_res, Ok(()));
         assert!(answers.lock().unwrap().is_empty());
-        assert!(hand_backs.lock().unwrap().is_empty());
+        assert_eq!(
+            *hand_backs.lock().unwrap(),
+            vec![(format!("grant:{}", ctrl_grant.id.0), true)]
+        );
         assert_eq!(dispatched.lock().unwrap().len(), 1);
 
         // 3. Session end revokes an issued grant.
@@ -1979,6 +1998,293 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
 
         live_view.stop().await;
     });
+}
+
+#[test]
+fn malformed_open_does_not_burn_grant() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(None);
+        let provider: Arc<dyn WatchedSessions> = Arc::new(SingleSessionProvider {
+            tabs: tabs_rx.clone(),
+            pause: pause_rx,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::new(Arc::from([provider]), &owner, clock);
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        let grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec!["https://app.example".to_owned()],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant.session_id, session());
+
+        let make_channel = || Channel {
+            origin: Some("https://app.example".to_owned()),
+            origin_matches_daemon: false,
+            ..viewer_channel(&live_view, clock, "viewer", ViewerRole::Operator)
+        };
+
+        let (bad_sock, mut bad_viewer) = socket();
+        let bad_serve = super::serve(make_channel(), bad_sock, std::future::pending());
+        let bad_drive = async {
+            bad_viewer.say(&json!({
+                "kind": "open",
+                "token": grant.token.expose(),
+                "session": session().0,
+                "screen": "not-an-object"
+            }));
+            let err = bad_viewer.hear().await;
+            assert!(err.get("error").is_some(), "expected error frame: {err}");
+        };
+        let (bad_res, ()) = tokio::join!(bad_serve, bad_drive);
+        assert_eq!(bad_res, Ok(()));
+
+        // Subsequent valid open with the same grant token must still succeed.
+        let (ok_sock, mut ok_viewer) = socket();
+        let ok_serve = super::serve(make_channel(), ok_sock, std::future::pending());
+        let ok_drive = async {
+            ok_viewer.say(&open(grant.token.expose()));
+            let opened = hear_kind(&mut ok_viewer, "opened").await;
+            assert_eq!(opened["session"], session().0);
+            drop(ok_viewer);
+        };
+        let (ok_res, ()) = tokio::join!(ok_serve, ok_drive);
+        assert_eq!(ok_res, Ok(()));
+
+        live_view.stop().await;
+    });
+}
+
+#[test]
+fn active_grant_cap_refuses_excess_grants() {
+    use super::grants::MAX_ACTIVE_GRANTS;
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(None);
+        let provider: Arc<dyn WatchedSessions> = Arc::new(SingleSessionProvider {
+            tabs: tabs_rx.clone(),
+            pause: pause_rx,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::new(Arc::from([provider]), &owner, clock);
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        let mut issued_ids = Vec::with_capacity(MAX_ACTIVE_GRANTS);
+        for _ in 0..MAX_ACTIVE_GRANTS {
+            let g = live_view
+                .grants()
+                .issue(
+                    session(),
+                    None,
+                    tabs_rx.clone(),
+                    LiveViewGrantMode::View,
+                    Duration::from_secs(60),
+                    vec![],
+                    "ws://127.0.0.1:7878/live-view".to_owned(),
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            issued_ids.push(g.id);
+        }
+        let overflow = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await;
+        assert!(overflow.is_err(), "expected active grant cap refusal");
+
+        assert!(
+            live_view
+                .grants()
+                .revoke(&session(), &issued_ids[0], actor.clone())
+                .await
+        );
+        let after_revoke = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await;
+        assert!(after_revoke.is_ok(), "{after_revoke:?}");
+
+        live_view.stop().await;
+    });
+}
+
+struct SingleSessionProvider {
+    tabs: watch::Receiver<Vec<PageId>>,
+    pause: watch::Receiver<Option<super::WatchedPause>>,
+}
+
+impl WatchedSessions for SingleSessionProvider {
+    fn watch(&self, s: &SessionId) -> Option<WatchedSession> {
+        if *s != session() {
+            return None;
+        }
+        let (_tx, rx) = mpsc::unbounded_channel();
+        Some(WatchedSession {
+            tabs: self.tabs.clone(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.clone(),
+            pause_responder: None,
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
+        })
+    }
+}
+
+#[test]
+fn observer_records_control_taken_on_both_take_and_force() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs_tx, _tabs_rx) = watch::channel(vec![page("p1")]);
+        let (pause_tx, _pause_rx) = watch::channel(None);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs: tabs_tx,
+            pause: pause_tx.clone(),
+            responder: Arc::new(HandBackResponder {
+                allow_resume: Arc::new(Mutex::new(true)),
+                pause: pause_tx,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+            observer: Arc::new(RecordingObserver(Arc::clone(&events))),
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::new(Arc::from([provider]), &owner, clock);
+
+        let (s1, mut v1) = socket();
+        let (s2, mut v2) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let serve2 = super::serve(
+            viewer_channel(&live_view, clock, "operator", ViewerRole::Operator),
+            s2,
+            std::future::pending(),
+        );
+        let drive = async {
+            v1.say(&open(TOKEN));
+            let _ = hear_kind(&mut v1, "opened").await;
+            v2.say(&open(TOKEN));
+            let _ = hear_kind(&mut v2, "opened").await;
+
+            // 1. Force from Free triggers observer.control_taken("operator").
+            v2.say(&json!({ "kind": "control", "act": "force" }));
+            let ctrl = hear_kind(&mut v2, "control").await;
+            assert_eq!(ctrl["holder"], "you");
+            v2.say(&json!({ "kind": "control", "act": "hand_back" }));
+            let _ = hear_kind(&mut v2, "control").await;
+
+            // 2. Take from Free triggers observer.control_taken("alice").
+            v1.say(&json!({ "kind": "control", "act": "take" }));
+            let _ = hear_kind(&mut v1, "control_result").await;
+            let _ = hear_kind(&mut v1, "control").await;
+
+            // 3. Force from Held triggers observer.control_taken("operator").
+            v2.say(&json!({ "kind": "control", "act": "force" }));
+            let _ = hear_kind(&mut v2, "control").await;
+            drop(v1);
+            drop(v2);
+        };
+        let (r1, r2, ()) = tokio::join!(serve1, serve2, drive);
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(()));
+        live_view.stop().await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "taken:operator",
+                "released",
+                "taken:alice",
+                "taken:operator",
+                "released",
+            ]
+        );
+    });
+}
+
+#[test]
+fn fuzz_viewer_message_exercises_production_open_and_grant_paths() {
+    let valid_daemon = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-token",
+        "session": "s1",
+        "screen": { "width": 800, "height": 600, "device_pixel_ratio": 1.0 }
+    }))
+    .unwrap();
+    let valid_grant = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-grant-token",
+        "session": "s1",
+        "screen": { "width": 800, "height": 600, "device_pixel_ratio": 1.0 }
+    }))
+    .unwrap();
+    let malformed_grant = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-grant-token",
+        "session": "s1",
+        "screen": "bad"
+    }))
+    .unwrap();
+    super::fuzz_viewer_message(&valid_daemon);
+    super::fuzz_viewer_message(&valid_grant);
+    super::fuzz_viewer_message(&malformed_grant);
+    super::fuzz_viewer_message(b"not json at all");
 }
 
 mod live_view_viewer_message {

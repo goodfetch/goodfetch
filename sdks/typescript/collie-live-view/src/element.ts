@@ -141,6 +141,7 @@ export class GoodfetchLiveViewElement extends BaseElement {
   #connected = false;
   #connectScheduled = false;
   #renderingFrame = false;
+  #renderGeneration = 0;
 
   constructor() {
     super();
@@ -229,10 +230,14 @@ export class GoodfetchLiveViewElement extends BaseElement {
     if (url === "" || session === "" || token === "") {
       return;
     }
+    this.#renderGeneration += 1;
+    this.#renderingFrame = false;
+    this.#controlHolder = "automation";
     if (this.#channel !== null) {
       this.#channel.disconnect();
       this.#channel = null;
     }
+    this.#updateUi();
     const channel = new LiveViewChannel({
       url,
       session,
@@ -248,11 +253,15 @@ export class GoodfetchLiveViewElement extends BaseElement {
 
   /** Disconnects the active Live view channel if open. */
   disconnect(): void {
+    this.#renderGeneration += 1;
+    this.#renderingFrame = false;
+    this.#controlHolder = "automation";
     const channel = this.#channel;
     this.#channel = null;
     if (channel !== null) {
       channel.disconnect();
     }
+    this.#updateUi();
   }
 
   /** Requests control of the Session. */
@@ -414,10 +423,14 @@ export class GoodfetchLiveViewElement extends BaseElement {
       return;
     }
     this.#renderingFrame = true;
+    const generation = this.#renderGeneration;
     const img = new Image();
     img.addEventListener(
       "load",
       () => {
+        if (generation !== this.#renderGeneration || this.#channel !== channel) {
+          return;
+        }
         this.#renderingFrame = false;
         const targetWidth = Math.max(1, Math.round(width));
         const targetHeight = Math.max(1, Math.round(height));
@@ -426,15 +439,18 @@ export class GoodfetchLiveViewElement extends BaseElement {
           canvas.height = targetHeight;
         }
         ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-        this.#channel?.acknowledge(frame);
+        channel.acknowledge(frame);
       },
       { once: true },
     );
     img.addEventListener(
       "error",
       () => {
+        if (generation !== this.#renderGeneration || this.#channel !== channel) {
+          return;
+        }
         this.#renderingFrame = false;
-        this.#channel?.acknowledge(frame);
+        channel.acknowledge(frame);
       },
       { once: true },
     );

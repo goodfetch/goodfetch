@@ -23,21 +23,21 @@ export type LiveViewConnectionStatus = "connecting" | "connected" | "disconnecte
 /** Payload of a `goodfetch-connection` event. */
 export interface LiveViewConnectionEventDetail {
   readonly status: LiveViewConnectionStatus;
-  readonly session?: string;
-  readonly tier?: LiveViewTier;
-  readonly reason?: LiveViewEnd;
-  readonly error?: LiveViewErrorObject;
+  readonly session?: string | undefined;
+  readonly tier?: LiveViewTier | undefined;
+  readonly reason?: LiveViewEnd | undefined;
+  readonly error?: LiveViewErrorObject | undefined;
 }
 
 /** Payload of a `goodfetch-control` event. */
 export interface LiveViewControlEventDetail {
   readonly holder: LiveViewControl;
-  readonly holderName?: string;
-  readonly outcome?: LiveViewControlOutcome;
-  readonly requester?: string;
-  readonly requestEnded?: LiveViewControlRequestEnd;
-  readonly idleWarning?: boolean;
-  readonly releasedReason?: LiveViewReleaseReason;
+  readonly holderName?: string | undefined;
+  readonly outcome?: LiveViewControlOutcome | undefined;
+  readonly requester?: string | undefined;
+  readonly requestEnded?: LiveViewControlRequestEnd | undefined;
+  readonly idleWarning?: boolean | undefined;
+  readonly releasedReason?: LiveViewReleaseReason | undefined;
 }
 
 /** Payload of a `goodfetch-session` event. */
@@ -74,9 +74,169 @@ export interface LiveViewChannelOptions {
   readonly session: string;
   readonly token: string;
   readonly screen: LiveViewScreen;
-  readonly onConnection?: (detail: LiveViewConnectionEventDetail) => void;
-  readonly onControl?: (detail: LiveViewControlEventDetail) => void;
-  readonly onSession?: (detail: LiveViewSessionEventDetail) => void;
+  readonly onConnection?: ((detail: LiveViewConnectionEventDetail) => void) | undefined;
+  readonly onControl?: ((detail: LiveViewControlEventDetail) => void) | undefined;
+  readonly onSession?: ((detail: LiveViewSessionEventDetail) => void) | undefined;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isConnectionStatus(value: unknown): value is LiveViewConnectionStatus {
+  return (
+    value === "connecting" || value === "connected" || value === "disconnected" || value === "error"
+  );
+}
+
+function isTierValue(value: unknown): value is LiveViewTier {
+  return value === "window" || value === "screencast";
+}
+
+function isEndValue(value: unknown): value is LiveViewEnd {
+  return (
+    value === "session_closed" ||
+    value === "capture_lost" ||
+    value === "daemon_stopping" ||
+    value === "grant_expired" ||
+    value === "grant_revoked"
+  );
+}
+
+function isControlValue(value: unknown): value is LiveViewControl {
+  return value === "automation" || value === "waiting" || value === "you" || value === "another";
+}
+
+function isControlOutcomeValue(value: unknown): value is LiveViewControlOutcome {
+  if (!isObjectRecord(value)) {
+    return false;
+  }
+  if (value["status"] === "granted") {
+    return true;
+  }
+  return (
+    value["status"] === "queued" &&
+    typeof value["holder"] === "string" &&
+    (value["pendingRequester"] === undefined || typeof value["pendingRequester"] === "string")
+  );
+}
+
+function isControlRequestEndValue(value: unknown): value is LiveViewControlRequestEnd {
+  return value === "denied" || value === "dropped";
+}
+
+function isReleaseReasonValue(value: unknown): value is LiveViewReleaseReason {
+  return (
+    value === "idle" || value === "forced" || value === "granted" || value === "pause_resolved"
+  );
+}
+
+function isErrorObjectValue(value: unknown): value is LiveViewErrorObject {
+  return (
+    isObjectRecord(value) &&
+    typeof value["code"] === "string" &&
+    typeof value["message"] === "string"
+  );
+}
+
+function isTabValue(value: unknown): value is LiveViewTab {
+  return (
+    isObjectRecord(value) &&
+    typeof value["page"] === "string" &&
+    typeof value["paused"] === "boolean"
+  );
+}
+
+function isPauseOriginValue(value: unknown): boolean {
+  if (!isObjectRecord(value)) {
+    return false;
+  }
+  if (value["by"] === "program" || value["by"] === "agent") {
+    return true;
+  }
+  return (
+    value["by"] === "engine" &&
+    (value["step"] === "login_recovery" ||
+      value["step"] === "challenge_ladder" ||
+      value["step"] === "approval" ||
+      value["step"] === "browser_offline")
+  );
+}
+
+function isPauseStateValue(value: unknown): value is LiveViewPauseState {
+  if (!isObjectRecord(value) || typeof value["id"] !== "string") {
+    return false;
+  }
+  return (
+    (value["page"] === undefined || typeof value["page"] === "string") &&
+    (value["reason"] === undefined || typeof value["reason"] === "string") &&
+    (value["until"] === undefined || typeof value["until"] === "string") &&
+    (value["raisedBy"] === undefined || isPauseOriginValue(value["raisedBy"])) &&
+    (value["since"] === undefined || typeof value["since"] === "string") &&
+    (value["deadline"] === undefined || typeof value["deadline"] === "string")
+  );
+}
+
+/** Validates an untrusted `goodfetch-connection` CustomEvent detail payload. */
+export function isLiveViewConnectionDetail(value: unknown): value is LiveViewConnectionEventDetail {
+  if (!isObjectRecord(value) || !isConnectionStatus(value["status"])) {
+    return false;
+  }
+  return (
+    (value["session"] === undefined || typeof value["session"] === "string") &&
+    (value["tier"] === undefined || isTierValue(value["tier"])) &&
+    (value["reason"] === undefined || isEndValue(value["reason"])) &&
+    (value["error"] === undefined || isErrorObjectValue(value["error"]))
+  );
+}
+
+/** Validates an untrusted `goodfetch-control` CustomEvent detail payload. */
+export function isLiveViewControlDetail(value: unknown): value is LiveViewControlEventDetail {
+  if (!isObjectRecord(value) || !isControlValue(value["holder"])) {
+    return false;
+  }
+  return (
+    (value["holderName"] === undefined || typeof value["holderName"] === "string") &&
+    (value["outcome"] === undefined || isControlOutcomeValue(value["outcome"])) &&
+    (value["requester"] === undefined || typeof value["requester"] === "string") &&
+    (value["requestEnded"] === undefined || isControlRequestEndValue(value["requestEnded"])) &&
+    (value["idleWarning"] === undefined || typeof value["idleWarning"] === "boolean") &&
+    (value["releasedReason"] === undefined || isReleaseReasonValue(value["releasedReason"]))
+  );
+}
+
+/** Validates an untrusted `goodfetch-session` CustomEvent detail payload. */
+export function isLiveViewSessionDetail(value: unknown): value is LiveViewSessionEventDetail {
+  if (!isObjectRecord(value) || typeof value["kind"] !== "string") {
+    return false;
+  }
+  switch (value["kind"]) {
+    case "frame":
+      return (
+        typeof value["frame"] === "number" &&
+        Number.isFinite(value["frame"]) &&
+        typeof value["page"] === "string" &&
+        typeof value["width"] === "number" &&
+        Number.isFinite(value["width"]) &&
+        typeof value["height"] === "number" &&
+        Number.isFinite(value["height"]) &&
+        typeof value["data"] === "string"
+      );
+    case "tabs":
+      return (
+        Array.isArray(value["tabs"]) &&
+        value["tabs"].every(isTabValue) &&
+        (value["shown"] === null || typeof value["shown"] === "string")
+      );
+    case "tier":
+      return isTierValue(value["tier"]);
+    case "pause":
+      return value["pause"] === null || isPauseStateValue(value["pause"]);
+    case "ended":
+      return isEndValue(value["reason"]);
+    default:
+      return false;
+  }
 }
 
 const MAX_REDIRECTS = 3;
@@ -125,6 +285,9 @@ export class LiveViewChannel {
       return;
     }
     this.#closing = false;
+    this.#redirects = 0;
+    this.#holder = "automation";
+    this.#holderName = undefined;
     this.#endedReason = undefined;
     this.#openSocket(this.#url, this.#token);
   }
@@ -254,6 +417,7 @@ export class LiveViewChannel {
   #handleMessage(socket: WebSocket, message: LiveViewEngineMessage): void {
     switch (message.kind) {
       case "opened":
+        this.#redirects = 0;
         this.#setStatus({
           status: "connected",
           session: message.session,

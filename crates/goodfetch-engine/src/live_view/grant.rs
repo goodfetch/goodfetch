@@ -113,92 +113,93 @@ impl GrantTransition {
 /// The single pure transition function for a Live view grant (ADR 0128;
 /// issue 1014).
 pub(crate) fn transition(state: GrantState, event: GrantEvent) -> GrantTransition {
-    match (state, event) {
-        // --- Issued ---
-        (GrantState::Issued, GrantEvent::Open) => GrantTransition::ok(
-            GrantState::Open,
-            vec![GrantEffect::AdmitChannel, GrantEffect::AuditOpened],
-        ),
-        (GrantState::Issued, GrantEvent::OpenBadOrigin) => {
-            GrantTransition::refused(GrantState::Issued, LiveViewGrantRefusalReason::Origin)
-        }
-        (GrantState::Issued, GrantEvent::Close) => GrantTransition::noop(GrantState::Issued),
-        (GrantState::Issued, GrantEvent::Revoke | GrantEvent::SessionEnded) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Revoked),
-            vec![GrantEffect::AuditEnded(GrantEndReason::Revoked)],
-        ),
-        (GrantState::Issued, GrantEvent::Expire) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Expired),
-            vec![GrantEffect::AuditEnded(GrantEndReason::Expired)],
-        ),
-
-        // --- Open ---
-        (GrantState::Open, GrantEvent::Open | GrantEvent::OpenBadOrigin) => {
-            GrantTransition::refused(GrantState::Open, LiveViewGrantRefusalReason::Used)
-        }
-        (GrantState::Open, GrantEvent::Close) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Used),
-            vec![GrantEffect::AuditEnded(GrantEndReason::Used)],
-        ),
-        (GrantState::Open, GrantEvent::Revoke) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Revoked),
-            vec![
-                GrantEffect::CloseChannel(LiveViewEnd::GrantRevoked),
-                GrantEffect::AuditEnded(GrantEndReason::Revoked),
-            ],
-        ),
-        (GrantState::Open, GrantEvent::SessionEnded) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Revoked),
-            vec![
-                GrantEffect::CloseChannel(LiveViewEnd::SessionClosed),
-                GrantEffect::AuditEnded(GrantEndReason::Revoked),
-            ],
-        ),
-        (GrantState::Open, GrantEvent::Expire) => GrantTransition::ok(
-            GrantState::Ended(GrantEndReason::Expired),
-            vec![
-                GrantEffect::CloseChannel(LiveViewEnd::GrantExpired),
-                GrantEffect::AuditEnded(GrantEndReason::Expired),
-            ],
-        ),
-
-        // --- Ended(Used) ---
-        (GrantState::Ended(GrantEndReason::Used), GrantEvent::Open | GrantEvent::OpenBadOrigin) => {
-            GrantTransition::refused(
+    match state {
+        GrantState::Issued => match event {
+            GrantEvent::Open => GrantTransition::ok(
+                GrantState::Open,
+                vec![GrantEffect::AdmitChannel, GrantEffect::AuditOpened],
+            ),
+            GrantEvent::OpenBadOrigin => {
+                GrantTransition::refused(GrantState::Issued, LiveViewGrantRefusalReason::Origin)
+            }
+            GrantEvent::Close => GrantTransition::noop(GrantState::Issued),
+            GrantEvent::Revoke | GrantEvent::SessionEnded => GrantTransition::ok(
+                GrantState::Ended(GrantEndReason::Revoked),
+                vec![GrantEffect::AuditEnded(GrantEndReason::Revoked)],
+            ),
+            GrantEvent::Expire => GrantTransition::ok(
+                GrantState::Ended(GrantEndReason::Expired),
+                vec![GrantEffect::AuditEnded(GrantEndReason::Expired)],
+            ),
+        },
+        GrantState::Open => match event {
+            GrantEvent::Open | GrantEvent::OpenBadOrigin => {
+                GrantTransition::refused(GrantState::Open, LiveViewGrantRefusalReason::Used)
+            }
+            GrantEvent::Close => GrantTransition::ok(
                 GrantState::Ended(GrantEndReason::Used),
-                LiveViewGrantRefusalReason::Used,
-            )
-        }
-        (
-            GrantState::Ended(GrantEndReason::Used),
-            GrantEvent::Close | GrantEvent::Revoke | GrantEvent::SessionEnded | GrantEvent::Expire,
-        ) => GrantTransition::noop(GrantState::Ended(GrantEndReason::Used)),
-
-        // --- Ended(Revoked) ---
-        (
-            GrantState::Ended(GrantEndReason::Revoked),
-            GrantEvent::Open | GrantEvent::OpenBadOrigin,
-        ) => GrantTransition::refused(
-            GrantState::Ended(GrantEndReason::Revoked),
-            LiveViewGrantRefusalReason::Revoked,
-        ),
-        (
-            GrantState::Ended(GrantEndReason::Revoked),
-            GrantEvent::Close | GrantEvent::Revoke | GrantEvent::SessionEnded | GrantEvent::Expire,
-        ) => GrantTransition::noop(GrantState::Ended(GrantEndReason::Revoked)),
-
-        // --- Ended(Expired) ---
-        (
-            GrantState::Ended(GrantEndReason::Expired),
-            GrantEvent::Open | GrantEvent::OpenBadOrigin,
-        ) => GrantTransition::refused(
-            GrantState::Ended(GrantEndReason::Expired),
-            LiveViewGrantRefusalReason::Expired,
-        ),
-        (
-            GrantState::Ended(GrantEndReason::Expired),
-            GrantEvent::Close | GrantEvent::Revoke | GrantEvent::SessionEnded | GrantEvent::Expire,
-        ) => GrantTransition::noop(GrantState::Ended(GrantEndReason::Expired)),
+                vec![GrantEffect::AuditEnded(GrantEndReason::Used)],
+            ),
+            GrantEvent::Revoke => GrantTransition::ok(
+                GrantState::Ended(GrantEndReason::Revoked),
+                vec![
+                    GrantEffect::CloseChannel(LiveViewEnd::GrantRevoked),
+                    GrantEffect::AuditEnded(GrantEndReason::Revoked),
+                ],
+            ),
+            GrantEvent::SessionEnded => GrantTransition::ok(
+                GrantState::Ended(GrantEndReason::Revoked),
+                vec![
+                    GrantEffect::CloseChannel(LiveViewEnd::SessionClosed),
+                    GrantEffect::AuditEnded(GrantEndReason::Revoked),
+                ],
+            ),
+            GrantEvent::Expire => GrantTransition::ok(
+                GrantState::Ended(GrantEndReason::Expired),
+                vec![
+                    GrantEffect::CloseChannel(LiveViewEnd::GrantExpired),
+                    GrantEffect::AuditEnded(GrantEndReason::Expired),
+                ],
+            ),
+        },
+        GrantState::Ended(reason) => match reason {
+            GrantEndReason::Used => match event {
+                GrantEvent::Open | GrantEvent::OpenBadOrigin => GrantTransition::refused(
+                    GrantState::Ended(GrantEndReason::Used),
+                    LiveViewGrantRefusalReason::Used,
+                ),
+                GrantEvent::Close
+                | GrantEvent::Revoke
+                | GrantEvent::SessionEnded
+                | GrantEvent::Expire => {
+                    GrantTransition::noop(GrantState::Ended(GrantEndReason::Used))
+                }
+            },
+            GrantEndReason::Revoked => match event {
+                GrantEvent::Open | GrantEvent::OpenBadOrigin => GrantTransition::refused(
+                    GrantState::Ended(GrantEndReason::Revoked),
+                    LiveViewGrantRefusalReason::Revoked,
+                ),
+                GrantEvent::Close
+                | GrantEvent::Revoke
+                | GrantEvent::SessionEnded
+                | GrantEvent::Expire => {
+                    GrantTransition::noop(GrantState::Ended(GrantEndReason::Revoked))
+                }
+            },
+            GrantEndReason::Expired => match event {
+                GrantEvent::Open | GrantEvent::OpenBadOrigin => GrantTransition::refused(
+                    GrantState::Ended(GrantEndReason::Expired),
+                    LiveViewGrantRefusalReason::Expired,
+                ),
+                GrantEvent::Close
+                | GrantEvent::Revoke
+                | GrantEvent::SessionEnded
+                | GrantEvent::Expire => {
+                    GrantTransition::noop(GrantState::Ended(GrantEndReason::Expired))
+                }
+            },
+        },
     }
 }
 

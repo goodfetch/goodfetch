@@ -486,7 +486,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": { fields: { "usage_kind": "usageKind" } },
     "LimitUsage": { fields: { "limit": ["limit", { type: "Limit" }], "managed_major": "managedMajor", "period_started_at": ["periodStartedAt", "time"], "resets_at": ["resetsAt", "time"] } },
     "ListField": { fields: { "list": ["list", { type: "ValueField" }] } },
-    "LiveViewGrant": { fields: { "expires_at": ["expiresAt", "time"] } },
+    "LiveViewGrant": { fields: { "expires_at": ["expiresAt", "time"], "session_id": "sessionId" } },
     "Locator": { fields: { "page_id": "pageId", "steps": ["steps", { items: { type: "LocatorStep" } }] } },
     "LocatorEvaluateAllParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LocatorQuery": { fields: { "steps": ["steps", { items: { type: "LocatorStep" } }] } },

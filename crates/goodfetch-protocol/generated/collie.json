@@ -8191,6 +8191,11 @@
           "arrived_in": "0.1",
           "description": "The grant's identifier, passed to `session.revoke_live_view`."
         },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session this grant opens, passed as `session` to `<goodfetch-live-view>`."
+        },
         "token": {
           "arrived_in": "0.1",
           "description": "The single-use secret token sent in the channel's `open` message.",
@@ -8204,6 +8209,7 @@
       },
       "required": [
         "id",
+        "session_id",
         "token",
         "url",
         "expires_at"

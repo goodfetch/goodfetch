@@ -22,6 +22,7 @@ const grant = await session.grantLiveView("control", 60_000, {
 
 strictEqual(GOODFETCH_LIVE_VIEW_TAG, "goodfetch-live-view");
 strictEqual(grant.url.endsWith("/live-view"), true);
+strictEqual(grant.sessionId.length > 0, true);
 
 await session.revokeLiveView(grant.id);
 await run.finish();

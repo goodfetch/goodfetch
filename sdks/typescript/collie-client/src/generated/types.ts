@@ -8219,6 +8219,10 @@ export interface LiveViewGrant {
    */
   id: LiveViewGrantId;
   /**
+   * The Session this grant opens, passed as `session` to `<goodfetch-live-view>`.
+   */
+  sessionId: SessionId;
+  /**
    * The single-use secret token sent in the channel's `open` message.
    */
   token: string;

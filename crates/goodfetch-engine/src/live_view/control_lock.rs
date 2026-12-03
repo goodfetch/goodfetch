@@ -198,8 +198,6 @@ pub(crate) enum ControlEffect {
     DropInput,
     /// Restarts the idle-warning and idle-release timers.
     RestartIdleTimers,
-    /// Stops the Consent prompt runner for the Session (ADR 0048).
-    StopConsentRunner,
     /// Runs the Page check and ends a program's pause as "Done" (ADR 0092).
     RunPageCheckAndEndPause,
     /// Leaves the Session in *waiting*, never returning control to automation.
@@ -257,207 +255,202 @@ impl Transition {
     reason = "ADR 0128 requires one exhaustive transition function covering every (state, event) pair without wildcard arms"
 )]
 pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Transition {
-    match (state, event) {
-        // --- Free ---
-        (ControlLockState::Free, ControlLockEvent::Take(p)) => Transition::ok(
-            ControlLockState::Held(p.clone()),
-            vec![
-                ControlEffect::TakeReply {
-                    to: p.clone(),
-                    outcome: TakeOutcome::Granted,
-                },
-                ControlEffect::StopConsentRunner,
-                ControlEffect::Audit(ControlAudit::Taken {
-                    holder: p,
-                    forced: false,
-                }),
-            ],
-        ),
-        (ControlLockState::Free, ControlLockEvent::Force(o)) => Transition::ok(
-            ControlLockState::Held(o.clone()),
-            vec![ControlEffect::Audit(ControlAudit::Taken {
-                holder: o,
-                forced: true,
-            })],
-        ),
-        (ControlLockState::Free, ControlLockEvent::Input(_)) => {
-            Transition::ok(ControlLockState::Free, vec![ControlEffect::DropInput])
-        }
-        (
-            ControlLockState::Free,
+    match state {
+        ControlLockState::Free => match event {
+            ControlLockEvent::Take(p) => Transition::ok(
+                ControlLockState::Held(p.clone()),
+                vec![
+                    ControlEffect::TakeReply {
+                        to: p.clone(),
+                        outcome: TakeOutcome::Granted,
+                    },
+                    ControlEffect::Audit(ControlAudit::Taken {
+                        holder: p,
+                        forced: false,
+                    }),
+                ],
+            ),
+            ControlLockEvent::Force(o) => Transition::ok(
+                ControlLockState::Held(o.clone()),
+                vec![ControlEffect::Audit(ControlAudit::Taken {
+                    holder: o,
+                    forced: true,
+                })],
+            ),
+            ControlLockEvent::Input(_) => {
+                Transition::ok(ControlLockState::Free, vec![ControlEffect::DropInput])
+            }
+            ControlLockEvent::SessionEnded => Transition::noop(ControlLockState::Ended),
             ControlLockEvent::Answer { .. }
             | ControlLockEvent::RequestTimeout
             | ControlLockEvent::IdleWarning
             | ControlLockEvent::IdleRelease
             | ControlLockEvent::HandBack(_)
             | ControlLockEvent::PauseResolved
-            | ControlLockEvent::ViewerLeft(_),
-        ) => Transition::noop(ControlLockState::Free),
+            | ControlLockEvent::ViewerLeft(_) => Transition::noop(ControlLockState::Free),
+        },
 
-        // --- Held(h) ---
-        (ControlLockState::Held(h), ControlLockEvent::Take(p)) => {
-            if p == h {
-                Transition::ok(
-                    ControlLockState::Held(h),
-                    vec![ControlEffect::TakeReply {
-                        to: p,
-                        outcome: TakeOutcome::Granted,
-                    }],
-                )
-            } else {
-                Transition::ok(
-                    ControlLockState::Contested {
-                        holder: h.clone(),
-                        requester: p.clone(),
-                    },
-                    vec![
-                        ControlEffect::TakeReply {
-                            to: p.clone(),
-                            outcome: TakeOutcome::Queued {
-                                holder: h.clone(),
-                                pending_requester: None,
+        ControlLockState::Held(h) => match event {
+            ControlLockEvent::Take(p) => {
+                if p == h {
+                    Transition::ok(
+                        ControlLockState::Held(h),
+                        vec![ControlEffect::TakeReply {
+                            to: p,
+                            outcome: TakeOutcome::Granted,
+                        }],
+                    )
+                } else {
+                    Transition::ok(
+                        ControlLockState::Contested {
+                            holder: h.clone(),
+                            requester: p.clone(),
+                        },
+                        vec![
+                            ControlEffect::TakeReply {
+                                to: p.clone(),
+                                outcome: TakeOutcome::Queued {
+                                    holder: h.clone(),
+                                    pending_requester: None,
+                                },
                             },
-                        },
-                        ControlEffect::ShowRequest {
-                            to: h,
-                            requester: p,
-                        },
-                    ],
-                )
+                            ControlEffect::ShowRequest {
+                                to: h,
+                                requester: p,
+                            },
+                        ],
+                    )
+                }
             }
-        }
-        (ControlLockState::Held(h), ControlLockEvent::Force(o)) => Transition::ok(
-            ControlLockState::Held(o.clone()),
-            vec![
-                ControlEffect::Released {
-                    to: h,
-                    reason: LiveViewReleaseReason::Forced,
-                },
-                ControlEffect::Audit(ControlAudit::Taken {
-                    holder: o,
-                    forced: true,
-                }),
-            ],
-        ),
-        (ControlLockState::Held(h), ControlLockEvent::Input(p)) => {
-            if p == h {
+            ControlLockEvent::Force(o) => Transition::ok(
+                ControlLockState::Held(o.clone()),
+                vec![
+                    ControlEffect::Released {
+                        to: h,
+                        reason: LiveViewReleaseReason::Forced,
+                    },
+                    ControlEffect::Audit(ControlAudit::Taken {
+                        holder: o,
+                        forced: true,
+                    }),
+                ],
+            ),
+            ControlLockEvent::Input(p) => {
+                if p == h {
+                    Transition::ok(
+                        ControlLockState::Held(h),
+                        vec![
+                            ControlEffect::DispatchInput { by: p },
+                            ControlEffect::RestartIdleTimers,
+                        ],
+                    )
+                } else {
+                    Transition::ok(ControlLockState::Held(h), vec![ControlEffect::DropInput])
+                }
+            }
+            ControlLockEvent::IdleWarning => {
+                let to = h.clone();
                 Transition::ok(
                     ControlLockState::Held(h),
-                    vec![
-                        ControlEffect::DispatchInput { by: p },
-                        ControlEffect::RestartIdleTimers,
-                    ],
+                    vec![ControlEffect::IdleWarning { to }],
                 )
-            } else {
-                Transition::ok(ControlLockState::Held(h), vec![ControlEffect::DropInput])
             }
-        }
-        (ControlLockState::Held(h), ControlLockEvent::IdleWarning) => {
-            let to = h.clone();
-            Transition::ok(
-                ControlLockState::Held(h),
-                vec![ControlEffect::IdleWarning { to }],
-            )
-        }
-        (ControlLockState::Held(h), ControlLockEvent::IdleRelease) => Transition::ok(
-            ControlLockState::Free,
-            vec![
-                ControlEffect::Released {
-                    to: h,
-                    reason: LiveViewReleaseReason::Idle,
-                },
-                ControlEffect::ReturnToWaiting,
-            ],
-        ),
-        (ControlLockState::Held(h), ControlLockEvent::HandBack(p)) => {
-            if p == h {
-                Transition::ok(
-                    ControlLockState::Free,
-                    vec![
-                        ControlEffect::RunPageCheckAndEndPause,
-                        ControlEffect::Audit(ControlAudit::HandedBack { holder: h }),
-                    ],
-                )
-            } else {
-                Transition::refused(ControlLockState::Held(h), ControlRefusal::PermissionDenied)
+            ControlLockEvent::IdleRelease => Transition::ok(
+                ControlLockState::Free,
+                vec![
+                    ControlEffect::Released {
+                        to: h,
+                        reason: LiveViewReleaseReason::Idle,
+                    },
+                    ControlEffect::ReturnToWaiting,
+                ],
+            ),
+            ControlLockEvent::HandBack(p) => {
+                if p == h {
+                    Transition::ok(
+                        ControlLockState::Free,
+                        vec![
+                            ControlEffect::RunPageCheckAndEndPause,
+                            ControlEffect::Audit(ControlAudit::HandedBack { holder: h }),
+                        ],
+                    )
+                } else {
+                    Transition::refused(ControlLockState::Held(h), ControlRefusal::PermissionDenied)
+                }
             }
-        }
-        (ControlLockState::Held(h), ControlLockEvent::PauseResolved) => Transition::ok(
-            ControlLockState::Free,
-            vec![
-                ControlEffect::Released {
-                    to: h,
-                    reason: LiveViewReleaseReason::PauseResolved,
-                },
-                ControlEffect::ResumeAutomation,
-            ],
-        ),
-        (ControlLockState::Held(h), ControlLockEvent::ViewerLeft(p)) => {
-            if p == h {
-                Transition::ok(ControlLockState::Free, vec![ControlEffect::ReturnToWaiting])
-            } else {
+            ControlLockEvent::PauseResolved => Transition::ok(
+                ControlLockState::Free,
+                vec![
+                    ControlEffect::Released {
+                        to: h,
+                        reason: LiveViewReleaseReason::PauseResolved,
+                    },
+                    ControlEffect::ResumeAutomation,
+                ],
+            ),
+            ControlLockEvent::ViewerLeft(p) => {
+                if p == h {
+                    Transition::ok(ControlLockState::Free, vec![ControlEffect::ReturnToWaiting])
+                } else {
+                    Transition::noop(ControlLockState::Held(h))
+                }
+            }
+            ControlLockEvent::SessionEnded => Transition::noop(ControlLockState::Ended),
+            ControlLockEvent::Answer { .. } | ControlLockEvent::RequestTimeout => {
                 Transition::noop(ControlLockState::Held(h))
             }
-        }
-        (
-            ControlLockState::Held(h),
-            ControlLockEvent::Answer { .. } | ControlLockEvent::RequestTimeout,
-        ) => Transition::noop(ControlLockState::Held(h)),
+        },
 
-        // --- Contested(h, r) ---
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::Take(p)) => {
-            if p == holder {
-                Transition::ok(
-                    ControlLockState::Contested { holder, requester },
-                    vec![ControlEffect::TakeReply {
-                        to: p,
-                        outcome: TakeOutcome::Granted,
-                    }],
-                )
-            } else {
-                let outcome = TakeOutcome::Queued {
-                    holder: holder.clone(),
-                    pending_requester: Some(requester.clone()),
-                };
-                Transition::ok(
-                    ControlLockState::Contested { holder, requester },
-                    vec![ControlEffect::TakeReply { to: p, outcome }],
-                )
-            }
-        }
-        (
-            ControlLockState::Contested { holder, requester },
-            ControlLockEvent::Answer { by, decision },
-        ) => {
-            if by == holder {
-                match decision {
-                    ControlDecision::Grant => Transition::ok(
-                        ControlLockState::Held(requester.clone()),
-                        vec![
-                            ControlEffect::Released {
-                                to: holder,
-                                reason: LiveViewReleaseReason::Granted,
-                            },
-                            ControlEffect::Granted {
-                                to: requester.clone(),
-                            },
-                            ControlEffect::Audit(ControlAudit::Taken {
-                                holder: requester,
-                                forced: false,
-                            }),
-                        ],
-                    ),
-                    ControlDecision::Deny => Transition::ok(
-                        ControlLockState::Held(holder),
-                        vec![ControlEffect::RequestDenied { to: requester }],
-                    ),
+        ControlLockState::Contested { holder, requester } => match event {
+            ControlLockEvent::Take(p) => {
+                if p == holder {
+                    Transition::ok(
+                        ControlLockState::Contested { holder, requester },
+                        vec![ControlEffect::TakeReply {
+                            to: p,
+                            outcome: TakeOutcome::Granted,
+                        }],
+                    )
+                } else {
+                    let outcome = TakeOutcome::Queued {
+                        holder: holder.clone(),
+                        pending_requester: Some(requester.clone()),
+                    };
+                    Transition::ok(
+                        ControlLockState::Contested { holder, requester },
+                        vec![ControlEffect::TakeReply { to: p, outcome }],
+                    )
                 }
-            } else {
-                Transition::noop(ControlLockState::Contested { holder, requester })
             }
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::RequestTimeout) => {
-            Transition::ok(
+            ControlLockEvent::Answer { by, decision } => {
+                if by == holder {
+                    match decision {
+                        ControlDecision::Grant => Transition::ok(
+                            ControlLockState::Held(requester.clone()),
+                            vec![
+                                ControlEffect::Released {
+                                    to: holder,
+                                    reason: LiveViewReleaseReason::Granted,
+                                },
+                                ControlEffect::Granted {
+                                    to: requester.clone(),
+                                },
+                                ControlEffect::Audit(ControlAudit::Taken {
+                                    holder: requester,
+                                    forced: false,
+                                }),
+                            ],
+                        ),
+                        ControlDecision::Deny => Transition::ok(
+                            ControlLockState::Held(holder),
+                            vec![ControlEffect::RequestDenied { to: requester }],
+                        ),
+                    }
+                } else {
+                    Transition::noop(ControlLockState::Contested { holder, requester })
+                }
+            }
+            ControlLockEvent::RequestTimeout => Transition::ok(
                 ControlLockState::Held(requester.clone()),
                 vec![
                     ControlEffect::Released {
@@ -472,10 +465,8 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                         forced: false,
                     }),
                 ],
-            )
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::Force(o)) => {
-            Transition::ok(
+            ),
+            ControlLockEvent::Force(o) => Transition::ok(
                 ControlLockState::Held(o.clone()),
                 vec![
                     ControlEffect::Released {
@@ -488,33 +479,31 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                         forced: true,
                     }),
                 ],
-            )
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::Input(p)) => {
-            if p == holder {
+            ),
+            ControlLockEvent::Input(p) => {
+                if p == holder {
+                    Transition::ok(
+                        ControlLockState::Contested { holder, requester },
+                        vec![
+                            ControlEffect::DispatchInput { by: p },
+                            ControlEffect::RestartIdleTimers,
+                        ],
+                    )
+                } else {
+                    Transition::ok(
+                        ControlLockState::Contested { holder, requester },
+                        vec![ControlEffect::DropInput],
+                    )
+                }
+            }
+            ControlLockEvent::IdleWarning => {
+                let to = holder.clone();
                 Transition::ok(
                     ControlLockState::Contested { holder, requester },
-                    vec![
-                        ControlEffect::DispatchInput { by: p },
-                        ControlEffect::RestartIdleTimers,
-                    ],
-                )
-            } else {
-                Transition::ok(
-                    ControlLockState::Contested { holder, requester },
-                    vec![ControlEffect::DropInput],
+                    vec![ControlEffect::IdleWarning { to }],
                 )
             }
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::IdleWarning) => {
-            let to = holder.clone();
-            Transition::ok(
-                ControlLockState::Contested { holder, requester },
-                vec![ControlEffect::IdleWarning { to }],
-            )
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::IdleRelease) => {
-            Transition::ok(
+            ControlLockEvent::IdleRelease => Transition::ok(
                 ControlLockState::Held(requester.clone()),
                 vec![
                     ControlEffect::Released {
@@ -529,27 +518,25 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                         forced: false,
                     }),
                 ],
-            )
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::HandBack(p)) => {
-            if p == holder {
-                Transition::ok(
-                    ControlLockState::Free,
-                    vec![
-                        ControlEffect::RequestDropped { to: requester },
-                        ControlEffect::RunPageCheckAndEndPause,
-                        ControlEffect::Audit(ControlAudit::HandedBack { holder }),
-                    ],
-                )
-            } else {
-                Transition::refused(
-                    ControlLockState::Contested { holder, requester },
-                    ControlRefusal::PermissionDenied,
-                )
+            ),
+            ControlLockEvent::HandBack(p) => {
+                if p == holder {
+                    Transition::ok(
+                        ControlLockState::Free,
+                        vec![
+                            ControlEffect::RequestDropped { to: requester },
+                            ControlEffect::RunPageCheckAndEndPause,
+                            ControlEffect::Audit(ControlAudit::HandedBack { holder }),
+                        ],
+                    )
+                } else {
+                    Transition::refused(
+                        ControlLockState::Contested { holder, requester },
+                        ControlRefusal::PermissionDenied,
+                    )
+                }
             }
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::PauseResolved) => {
-            Transition::ok(
+            ControlLockEvent::PauseResolved => Transition::ok(
                 ControlLockState::Free,
                 vec![
                     ControlEffect::RequestDropped { to: requester },
@@ -559,36 +546,31 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                     },
                     ControlEffect::ResumeAutomation,
                 ],
-            )
-        }
-        (ControlLockState::Contested { holder, requester }, ControlLockEvent::ViewerLeft(p)) => {
-            if p == holder {
-                Transition::ok(
-                    ControlLockState::Held(requester.clone()),
-                    vec![
-                        ControlEffect::Granted {
-                            to: requester.clone(),
-                        },
-                        ControlEffect::Audit(ControlAudit::Taken {
-                            holder: requester,
-                            forced: false,
-                        }),
-                    ],
-                )
-            } else if p == requester {
-                Transition::noop(ControlLockState::Held(holder))
-            } else {
-                Transition::noop(ControlLockState::Contested { holder, requester })
+            ),
+            ControlLockEvent::ViewerLeft(p) => {
+                if p == holder {
+                    Transition::ok(
+                        ControlLockState::Held(requester.clone()),
+                        vec![
+                            ControlEffect::Granted {
+                                to: requester.clone(),
+                            },
+                            ControlEffect::Audit(ControlAudit::Taken {
+                                holder: requester,
+                                forced: false,
+                            }),
+                        ],
+                    )
+                } else if p == requester {
+                    Transition::noop(ControlLockState::Held(holder))
+                } else {
+                    Transition::noop(ControlLockState::Contested { holder, requester })
+                }
             }
-        }
+            ControlLockEvent::SessionEnded => Transition::noop(ControlLockState::Ended),
+        },
 
-        // --- Ended ---
-        (
-            ControlLockState::Free | ControlLockState::Held(_) | ControlLockState::Contested { .. },
-            ControlLockEvent::SessionEnded,
-        )
-        | (
-            ControlLockState::Ended,
+        ControlLockState::Ended => match event {
             ControlLockEvent::Take(_)
             | ControlLockEvent::Answer { .. }
             | ControlLockEvent::RequestTimeout
@@ -599,7 +581,7 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
             | ControlLockEvent::HandBack(_)
             | ControlLockEvent::PauseResolved
             | ControlLockEvent::SessionEnded
-            | ControlLockEvent::ViewerLeft(_),
-        ) => Transition::noop(ControlLockState::Ended),
+            | ControlLockEvent::ViewerLeft(_) => Transition::noop(ControlLockState::Ended),
+        },
     }
 }

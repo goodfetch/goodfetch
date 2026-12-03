@@ -38,7 +38,6 @@ fn op() -> Holder {
         state: ControlLockState::Held(alice()),
         effects: vec![
             ControlEffect::TakeReply { to: alice(), outcome: TakeOutcome::Granted },
-            ControlEffect::StopConsentRunner,
             ControlEffect::Audit(ControlAudit::Taken { holder: alice(), forced: false }),
         ],
         refusal: None,

@@ -326,68 +326,16 @@ pub fn check_session_source(
     source: &SessionSource,
     layer: Option<SettingsLayer>,
 ) -> Result<(), SettingsError> {
-    if let SessionSource::StateFile { path, upload, .. } = source {
-        match (path.as_deref(), upload.as_deref()) {
-            (Some(_), Some(_)) => {
-                return Err(SettingsError::Invalid {
-                    key: SESSION_SOURCE.name.to_owned(),
-                    layer,
-                    reason: "set either `path` or `upload` on `state_file`, not both".to_owned(),
-                });
-            }
-            (None, None) => {
-                return Err(SettingsError::Invalid {
-                    key: SESSION_SOURCE.name.to_owned(),
-                    layer,
-                    reason: "`state_file` requires `path` or an uploaded body in `upload`"
-                        .to_owned(),
-                });
-            }
-            (Some(path), None) if path.trim().is_empty() => {
-                return Err(SettingsError::Invalid {
-                    key: SESSION_SOURCE.name.to_owned(),
-                    layer,
-                    reason: "`state_file.path` must not be empty".to_owned(),
-                });
-            }
-            _ => {}
-        }
-    }
-    if source.requires_domains() && source.domains().is_empty() {
-        return Err(SettingsError::Invalid {
+    source
+        .validate_shape()
+        .map_err(|reason| SettingsError::Invalid {
             key: SESSION_SOURCE.name.to_owned(),
             layer,
-            reason: format!(
-                "`{}` requires `domains` listing at least one registrable domain, or write `[\"*\"]` explicitly to allow all domains",
-                source.kind()
-            ),
-        });
-    }
-    if let SessionSource::CdpUrl {
-        domains: Some(domains),
-        ..
-    } = source
-        && domains.is_empty()
-    {
-        return Err(SettingsError::Invalid {
-            key: SESSION_SOURCE.name.to_owned(),
-            layer,
-            reason: "`cdp_url.domains`, when given, must list at least one registrable domain or `\"*\"`"
-                .to_owned(),
-        });
-    }
+            reason,
+        })?;
     source.domains().iter().try_for_each(|domain| {
         if domain == "*" {
             return Ok(());
-        }
-        if domain.trim().is_empty() || domain.contains('*') {
-            return Err(SettingsError::Invalid {
-                key: SESSION_SOURCE.name.to_owned(),
-                layer,
-                reason: format!(
-                    "`{domain}` is not a registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
-                ),
-            });
         }
         let Some(key) = host_name::key(domain) else {
             return Ok(());

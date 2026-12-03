@@ -1280,9 +1280,10 @@ pub fn session_source_policy(
                 .filter_map(|entry| entry.as_str().map(str::to_owned))
                 .collect()
         });
-    let browser_host_served = resolved
-        .effective(&BROWSER_HOST)
-        .is_some_and(|effective| !effective.value.is_null());
+    let browser_host_served = !for_import
+        && resolved
+            .effective(&BROWSER_HOST)
+            .is_some_and(|effective| !effective.value.is_null());
     SessionSourcePolicy {
         daemon_with_accounts: context.has_accounts(),
         allowed_sources,
@@ -1301,7 +1302,6 @@ pub fn session_source_policy(
 pub fn check_run_session_source(
     resolved: &Resolved,
     context: &CallContext,
-    is_recipe_run: bool,
 ) -> Result<(), CallError> {
     let Some(effective) = resolved.effective(&SESSION_SOURCE) else {
         return Ok(());
@@ -1313,7 +1313,7 @@ pub fn check_run_session_source(
         return Ok(());
     };
     let acting_for_model_or_recipe =
-        effective.for_model || context.surface().acts_for_model() || is_recipe_run;
+        effective.for_model || context.surface().acts_for_model() || resolved.recipe_run();
     let policy = session_source_policy(resolved, context, acting_for_model_or_recipe, false);
     check_session_source_policy(&source, effective.layer, &policy)
         .map_err(|error| settings_error(&error, context))
@@ -1350,7 +1350,7 @@ async fn open_collie_run_settings(
         .await
         .map_err(|error| settings_error(&error, context))?;
     let settings = settings.with_unapplied(inherited_unapplied);
-    check_run_session_source(settings.resolved(), context, false)?;
+    check_run_session_source(settings.resolved(), context)?;
     check_run_plugins_in_product(raw_settings, context).await?;
     check_run_extractor_known(settings.resolved(), context).await?;
     Ok(settings)

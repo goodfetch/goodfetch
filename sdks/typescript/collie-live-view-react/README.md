@@ -23,7 +23,7 @@ const grant = await session.grantLiveView("control", 60_000, {
 
 const element = createElement(GoodfetchLiveView, {
   url: grant.url,
-  session: grant.id,
+  session: grant.sessionId,
   token: grant.token,
   onConnection: () => {},
   onControl: () => {},

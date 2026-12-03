@@ -39,6 +39,14 @@ use crate::tasks::TaskStarter;
 /// unbounded memory growth.
 const MAX_ENDED_GRANTS: usize = 1024;
 
+/// Maximum number of concurrent active (`Issued` or `Open`) grants and their
+/// watcher tasks per Daemon, keeping memory and task counts bounded.
+pub(super) const MAX_ACTIVE_GRANTS: usize = 256;
+
+/// One deferred Audit entry produced synchronously while mutating the grant
+/// table, recorded once the lock is released.
+pub(super) type GrantAuditTask = (Origin, &'static SharedTypeValue, Value);
+
 /// A grant admitted on a Live view channel's `open` message.
 pub(crate) struct OpenedGrant {
     /// The grant identifier.
@@ -56,6 +64,9 @@ pub(crate) enum GrantOpenAttempt {
     NotAGrant,
     /// The token matched a grant and admitted this channel.
     Admitted(OpenedGrant),
+    /// The token matched an openable grant, but the `open` message itself was
+    /// malformed; the grant was left untouched (`Issued`) so it is not burned.
+    MalformedOpen,
     /// The token matched a grant but was refused (`live_view_grant_invalid`).
     Refused(LiveViewGrantRefusalReason),
     /// The token matched a grant scoped to another Session.
@@ -66,7 +77,7 @@ struct GrantRecord {
     id: LiveViewGrantId,
     session: SessionId,
     run_id: Option<RunId>,
-    token: String,
+    token: DaemonToken,
     mode: LiveViewGrantMode,
     origins: Vec<String>,
     state: GrantState,
@@ -77,7 +88,7 @@ struct GrantRecord {
 }
 
 #[derive(Default)]
-struct GrantTable {
+pub(super) struct GrantTable {
     records: BTreeMap<LiveViewGrantId, GrantRecord>,
     ended_counter: u64,
 }
@@ -86,7 +97,153 @@ impl GrantTable {
     fn find_by_token_mut(&mut self, given: &str) -> Option<&mut GrantRecord> {
         self.records
             .values_mut()
-            .find(|record| same_token(given, &record.token))
+            .find(|record| same_token(given, record.token.expose()))
+    }
+
+    fn active_count(&self) -> usize {
+        self.records
+            .values()
+            .filter(|record| !matches!(record.state, GrantState::Ended(_)))
+            .count()
+    }
+
+    /// Seeds a single `Issued` grant into an isolated table for fuzzing the
+    /// production `open` path without spawning tasks.
+    pub(super) fn seed_fuzz_grant(
+        &mut self,
+        token: &str,
+        session: SessionId,
+        origin: String,
+        now: Instant,
+    ) {
+        let id = LiveViewGrantId("lvg_fuzz".to_owned());
+        self.records.insert(
+            id.clone(),
+            GrantRecord {
+                id,
+                session,
+                run_id: None,
+                token: DaemonToken::new(token.to_owned()),
+                mode: LiveViewGrantMode::View,
+                origins: vec![origin],
+                state: GrantState::Issued,
+                expires_at: now + Duration::from_secs(3600),
+                close_tx: None,
+                done: Arc::new(Notify::new()),
+                ended_seq: None,
+            },
+        );
+    }
+
+    /// Evaluates a grant `open` attempt synchronously against the table.
+    ///
+    /// When `open_valid` is `false`, a valid grant that would otherwise admit
+    /// the channel returns [`GrantOpenAttempt::MalformedOpen`] without mutating
+    /// grant state or emitting Audit entries.
+    pub(super) fn try_open(
+        &mut self,
+        token: &str,
+        session: &SessionId,
+        origin: Option<&str>,
+        now: Instant,
+        open_valid: bool,
+    ) -> (GrantOpenAttempt, Vec<GrantAuditTask>) {
+        let mut audit_tasks: Vec<GrantAuditTask> = Vec::new();
+        let Some(record) = self.find_by_token_mut(token) else {
+            return (GrantOpenAttempt::NotAGrant, audit_tasks);
+        };
+        if record.session != *session {
+            return (GrantOpenAttempt::WrongSession, audit_tasks);
+        }
+        let grant_id = record.id.clone();
+        let run_id = record.run_id.clone();
+        let session_id = record.session.0.clone();
+        let mode = record.mode;
+
+        // Lazy expiry check before opening in case the timer task hasn't run
+        // yet after `Clock::advance`.
+        if record.state == GrantState::Issued && now >= record.expires_at {
+            let expired = grant::transition(record.state, GrantEvent::Expire);
+            record.state = expired.state;
+            record.done.notify_one();
+            for effect in expired.effects {
+                if let GrantEffect::AuditEnded(reason) = effect {
+                    audit_tasks.push((
+                        Origin {
+                            actor: Actor::Engine,
+                            surface: None,
+                            layer: None,
+                            run_id: run_id.clone(),
+                        },
+                        &LIVE_VIEW_GRANT_REVOKED,
+                        json!({
+                            "grant_id": grant_id.0,
+                            "session_id": session_id,
+                            "reason": reason.as_str(),
+                        }),
+                    ));
+                }
+            }
+            self.mark_ended(&grant_id);
+            return (
+                GrantOpenAttempt::Refused(LiveViewGrantRefusalReason::Expired),
+                audit_tasks,
+            );
+        }
+
+        let event = if origin_matches(&record.origins, origin) {
+            GrantEvent::Open
+        } else {
+            GrantEvent::OpenBadOrigin
+        };
+        let outcome = grant::transition(record.state, event);
+        if let Some(reason) = outcome.refusal {
+            return (GrantOpenAttempt::Refused(reason), audit_tasks);
+        }
+        if !open_valid {
+            return (GrantOpenAttempt::MalformedOpen, audit_tasks);
+        }
+
+        record.state = outcome.state;
+        let mut opened = None;
+        for effect in outcome.effects {
+            match effect {
+                GrantEffect::AdmitChannel => {
+                    let (close_tx, close_rx) = oneshot::channel();
+                    record.close_tx = Some(close_tx);
+                    opened = Some(OpenedGrant {
+                        id: grant_id.clone(),
+                        mode,
+                        close_rx,
+                    });
+                }
+                GrantEffect::AuditOpened => {
+                    audit_tasks.push((
+                        Origin {
+                            actor: Actor::Person {
+                                name: grant_principal(&grant_id),
+                            },
+                            surface: None,
+                            layer: None,
+                            run_id: run_id.clone(),
+                        },
+                        &LIVE_VIEW_GRANT_OPENED,
+                        json!({
+                            "grant_id": grant_id.0,
+                            "session_id": session_id,
+                            "mode": grant_mode_str(mode),
+                            "origin": origin,
+                        }),
+                    ));
+                }
+                GrantEffect::CloseChannel(_) | GrantEffect::AuditEnded(_) => {}
+            }
+        }
+        let attempt = opened.map_or(
+            GrantOpenAttempt::Refused(LiveViewGrantRefusalReason::Used),
+            GrantOpenAttempt::Admitted,
+        );
+        (attempt, audit_tasks)
     }
 
     fn mark_ended(&mut self, id: &LiveViewGrantId) {
@@ -179,6 +336,7 @@ impl Grants {
             )
         })?;
         let id = LiveViewGrantId(format!("lvg_{}", &id_hex[..16]));
+        let token = DaemonToken::new(token_hex);
         let now_instant = self.clock.now();
         let expires_instant = now_instant + ttl;
         let expires_system = SystemTime::from(self.clock.timestamp()) + ttl;
@@ -188,7 +346,7 @@ impl Grants {
             id: id.clone(),
             session: session.clone(),
             run_id: run_id.clone(),
-            token: token_hex.clone(),
+            token: token.clone(),
             mode,
             origins: origins.clone(),
             state: GrantState::Issued,
@@ -199,6 +357,14 @@ impl Grants {
         };
         {
             let mut table = self.table.lock();
+            if table.active_count() >= MAX_ACTIVE_GRANTS {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidRequest,
+                    format!(
+                        "this Daemon already has {MAX_ACTIVE_GRANTS} active Live view grants: revoke or wait for an existing grant to expire before issuing another"
+                    ),
+                ));
+            }
             table.records.insert(id.clone(), record);
         }
 
@@ -247,120 +413,32 @@ impl Grants {
 
         Ok(LiveViewGrant {
             id,
-            token: DaemonToken::new(token_hex),
+            session_id: session,
+            token,
             url,
             expires_at: expires_system,
         })
     }
 
-    /// Attempts to open a Live view channel using `token` for `session` from
-    /// handshake `origin`.
-    pub(crate) async fn open(
+    /// Evaluates a Live view channel's `open` attempt synchronously against
+    /// the grant table and returns any Audit entries to record afterward.
+    pub(super) fn try_open_sync(
         &self,
         token: &str,
         session: &SessionId,
         origin: Option<&str>,
-    ) -> GrantOpenAttempt {
+        open_valid: bool,
+    ) -> (GrantOpenAttempt, Vec<GrantAuditTask>) {
         let now = self.clock.now();
-        let mut audit_tasks: Vec<(Origin, &'static SharedTypeValue, Value)> = Vec::new();
-        let result = {
-            let mut table = self.table.lock();
-            if let Some(record) = table.find_by_token_mut(token) {
-                if record.session == *session {
-                    let grant_id = record.id.clone();
-                    let run_id = record.run_id.clone();
-                    let session_id = record.session.0.clone();
-                    let mode = record.mode;
+        let mut table = self.table.lock();
+        table.try_open(token, session, origin, now, open_valid)
+    }
 
-                    // Lazy expiry check before opening in case the timer task
-                    // hasn't run yet after `Clock::advance`.
-                    if record.state == GrantState::Issued && now >= record.expires_at {
-                        let expired = grant::transition(record.state, GrantEvent::Expire);
-                        record.state = expired.state;
-                        record.done.notify_one();
-                        for effect in expired.effects {
-                            if let GrantEffect::AuditEnded(reason) = effect {
-                                audit_tasks.push((
-                                    Origin {
-                                        actor: Actor::Engine,
-                                        surface: None,
-                                        layer: None,
-                                        run_id: run_id.clone(),
-                                    },
-                                    &LIVE_VIEW_GRANT_REVOKED,
-                                    json!({
-                                        "grant_id": grant_id.0,
-                                        "session_id": session_id,
-                                        "reason": reason.as_str(),
-                                    }),
-                                ));
-                            }
-                        }
-                        table.mark_ended(&grant_id);
-                        GrantOpenAttempt::Refused(LiveViewGrantRefusalReason::Expired)
-                    } else {
-                        let event = if origin_matches(&record.origins, origin) {
-                            GrantEvent::Open
-                        } else {
-                            GrantEvent::OpenBadOrigin
-                        };
-                        let outcome = grant::transition(record.state, event);
-                        record.state = outcome.state;
-                        if let Some(reason) = outcome.refusal {
-                            GrantOpenAttempt::Refused(reason)
-                        } else {
-                            let mut opened = None;
-                            for effect in outcome.effects {
-                                match effect {
-                                    GrantEffect::AdmitChannel => {
-                                        let (close_tx, close_rx) = oneshot::channel();
-                                        record.close_tx = Some(close_tx);
-                                        opened = Some(OpenedGrant {
-                                            id: grant_id.clone(),
-                                            mode,
-                                            close_rx,
-                                        });
-                                    }
-                                    GrantEffect::AuditOpened => {
-                                        audit_tasks.push((
-                                            Origin {
-                                                actor: Actor::Person {
-                                                    name: grant_principal(&grant_id),
-                                                },
-                                                surface: None,
-                                                layer: None,
-                                                run_id: run_id.clone(),
-                                            },
-                                            &LIVE_VIEW_GRANT_OPENED,
-                                            json!({
-                                                "grant_id": grant_id.0,
-                                                "session_id": session_id,
-                                                "mode": grant_mode_str(mode),
-                                                "origin": origin,
-                                            }),
-                                        ));
-                                    }
-                                    GrantEffect::CloseChannel(_) | GrantEffect::AuditEnded(_) => {}
-                                }
-                            }
-                            opened.map_or(
-                                GrantOpenAttempt::Refused(LiveViewGrantRefusalReason::Used),
-                                GrantOpenAttempt::Admitted,
-                            )
-                        }
-                    }
-                } else {
-                    GrantOpenAttempt::WrongSession
-                }
-            } else {
-                GrantOpenAttempt::NotAGrant
-            }
-        };
-
-        for (actor, kind, details) in audit_tasks {
+    /// Records deferred Audit entries returned by [`Self::try_open_sync`].
+    pub(super) async fn record_audits(&self, tasks: Vec<GrantAuditTask>) {
+        for (actor, kind, details) in tasks {
             self.record_audit(&actor, kind, details).await;
         }
-        result
     }
 
     /// Marks an open grant as closed (`Open -> Ended(Used)`) when its channel

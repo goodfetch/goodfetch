@@ -23,17 +23,6 @@ import {
 const REPO_ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readStringField(value: unknown, key: string): string {
-  if (!isRecord(value) || typeof value[key] !== "string") {
-    throw new Error(`Expected string field \`${key}\` in engine response`);
-  }
-  return value[key];
-}
-
 function compileLiveViewModule(outDir: string): void {
   execFileSync(
     "pnpm",
@@ -170,31 +159,22 @@ test(
       });
       try {
         const run = await collie.start();
-        const opened = await run.call("run.new_session", {});
-        const sessionId = readStringField(opened, "session_id");
-        const openedPage = await collie.call("session.new_page", {
-          session_id: sessionId,
-        });
-        const pageId = readStringField(openedPage, "page_id");
-        await collie.call("page.goto", {
-          page_id: pageId,
-          url: "data:text/html,<h1>Collie%20Live%20View</h1>",
-        });
+        const session = await run.newSession();
+        const colliePage = await session.newPage();
+        await colliePage.goto("data:text/html,<h1>Collie%20Live%20View</h1>");
 
-        const grant = await collie.call("session.grant_live_view", {
-          session_id: sessionId,
-          mode: "control",
-          ttl: 120_000,
+        // F-11: Grant exposes `sessionId` directly (distinct from `grant.id`),
+        // matching both `@goodfetch/collie-live-view` and
+        // `@goodfetch/collie-live-view-react` README examples.
+        const grant = await session.grantLiveView("control", 120_000, {
           origins: [sample.origin],
         });
-        const grantId = readStringField(grant, "id");
-        const grantToken = readStringField(grant, "token");
-        const grantUrl = readStringField(grant, "url");
+        expect(grant.sessionId).not.toBe(grant.id);
 
         await page.goto(sample.origin);
-        await page.getByLabel("Channel URL").fill(grantUrl);
-        await page.getByLabel("Session ID").fill(sessionId);
-        await page.getByLabel("Grant token").fill(grantToken);
+        await page.getByLabel("Channel URL").fill(grant.url);
+        await page.getByLabel("Session ID").fill(grant.sessionId);
+        await page.getByLabel("Grant token").fill(grant.token);
         await page.getByRole("button", { name: "Connect" }).click();
 
         await expect
@@ -254,10 +234,59 @@ test(
         await keyboardWalk(page);
         await expectAccessible(page);
 
-        await collie.call("session.revoke_live_view", {
-          session_id: sessionId,
-          grant_id: grantId,
+        // F-14: Switching grants while holding control resets toolbar UI.
+        await page.getByRole("button", { name: "Take control" }).click();
+        await expect(page.getByRole("button", { name: "Hand back" })).toBeVisible();
+
+        const secondGrant = await session.grantLiveView("control", 120_000, {
+          origins: [sample.origin],
         });
+        await page.getByLabel("Channel URL").fill(secondGrant.url);
+        await page.getByLabel("Session ID").fill(secondGrant.sessionId);
+        await page.getByLabel("Grant token").fill(secondGrant.token);
+        await page.getByRole("button", { name: "Connect" }).click();
+        await expect(page.getByRole("button", { name: "Take control" })).toBeVisible();
+
+        // F-01: Connecting with a revoked grant surfaces `live_view_grant_invalid`
+        // from the real Collie Daemon wire ErrorObject (`error.data.code`).
+        const revokedGrant = await session.grantLiveView("view", 120_000, {
+          origins: [sample.origin],
+        });
+        await session.revokeLiveView(revokedGrant.id);
+        await page.getByLabel("Channel URL").fill(revokedGrant.url);
+        await page.getByLabel("Session ID").fill(revokedGrant.sessionId);
+        await page.getByLabel("Grant token").fill(revokedGrant.token);
+        await page.getByRole("button", { name: "Connect" }).click();
+
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const log = Reflect.get(globalThis, "liveViewEvents");
+              if (typeof log !== "object" || log === null) {
+                return false;
+              }
+              const conn: unknown = Reflect.get(log, "connection");
+              return (
+                Array.isArray(conn) &&
+                conn.some((entry: unknown) => {
+                  if (typeof entry !== "object" || entry === null) {
+                    return false;
+                  }
+                  const err: unknown = Reflect.get(entry, "error");
+                  return (
+                    Reflect.get(entry, "status") === "error" &&
+                    typeof err === "object" &&
+                    err !== null &&
+                    Reflect.get(err, "code") === "live_view_grant_invalid"
+                  );
+                })
+              );
+            }),
+          )
+          .toBe(true);
+
+        await session.revokeLiveView(grant.id);
+        await session.revokeLiveView(secondGrant.id);
         await run.finish();
       } finally {
         await collie.close();

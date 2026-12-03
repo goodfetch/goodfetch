@@ -1736,11 +1736,27 @@ async fn grant_live_view(
 
     let daemon = daemon_of(&context, SESSION_GRANT_LIVE_VIEW.name)?;
     let machine = context.engine().settings().snapshot().await;
-    let resolved = machine.resolved().ok();
+    let resolved = machine.resolved().map_err(|error| {
+        use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
+        CallError::new(
+            &SETTING_INVALID,
+            format!("Live view settings cannot be resolved: {error}"),
+            &SettingInvalidDetails {
+                key: ENABLED.name.to_owned(),
+                layer: None,
+                reason: error.to_string(),
+                limit: None,
+                fix: Some(
+                    "fix the invalid machine configuration or Operator policy file and retry"
+                        .to_owned(),
+                ),
+            },
+        )
+    })?;
 
-    let live_view_enabled: bool = crate::settings::get_or_default(resolved, &ENABLED);
+    let live_view_enabled: bool = crate::settings::get_or_default(Some(resolved), &ENABLED);
     let enabled_layer = resolved
-        .and_then(|r| r.effective(&ENABLED))
+        .effective(&ENABLED)
         .map_or(SettingsLayer::Default, |e| e.layer);
     if !live_view_enabled {
         return Err(CallError::new(
@@ -1768,7 +1784,7 @@ async fn grant_live_view(
         ));
     };
 
-    validate_grant_ttl(params.ttl, resolved)?;
+    validate_grant_ttl(params.ttl, Some(resolved))?;
 
     let mut origins = Vec::with_capacity(params.origins.len());
     for raw in &params.origins {

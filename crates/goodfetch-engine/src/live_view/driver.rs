@@ -649,11 +649,11 @@ impl Feed {
                         if role == ViewerRole::Viewer {
                             Some(permission_denied("member or operator"))
                         } else {
-                            let allow_end_pause = role != ViewerRole::ControlGrant;
+                            let require_condition_or_page_check = role == ViewerRole::ControlGrant;
                             self.apply_lock_event_with_options(
                                 ControlLockEvent::HandBack(holder),
                                 None,
-                                allow_end_pause,
+                                require_condition_or_page_check,
                             )
                             .await
                         }
@@ -710,14 +710,15 @@ impl Feed {
         event: ControlLockEvent,
         input: Option<LiveViewInput>,
     ) -> Option<CallError> {
-        self.apply_lock_event_with_options(event, input, true).await
+        self.apply_lock_event_with_options(event, input, false)
+            .await
     }
 
     async fn apply_lock_event_with_options(
         &mut self,
         event: ControlLockEvent,
         mut input: Option<LiveViewInput>,
-        allow_end_pause: bool,
+        require_condition_or_page_check: bool,
     ) -> Option<CallError> {
         let prev_holder = self.control_lock.holder().cloned();
         let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
@@ -736,7 +737,7 @@ impl Feed {
                 prev_holder.as_ref(),
                 &mut input,
                 &mut recorded_release_for_prev,
-                allow_end_pause,
+                require_condition_or_page_check,
             )
             .await;
         }
@@ -769,7 +770,7 @@ impl Feed {
         prev_holder: Option<&Holder>,
         input: &mut Option<LiveViewInput>,
         recorded_release_for_prev: &mut bool,
-        allow_end_pause: bool,
+        require_condition_or_page_check: bool,
     ) {
         match effect {
             ControlEffect::TakeReply { to, outcome } => {
@@ -811,9 +812,7 @@ impl Feed {
                     .await;
                 *recorded_release_for_prev = true;
             }
-            ControlEffect::Granted { .. }
-            | ControlEffect::DropInput
-            | ControlEffect::StopConsentRunner => {}
+            ControlEffect::Granted { .. } | ControlEffect::DropInput => {}
             ControlEffect::IdleWarning { to } => {
                 self.send_to(to.connection, LiveViewEngineMessage::IdleWarning);
             }
@@ -827,14 +826,8 @@ impl Feed {
                 self.idle_release_at = Some(now + self.timings.idle_release);
             }
             ControlEffect::RunPageCheckAndEndPause => {
-                if allow_end_pause {
-                    self.handle_hand_back_effect(prev_holder).await;
-                } else {
-                    // A control grant holder never resolves a Human pause by
-                    // "Done" or hand-back: the pause stays waiting to resolve
-                    // only through `until` or a Page check (ADRs 0031, 0092).
-                    self.waiting_after_release = self.showing.borrow().pause.is_some();
-                }
+                self.handle_hand_back_effect(prev_holder, require_condition_or_page_check)
+                    .await;
             }
             ControlEffect::ResumeAutomation => {
                 self.waiting_after_release = false;
@@ -871,13 +864,27 @@ impl Feed {
         }
     }
 
-    async fn handle_hand_back_effect(&mut self, prev_holder: Option<&Holder>) {
+    async fn handle_hand_back_effect(
+        &mut self,
+        prev_holder: Option<&Holder>,
+        require_condition_or_page_check: bool,
+    ) {
         let person = prev_holder
             .map(|holder| holder.principal.clone())
             .unwrap_or_default();
         let outcome = match &self.pause_responder {
-            Some(responder) => responder.hand_back(person).await,
-            None => HandBackOutcome::Resumed,
+            Some(responder) => {
+                responder
+                    .hand_back(person, require_condition_or_page_check)
+                    .await
+            }
+            None => {
+                if require_condition_or_page_check && self.showing.borrow().pause.is_some() {
+                    HandBackOutcome::StillWaiting
+                } else {
+                    HandBackOutcome::Resumed
+                }
+            }
         };
         if outcome == HandBackOutcome::Resumed {
             self.waiting_after_release = false;

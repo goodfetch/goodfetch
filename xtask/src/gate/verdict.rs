@@ -69,7 +69,19 @@ pub(super) fn verify(
         }
     };
     let mut origins = BTreeSet::new();
+    let mut resume_audit_entries = Vec::new();
     if let Some(record) = record.filter(|_| problems.is_empty()) {
+        match super::journal::read_resume_audit(records, key) {
+            Ok(entries) => {
+                resume_audit_entries = entries
+                    .into_iter()
+                    .filter(|entry| entry.head == head && entry.host == record.host)
+                    .collect();
+            }
+            Err(error) => {
+                problems.push(format!("{error:#}"));
+            }
+        }
         let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
         let unowned = evidence::unowned_tests(root, &members_read)?;
         let (members, _) = head_members(&members_read, &unowned);
@@ -119,6 +131,9 @@ pub(super) fn verify(
     }
     for origin in origins {
         output::line(&format!("origin\t{origin}"));
+    }
+    if let Some(note) = super::journal::format_resume_audit_commit_note(&resume_audit_entries) {
+        output::line(&format!("resume-audit\t{note}"));
     }
     Ok(ExitCode::SUCCESS)
 }

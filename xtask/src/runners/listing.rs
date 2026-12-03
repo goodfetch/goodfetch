@@ -65,13 +65,6 @@ pub(crate) enum Location {
     /// when the runner's listing reports task locations (Vitest).
     File {
         path: Option<String>,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "Phase B MR5 consumes Location::File.line for FilterMode::VitestFileLine (#4371)"
-            )
-        )]
         line: Option<u32>,
     },
 }

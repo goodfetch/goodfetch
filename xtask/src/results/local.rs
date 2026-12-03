@@ -393,11 +393,7 @@ fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<Pa
         let manifests = crate::junit::manifest::collect_evidence_manifests(root)?;
         if !manifests.is_empty() {
             for (dir, manifest) in manifests {
-                for junit in crate::junit::manifest::resolved_junit_paths(&dir, &manifest)? {
-                    if is_xml(&junit) {
-                        seen.insert(junit);
-                    }
-                }
+                collect_manifest_junit_files(&dir, &manifest, &mut seen)?;
             }
             return Ok(seen.into_iter().collect());
         }
@@ -442,13 +438,50 @@ fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<Pa
                 seen.insert(candidate);
             }
         } else if candidate.is_dir() {
-            walk_xml(&candidate, &mut seen)?;
+            let manifest_path = candidate.join(crate::junit::manifest::MANIFEST_FILE);
+            if manifest_path.is_file() {
+                let manifest = crate::junit::manifest::read_manifest(&candidate)?;
+                collect_manifest_junit_files(&candidate, &manifest, &mut seen)?;
+            } else {
+                walk_xml(&candidate, &mut seen)?;
+            }
         } else if !explicit.is_empty() {
             bail!("JUnit input `{}` does not exist", candidate.display());
         }
     }
 
     Ok(seen.into_iter().collect())
+}
+
+fn collect_manifest_junit_files(
+    dir: &Path,
+    manifest: &crate::junit::manifest::EvidenceManifest,
+    seen: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let raw_dir = dir.join(crate::junit::manifest::RAW_ATTEMPTS_DIR);
+    let mut raw_xmls = BTreeSet::new();
+    if raw_dir.is_dir() {
+        walk_xml(&raw_dir, &mut raw_xmls)?;
+    }
+    if raw_xmls.is_empty() {
+        for junit in crate::junit::manifest::resolved_junit_paths(dir, manifest)? {
+            if is_xml(&junit) {
+                seen.insert(junit);
+            }
+        }
+        return Ok(());
+    }
+    let raw_runners: BTreeSet<&'static str> = raw_xmls
+        .iter()
+        .map(|path| junit::infer_runner(path))
+        .collect();
+    seen.extend(raw_xmls);
+    for junit in crate::junit::manifest::resolved_junit_paths(dir, manifest)? {
+        if is_xml(&junit) && !raw_runners.contains(junit::infer_runner(&junit)) {
+            seen.insert(junit);
+        }
+    }
+    Ok(())
 }
 
 fn walk_xml(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -596,5 +629,91 @@ mod tests {
                 "target/gate-evidence/002-smoke-journeys/nextest.xml",
             ]
         );
+    }
+
+    #[test]
+    fn collect_and_ingest_raw_attempts_flags_fail_to_pass_as_flaky_in_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ev_dir = root.join("target/gate-evidence/001-t2-suite-resumed");
+        let raw_dir = ev_dir.join(crate::junit::manifest::RAW_ATTEMPTS_DIR);
+        std::fs::create_dir_all(&raw_dir).unwrap();
+
+        let merged_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="0" errors="0">
+  <testsuite name="crate-a::unit" tests="2" failures="0" errors="0">
+    <testcase classname="crate-a::unit" name="steady" time="0.01"/>
+    <testcase classname="crate-a::unit" name="flaky" time="0.01"/>
+  </testsuite>
+</testsuites>"#;
+        let attempt_1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0">
+  <testsuite name="crate-a::unit" tests="2" failures="1" errors="0">
+    <testcase classname="crate-a::unit" name="steady" time="0.01"/>
+    <testcase classname="crate-a::unit" name="flaky" time="0.01">
+      <failure message="boom">failed on attempt 1</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        let attempt_2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0" errors="0">
+  <testsuite name="crate-a::unit" tests="1" failures="0" errors="0">
+    <testcase classname="crate-a::unit" name="flaky" time="0.01"/>
+  </testsuite>
+</testsuites>"#;
+
+        std::fs::write(ev_dir.join("nextest.xml"), merged_xml).unwrap();
+        std::fs::write(raw_dir.join("nextest-attempt-1.xml"), attempt_1_xml).unwrap();
+        std::fs::write(raw_dir.join("nextest-attempt-2.xml"), attempt_2_xml).unwrap();
+        std::fs::write(
+            ev_dir.join("manifest.json"),
+            r#"{"schema_version":1,"invocation_id":"001-t2-suite-resumed","step":"t2-suite","chunk":"resumed","exit_status":0,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#,
+        )
+        .unwrap();
+
+        let auto_files = collect_local_junit_files(root, &[]).unwrap();
+        let auto_rels: Vec<String> = auto_files
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            auto_rels,
+            vec![
+                "target/gate-evidence/001-t2-suite-resumed/raw-attempts/nextest-attempt-1.xml",
+                "target/gate-evidence/001-t2-suite-resumed/raw-attempts/nextest-attempt-2.xml",
+            ]
+        );
+
+        let explicit_files =
+            collect_local_junit_files(root, std::slice::from_ref(&ev_dir)).unwrap();
+        assert_eq!(explicit_files, auto_files);
+        assert_eq!(crate::junit::file_runtime("nextest-attempt-1.xml"), None);
+        assert_eq!(crate::junit::file_runtime("vitest-attempt-2.xml"), None);
+
+        let store_dir = dir.path().join("results-store");
+        let report = ingest_local(&LocalIngest {
+            root,
+            store: store_dir.clone(),
+            form: "t2".to_owned(),
+            suite: Some("t2".to_owned()),
+            tier: "t2".to_owned(),
+            status: LocalGateStatus::Pass,
+            commit: Some("1111111111111111111111111111111111111111".to_owned()),
+            tree: Some("2222222222222222222222222222222222222222".to_owned()),
+            branch: Some("spec/test".to_owned()),
+            order_seed: Some("seed123".to_owned()),
+            entropy_seed: None,
+            junit_paths: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(report.files_ingested, 2);
+        assert_eq!(report.test_runs_ingested, 3);
+
+        let scan = crate::scan::scan_local(&store_dir, None).unwrap();
+        assert_eq!(scan.flaky.len(), 1, "expected flaky test: {:?}", scan.flaky);
+        assert_eq!(scan.flaky[0].runner, "nextest");
+        assert!(scan.flaky[0].test_id.ends_with("flaky"));
+        assert_eq!(scan.flaky[0].passes, 1);
+        assert_eq!(scan.flaky[0].failures, 1);
     }
 }

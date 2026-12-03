@@ -23,13 +23,20 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 
 use super::evidence::{self, RustInputs};
-use super::journal;
+use super::inventory;
+use super::journal::{
+    self, AttemptOutcomeSource, AttemptSideFragments, FilterBatch, FilterBuildContext, Journal,
+    JournalKey, JournalLoad, JournalRunner, JournalStore, MergeEvidenceInput, MergeJunitReport,
+    RecordAttemptInput, RecordAttemptReport, RecordedTestOutcome, ResumeFilterPlan, TestOutcome,
+    VitestLocation,
+};
 use super::plan::Layer;
 use super::runs::{self, Key};
 use super::steps::Form;
 use super::subblock_cache::{
     LookupOutcome, MaterializeTarget, MaterializedSubblock, RecordInput, RustdocStatus,
-    SideFragments, SubblockCachePolicy, SubblockStore, filter_insta_refs_for_crate,
+    SideFragments, SubblockCachePolicy, SubblockRunMode, SubblockStore,
+    filter_insta_refs_for_crate,
 };
 use super::subblock_key::{
     ContentKey, GitTreeIndex, PrecomputedKeyData, StressTier, SubblockId, SubblockKeyContext,
@@ -41,7 +48,21 @@ use crate::junit::{
     self, Ending,
     manifest::{EvidenceManifest, MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, RunnerEvidence},
 };
-use crate::runners::Runner;
+use crate::quarantine;
+use crate::repeat::Limits;
+use crate::runners::{
+    Runner,
+    listing::{self, ListingCache, ListingOptions, Location},
+};
+
+/// Runtime env vars excluded from host fingerprinting (`GOODFETCH_GATE_RUNTIME_*`)
+/// that hand Level 2 per-test resume filters to shell wrappers and `test.just`.
+pub(super) const ENV_RESUME_FILTER_FILE: &str = "GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE";
+pub(super) const ENV_VITEST_ARGS_FILE: &str = "GOODFETCH_GATE_RUNTIME_VITEST_ARGS_FILE";
+pub(super) const ENV_VITEST_OMIT_QUARANTINE: &str = "GOODFETCH_GATE_RUNTIME_VITEST_OMIT_QUARANTINE";
+pub(super) const ENV_PLAYWRIGHT_ARGS_FILE: &str = "GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE";
+pub(super) const ENV_PYTEST_ARGS_FILE: &str = "GOODFETCH_GATE_RUNTIME_PYTEST_ARGS_FILE";
+pub(super) const ENV_RUSTDOC_ARGS_FILE: &str = "GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE";
 
 /// Parameters for opening a [`SubblockSession`] at the start of a gate run.
 pub(super) struct SessionParams<'a> {
@@ -54,6 +75,7 @@ pub(super) struct SessionParams<'a> {
     pub(super) policy: SubblockCachePolicy,
     pub(super) explicit_order_seed: Option<&'a str>,
     pub(super) vitest_t2_tags_filter: Option<&'a str>,
+    pub(super) variables_bytes: usize,
 }
 
 /// Optional side-fragment destinations for [`SubblockSession::lookup_and_materialize`].
@@ -105,7 +127,8 @@ impl ReusedTimestamps {
     }
 }
 
-/// Verified Level 1 sub-block runtime session shared across gate steps.
+/// Verified Level 1 sub-block & Level 2 per-test journal runtime session shared
+/// across gate steps.
 pub(super) struct SubblockSession {
     root: PathBuf,
     cargo: OsString,
@@ -117,6 +140,8 @@ pub(super) struct SubblockSession {
     policy: SubblockCachePolicy,
     key: Key,
     store: SubblockStore,
+    journal_store: JournalStore,
+    listing_cache: Option<ListingCache>,
     workspace: WorkspaceMembers,
     tree_index: GitTreeIndex,
     tests_read_elsewhere: BTreeSet<String>,
@@ -124,19 +149,55 @@ pub(super) struct SubblockSession {
     precomputed: PrecomputedKeyData,
     order_seed: String,
     vitest_t2_tags_filter: Option<String>,
+    variables_bytes: usize,
+}
+
+/// Live expected executable test listing for a single runner, grouped by owning
+/// workspace member (or `None` for unowned tests), with Vitest source locations.
+pub(super) struct RunnerListing {
+    pub(super) by_member: BTreeMap<Option<String>, BTreeSet<String>>,
+    pub(super) vitest_locations: BTreeMap<String, VitestLocation>,
+    pub(super) quarantined: BTreeSet<String>,
+}
+
+/// Payload for a partial Level 2 resume plan (boxed to keep [`L2Plan`] compact).
+pub(super) struct L2ResumePlan {
+    pub(super) spec: SubblockSpec,
+    pub(super) jkey: JournalKey,
+    pub(super) content_key: ContentKey,
+    pub(super) passed_count: usize,
+    pub(super) remaining_count: usize,
+    pub(super) filter_plan: ResumeFilterPlan,
+}
+
+/// Planned Level 2 per-test resume action for one sub-block.
+pub(super) enum L2Plan {
+    RunFresh,
+    Complete {
+        jkey: JournalKey,
+        content_key: ContentKey,
+        l1_promotion_allowed: bool,
+    },
+    Resume(Box<L2ResumePlan>),
 }
 
 impl SubblockSession {
-    /// Opens an L1 sub-block cache session when policy allows and a signed
-    /// planned gate run record exists.
+    /// Opens an L1+L2 sub-block runtime session when `--no-resume` /
+    /// `GOODFETCH_GATE_FULL=1` are not active and a signed planned gate run
+    /// record exists.
     ///
-    /// Returns `Ok(None)` when L1 is bypassed (`--full`, `--no-resume`,
-    /// `Layer::Release`, `--observe-t2`) or when running inside a synthetic
-    /// stand-in fixture without a real signed gate plan record or Cargo
-    /// workspace. Fails closed with `Err` if an existing signed record or
+    /// Returns `Ok(None)` when resume is bypassed (`--full`, `--no-resume`) or
+    /// when running inside a synthetic stand-in fixture without a real signed
+    /// gate plan record or Cargo workspace. Under `Layer::Release` or
+    /// `--observe-t2`, L1 cross-commit caching stays strictly disabled via
+    /// `self.policy.bypass_reason()` while same-commit Level 2 resume remains
+    /// available. Fails closed with `Err` if an existing signed record or
     /// `subblocks.tsv` ledger is tampered.
     pub(super) fn try_open(params: &SessionParams<'_>) -> Result<Option<Self>> {
-        if params.policy.bypass_reason().is_some() {
+        if matches!(
+            params.policy.run_mode,
+            SubblockRunMode::ForcedFull | SubblockRunMode::NoResume
+        ) {
             return Ok(None);
         }
         if params.head.is_empty() || params.head == "none" || params.records.as_os_str().is_empty()
@@ -187,6 +248,8 @@ impl SubblockSession {
         let precomputed =
             PrecomputedKeyData::build(params.root, &workspace, &tree_index, rust_inputs.as_ref())?;
         let order_seed = resolve_order_seed(params.explicit_order_seed, &tree);
+        let journal_store = JournalStore::new(params.records.to_path_buf());
+        let listing_cache = listing::probe_cache(params.root);
 
         Ok(Some(Self {
             root: params.root.to_path_buf(),
@@ -199,6 +262,8 @@ impl SubblockSession {
             policy: params.policy,
             key,
             store,
+            journal_store,
+            listing_cache,
             workspace,
             tree_index,
             tests_read_elsewhere,
@@ -206,6 +271,7 @@ impl SubblockSession {
             precomputed,
             order_seed,
             vitest_t2_tags_filter: params.vitest_t2_tags_filter.map(str::to_owned),
+            variables_bytes: params.variables_bytes,
         }))
     }
 
@@ -298,6 +364,9 @@ impl SubblockSession {
         sides: &SideDestinations<'_>,
         now: u64,
     ) -> Result<Option<MaterializedSubblock>> {
+        if self.policy.bypass_reason().is_some() {
+            return Ok(None);
+        }
         let computed = compute_subblock_key_detailed(&self.key_context(), spec)?;
         match self.store.lookup(
             &self.key,
@@ -816,6 +885,787 @@ impl SubblockSession {
         pkgs.dedup();
         pkgs
     }
+
+    fn journal_order_seed(&self, suite: SubblockSuite, runner: JournalRunner) -> Option<&str> {
+        match runner {
+            JournalRunner::Nextest | JournalRunner::Rustdoc => None,
+            JournalRunner::Vitest | JournalRunner::Playwright | JournalRunner::Pytest => {
+                if suite == SubblockSuite::T2 {
+                    None
+                } else {
+                    Some(self.order_seed.as_str())
+                }
+            }
+        }
+    }
+
+    /// Computes `(JournalKey, ContentKey)` for `spec` and checks whether a
+    /// valid, signature-verified prior Level 2 journal exists on this
+    /// `(head, host, step, subblock_id, content_key, order_seed)`.
+    pub(super) fn load_valid_prior_journal(
+        &self,
+        spec: &SubblockSpec,
+        runner: JournalRunner,
+    ) -> Result<Option<(JournalKey, ContentKey, Journal)>> {
+        let computed = compute_subblock_key_detailed(&self.key_context(), spec)?;
+        let jkey = JournalKey::new(&self.head, &self.host, &spec.step, computed.subblock_id)?;
+        let seed = self.journal_order_seed(spec.suite, runner);
+        match self
+            .journal_store
+            .load_for_content_key(&self.key, &jkey, &computed.content_key, seed)
+        {
+            JournalLoad::Valid(journal) => Ok(Some((jkey, computed.content_key, journal))),
+            JournalLoad::Missing | JournalLoad::Stale(_) | JournalLoad::Invalid(_) => Ok(None),
+        }
+    }
+
+    /// Lists expected executable tests for `runner` via `listing::output_with_cache`,
+    /// subtracting `quarantine.toml` and `target/skipped.txt`, and plumbing
+    /// `Location::File { path, line }` into `VitestLocation` for
+    /// `FilterMode::VitestFileLine`.
+    pub(super) fn list_expected_for_runner(
+        &self,
+        runner: Runner,
+        step: &str,
+        nextest_profile: Option<&str>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<RunnerListing> {
+        let quarantined: BTreeSet<String> = if self.root.join(quarantine::LIST).is_file() {
+            quarantine::read(&self.root)?
+                .into_iter()
+                .filter(|entry| entry.runner == runner)
+                .map(|entry| entry.test.as_str().to_owned())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let service_skips = if runner == Runner::Nextest {
+            inventory::read_nextest_service_skips(&self.root)
+        } else {
+            Vec::new()
+        };
+        let mut extra_args = Vec::new();
+        if runner == Runner::Vitest
+            && step == "t2-suite"
+            && let Some(filter) = &self.vitest_t2_tags_filter
+        {
+            extra_args.push(format!("--tags-filter={filter}"));
+        }
+        let test_suite = if step == "quick" {
+            "quick"
+        } else {
+            "pre-merge"
+        };
+        let options = ListingOptions {
+            cargo_profile: Some("test"),
+            nextest_profile,
+            quick: step == "quick",
+            test_suite: Some(test_suite),
+            extra_args: &extra_args,
+            extra_env,
+            ..ListingOptions::default()
+        };
+        let raw = listing::output_with_cache(
+            self.listing_cache.as_ref(),
+            runner,
+            &self.root,
+            &self.cargo,
+            &options,
+        )?;
+        let listed = listing::parse_executable(runner, &self.root, &raw)?;
+        let mut by_member: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+        let mut vitest_locations = BTreeMap::new();
+
+        for item in listed {
+            let id = item.test.as_str();
+            if quarantined.contains(id) {
+                continue;
+            }
+            if runner == Runner::Nextest && !service_skips.is_empty() {
+                let name = item.test.nextest_name();
+                if service_skips.iter().any(|pattern| name.contains(pattern)) {
+                    continue;
+                }
+            }
+            let owner = match &item.location {
+                Location::Target { package, .. } => Some(package.clone()),
+                Location::File { path, line } => {
+                    if runner == Runner::Vitest
+                        && let Some(file_path) = path.as_deref()
+                    {
+                        vitest_locations.insert(
+                            id.to_owned(),
+                            VitestLocation {
+                                file: file_path.to_owned(),
+                                line: *line,
+                            },
+                        );
+                    }
+                    path.as_deref()
+                        .and_then(|p| self.workspace.owner(p))
+                        .map(|m| strip_runner_prefix(&m).to_owned())
+                }
+            };
+            by_member.entry(owner).or_default().insert(id.to_owned());
+        }
+
+        Ok(RunnerListing {
+            by_member,
+            vitest_locations,
+            quarantined,
+        })
+    }
+
+    /// Computes the Level 2 per-test resume plan for a single sub-block using a
+    /// pre-fetched [`RunnerListing`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "L2 planning binds spec, runner, live listing, member coordinates, package paths, and filter dir"
+    )]
+    pub(super) fn plan_l2_for_subblock(
+        &self,
+        spec: SubblockSpec,
+        runner: JournalRunner,
+        listing: &RunnerListing,
+        member_key: Option<&str>,
+        package: Option<&str>,
+        package_paths: &[String],
+        filter_dir: &Path,
+    ) -> Result<L2Plan> {
+        let Some((jkey, content_key, prior)) = self.load_valid_prior_journal(&spec, runner)? else {
+            return Ok(L2Plan::RunFresh);
+        };
+        let lookup_key = member_key.map(str::to_owned);
+        let Some(expected) = listing.by_member.get(&lookup_key) else {
+            return Ok(L2Plan::RunFresh);
+        };
+        if expected.is_empty() {
+            return Ok(L2Plan::RunFresh);
+        }
+        let sets = journal::compute_resume_sets(expected, Some(&prior));
+        if sets.is_complete() {
+            return Ok(L2Plan::Complete {
+                jkey,
+                content_key,
+                l1_promotion_allowed: prior.allows_l1_promotion(),
+            });
+        }
+        if sets.passed.is_empty() && sets.failed.is_empty() {
+            return Ok(L2Plan::RunFresh);
+        }
+        std::fs::create_dir_all(filter_dir)
+            .with_context(|| format!("creating L2 filter dir {}", filter_dir.display()))?;
+        let filter_plan = journal::build_resume_filters(&FilterBuildContext {
+            runner,
+            expected,
+            passed: &sets.passed,
+            remaining: &sets.remaining,
+            quarantined: &listing.quarantined,
+            package,
+            package_paths,
+            vitest_locations: &listing.vitest_locations,
+            filter_dir: Some(filter_dir),
+            limits: Limits::of_host(self.variables_bytes)?,
+        })?;
+        Ok(L2Plan::Resume(Box::new(L2ResumePlan {
+            spec,
+            jkey,
+            content_key,
+            passed_count: sets.passed.len(),
+            remaining_count: sets.remaining.len(),
+            filter_plan,
+        })))
+    }
+
+    /// Records a single sub-block attempt into `JournalStore` from a runner
+    /// JUnit XML file (on PASS, FAIL, or `SIGTERM`/interrupted partial runs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recording an attempt takes spec, journal coordinates, runner, JUnit path, exit/interrupt state, side fragments, and clock"
+    )]
+    pub(super) fn record_subblock_junit_attempt(
+        &self,
+        spec: &SubblockSpec,
+        jkey: &JournalKey,
+        content_key: &ContentKey,
+        runner: JournalRunner,
+        xml_path: &Path,
+        exit_status: i32,
+        interrupted: bool,
+        side_fragments: AttemptSideFragments<'_>,
+        now: u64,
+    ) -> Result<RecordAttemptReport> {
+        let seed = self.journal_order_seed(spec.suite, runner);
+        self.journal_store.record_attempt(
+            &self.key,
+            &RecordAttemptInput {
+                id: jkey,
+                content_key,
+                tree: &self.tree,
+                order_seed: seed,
+                runner,
+                exit_status,
+                interrupted,
+                source: AttemptOutcomeSource::JunitFile(xml_path),
+                side_fragments,
+                at: now,
+            },
+        )
+    }
+
+    /// Splits a nextest chunk's JUnit XML by crate and records each crate's
+    /// attempt into `JournalStore` (safe on PASS, FAIL, and `SIGTERM` partial runs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "splitting and journaling a nextest chunk takes step coordinates, crate list, JUnit/side paths, exit/interrupt state, and clock"
+    )]
+    pub(super) fn record_nextest_chunk_journal(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        chunk_crates: &[String],
+        xml_path: &Path,
+        exit_status: i32,
+        interrupted: bool,
+        chunk_refs_file: Option<&Path>,
+        test_records_dir: Option<&Path>,
+        now: u64,
+    ) -> Result<usize> {
+        if chunk_crates.is_empty() || !xml_path.is_file() {
+            return Ok(0);
+        }
+        let Ok(xml_text) = std::fs::read_to_string(xml_path) else {
+            return Ok(0);
+        };
+        if xml_text.trim().is_empty() {
+            return Ok(0);
+        }
+        let Ok(split) = junit::split_nextest_by_crate(&xml_text) else {
+            return Ok(0);
+        };
+        let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
+        let records_by_crate = test_records_dir
+            .filter(|dir| dir.is_dir())
+            .map(partition_test_records_by_crate)
+            .unwrap_or_default();
+
+        let mut recorded = 0_usize;
+        for krate in chunk_crates {
+            let Some(crate_xml) = split.get(krate) else {
+                continue;
+            };
+            let Ok(cases) = junit::test_cases("nextest", crate_xml) else {
+                continue;
+            };
+            if cases.is_empty() {
+                continue;
+            }
+            let stage = tempfile::tempdir().context("creating nextest journal stage dir")?;
+            let tmp_xml = stage.path().join("attempt.xml");
+            std::fs::write(&tmp_xml, crate_xml)?;
+
+            let mut refs_stage = None;
+            if let Some(ref refs_raw) = refs_text
+                && let Some(crate_dir) = self.workspace.folder(krate)
+            {
+                let filtered = filter_insta_refs_for_crate(refs_raw, &crate_dir);
+                if !filtered.is_empty() {
+                    let p = stage.path().join("insta-refs.txt");
+                    std::fs::write(&p, filtered)?;
+                    refs_stage = Some(p);
+                }
+            }
+            let mut rec_stage = None;
+            if let Some(files) = records_by_crate.get(krate)
+                && !files.is_empty()
+            {
+                let dir = stage.path().join("test-records");
+                std::fs::create_dir_all(&dir)?;
+                for src in files {
+                    if let Some(name) = src.file_name() {
+                        std::fs::copy(src, dir.join(name))?;
+                    }
+                }
+                rec_stage = Some(dir);
+            }
+
+            let crate_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
+                if exit_status != 0 { exit_status } else { 100 }
+            } else if interrupted {
+                exit_status
+            } else {
+                0
+            };
+            let spec = self.spec_for(
+                step,
+                SubblockKind::Nextest {
+                    krate: krate.clone(),
+                },
+                suite,
+                Some(nextest_profile),
+            );
+            let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+            let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
+            let _ = self.record_subblock_junit_attempt(
+                &spec,
+                &jkey,
+                &computed.content_key,
+                JournalRunner::Nextest,
+                &tmp_xml,
+                crate_exit,
+                interrupted,
+                AttemptSideFragments {
+                    insta_refs: refs_stage.as_deref(),
+                    test_records_dir: rec_stage.as_deref(),
+                    docs_samples_counts_dir: None,
+                },
+                now,
+            )?;
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "journaling one non-Rust package takes step coordinates, runner, package, JUnit/docs paths, exit/interrupt state, and clock"
+    )]
+    fn record_one_non_rust_package_journal(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        runner: Runner,
+        pkg_opt: Option<String>,
+        xml_path: &Path,
+        exit_status: i32,
+        interrupted: bool,
+        docs_counts_dir: &Path,
+        now: u64,
+    ) -> Result<()> {
+        let stage = tempfile::tempdir().context("creating non-rust journal stage dir")?;
+        let counts_stage =
+            stage_non_rust_docs_counts(stage.path(), runner, pkg_opt.as_deref(), docs_counts_dir)?;
+        let spec = self.spec_for(
+            step,
+            non_rust_kind(runner, pkg_opt),
+            suite,
+            Some(nextest_profile),
+        );
+        let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+        let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
+        let _ = self.record_subblock_junit_attempt(
+            &spec,
+            &jkey,
+            &computed.content_key,
+            JournalRunner::from(runner),
+            xml_path,
+            exit_status,
+            interrupted,
+            AttemptSideFragments {
+                insta_refs: None,
+                test_records_dir: None,
+                docs_samples_counts_dir: counts_stage.as_deref(),
+            },
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Splits a non-Rust (`vitest`, `playwright`, `pytest`) JUnit XML by owning
+    /// workspace package and records each package's attempt into `JournalStore`
+    /// (safe on PASS, FAIL, and `SIGTERM` partial runs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "journaling non-Rust attempts takes step coordinates, runner, scope packages, JUnit/docs paths, exit/interrupt state, and clock"
+    )]
+    pub(super) fn record_non_rust_journal(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        runner: Runner,
+        packages: Option<&[String]>,
+        xml_path: &Path,
+        exit_status: i32,
+        interrupted: bool,
+        docs_counts_dir: &Path,
+        now: u64,
+    ) -> Result<usize> {
+        if !xml_path.is_file() {
+            return Ok(0);
+        }
+        let Ok(xml_text) = std::fs::read_to_string(xml_path) else {
+            return Ok(0);
+        };
+        if xml_text.trim().is_empty() {
+            return Ok(0);
+        }
+        if let Some([single]) = packages {
+            if junit::test_cases(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
+                let pkg_opt =
+                    (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
+                self.record_one_non_rust_package_journal(
+                    step,
+                    suite,
+                    nextest_profile,
+                    runner,
+                    pkg_opt,
+                    xml_path,
+                    exit_status,
+                    interrupted,
+                    docs_counts_dir,
+                    now,
+                )?;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        let Ok(split) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace) else {
+            return Ok(0);
+        };
+        let mut recorded = 0_usize;
+        for (pkg_opt, pkg_xml) in split {
+            let Ok(cases) = junit::test_cases(runner.name(), &pkg_xml) else {
+                continue;
+            };
+            if cases.is_empty() {
+                continue;
+            }
+            let stage = tempfile::tempdir().context("creating split non-rust journal stage dir")?;
+            let tmp_xml = stage.path().join("attempt.xml");
+            std::fs::write(&tmp_xml, &pkg_xml)?;
+            let pkg_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
+                if exit_status != 0 { exit_status } else { 1 }
+            } else if interrupted {
+                exit_status
+            } else {
+                0
+            };
+            self.record_one_non_rust_package_journal(
+                step,
+                suite,
+                nextest_profile,
+                runner,
+                pkg_opt,
+                &tmp_xml,
+                pkg_exit,
+                interrupted,
+                docs_counts_dir,
+                now,
+            )?;
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
+    /// Merges all verified attempts of a Level 2 journal into `out_dir`
+    /// (`<runner>.xml`, `manifest.json`, and `raw-attempts/<runner>-attempt-<n>.xml`)
+    /// and unions optional side-fragments.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "merging journal evidence forwards journal key, content key, runner, output dir, invocation/chunk labels, and side-fragment destinations"
+    )]
+    pub(super) fn merge_subblock_journal(
+        &self,
+        jkey: &JournalKey,
+        content_key: &ContentKey,
+        runner: JournalRunner,
+        out_dir: &Path,
+        invocation_id: Option<&str>,
+        chunk: Option<&str>,
+        insta_refs_out: Option<&Path>,
+        test_records_out: Option<&Path>,
+        docs_samples_counts_out: Option<&Path>,
+    ) -> Result<MergeJunitReport> {
+        self.journal_store.merge_junit_into_evidence(
+            &self.key,
+            &MergeEvidenceInput {
+                id: jkey,
+                content_key,
+                runner,
+                out_dir,
+                invocation_id,
+                chunk,
+                insta_refs_out,
+                test_records_out,
+                docs_samples_counts_out,
+            },
+        )
+    }
+
+    /// Plans Level 2 per-test resume for `rustdoc:<crate>` when a valid prior
+    /// journal exists on this `(head, host, step, content_key)`.
+    pub(super) fn plan_l2_rustdoc(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        krate: &str,
+    ) -> Result<L2Plan> {
+        let spec = self.spec_for(
+            step,
+            SubblockKind::Rustdoc {
+                krate: krate.to_owned(),
+            },
+            suite,
+            Some(nextest_profile),
+        );
+        let Some((jkey, content_key, prior)) =
+            self.load_valid_prior_journal(&spec, JournalRunner::Rustdoc)?
+        else {
+            return Ok(L2Plan::RunFresh);
+        };
+        let list_out = crate::child_cargo::command(&self.cargo)
+            .args([
+                "test",
+                "-p",
+                krate,
+                "--doc",
+                "--profile",
+                "test",
+                "--",
+                "--list",
+            ])
+            .current_dir(&self.root)
+            .output();
+        let Ok(out) = list_out else {
+            return Ok(L2Plan::RunFresh);
+        };
+        if !out.status.success() {
+            return Ok(L2Plan::RunFresh);
+        }
+        let expected: BTreeSet<String> =
+            journal::parse_rustdoc_list_output(&String::from_utf8_lossy(&out.stdout))
+                .into_iter()
+                .collect();
+        if expected.is_empty() {
+            return Ok(L2Plan::RunFresh);
+        }
+        let sets = journal::compute_resume_sets(&expected, Some(&prior));
+        if sets.is_complete() {
+            return Ok(L2Plan::Complete {
+                jkey,
+                content_key,
+                l1_promotion_allowed: prior.allows_l1_promotion(),
+            });
+        }
+        if sets.passed.is_empty() && sets.failed.is_empty() {
+            return Ok(L2Plan::RunFresh);
+        }
+        let filter_plan = journal::build_rustdoc_filters(
+            &sets.remaining,
+            Some(krate),
+            Limits::of_host(self.variables_bytes)?,
+        )?;
+        Ok(L2Plan::Resume(Box::new(L2ResumePlan {
+            spec,
+            jkey,
+            content_key,
+            passed_count: sets.passed.len(),
+            remaining_count: sets.remaining.len(),
+            filter_plan,
+        })))
+    }
+
+    /// Records `rustdoc:<crate>` outcomes parsed from a `_test-doctests` log
+    /// into `JournalStore`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recording rustdoc journal attempts takes step coordinates, crate name, log text, exit/interrupt state, and clock"
+    )]
+    pub(super) fn record_rustdoc_journal_from_log(
+        &self,
+        step: &str,
+        suite: SubblockSuite,
+        nextest_profile: &str,
+        krate: &str,
+        log_text: &str,
+        exit_status: i32,
+        interrupted: bool,
+        now: u64,
+    ) -> Result<Option<RecordAttemptReport>> {
+        let outcomes = parse_rustdoc_outcomes_for_crate(log_text, krate);
+        if outcomes.is_empty() {
+            return Ok(None);
+        }
+        let spec = self.spec_for(
+            step,
+            SubblockKind::Rustdoc {
+                krate: krate.to_owned(),
+            },
+            suite,
+            Some(nextest_profile),
+        );
+        let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
+        let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
+        let report = self.journal_store.record_attempt(
+            &self.key,
+            &RecordAttemptInput {
+                id: &jkey,
+                content_key: &computed.content_key,
+                tree: &self.tree,
+                order_seed: None,
+                runner: JournalRunner::Rustdoc,
+                exit_status,
+                interrupted,
+                source: AttemptOutcomeSource::ExplicitOutcomes(outcomes),
+                side_fragments: AttemptSideFragments::default(),
+                at: now,
+            },
+        )?;
+        Ok(Some(report))
+    }
+}
+
+/// Writes one [`FilterBatch`]'s filter/args files under `batch_dir` and returns
+/// the `GOODFETCH_GATE_RUNTIME_*` environment variables for that invocation.
+///
+/// For `nextest`, splits multi-expression batches into one filter file per
+/// expression so each single `-E` flag passed by shell wrappers stays strictly
+/// within `Limits::of_host().argument`.
+pub(super) fn materialize_filter_invocations(
+    runner: JournalRunner,
+    plan: &ResumeFilterPlan,
+    batch_dir: &Path,
+) -> Result<Vec<Vec<(String, String)>>> {
+    std::fs::create_dir_all(batch_dir)
+        .with_context(|| format!("creating L2 batch dir {}", batch_dir.display()))?;
+    let mut invocations = Vec::new();
+    for (idx, batch) in plan.batches.iter().enumerate() {
+        match runner {
+            JournalRunner::Nextest => {
+                let exprs: Vec<String> = if let Some(content) = &batch.filter_file_content {
+                    content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    batch
+                        .args
+                        .iter()
+                        .filter_map(|arg| arg.strip_prefix("--filterset="))
+                        .map(str::to_owned)
+                        .collect()
+                };
+                for (sub, expr) in exprs.iter().enumerate() {
+                    let path = batch_dir.join(format!("nextest-resume-{idx}-{sub}.filter"));
+                    std::fs::write(&path, format!("{expr}\n"))
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    invocations.push(vec![(
+                        ENV_RESUME_FILTER_FILE.to_owned(),
+                        path.display().to_string(),
+                    )]);
+                }
+            }
+            JournalRunner::Vitest => {
+                let path = batch_dir.join(format!("vitest-resume-{idx}.args"));
+                write_args_lines(&path, &batch.args)?;
+                let mut env = vec![(ENV_VITEST_ARGS_FILE.to_owned(), path.display().to_string())];
+                if plan.omit_quarantine_pattern {
+                    env.push((ENV_VITEST_OMIT_QUARANTINE.to_owned(), "1".to_owned()));
+                }
+                invocations.push(env);
+            }
+            JournalRunner::Playwright => {
+                write_optional_filter_file(batch)?;
+                let path = batch_dir.join(format!("playwright-resume-{idx}.args"));
+                write_args_lines(&path, &batch.args)?;
+                invocations.push(vec![(
+                    ENV_PLAYWRIGHT_ARGS_FILE.to_owned(),
+                    path.display().to_string(),
+                )]);
+            }
+            JournalRunner::Pytest => {
+                write_optional_filter_file(batch)?;
+                let path = batch_dir.join(format!("pytest-resume-{idx}.args"));
+                write_args_lines(&path, &batch.args)?;
+                invocations.push(vec![(
+                    ENV_PYTEST_ARGS_FILE.to_owned(),
+                    path.display().to_string(),
+                )]);
+            }
+            JournalRunner::Rustdoc => {
+                let path = batch_dir.join(format!("rustdoc-resume-{idx}.args"));
+                write_args_lines(&path, &batch.args)?;
+                invocations.push(vec![(
+                    ENV_RUSTDOC_ARGS_FILE.to_owned(),
+                    path.display().to_string(),
+                )]);
+            }
+        }
+    }
+    Ok(invocations)
+}
+
+fn write_optional_filter_file(batch: &FilterBatch) -> Result<()> {
+    if let (Some(path), Some(content)) = (&batch.filter_file, &batch.filter_file_content) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn write_args_lines(path: &Path, args: &[String]) -> Result<()> {
+    let mut text = args.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Parses `cargo test --doc` output lines (`test <name> ... ok|FAILED|ignored`)
+/// under the `Doc-tests <crate_ident>` section for `krate`.
+pub(super) fn parse_rustdoc_outcomes_for_crate(
+    log_text: &str,
+    krate: &str,
+) -> Vec<RecordedTestOutcome> {
+    let expected_ident = krate.replace('-', "_");
+    let mut in_section = false;
+    let mut any_section_header = false;
+    let mut out = Vec::new();
+    for raw in log_text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Doc-tests ") {
+            any_section_header = true;
+            in_section = rest.trim() == expected_ident;
+            continue;
+        }
+        if any_section_header && !in_section {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("test ") else {
+            continue;
+        };
+        let Some((name, status)) = rest.rsplit_once(" ... ") else {
+            continue;
+        };
+        let outcome = if status.starts_with("ok") {
+            TestOutcome::Pass
+        } else if status.starts_with("FAILED") {
+            TestOutcome::Fail
+        } else if status.starts_with("ignored") {
+            TestOutcome::Skip
+        } else {
+            continue;
+        };
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            out.push(RecordedTestOutcome {
+                test_id: trimmed.to_owned(),
+                outcome,
+                duration_ms: 0,
+            });
+        }
+    }
+    out
 }
 
 /// Maps a gate step + form to its canonical [`SubblockSuite`].

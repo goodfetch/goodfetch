@@ -111,9 +111,20 @@ pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
     if runner == "nextest" {
         return None;
     }
-    stem.strip_prefix(runner)?
+    let suffix = stem
+        .strip_prefix(runner)?
         .strip_prefix('-')
-        .filter(|runtime| !runtime.is_empty())
+        .filter(|runtime| !runtime.is_empty())?;
+    // Level 2 raw attempt archives (`<runner>-attempt-<n>.xml`) share the host
+    // config with normal single-attempt JUnit reports so `xtask results scan`
+    // groups FAIL and PASS attempts together for flake detection (ADR 0064).
+    if suffix
+        .strip_prefix("attempt-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(suffix)
 }
 
 /// Where the text being read goes.

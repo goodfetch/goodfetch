@@ -643,7 +643,7 @@ fn read_quarantined_ids(root: &Path) -> Result<BTreeSet<(Runner, String)>> {
         .collect())
 }
 
-fn read_nextest_service_skips(root: &Path) -> Vec<String> {
+pub(super) fn read_nextest_service_skips(root: &Path) -> Vec<String> {
     let path = root.join("target/skipped.txt");
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();

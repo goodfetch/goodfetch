@@ -904,3 +904,433 @@ fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal
         "expected GOODFETCH_GATE_NO_RESUME=1 to bypass Level 2 journal:\n{stdout}"
     );
 }
+
+fn write_l2_stand_in_cargo(stand_in_bin: &Path) {
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let cargo_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "nextest" && "${{2:-}}" == "list" ]]; then
+  cat <<'JSON'
+{{"rust-suites":{{"crate-a::unit":{{"package-name":"crate-a","kind":"lib","binary-name":"crate-a","testcases":{{"t1":{{"ignored":false,"filter-match":{{"status":"matches"}}}},"t2":{{"ignored":false,"filter-match":{{"status":"matches"}}}},"t3":{{"ignored":false,"filter-match":{{"status":"matches"}}}},"t4":{{"ignored":false,"filter-match":{{"status":"matches"}}}}}}}}}}}}
+JSON
+  exit 0
+fi
+exec "{real_cargo}" "$@"
+"#
+    );
+    let cargo_path = stand_in_bin.join("cargo");
+    std::fs::write(&cargo_path, cargo_script).unwrap();
+    std::fs::set_permissions(&cargo_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const L2_JUST_BODY: &str = r#"
+  docs-site-build)
+    mkdir -p target/docs-site/build
+    printf '<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>\n' >target/docs-site/build/sitemap.xml
+    printf '<html><body>ok</body></html>\n' >target/docs-site/build/index.html
+    exit 0 ;;
+  docs-site-axe)
+    mkdir -p target/junit
+    {
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">'
+      for theme in light dark; do
+        for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+          printf '<testcase classname="website/tests/pages.spec.ts" name="in the %s theme › every page of next passes axe (shard %s/16)" time="0.1"><system-out>goodfetch-docs-axe-pass\t%s\t/</system-out></testcase>' "$theme" "$shard" "$theme"
+        done
+      done
+      printf '</testsuite></testsuites>\n'
+    } >target/junit/playwright-docs-axe.xml
+    exit 0 ;;
+  _gate-inventory)
+    echo "$*" >> "__INV_LOG__"
+    shift
+    ev_dirs=()
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "--evidence-dir" ]]; then ev_dirs+=("$2"); shift 2; else shift; fi
+    done
+    if [[ ${#ev_dirs[@]} -gt 0 && "${L2_VERIFY_INVENTORY_CRATE_A:-0}" == "1" ]]; then
+      combined=""
+      for d in "${ev_dirs[@]}"; do
+        [[ -f "$d/nextest.xml" ]] && combined+="$(cat "$d/nextest.xml")"
+      done
+      for t in t1 t2 t3 t4; do
+        if ! grep -q "name=\"$t\"" <<< "$combined"; then
+          echo "inventory missing test $t in merged evidence dirs: ${ev_dirs[*]}" >&2
+          exit 1
+        fi
+      done
+    fi
+    exit 0 ;;
+  _gate-evaluate-ratchet)
+    st=0
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "--exit-status" ]]; then st="$2"; shift 2; else shift; fi
+    done
+    exit "$st" ;;
+  _gate-circuit-breaker | _gate-ingest-results | _skips-report | _os-services | _test-tools | _docs-samples-extract | _docs-samples-check | _test-nextest-prepare | _test-doctests | _test-unreferenced-snapshots | features-audit)
+    exit 0 ;;
+  _quarantine-exclude) echo '{}'; exit 0 ;;
+  test)
+    suite="$2"; shift 2; runner="nextest"; crates=()
+    for arg in "$@"; do
+      case "$arg" in
+        --vitest-only) runner="vitest" ;;
+        --playwright-only) runner="playwright" ;;
+        --pytest-only) runner="pytest" ;;
+        --shuffled-all | --rust-only) ;;
+        *) crates+=("$arg") ;;
+      esac
+    done
+    ev_dir="${GOODFETCH_EVIDENCE_DIR:-}"; mkdir -p "$ev_dir"
+    if [[ "$runner" == "nextest" ]]; then
+      filter_content=""
+      if [[ -n "${GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE:-}" && -f "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE" ]]; then
+        filter_content=$(cat "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE")
+      fi
+      fail_csv=",${L2_FAIL_TESTS:-},"; only_csv=",${L2_EMIT_ONLY_TESTS:-},"; failures=0; rc=0
+      {
+        echo '<?xml version="1.0" encoding="UTF-8"?><testsuites>'
+        for krate in "${crates[@]}"; do
+          if [[ "$krate" == "crate-a" ]]; then
+            ran_tests=()
+            for t in t1 t2 t3 t4; do
+              if [[ -n "$filter_content" ]]; then
+                if [[ "$filter_content" == *"not ("* ]]; then
+                  [[ "$filter_content" == *"test(=$t)"* ]] && continue
+                else
+                  [[ "$filter_content" == *"test(=$t)"* ]] || continue
+                fi
+              fi
+              if [[ "$only_csv" != ",," && "$only_csv" != *",$t,"* ]]; then continue; fi
+              ran_tests+=("$t")
+            done
+            echo "crate-a:${ran_tests[*]}" >> "__TESTS_LOG__"
+            echo "  <testsuite name=\"crate-a::unit\" tests=\"${#ran_tests[@]}\">"
+            for t in "${ran_tests[@]}"; do
+              if [[ "$fail_csv" == *",$t,"* ]]; then
+                failures=$((failures + 1))
+                echo "    <testcase name=\"$t\" classname=\"crate-a::unit\" time=\"0.01\"><failure message=\"boom\">fail $t</failure></testcase>"
+              else
+                echo "    <testcase name=\"$t\" classname=\"crate-a::unit\" time=\"0.01\"/>"
+              fi
+            done
+            echo '  </testsuite>'
+          else
+            echo "  <testsuite name=\"$krate::unit\" tests=\"1\"><testcase name=\"ok\" classname=\"$krate::unit\" time=\"0.005\"/></testsuite>"
+          fi
+        done
+        echo '</testsuites>'
+      } > "$ev_dir/nextest.xml"
+      if (( failures > 0 )); then rc=100; fi
+      if [[ -n "${L2_FORCE_EXIT:-}" ]]; then rc="$L2_FORCE_EXIT"; fi
+      printf '{"schema_version":1,"invocation_id":"inv","step":"%s","chunk":"%s","exit_status":%s,"runners":[{"runner":"nextest","exit_status":%s,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}\n' \
+        "${GOODFETCH_EVIDENCE_STEP:-$suite}" "${GOODFETCH_EVIDENCE_CHUNK:-main}" "$rc" "$rc" > "$ev_dir/manifest.json"
+      exit "$rc"
+    else
+      echo '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="0" failures="0" errors="0"></testsuites>' > "$ev_dir/$runner.xml"
+      printf '{"schema_version":1,"invocation_id":"inv","step":"%s","chunk":"%s","exit_status":0,"runners":[{"runner":"%s","exit_status":0,"junit_paths":["%s.xml"]}],"non_test_failures":[]}\n' \
+        "${GOODFETCH_EVIDENCE_STEP:-$suite}" "${GOODFETCH_EVIDENCE_CHUNK:-main}" "$runner" "$runner" > "$ev_dir/manifest.json"
+      exit 0
+    fi ;;
+  journeys)
+    ev_dir="${GOODFETCH_EVIDENCE_DIR:-}"; mkdir -p "$ev_dir"
+    echo '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::smoke" tests="1"><testcase name="smoke_ok" classname="crate-a::smoke" time="0.001"/></testsuite></testsuites>' > "$ev_dir/nextest.xml"
+    printf '{"schema_version":1,"invocation_id":"smoke","step":"smoke-journeys","chunk":null,"exit_status":0,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}\n' > "$ev_dir/manifest.json"
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+"#;
+
+fn setup_l2_workspace() -> (L1Fixture, PathBuf) {
+    let fx = setup_l1_workspace();
+    let ext_root = fx.records.parent().unwrap().to_path_buf();
+    let tests_log = ext_root.join("l2-tests-run.log");
+    write_l2_stand_in_cargo(&fx.stand_in_bin);
+    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let header = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+while [[ ${{1:-}} == *=* ]]; do shift; done
+echo "$*" >> "{calls}"
+cmd="${{1:-}}"
+case "$cmd" in
+  _gate-steps) exec "{xtask}" gate steps --form "$2" ;;
+  _gate-plan) exec "{xtask}" gate plan --records "{records}" --key "{key}" --now "${{TEST_GATE_NOW:-1700000000}}" --form "$2" --layer "$3" --head-repository "" --runner-image "" --environment "" ;;
+  _gate-record) by="$2"; head="$3"; step="$4"; status="$5"; shift 5; exec "{xtask}" gate record --records "{records}" --key "{key}" --by "$by" --head "$head" --now "${{TEST_GATE_NOW:-1700000000}}" --step "$step" --status "$status" "$@" ;;
+  _gate-close) head="$2"; shift 2; exec "{xtask}" gate close --records "{records}" --key "{key}" --head "$head" "$@" ;;
+  _gate-validate-evidence) exec "{xtask}" gate validate-evidence --dir "$2" ;;
+  _gate-docs-axe) shift; exec "{xtask}" gate docs-axe "$@" ;;"#,
+        calls = fx.calls_log.display(),
+        records = fx.records.display(),
+        key = fx.key.display(),
+    );
+    let body = L2_JUST_BODY
+        .replace("__INV_LOG__", &fx.inventory_log.display().to_string())
+        .replace("__TESTS_LOG__", &tests_log.display().to_string());
+    let just_path = fx.stand_in_bin.join("just");
+    std::fs::write(&just_path, format!("{header}{body}")).unwrap();
+    std::fs::set_permissions(&just_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (fx, tests_log)
+}
+
+fn assert_l2_results_scan_and_verify(fx: &L1Fixture) {
+    let results_store = fx.records.parent().unwrap().join("results-store");
+    let ingest = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(fx.workspace.path())
+        .args([
+            "results",
+            "ingest",
+            "--local",
+            "--store",
+            results_store.to_str().unwrap(),
+            "--form",
+            "t2",
+            "--status",
+            "pass",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ingest.status.success(),
+        "results ingest --local failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ingest.stdout),
+        String::from_utf8_lossy(&ingest.stderr)
+    );
+    let scan = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(fx.workspace.path())
+        .args([
+            "results",
+            "scan",
+            "--local-only",
+            "--store",
+            results_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let scan_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&scan.stdout),
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    assert!(
+        scan_text.contains("crate-a::unit t3") && scan_text.contains("crate-a::unit t4"),
+        "xtask results scan must flag FAIL->PASS tests t3 and t4 as flaky:\n{scan_text}"
+    );
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(fx.workspace.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fx.stand_in_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args([
+            "gate",
+            "verify",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--key",
+            fx.key.to_str().unwrap(),
+            "--head",
+            &fx.head1,
+            "--form",
+            "t2",
+            "--now",
+            "1700000120",
+        ])
+        .output()
+        .unwrap();
+    let verify_stdout = String::from_utf8_lossy(&verify.stdout);
+    let verify_stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        verify.status.success(),
+        "gate verify failed:\nstdout:\n{verify_stdout}\nstderr:\n{verify_stderr}"
+    );
+    assert!(
+        verify_stdout.lines().any(|l| {
+            l.starts_with("resume-audit\t")
+                && l.contains("crate-a::unit t3")
+                && l.contains("crate-a::unit t4")
+        }),
+        "gate verify must emit resume-audit line naming resumed FAIL->PASS tests:\n{verify_stdout}"
+    );
+}
+
+#[test]
+fn l2_nextest_resume_fail_to_pass_blocks_l1_emits_audit_and_ingests_raw_attempts() {
+    let (fx, tests_log) = setup_l2_workspace();
+    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+
+    // Run 1: crate-a runs all 4 tests; t3 & t4 fail (exit 100), recording attempt 1 in JournalStore.
+    let (code1, out1, err1, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000000"),
+            ("L2_FAIL_TESTS", "t3,t4"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_ne!(
+        code1, 0,
+        "run 1 with failing t3,t4 must fail:\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+    let run1_tests = std::fs::read_to_string(&tests_log)
+        .unwrap_or_else(|e| panic!("missing tests_log ({e}):\nstdout:\n{out1}\nstderr:\n{err1}"));
+    assert!(
+        run1_tests.contains("crate-a:t1 t2 t3 t4"),
+        "run 1 must execute all 4 tests fresh: {run1_tests}"
+    );
+
+    // Run 2 (same commit): L2 resumes ONLY R = {t3, t4}, passes them, merges 4/4 for inventory,
+    // writes signed resume-audit.tsv, preserves raw-attempts/, and blocks L1 promotion of crate-a.
+    std::fs::write(&tests_log, "").unwrap();
+    let (code2, out2, err2, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000060"),
+            ("L2_VERIFY_INVENTORY_CRATE_A", "1"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_eq!(
+        code2, 0,
+        "run 2 L2 resume failed:\nstdout:\n{out2}\nstderr:\n{err2}"
+    );
+    let run2_tests = std::fs::read_to_string(&tests_log).unwrap();
+    assert!(
+        run2_tests.contains("crate-a:t3 t4"),
+        "run 2 must run ONLY remaining failed tests t3,t4 (skipping passed t1,t2): {run2_tests}"
+    );
+    assert!(
+        !run2_tests.contains("t1") && !run2_tests.contains("t2"),
+        "run 2 must not re-run already-passed tests t1,t2: {run2_tests}"
+    );
+    assert!(
+        err2.contains("warning[adr-0064-resume-fail-to-pass]")
+            || out2.contains("warning[adr-0064-resume-fail-to-pass]"),
+        "expected ADR 0064 FAIL->PASS warning:\nstdout:\n{out2}\nstderr:\n{err2}"
+    );
+
+    let audit_text = std::fs::read_to_string(fx.records.join("resume-audit.tsv")).unwrap();
+    assert!(
+        audit_text.contains("crate-a::unit t3") && audit_text.contains("crate-a::unit t4"),
+        "signed resume-audit.tsv must list both FAIL->PASS tests:\n{audit_text}"
+    );
+    let subblocks_tsv =
+        std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap_or_default();
+    assert!(
+        !subblocks_tsv.contains("nextest:crate-a"),
+        "FAIL->PASS crate-a must NOT be promoted into subblocks.tsv:\n{subblocks_tsv}"
+    );
+    assert_l2_results_scan_and_verify(&fx);
+}
+
+#[test]
+fn l2_nextest_resume_after_partial_run_promotes_to_l1_and_bypasses_on_no_resume_or_edit() {
+    let (fx, tests_log) = setup_l2_workspace();
+    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+
+    // Run 1: partial run (simulating interruption where only t1,t2 completed and passed before non-zero exit).
+    let (code1, out1, err1, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000000"),
+            ("L2_EMIT_ONLY_TESTS", "t1,t2"),
+            ("L2_FORCE_EXIT", "100"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_ne!(
+        code1, 0,
+        "partial run 1 must exit non-zero:\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+
+    // Run 2 with `--no-resume`: bypasses L2 journal and runs all 4 tests fresh (simulated fail so journal stays partial).
+    std::fs::write(&tests_log, "").unwrap();
+    let (code_no_resume, _, _, _, _) = run_pre_merge_script(
+        &fx,
+        &["--no-resume", "t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000030"),
+            ("L2_FAIL_TESTS", "t4"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_ne!(code_no_resume, 0);
+    let no_resume_tests = std::fs::read_to_string(&tests_log).unwrap();
+    assert!(
+        no_resume_tests.contains("crate-a:t1 t2 t3 t4"),
+        "--no-resume must bypass L2 journal and execute all 4 tests fresh: {no_resume_tests}"
+    );
+
+    // Run 3 (normal resume on same commit): resumes ONLY unrun {t3, t4}, passes cleanly with ZERO FAIL->PASS -> promotes to L1!
+    std::fs::write(&tests_log, "").unwrap();
+    let (code3, out3, err3, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000060"),
+            ("L2_VERIFY_INVENTORY_CRATE_A", "1"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_eq!(
+        code3, 0,
+        "clean partial L2 resume failed:\nstdout:\n{out3}\nstderr:\n{err3}"
+    );
+    let run3_tests = std::fs::read_to_string(&tests_log).unwrap();
+    assert!(
+        run3_tests.contains("crate-a:t3 t4")
+            && !run3_tests.contains("t1")
+            && !run3_tests.contains("t2"),
+        "run 3 must execute ONLY unrun tests t3,t4: {run3_tests}"
+    );
+    assert!(
+        !fx.records.join("resume-audit.tsv").exists(),
+        "clean partial resume (no FAIL->PASS) must not write resume-audit.tsv"
+    );
+    let subblocks_tsv =
+        std::fs::read_to_string(fx.records.join("subblocks.tsv")).unwrap_or_default();
+    assert!(
+        subblocks_tsv.contains("nextest:crate-a"),
+        "clean partial L2 resume (0 FAIL->PASS) must promote crate-a into subblocks.tsv:\n{subblocks_tsv}"
+    );
+
+    // Run 4 on a sibling commit editing crate-a: content_key changes -> invalidates both L1 & L2 and runs all 4 tests fresh.
+    let _head2 = checkout_sibling_modifying_crate_a(
+        &fx,
+        "branch-l2-edit",
+        b"pub fn ok() -> bool { 99 == 99 }\n",
+    );
+    std::fs::write(&tests_log, "").unwrap();
+    let (code4, out4, err4, _, _) = run_pre_merge_script(
+        &fx,
+        &["t2"],
+        &[
+            ("CARGO", &fake_cargo),
+            ("TEST_GATE_NOW", "1700000120"),
+            ("GOODFETCH_T2_FAIL_FAST", "0"),
+        ],
+    );
+    assert_eq!(
+        code4, 0,
+        "edited crate-a fresh run failed:\nstdout:\n{out4}\nstderr:\n{err4}"
+    );
+    let run4_tests = std::fs::read_to_string(&tests_log).unwrap();
+    assert!(
+        run4_tests.contains("crate-a:t1 t2 t3 t4"),
+        "code edit changing content_key must invalidate journal and run all 4 tests fresh: {run4_tests}"
+    );
+}

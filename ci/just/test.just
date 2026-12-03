@@ -627,6 +627,80 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    # Level 2 per-test resume filter handoff (`#4376`, MR5): read optional
+    # runtime filter files (excluded from host fingerprint via
+    # `GOODFETCH_GATE_RUNTIME_*`). Multiple nextest `-E` flags are OR'd by
+    # cargo-nextest, so combine with any existing expression using `&` in a
+    # single `-E` flag.
+    resume_nextest_filter=""
+    if [[ -n "${GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE" ]]; then
+      while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
+        [[ -n "$resume_line" ]] || continue
+        resume_nextest_filter="${resume_nextest_filter:+$resume_nextest_filter | }($resume_line)"
+      done < "$GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE"
+    fi
+    if [[ -n "$resume_nextest_filter" && ${#select_nextest[@]} -gt 0 ]]; then
+      merged_select_nextest=()
+      existing_select_e=""
+      idx=0
+      while (( idx < ${#select_nextest[@]} )); do
+        arg="${select_nextest[$idx]}"
+        case "$arg" in
+          -E|--filterset)
+            if (( idx + 1 < ${#select_nextest[@]} )); then
+              existing_select_e="${existing_select_e:+$existing_select_e | }(${select_nextest[$((idx + 1))]})"
+              idx=$((idx + 2))
+            else
+              merged_select_nextest+=("$arg")
+              idx=$((idx + 1))
+            fi
+            ;;
+          --filterset=*)
+            existing_select_e="${existing_select_e:+$existing_select_e | }(${arg#--filterset=})"
+            idx=$((idx + 1))
+            ;;
+          *)
+            merged_select_nextest+=("$arg")
+            idx=$((idx + 1))
+            ;;
+        esac
+      done
+      if [[ -n "$existing_select_e" ]]; then
+        select_nextest=(-E "($existing_select_e) & ($resume_nextest_filter)" ${merged_select_nextest[@]+"${merged_select_nextest[@]}"})
+      else
+        select_nextest=(-E "$resume_nextest_filter" ${merged_select_nextest[@]+"${merged_select_nextest[@]}"})
+      fi
+    fi
+    resume_vitest_args=()
+    resume_vitest_has_pos=false
+    if [[ -n "${GOODFETCH_GATE_RUNTIME_VITEST_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_VITEST_ARGS_FILE" ]]; then
+      while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
+        [[ -n "$resume_line" ]] || continue
+        resume_vitest_args+=("$resume_line")
+        [[ "$resume_line" == -* ]] || resume_vitest_has_pos=true
+      done < "$GOODFETCH_GATE_RUNTIME_VITEST_ARGS_FILE"
+    fi
+    if [[ "${GOODFETCH_GATE_RUNTIME_VITEST_OMIT_QUARANTINE:-0}" == 1 ]]; then
+      skip_vitest=()
+    fi
+    resume_playwright_args=()
+    resume_playwright_replaces_targets=false
+    if [[ -n "${GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE" ]]; then
+      while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
+        [[ -n "$resume_line" ]] || continue
+        resume_playwright_args+=("$resume_line")
+        if [[ "$resume_line" == --test-list=* || "$resume_line" != -* ]]; then
+          resume_playwright_replaces_targets=true
+        fi
+      done < "$GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE"
+    fi
+    resume_pytest_args=()
+    if [[ -n "${GOODFETCH_GATE_RUNTIME_PYTEST_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_PYTEST_ARGS_FILE" ]]; then
+      while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
+        [[ -n "$resume_line" ]] || continue
+        resume_pytest_args+=("$resume_line")
+      done < "$GOODFETCH_GATE_RUNTIME_PYTEST_ARGS_FILE"
+    fi
     # Bound pytest-xdist workers to explicit operator override
     # (`GOODFETCH_PYTEST_WORKERS`, including `0` for single-process mode), then
     # the gate budget grant (`GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS`,
@@ -731,7 +805,15 @@ test suite *packages:
             vitest_empty_guard=(--passWithNoTests=false)
           fi
           rc=0
-          pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          if [[ ${#resume_vitest_args[@]} -gt 0 ]]; then
+            if $resume_vitest_has_pos; then
+              pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+            else
+              pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest[@]+"${vitest[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+            fi
+          else
+            pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          fi
           evidence_capture_runner vitest "$rc" target/junit/vitest.xml
           if [[ $rc -ne 0 ]]; then
             evidence_write_manifest "$rc"
@@ -743,7 +825,11 @@ test suite *packages:
         if $python; then
           [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
           rc=0
-          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          if [[ ${#resume_pytest_args[@]} -gt 0 ]]; then
+            uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' "${resume_pytest_args[@]}" ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          else
+            uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          fi
           if [[ $rc -eq 5 ]]; then
             if [[ -n "$evidence_dir" && ${#pytest[@]} -eq 0 ]]; then
               mkdir -p target
@@ -854,7 +940,15 @@ test suite *packages:
             fi
             (
               rc=0
-              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              if [[ ${#resume_vitest_args[@]} -gt 0 ]]; then
+                if $resume_vitest_has_pos; then
+                  pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+                else
+                  pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+                fi
+              else
+                pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              fi
               printf '%s\n' "$rc" > "$par_dir/vitest.rc"
             ) >"$par_dir/vitest.log" 2>&1 &
             pid_vitest=$!
@@ -867,7 +961,15 @@ test suite *packages:
             fi
             (
               rc=0
-              pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+              if [[ ${#resume_playwright_args[@]} -gt 0 ]]; then
+                if $resume_playwright_replaces_targets; then
+                  pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" "${resume_playwright_args[@]}" ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+                else
+                  pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} "${resume_playwright_args[@]}" ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+                fi
+              else
+                pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+              fi
               printf '%s\n' "$rc" > "$par_dir/playwright.rc"
             ) >"$par_dir/playwright.log" 2>&1 &
             pid_playwright=$!
@@ -876,7 +978,11 @@ test suite *packages:
             [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
             (
               rc=0
-              uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+              if [[ ${#resume_pytest_args[@]} -gt 0 ]]; then
+                uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" "${resume_pytest_args[@]}" ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+              else
+                uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+              fi
               if [[ $rc -eq 5 ]]; then
                 if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
                   printf 'pytest-no-tests:5\n' > "$par_dir/pytest.non_test"
@@ -975,7 +1081,17 @@ test suite *packages:
                 pkg_names+=("${packages[i]}")
                 pkg_filter="${pkg_filter:+$pkg_filter | }package(=${packages[i]})"
               done
-              nextest_prebuilt_args+=(-E "$pkg_filter")
+            fi
+            combined_prebuilt_filter=""
+            if [[ -n "$pkg_filter" && -n "$resume_nextest_filter" ]]; then
+              combined_prebuilt_filter="($pkg_filter) & ($resume_nextest_filter)"
+            elif [[ -n "$pkg_filter" ]]; then
+              combined_prebuilt_filter="$pkg_filter"
+            elif [[ -n "$resume_nextest_filter" ]]; then
+              combined_prebuilt_filter="$resume_nextest_filter"
+            fi
+            if [[ -n "$combined_prebuilt_filter" ]]; then
+              nextest_prebuilt_args+=(-E "$combined_prebuilt_filter")
             fi
             nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
             prebuilt_ref_dir=""
@@ -1131,7 +1247,15 @@ test suite *packages:
             vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
           fi
           rc=0
-          pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          if [[ ${#resume_vitest_args[@]} -gt 0 ]]; then
+            if $resume_vitest_has_pos; then
+              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+            else
+              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+            fi
+          else
+            pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          fi
           evidence_capture_runner vitest "$rc" target/junit/vitest.xml
           [[ $rc -eq 0 ]] || runner_failed Vitest "$rc"
         fi
@@ -1142,14 +1266,26 @@ test suite *packages:
             playwright_empty_flag=()
           fi
           rc=0
-          pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+          if [[ ${#resume_playwright_args[@]} -gt 0 ]]; then
+            if $resume_playwright_replaces_targets; then
+              pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" "${resume_playwright_args[@]}" ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+            else
+              pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} "${resume_playwright_args[@]}" ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+            fi
+          else
+            pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+          fi
           evidence_capture_runner playwright "$rc" target/junit/playwright.xml
           [[ $rc -eq 0 ]] || runner_failed Playwright "$rc"
         fi
         if $python; then
           [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
           rc=0
-          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          if [[ ${#resume_pytest_args[@]} -gt 0 ]]; then
+            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" "${resume_pytest_args[@]}" ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          else
+            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          fi
           if [[ $rc -eq 5 ]]; then
             if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
               mkdir -p target
@@ -1646,9 +1782,20 @@ _test-doctests *packages:
     runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
     runner_var="${runner_var//-/_}"
     doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+    resume_rustdoc_args=()
+    if [[ -n "${GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE" ]]; then
+      while IFS= read -r resume_line || [[ -n "$resume_line" ]]; do
+        [[ -n "$resume_line" ]] || continue
+        resume_rustdoc_args+=("$resume_line")
+      done < "$GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE"
+    fi
     doc_status=0
     set +e
-    env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+    if [[ ${#resume_rustdoc_args[@]} -gt 0 ]]; then
+      env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} -- "${resume_rustdoc_args[@]}" 2>&1 | tee "$doc_test_log"
+    else
+      env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+    fi
     doc_status=${PIPESTATUS[0]}
     set -e
     if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
@@ -1722,9 +1869,15 @@ _test-unreferenced-snapshots quarantine_file references_dir *packages:
     for f in "$references_dir"/*.txt; do
       [[ -f "$f" ]] && ref_files+=("$f")
     done
+    pwd_prefix="${PWD%/}/"
     referenced=""
     if [[ ${#ref_files[@]} -gt 0 ]]; then
-      referenced=$(sort -u "${ref_files[@]}")
+      referenced=$(
+        while IFS= read -r ref_line; do
+          [[ -n "$ref_line" ]] || continue
+          printf '%s\n' "${ref_line#"$pwd_prefix"}"
+        done < <(cat "${ref_files[@]}") | sort -u
+      )
     fi
     warn_only=false
     if [[ -s "$quarantine_file" ]] && jq -e '(.nextest // []) | length > 0' "$quarantine_file" >/dev/null 2>&1; then
@@ -1738,8 +1891,9 @@ _test-unreferenced-snapshots quarantine_file references_dir *packages:
       [[ -n "$manifest_dir" && -d "$manifest_dir" ]] || continue
       while IFS= read -r snap; do
         [[ -n "$snap" ]] || continue
-        if ! grep -qxF -- "$snap" <<< "$referenced"; then
-          missing+=("$snap")
+        rel_snap="${snap#"$pwd_prefix"}"
+        if ! grep -qxF -- "$rel_snap" <<< "$referenced"; then
+          missing+=("$rel_snap")
         fi
       done < <(find "$manifest_dir" -type f -name '*.snap' | sort)
     done

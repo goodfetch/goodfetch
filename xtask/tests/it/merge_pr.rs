@@ -2386,6 +2386,28 @@ fn verified_reused_origins_appear_in_the_merge_commit_body() {
     );
 }
 
+#[test]
+fn verified_resume_audit_note_appears_in_the_merge_commit_body() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("verdict-origins"),
+        "origin\taaa111\nresume-audit\tADR 0064 resumed FAIL->PASS tests (1): nextest: crate-a::unit flaky\n",
+    )
+    .unwrap();
+
+    let run = merge(&workspace, &stand_in, &[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let all_calls = run.calls.join("\n");
+    assert!(
+        all_calls.contains("gh pr merge")
+            && all_calls
+                .contains("ADR 0064 resumed FAIL->PASS tests (1): nextest: crate-a::unit flaky"),
+        "merge commit body must surface verified resume-audit note:\n{all_calls}"
+    );
+}
+
 /// Pre-lock pre-filter (spec #4185, issue 4196): a pull request failing any of
 /// `dco`, `commit-messages`, `floor-guard`, or `commit-leaks` exits non-zero
 /// with a clear diagnostic and never creates or touches the merge worktree

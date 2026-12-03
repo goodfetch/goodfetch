@@ -1224,6 +1224,7 @@ fi
 # commit names every earlier run it reused, not only the nearest.
 verify_just_args=()
 [[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
+resume_audit=""
 if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   span_begin tail verify
   if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived 8>&-; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" 8>&-; fi); then
@@ -1240,15 +1241,18 @@ if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   if [[ -n $origins ]]; then
     ran+=" reusing the green results of the gate runs on $origins for the steps the change since did not reach (ADR 0135),"
   fi
+  resume_audit=$(awk -F'\t' '$1 == "resume-audit" { sub(/^resume-audit\t/, ""); print }' <<<"$verdict" | paste -sd' ' -)
 fi
 verdict_epoch=$phase_cursor
 
 span_begin tail merge-push
 past=""
 [[ ${#cap[@]} -eq 0 ]] || past=" Merged past the merge cap: the owner passed --past-cap."
+audit_note=""
+[[ -z $resume_audit ]] || audit_note=$'\n\n'"$resume_audit"
 gh pr merge "$number" --merge --match-head-commit "$head" \
   --subject "$title (#$number)" \
-  --body "$merged_on$ran passed at $head.$past
+  --body "$merged_on$ran passed at $head.$past$audit_note
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
 merged_pr=1

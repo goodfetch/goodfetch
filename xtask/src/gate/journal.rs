@@ -1935,6 +1935,14 @@ impl JournalStore {
         let (merged_junit_path, manifest_path) =
             write_merged_evidence_dir(input, &journal.attempts, &merged)?;
 
+        let raw_dir = input.out_dir.join(crate::junit::manifest::RAW_ATTEMPTS_DIR);
+        std::fs::create_dir_all(&raw_dir)
+            .with_context(|| format!("creating {}", raw_dir.display()))?;
+        for (attempt_n, _, xml) in &loaded_xmls {
+            let dest = raw_dir.join(format!("{}-attempt-{attempt_n}.xml", input.runner.as_str()));
+            atomic_write_file(&dest, xml.as_bytes())?;
+        }
+
         union_attempt_side_fragments(
             &journals_root,
             &attempts_dir,

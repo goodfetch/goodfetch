@@ -4039,7 +4039,7 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
     let reset = super::t3::record_green(
         &state_path,
         "0123456789abcdef0123456789abcdef01234567",
-        super::t3::T3Mode::QuietWindow,
+        super::t3_common::T3Mode::QuietWindow,
         "2026-11-30T18:00:00Z",
         super::t3::DEFAULT_MERGE_THRESHOLD,
     )

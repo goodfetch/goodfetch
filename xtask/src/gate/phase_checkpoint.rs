@@ -28,7 +28,6 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use super::host;
 use super::plan::{is_valid_commit_sha, past_max_age};
 use super::runs::{Key, host_tag, signed_line};
 use super::store_fs::{
@@ -36,9 +35,11 @@ use super::store_fs::{
     ensure_real_dir_under,
 };
 use super::subblock_cache::{ArtifactDigest, compute_artifact_digest};
-use super::t3::T3Mode;
+use super::t3_common::{
+    T3Mode, no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
+};
 use crate::environment::Environment;
-use crate::{git, output};
+use crate::output;
 
 /// Directory under `<records>` holding signed same-commit `T3` checkpoints.
 pub(crate) const CHECKPOINTS_DIR: &str = "t3-checkpoints";
@@ -181,12 +182,6 @@ pub(crate) struct CheckCheckpointQuery<'a> {
     /// Optional destination folder (e.g. `target/t3-junit/<phase>/`) into which
     /// verified JUnit XML files are restored on hit.
     pub(crate) restore_junit_dir: Option<&'a Path>,
-}
-
-/// Returns whether `--no-resume` or a truthy `GOODFETCH_GATE_NO_RESUME`
-/// environment variable disables resumption.
-pub(crate) fn no_resume_enabled(flag: bool, environment: &Environment) -> bool {
-    flag || environment.gate_cache.no_resume
 }
 
 /// Same-commit signed checkpoint store rooted at `<records>/t3-checkpoints/`.
@@ -685,40 +680,6 @@ pub(crate) struct RecordArguments {
     junit_dir: Option<PathBuf>,
 }
 
-pub(super) fn resolve_clean_head_and_tree(
-    root: &Path,
-    expected_head: Option<&str>,
-) -> Result<Option<(String, String)>> {
-    let dirty =
-        !git::bytes(root, &["status", "--porcelain", "--", ".", ":(exclude)rnd"])?.is_empty();
-    if dirty {
-        return Ok(None);
-    }
-    let live_head = git::line(root, &["rev-parse", "--verify", "HEAD"])?;
-    if let Some(expected) = expected_head {
-        ensure!(
-            expected == live_head,
-            "refusing T3 phase checkpoint for commit {expected}: worktree HEAD is {live_head}"
-        );
-    }
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    Ok(Some((live_head, tree)))
-}
-
-pub(super) fn resolve_host_fingerprint(
-    environment: &Environment,
-    explicit_host: Option<&str>,
-    env_vars: &str,
-) -> Result<String> {
-    if let Some(host_fp) = explicit_host {
-        return Ok(host_fp.to_owned());
-    }
-    let root = environment.root.as_path();
-    let worktree = host::worktree(root)?;
-    let variables = host::step_variables(env_vars, &worktree);
-    Ok(host::host_fingerprint(root, &environment.cargo, &variables))
-}
-
 /// Dispatches `xtask gate phase-checkpoint {check, record}`.
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     match command {
@@ -1057,60 +1018,5 @@ mod tests {
         ] {
             assert_eq!(CheckpointPhase::parse(allowed).unwrap().as_str(), allowed);
         }
-    }
-
-    #[test]
-    fn resolve_clean_head_and_tree_ignores_rnd_changes_and_rejects_other_dirty_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .output()
-                .expect("running git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        run_git(&["init", "-q", "-b", "main"]);
-        run_git(&["config", "user.email", "test@goodfetch.dev"]);
-        run_git(&["config", "user.name", "Test User"]);
-        std::fs::write(root.join("README.md"), b"hello\n").unwrap();
-        std::fs::create_dir_all(root.join("rnd")).unwrap();
-        std::fs::write(root.join("rnd/note.txt"), b"v1\n").unwrap();
-        run_git(&["add", "-A"]);
-        run_git(&["commit", "-q", "-m", "initial"]);
-        let head = run_git(&["rev-parse", "HEAD"]);
-
-        // Clean repo succeeds.
-        assert!(
-            resolve_clean_head_and_tree(root, Some(&head))
-                .unwrap()
-                .is_some()
-        );
-
-        // Untracked and modified files under `rnd/` are ignored.
-        std::fs::write(root.join("rnd/note.txt"), b"v2\n").unwrap();
-        std::fs::write(root.join("rnd/scratch.txt"), b"untracked\n").unwrap();
-        assert!(
-            resolve_clean_head_and_tree(root, Some(&head))
-                .unwrap()
-                .is_some(),
-            "dirty files under rnd/ must not disable T3 resume"
-        );
-
-        // Any dirty file outside `rnd/` still reports dirty (`None`).
-        std::fs::write(root.join("outside.txt"), b"dirty\n").unwrap();
-        assert!(
-            resolve_clean_head_and_tree(root, Some(&head))
-                .unwrap()
-                .is_none(),
-            "dirty files outside rnd/ must still return None"
-        );
     }
 }

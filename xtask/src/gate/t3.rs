@@ -31,9 +31,6 @@ use super::journal::{
     AttemptOutcomeSource, AttemptSideFragments, JournalKey, JournalLoad, JournalRunner,
     JournalStore, MergeEvidenceInput, RecordAttemptInput, TestOutcome, format_nextest_exact_clause,
 };
-use super::phase_checkpoint::{
-    no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
-};
 use super::plan::Layer;
 use super::runs::Key;
 use super::store_fs::{collect_regular_files_checked, current_unix_secs, ensure_real_dir};
@@ -45,6 +42,9 @@ use super::subblock_exec;
 use super::subblock_key::{
     GitTreeIndex, PrecomputedKeyData, StressTier, SubblockKeyContext, SubblockKind, SubblockSpec,
     SubblockSuite, compute_subblock_key_detailed,
+};
+use super::t3_common::{
+    T3Mode, no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
 };
 use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
@@ -58,26 +58,6 @@ pub(crate) const DEFAULT_MERGE_THRESHOLD: u64 = 10;
 
 /// State filename stored under the shared gate records folder.
 pub(crate) const STATE_FILE_NAME: &str = "t3-state.json";
-
-/// Execution mode for `just t3-run` (`#4213`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum T3Mode {
-    /// Reserved quiet window: full unselected workspace suite plus metrology
-    /// workloads (`counts --deep`, `xtask perf`, isolated `Daemon soak`).
-    QuietWindow,
-    /// Disjoint 16-core / 64 GiB RAM `cgroup v2` partition for functional
-    /// suites and fuzzing without `nice 19` contention.
-    DisjointCores,
-}
-
-impl T3Mode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::QuietWindow => "quiet-window",
-            Self::DisjointCores => "disjoint-cores",
-        }
-    }
-}
 
 /// Persistent `T3` merge-debt state stored beside `goodfetch-gate-runs/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

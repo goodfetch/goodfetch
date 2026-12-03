@@ -32,9 +32,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
-use super::docs_axe::CONTENT_KEY_PREFIX;
 use super::host::FingerprintInput;
 use super::plan::{EarnedPasses, GateRun, Layer, Outcome, Status};
+
+/// Prefix used when serializing a content key into the optional 7th field of
+/// `<head>.tsv` records for `Step::DocsSiteAxe`.
+const CONTENT_KEY_PREFIX: &str = "content:";
 pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
 

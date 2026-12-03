@@ -382,8 +382,18 @@ impl SubblockSession {
         }
     }
 
-    pub(super) fn workspace(&self) -> &WorkspaceMembers {
-        &self.workspace
+    pub(super) fn parse_smoke_selection(
+        &self,
+        selection_text: &str,
+    ) -> BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> {
+        parse_smoke_selection_by_runner(selection_text, &self.workspace)
+    }
+
+    pub(super) fn parse_stress_selection(
+        &self,
+        selection_text: &str,
+    ) -> BTreeMap<(Runner, String), Vec<(u32, String)>> {
+        parse_stress_selection_by_group(selection_text, &self.workspace)
     }
 
     pub(super) fn current_unix_secs() -> u64 {

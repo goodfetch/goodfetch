@@ -79,6 +79,42 @@ struct JunitIndex {
 }
 
 impl JunitIndex {
+    fn has_xml_files(&self) -> bool {
+        self.xml_files > 0
+    }
+
+    fn verify_rust_conformance(&self, findings: &mut Vec<Finding>) -> usize {
+        let mut verified = 0_usize;
+        for bucket in &RUST_CONFORMANCE_BUCKETS {
+            let mut matched = 0_usize;
+            for (test_id, &ending) in &self.nextest {
+                if !(bucket.matches)(test_id) {
+                    continue;
+                }
+                matched += 1;
+                if ending == Ending::Failed {
+                    findings.push(Finding::new(
+                        "failed-conformance-test",
+                        test_id.clone(),
+                        format!(
+                            "Rust conformance test in `{}` failed in Phase 1 JUnit",
+                            bucket.label
+                        ),
+                    ));
+                }
+            }
+            if matched == 0 {
+                findings.push(Finding::new(
+                    "missing-conformance-suite",
+                    bucket.label,
+                    format!("no tests from `{}` appeared in Phase 1 JUnit", bucket.label),
+                ));
+            }
+            verified += matched;
+        }
+        verified
+    }
+
     fn load(dirs: &[PathBuf]) -> Result<Self> {
         let mut index = Self::default();
         for dir in dirs {
@@ -377,18 +413,18 @@ pub(crate) fn run_verify_conformance(
     let mut findings = Vec::new();
     let mut verified_tests = 0_usize;
 
-    if index.xml_files == 0 {
+    if index.has_xml_files() {
+        verified_tests += index.verify_rust_conformance(&mut findings);
+        verified_tests +=
+            verify_vitest_conformance(root, &listings, &index, &quarantined, &mut findings)?;
+        verified_tests +=
+            verify_pytest_conformance(&listings, &index, &quarantined, &mut findings)?;
+    } else {
         findings.push(Finding::new(
             "missing-junit",
             "t3-conformance",
             "no JUnit XML files found in Phases 1-2 directories; cannot verify conformance execution",
         ));
-    } else {
-        verified_tests += verify_rust_conformance(&index, &mut findings);
-        verified_tests +=
-            verify_vitest_conformance(root, &listings, &index, &quarantined, &mut findings)?;
-        verified_tests +=
-            verify_pytest_conformance(&listings, &index, &quarantined, &mut findings)?;
     }
 
     let verified_case_log_entries = match &case_logs_dir {
@@ -401,39 +437,6 @@ pub(crate) fn run_verify_conformance(
         findings.len()
     ));
     Ok(check::report(&findings))
-}
-
-fn verify_rust_conformance(index: &JunitIndex, findings: &mut Vec<Finding>) -> usize {
-    let mut verified = 0_usize;
-    for bucket in &RUST_CONFORMANCE_BUCKETS {
-        let mut matched = 0_usize;
-        for (test_id, &ending) in &index.nextest {
-            if !(bucket.matches)(test_id) {
-                continue;
-            }
-            matched += 1;
-            if ending == Ending::Failed {
-                findings.push(Finding::new(
-                    "failed-conformance-test",
-                    test_id.clone(),
-                    format!(
-                        "Rust conformance test in `{}` failed in Phase 1 JUnit",
-                        bucket.label
-                    ),
-                ));
-            }
-        }
-        if matched == 0 {
-            findings.push(Finding::new(
-                "missing-conformance-suite",
-                bucket.label,
-                format!("no tests from `{}` appeared in Phase 1 JUnit", bucket.label),
-            ));
-        } else {
-            verified += matched;
-        }
-    }
-    verified
 }
 
 fn verify_vitest_conformance(

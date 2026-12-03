@@ -40,8 +40,7 @@ use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{
     ISOLATED_RETRY_MAX_NEW_FAILURES, IsolatedRetryPlan, L2Plan, ReusedTimestamps, SessionParams,
     SideDestinations, SubblockSession, materialize_filter_invocations, non_rust_kind,
-    parse_rustdoc_outcomes_for_crate, parse_smoke_selection_by_runner,
-    parse_stress_selection_by_group, stage_single_runner_evidence_with_status, subblock_suite_for,
+    parse_rustdoc_outcomes_for_crate, stage_single_runner_evidence_with_status, subblock_suite_for,
 };
 use super::subblock_key::{StressTier, SubblockKind};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
@@ -5591,7 +5590,7 @@ impl NonRustSubExecutor {
         }
 
         for (pkg_opt, plan) in plans {
-            if self.parent.interrupted() || acc.halt_kind.is_halted() {
+            if self.parent.interrupted() || acc.is_halted() {
                 break;
             }
             match plan {
@@ -5629,7 +5628,7 @@ impl NonRustSubExecutor {
             }
         }
 
-        if !fresh_pkgs.is_empty() && !self.parent.interrupted() && !acc.halt_kind.is_halted() {
+        if !fresh_pkgs.is_empty() && !self.parent.interrupted() && !acc.is_halted() {
             let Some(unit_res) = self.run_fresh_non_rust_packages(
                 request,
                 runner,
@@ -5672,6 +5671,10 @@ struct NonRustL2Acc {
 }
 
 impl NonRustL2Acc {
+    fn is_halted(&self) -> bool {
+        self.halt_kind.is_halted()
+    }
+
     fn merge(&mut self, unit_res: RawExecutionResult) {
         if unit_res.record_status == RecordStatus::Waived {
             self.any_waived = true;
@@ -6921,7 +6924,7 @@ impl ProcessStepExecutor {
         let Some(session) = guard.as_ref() else {
             return Ok(None);
         };
-        let grouped = parse_smoke_selection_by_runner(selection_text, session.workspace());
+        let grouped = session.parse_smoke_selection(selection_text);
         if grouped.is_empty() {
             return Ok(None);
         }
@@ -7174,7 +7177,7 @@ impl ProcessStepExecutor {
         let Some(session) = guard.as_ref() else {
             return Ok(None);
         };
-        let groups = parse_stress_selection_by_group(selection_text, session.workspace());
+        let groups = session.parse_stress_selection(selection_text);
         if groups.is_empty() {
             return Ok(None);
         }

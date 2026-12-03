@@ -645,11 +645,7 @@ impl PrecomputedKeyData {
             schema_version: TREE_KEY_INDEX_SCHEMA_VERSION,
             tree: tree.to_owned(),
             tests_read_elsewhere: tests_read_elsewhere.clone(),
-            unowned_paths: unowned_index
-                .entries
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect(),
+            unowned_paths: unowned_index.paths_snapshot(),
             blob_literal_matches: blob_literal_matches.clone(),
         };
         let _ = save_and_prune_tree_key_index(records, &persisted);
@@ -662,6 +658,26 @@ impl PrecomputedKeyData {
                 blob_literal_matches,
             },
         ))
+    }
+
+    fn missing_dep_info_reason(&self, krate: &str) -> Option<&str> {
+        self.missing_dep_info
+            .get(krate)
+            .filter(|read| read.missing_dep_info)
+            .map(|read| read.why.as_str())
+    }
+
+    fn has_unowned_entries(&self) -> bool {
+        !self.unowned_index.is_empty()
+    }
+
+    fn hash_matched_literals(&self, hasher: &mut Sha256, source_files: &[(&str, &str, &str)]) {
+        let mut matched_indices = BTreeSet::new();
+        for &(_, oid, ext) in source_files {
+            matched_indices.extend(self.literal_matches(oid, ext).iter().copied());
+        }
+        self.unowned_index
+            .hash_matched_entries(hasher, &matched_indices);
     }
 
     fn literal_matches(&self, oid: &str, ext: &str) -> &[usize] {
@@ -703,23 +719,8 @@ fn try_load_tree_key_index(
     if parsed.schema_version != TREE_KEY_INDEX_SCHEMA_VERSION || parsed.tree != tree {
         return None;
     }
-    if parsed.unowned_paths.len() != unowned_index.entries.len() {
+    if !unowned_index.validates_persisted(&parsed.unowned_paths, &parsed.blob_literal_matches) {
         return None;
-    }
-    for (cached_path, (expected_path, _)) in parsed
-        .unowned_paths
-        .iter()
-        .zip(unowned_index.entries.iter())
-    {
-        if cached_path != expected_path {
-            return None;
-        }
-    }
-    let max_idx = unowned_index.entries.len();
-    for indices in parsed.blob_literal_matches.values() {
-        if indices.iter().any(|&idx| idx >= max_idx) {
-            return None;
-        }
     }
     Some((parsed.tests_read_elsewhere, parsed.blob_literal_matches))
 }
@@ -905,6 +906,39 @@ impl UnownedLiteralIndex {
             if let Some(indices) = self.by_file_name.get(name) {
                 matched.extend(indices.iter().copied());
             }
+        }
+    }
+
+    fn paths_snapshot(&self) -> Vec<String> {
+        self.entries.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn validates_persisted(
+        &self,
+        unowned_paths: &[String],
+        blob_literal_matches: &BTreeMap<String, Vec<usize>>,
+    ) -> bool {
+        if unowned_paths.len() != self.entries.len() {
+            return false;
+        }
+        for (cached_path, (expected_path, _)) in unowned_paths.iter().zip(self.entries.iter()) {
+            if cached_path != expected_path {
+                return false;
+            }
+        }
+        let max_idx = self.entries.len();
+        for indices in blob_literal_matches.values() {
+            if indices.iter().any(|&idx| idx >= max_idx) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn hash_matched_entries(&self, hasher: &mut Sha256, matched_indices: &BTreeSet<usize>) {
+        for &idx in matched_indices {
+            let (path, oid) = &self.entries[idx];
+            hash_kv(hasher, "literal_read", path, oid);
         }
     }
 }
@@ -1384,19 +1418,19 @@ fn hash_rust_dep_info(
 
     // Calling `reached` with an empty changed set returns ONLY crates that have
     // missing dep-info (either none at all, or a required test target missing).
-    let owned_missing_map;
-    let missing_map = if let Some(pre) = ctx.precomputed {
-        &pre.missing_dep_info
+    let missing_reason = if let Some(pre) = ctx.precomputed {
+        pre.missing_dep_info_reason(krate).map(str::to_owned)
     } else {
-        owned_missing_map = rust_inputs.reached(ctx.workspace, &BTreeSet::new());
-        &owned_missing_map
+        rust_inputs
+            .reached(ctx.workspace, &BTreeSet::new())
+            .get(krate)
+            .filter(|read| read.missing_dep_info)
+            .map(|read| read.why.clone())
     };
-    if let Some(read) = missing_map.get(krate)
-        && read.missing_dep_info
-    {
+    if let Some(why) = missing_reason {
         set_pin(
             pin_reason,
-            format!("missing Cargo dep-info for `{krate}`: {}", read.why),
+            format!("missing Cargo dep-info for `{krate}`: {why}"),
         );
         return;
     }
@@ -1920,14 +1954,16 @@ fn hash_literal_readers(
     hasher: &mut Sha256,
     folders: &[(String, bool)],
 ) -> Result<()> {
-    let owned_index;
-    let index = if let Some(pre) = ctx.precomputed {
-        &pre.unowned_index
+    let owned_index = if ctx.precomputed.is_some() {
+        None
     } else {
-        owned_index = UnownedLiteralIndex::build(ctx.workspace, ctx.tree_index);
-        &owned_index
+        Some(UnownedLiteralIndex::build(ctx.workspace, ctx.tree_index))
     };
-    if index.is_empty() || folders.is_empty() {
+    let has_unowned = ctx.precomputed.map_or_else(
+        || owned_index.as_ref().is_some_and(|idx| !idx.is_empty()),
+        PrecomputedKeyData::has_unowned_entries,
+    );
+    if !has_unowned || folders.is_empty() {
         return Ok(());
     }
 
@@ -1963,12 +1999,10 @@ fn hash_literal_readers(
         return Ok(());
     }
 
-    let mut matched_indices = BTreeSet::new();
     if let Some(pre) = ctx.precomputed {
-        for (_, oid, ext) in source_files {
-            matched_indices.extend(pre.literal_matches(oid, ext).iter().copied());
-        }
-    } else {
+        pre.hash_matched_literals(hasher, &source_files);
+    } else if let Some(index) = owned_index.as_ref() {
+        let mut matched_indices = BTreeSet::new();
         let blobs = git_cat_file_batch(ctx.root, &needed_oids)?;
         let mut literals = Vec::new();
         for (_, oid, ext) in source_files {
@@ -1977,11 +2011,7 @@ fn hash_literal_readers(
             };
             scan_blob_literals(text, ext, index, &mut literals, &mut matched_indices);
         }
-    }
-
-    for idx in matched_indices {
-        let (path, oid) = &index.entries[idx];
-        hash_kv(hasher, "literal_read", path, oid);
+        index.hash_matched_entries(hasher, &matched_indices);
     }
     Ok(())
 }

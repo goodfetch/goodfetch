@@ -178,22 +178,22 @@
       "reply": {
         "error": {
           "code": -32003,
-          "message": "page.locator('#items li') matched 2 elements: <li id=\"first\">First</li> (page.locator('#items li').nth(0)), <li id=\"second\">Second</li> (page.locator('#items li').nth(1)). Make the locator match one element, or narrow it with `first()`, `last()`, or `nth()`.",
+          "message": "page.locator(\"#items li\") matched 2 elements: <li id=\"first\">First</li> (page.locator(\"#items li\").nth(0)), <li id=\"second\">Second</li> (page.locator(\"#items li\").nth(1)). Make the locator match one element, or narrow it with `first()`, `last()`, or `nth()`.",
           "data": {
             "code": "target_not_unique",
             "retryable": false,
             "operation": "locator.is_visible",
             "call_id": "call-7",
             "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-            "target": "page.locator('#items li')",
+            "target": "page.locator(\"#items li\")",
             "matches": [
               {
                 "element": "<li id=\"first\">First</li>",
-                "locator": "page.locator('#items li').nth(0)"
+                "locator": "page.locator(\"#items li\").nth(0)"
               },
               {
                 "element": "<li id=\"second\">Second</li>",
-                "locator": "page.locator('#items li').nth(1)"
+                "locator": "page.locator(\"#items li\").nth(1)"
               }
             ],
             "elapsed": 0,

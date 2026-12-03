@@ -12,6 +12,12 @@ impl From<&Locator> for LocatorQuery {
     }
 }
 
+impl From<Locator> for LocatorQuery {
+    fn from(locator: Locator) -> Self {
+        locator.id().query()
+    }
+}
+
 impl Page {
     /// Matches elements by explicit or implicit WAI-ARIA role and optional
     /// accessible name or state (ADR 0085).

@@ -1178,38 +1178,9 @@ pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
                     .push_read(opened, read);
                 continue;
             }
-            let Some(form) = form(operation, name, schema)? else {
+            let Some(member) = build_member(layer, operation, name, sub_object, schema, &id)?
+            else {
                 continue;
-            };
-            let owner = format!("operation `{}`", operation.name);
-            let parameters = parameters(&owner, schema, &id.param)?;
-            let typed_by = typed_by(layer, operation, &form, &parameters)?;
-            let timeout_setting = timeout_setting(operation, schema)?;
-            // A handle's own `close` that takes nothing a caller must pass
-            // and cannot be cancelled is how its program closes it.
-            let closes = sub_object.is_none()
-                && name == "close"
-                && form == Form::RoundTrip
-                && !operation.cancellable
-                && parameters.positional.is_empty()
-                && parameters.named.is_empty();
-            let form = if closes { Form::Closes } else { form };
-            let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
-            let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
-            let secret_params = secret_params(operation, schema, &parameters)?;
-            let member = Member {
-                operation,
-                name,
-                wrapped,
-                form,
-                deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
-                parameters,
-                typed_by,
-                timeout_setting,
-                unwrapped,
-                holding: None,
-                secret_params,
-                handle_params: BTreeMap::new(),
             };
             found
                 .get_or_insert_with(|| Handle::of(namespace, id))
@@ -1226,6 +1197,51 @@ pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
     holdings::holdings(layer, &mut handles)?;
     resolve_handle_params(layer, &mut handles);
     Ok(handles)
+}
+
+/// Builds a non-read, non-listener handle member for `operation`, or `None` when
+/// its shape is not a handle member form.
+fn build_member<'a>(
+    layer: &'a Layer,
+    operation: &'a Operation,
+    name: &'a str,
+    sub_object: Option<&'a str>,
+    schema: &'a Value,
+    id: &HandleId,
+) -> Result<Option<Member<'a>>> {
+    let Some(form) = form(operation, name, schema)? else {
+        return Ok(None);
+    };
+    let owner = format!("operation `{}`", operation.name);
+    let parameters = parameters(&owner, schema, &id.param)?;
+    let typed_by = typed_by(layer, operation, &form, &parameters)?;
+    let timeout_setting = timeout_setting(operation, schema)?;
+    // A handle's own `close` that takes nothing a caller must pass
+    // and cannot be cancelled is how its program closes it.
+    let closes = sub_object.is_none()
+        && name == "close"
+        && form == Form::RoundTrip
+        && !operation.cancellable
+        && parameters.positional.is_empty()
+        && parameters.named.is_empty();
+    let form = if closes { Form::Closes } else { form };
+    let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
+    let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
+    let secret_params = secret_params(operation, schema, &parameters)?;
+    Ok(Some(Member {
+        operation,
+        name,
+        wrapped,
+        form,
+        deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
+        parameters,
+        typed_by,
+        timeout_setting,
+        unwrapped,
+        holding: None,
+        secret_params,
+        handle_params: BTreeMap::new(),
+    }))
 }
 
 /// Fails when a `new_<value>` member opens no handle, or its result does

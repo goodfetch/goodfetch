@@ -1069,6 +1069,9 @@ mod tests {
     #[case::indices_flag("d")]
     #[case::unicode_sets_flag("v")]
     #[case::conflicting_uv("uv")]
+    #[case::verbose_flag("x")]
+    #[case::ascii_flag("a")]
+    #[case::locale_flag("L")]
     fn validate_rejects_invalid_and_duplicate_regex_flags(#[case] flags: &str) {
         let locator = Locator {
             page_id: PageId("p1".to_owned()),

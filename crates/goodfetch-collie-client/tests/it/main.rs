@@ -32,7 +32,6 @@ mod handler_requests;
 mod handlerless_starts;
 mod identities;
 mod limits;
-mod locators;
 mod logging;
 mod navigations;
 mod partial_results;

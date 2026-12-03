@@ -8,13 +8,16 @@
 //! ADRs 0085, 0118 and 0119 say.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
 
-use goodfetch_collie::settings::{Settings, browser, network, proxy};
+use goodfetch_collie::settings::{Settings, browser, network, proxy, timeout};
 use goodfetch_collie::{
     AriaRole, Collie, Error, ErrorCode, FieldLocator, FieldTransform, PageField, Response,
     RoleOptions, TextMatch, TextOptions, UnreadField, UnreadReason, ValueField, blocking,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::emulation::{
     DeviceScaleFactor, Geolocation, NetworkThrottle, Viewport,
@@ -27,6 +30,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::SettingInvalidDetails;
+use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     ProvingGround, TestEnv, ToolStatus, browser_cache_in_home, case_logs, real_time_runtime,
 };
@@ -923,6 +927,19 @@ fn select_value(value: &str) -> SelectOption {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads Run trace Provenance file once the engine stopped"
+)]
+fn provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
+    let path = HomeLayout::of(home).run_trace(run_id, RUN_TRACE_PROVENANCE);
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
 struct ProvingGroundLocatorsOutcome {
     quote_count: u64,
     quote_items_len: usize,
@@ -938,6 +955,8 @@ struct ProvingGroundLocatorsOutcome {
     unsupported: Error,
     invalid_text_engine: Error,
     invalid_has_text: Error,
+    deadline_not_unique: Error,
+    short_run_id: String,
 }
 
 /// The `locators-on-proving-ground-pages` client conformance case (ADR 0085):
@@ -966,6 +985,8 @@ fn locators_on_proving_ground_pages() {
     let env = TestEnv::new();
     let proving_ground = proving_ground(&env);
     let quotes_url = proving_ground.start_url("quotes/1").unwrap();
+    let action8_url = proving_ground.start_url("actionability/8").unwrap();
+    let action9_url = proving_ground.start_url("actionability/9").unwrap();
     let action34_url = proving_ground.start_url("actionability/34").unwrap();
     let action35_url = proving_ground.start_url("actionability/35").unwrap();
 
@@ -1068,6 +1089,27 @@ fn locators_on_proving_ground_pages() {
         let (_, invalid_has_text) = failure(page.locator("button:has-text('Save')").click().await);
 
         run.finish().await.unwrap();
+
+        // Short-timeout Run on the same Collie: deadline target_not_unique (actionability/9)
+        // and force clicking through a cover with Provenance unguarded (actionability/8).
+        let short_run = collie
+            .start()
+            .settings(Settings::new().set(timeout::ACTION, Duration::from_millis(300)))
+            .await
+            .unwrap();
+        let short_run_id = short_run.id().to_string();
+        let short_page = short_run.new_page().await.unwrap();
+        short_page.goto(&action9_url).await.unwrap();
+        let (_, deadline_not_unique) = failure(short_page.locator("#target").click().await);
+        short_page.goto(&action8_url).await.unwrap();
+        short_page
+            .locator("#target")
+            .click()
+            .force(true)
+            .await
+            .unwrap();
+        short_run.finish().await.unwrap();
+
         collie.close().await.unwrap();
         ProvingGroundLocatorsOutcome {
             quote_count,
@@ -1084,6 +1126,8 @@ fn locators_on_proving_ground_pages() {
             unsupported,
             invalid_text_engine,
             invalid_has_text,
+            deadline_not_unique,
+            short_run_id,
         }
     });
 
@@ -1136,6 +1180,40 @@ fn locators_on_proving_ground_pages() {
             assert_eq!(
                 role_details.matches[0].locator,
                 "page.get_by_role(\"button\", { name: \"save\" }).nth(0)"
+            );
+        },
+    );
+    case.check(
+        "waiting click hitting timeout.action on two matches raises target_not_unique with limit and Rust spelling",
+        || {
+            assert_eq!(
+                outcome.deadline_not_unique.code(),
+                ErrorCode::TARGET_NOT_UNIQUE
+            );
+            let details: TargetNotUniqueDetails = outcome.deadline_not_unique.details().unwrap();
+            assert!(details.elapsed > 0, "expected elapsed > 0, got {}", details.elapsed);
+            assert_eq!(
+                details.limit.as_ref().map(|l| l.key.as_str()),
+                Some("timeout.action")
+            );
+            assert_eq!(details.matches.len(), 2);
+            assert_eq!(
+                details.matches[0].locator,
+                "page.locator(\"#target\").nth(0)"
+            );
+        },
+    );
+    case.check(
+        "force click acts through cover on actionability/8 and marks Provenance unguarded",
+        || {
+            let entries = provenance_entries(env.home(), &outcome.short_run_id);
+            assert!(
+                entries.iter().any(|entry| {
+                    entry["action"] == "forced_action"
+                        && entry["operation"] == "locator.click"
+                        && entry["unguarded"] == json!(true)
+                }),
+                "expected forced_action unguarded entry in provenance.jsonl, got {entries:?}"
             );
         },
     );

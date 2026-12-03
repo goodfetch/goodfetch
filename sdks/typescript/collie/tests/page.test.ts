@@ -6,6 +6,8 @@
 // `Response`, whose body reads, decodes and fails as ADRs 0085, 0118 and 0119
 // say; Rust's `tests/it/sdk/page.rs` and Python's `test_page_attached.py` are
 // their twins.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import {
   BlockedError,
   Collie,
@@ -186,6 +188,8 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     },
     async ({ env, provingGround, clientCase }) => {
       const search = await taskStartUrl(provingGround, "quotes/1");
+      const action8 = await taskStartUrl(provingGround, "actionability/8");
+      const action9 = await taskStartUrl(provingGround, "actionability/9");
       const action34 = await taskStartUrl(provingGround, "actionability/34");
       const action35 = await taskStartUrl(provingGround, "actionability/35");
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
@@ -254,6 +258,16 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
 
       await run.finish();
 
+      // Short-timeout Run on the same Collie: deadline target_not_unique (actionability/9)
+      // and force clicking through a cover with Provenance unguarded (actionability/8).
+      const shortRun = await collie.start({ settings: { timeout: { action: 300 } } });
+      const shortPage = await shortRun.newPage();
+      await shortPage.goto(action9);
+      const deadlineNotUnique = await failure(shortPage.locator("#target").click());
+      await shortPage.goto(action8);
+      await shortPage.locator("#target").click({ force: true });
+      await shortRun.finish();
+
       const answer = await judgeTask(provingGround, {
         task: "quotes/1",
         records,
@@ -307,6 +321,42 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
         },
       );
       await clientCase.check(
+        "waiting click hitting timeout.action on two matches raises target_not_unique with limit and TypeScript spelling",
+        () => {
+          expect(deadlineNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(deadlineNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(deadlineNotUnique.typedDetails?.elapsed).toBeGreaterThan(0);
+          expect(deadlineNotUnique.limit?.key).toBe("timeout.action");
+          expect(deadlineNotUnique.typedDetails?.matches).toHaveLength(2);
+          expect(deadlineNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.locator('#target').nth(0)",
+          );
+        },
+      );
+      await clientCase.check(
+        "force click acts through cover on actionability/8 and marks Provenance unguarded",
+        () => {
+          const home = env["GOODFETCH_HOME"];
+          if (!home) {
+            throw new Error("expected GOODFETCH_HOME in test env");
+          }
+          const provenancePath = findRunProvenance(home, shortRun.id());
+          const entries: unknown[] = readFileSync(provenancePath, "utf8")
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line) => JSON.parse(line));
+          expect(entries).toContainEqual(
+            expect.objectContaining({
+              action: "forced_action",
+              operation: "locator.click",
+              unguarded: true,
+            }),
+          );
+        },
+      );
+      await clientCase.check(
         "target_unsupported names action, accepts and found on actionability/35",
         () => {
           expect(unsupported).toBeInstanceOf(TargetUnsupportedError);
@@ -339,6 +389,17 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     },
   );
 });
+
+/** Locates `trace/provenance.jsonl` for `runId` under a Goodfetch home's per-major folder. */
+function findRunProvenance(home: string, runId: string): string {
+  for (const entry of readdirSync(home)) {
+    const candidate = path.join(home, entry, "runs", runId, "trace", "provenance.jsonl");
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`provenance.jsonl not found for run ${runId} under ${home}`);
+}
 
 /** The Proving ground's host of edge cases of the HTTP layer. */
 const FETCH_EDGE = "fetch-edge.test";

@@ -90,7 +90,7 @@ pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, W
 pub use generated::plugins;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
-pub use goodfetch_protocol::page::{AriaRole, LocatorRegex};
+pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex};
 pub use goodfetch_protocol::run::RecordingSaved;
 pub use goodfetch_protocol::run_trace::TraceSaved;
 pub use handler::{HandlerCall, HandlerRequests};

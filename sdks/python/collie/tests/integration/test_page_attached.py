@@ -9,8 +9,11 @@ ground (`with_browser`). `goto`, `reload`, `go_back`, `go_forward` and
 `page.test.ts` are its twins.
 """
 
+import json
 import re
 from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
 from typing import cast
 from urllib.parse import urljoin
 
@@ -54,6 +57,16 @@ def with_browser() -> bool:
 async def start_url(proving_ground: ProvingGround, task: str) -> str:
     """The URL the Proving ground's task `task` starts at, read off the event loop."""
     return await anyio.to_thread.run_sync(proving_ground.start_url, task)
+
+
+def _read_provenance_entries(home: str, run_id: str) -> list[dict[str, object]]:
+    """Reads `trace/provenance.jsonl` for `run_id` under `home`."""
+    provenance_path = next(Path(home).glob(f"**/runs/{run_id}/trace/provenance.jsonl"))
+    return [
+        cast("dict[str, object]", json.loads(line))
+        for line in provenance_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 @pytest.mark.covers("story:11-84", "story:11-85", "operation:response.body")
@@ -537,6 +550,8 @@ async def test_locators_on_proving_ground_pages(
 ) -> None:
     """Semantic locators, instant queries, and locator errors across Proving ground."""
     search = await start_url(proving_ground, "quotes/1")
+    action8 = await start_url(proving_ground, "actionability/8")
+    action9 = await start_url(proving_ground, "actionability/9")
     action34 = await start_url(proving_ground, "actionability/34")
     action35 = await start_url(proving_ground, "actionability/35")
     collie = await open_collie(way, env)
@@ -614,11 +629,27 @@ async def test_locators_on_proving_ground_pages(
     )
 
     await run.finish()
+
+    # Short-timeout Run on the same Collie: deadline target_not_unique (actionability/9)
+    # and force clicking through a cover with Provenance unguarded (actionability/8).
+    short_run = await collie.start(
+        settings={"timeout": {"action": timedelta(milliseconds=300)}}
+    )
+    short_page = await short_run.new_page()
+    await short_page.goto(action9)
+    deadline_not_unique = await failure(locator_on(way, short_page, "#target").click())
+    await short_page.goto(action8)
+    await locator_on(way, short_page, "#target").click(force=True)
+    await short_run.finish()
+
     await collie.close()
 
     answer = await anyio.to_thread.run_sync(
         proving_ground.judge,
         {"task": "quotes/1", "status": "success", "records": records},
+    )
+    provenance_entries = await anyio.to_thread.run_sync(
+        _read_provenance_entries, env["GOODFETCH_HOME"], short_run.id
     )
 
     with client_case.check(
@@ -660,6 +691,30 @@ async def test_locators_on_proving_ground_pages(
             role_not_unique.typed_details.matches[0].locator
             == 'page.get_by_role("button", name="save").nth(0)'
         )
+    with client_case.check(
+        "waiting click hitting timeout.action raises target_not_unique in Python"
+    ):
+        assert isinstance(deadline_not_unique, TargetNotUniqueError), (
+            deadline_not_unique
+        )
+        assert deadline_not_unique.typed_details is not None
+        assert deadline_not_unique.typed_details.elapsed > 0
+        assert deadline_not_unique.limit is not None
+        assert deadline_not_unique.limit.key == "timeout.action"
+        assert len(deadline_not_unique.typed_details.matches) == 2
+        assert (
+            deadline_not_unique.typed_details.matches[0].locator
+            == 'page.locator("#target").nth(0)'
+        )
+    with client_case.check(
+        "force click acts through cover and marks Provenance unguarded"
+    ):
+        assert any(
+            entry.get("action") == "forced_action"
+            and entry.get("operation") == "locator.click"
+            and entry.get("unguarded") is True
+            for entry in provenance_entries
+        ), provenance_entries
     with client_case.check(
         "target_unsupported names action, accepts and found on actionability/35"
     ):

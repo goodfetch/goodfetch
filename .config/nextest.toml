@@ -190,7 +190,7 @@ threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 60 }
 
 [[profile.default.overrides]]
-filter = "binary_id(xtask::it) & (test(/^chromium_launch_args::/) | test(/^codegen::/) | test(/^compat::/) | test(/^feature_generators::/) | test(/^perf_build::/) | test(/^stress::/) | test(/^test_tools::/))"
+filter = "binary_id(xtask::it) & (test(/^chromium_launch_args::/) | test(/^codegen::/) | test(/^compat::/) | test(/^feature_generators::/) | test(/^perf_build::/) | test(/^pre_merge::/) | test(/^stress::/) | test(/^test_tiers::/) | test(/^test_tools::/))"
 test-group = "fixture-builds"
 
 [[profile.default.overrides]]
@@ -216,13 +216,28 @@ filter = """
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(endpoint::tests|engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
 | (binary_id(goodfetch-engine::it) & test(/^(downloads|politeness_store)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|journeys::j005|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))
-| (binary_id(xtask::it) & test(/^(gate_worktree|merge_pr|pre_merge)::/))
+| (binary_id(xtask::it) & test(/^(gate_worktree|merge_pr)::/))
 """
 test-group = "timing-sensitive"
+
+# Longest-processing-time (LPT) static priority overrides for top long-pole
+# suites so nextest starts them first even without an ephemeral historical
+# `--tool-config-file` (nextest evaluates `priority` independently of
+# `test-group` / `threads-required`).
+[[profile.default.overrides]]
+filter = """
+(binary_id(goodfetch-conformance::it) & test(/^(page|protocol)::/))
+| (binary_id(goodfetch-collie-client::it) & test(/^compile_fail::/))
+| (binary_id(goodfetch-collie::it) & test(/^(request_kinds|navigation_egress|journeys)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(journeys|discovered_api|navigation_gate)::/))
+| (binary_id(goodfetch-page::it) & test(/^session_counts::/))
+| (binary_id(xtask::it) & test(/^(codegen|stress)::/))
+"""
+priority = 100
 
 # Declarative cost-tier filtersets across all 26 workspace `tests/it/` binaries
 # (spec #4187, #4207). `xtask test-tiers` (wired into `just lint`) enforces

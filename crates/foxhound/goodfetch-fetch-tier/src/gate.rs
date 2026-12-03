@@ -1395,6 +1395,19 @@ impl Gate {
         } else {
             None
         };
+        if let (Some(reading), Some(crawl_delays)) = (&reading, &hand_over.crawl_delays)
+            && preferences.respects_robots_txt()
+            && let Err(error) = crawl_delays
+                .read(
+                    &key,
+                    reading.location().as_str(),
+                    reading.shared_copy(),
+                    preferences.crawl_delay_asked(reading),
+                )
+                .await
+        {
+            tracing::warn!(%error, run_id = %run.id(), "a host's Crawl-delay was not recorded for its domain");
+        }
         let allowed = preferences
             .judged(Request::Navigation, url, reading.as_ref(), |location| {
                 self.0.site_file(location)

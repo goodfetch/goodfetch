@@ -2770,7 +2770,9 @@ async fn launch_partitions(
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let code_free = params.extraction.is_some() || params.declaration.is_some();
-    let mut started_partitions = Vec::with_capacity(map.slots.len());
+    // Phase 1: prepare every Partition member before starting any Partition so
+    // an early-starting Partition cannot exhaust a tight `partitioned_crawl`
+    // Limit while another member is still being prepared.
     for slot in &map.slots {
         let initial_seeds = seeds_by_partition
             .remove(&slot.partition)
@@ -2790,31 +2792,71 @@ async fn launch_partitions(
             serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes"),
         )
         .await?;
+    }
 
-        let mut member_params = params.clone();
-        member_params.run_id = Some(slot.run_id.as_str().to_owned());
-        member_params.partitions = None;
-        member_params.group_member = None;
-        member_params.limits.clear();
-        if code_free {
-            member_params.detached = true;
+    // Phase 2: start all prepared Partitions concurrently without bare
+    // `tokio::spawn` so every Partition enters `open_crawl_run` together.
+    let mut pending: Vec<_> = map
+        .slots
+        .iter()
+        .map(|slot| {
+            let mut member_params = params.clone();
+            member_params.run_id = Some(slot.run_id.as_str().to_owned());
+            member_params.partitions = None;
+            member_params.group_member = None;
+            member_params.limits.clear();
+            if code_free {
+                member_params.detached = true;
+            }
+            let rpc_params =
+                serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
+            let peer = Arc::clone(peer);
+            let member = slot.member.clone();
+            let peer_address = slot.peer_address.clone();
+            let started = StartedPartition {
+                partition: slot.partition,
+                run_id: slot.run_id.clone(),
+                member: slot.member.clone(),
+            };
+            Some(Box::pin(async move {
+                let _ = peer
+                    .call_member_rpc(
+                        member,
+                        peer_address,
+                        CRAWL_START.name.to_owned(),
+                        rpc_params,
+                    )
+                    .await?;
+                Ok::<StartedPartition, CallError>(started)
+            }))
+        })
+        .collect();
+    let mut results: Vec<Option<Result<StartedPartition, CallError>>> =
+        (0..pending.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(res) => {
+                        *slot_res = Some(res);
+                        *slot_fut = None;
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
         }
-        let rpc_params =
-            serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
-        let _ = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                CRAWL_START.name.to_owned(),
-                rpc_params,
-            )
-            .await?;
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 
-        started_partitions.push(StartedPartition {
-            partition: slot.partition,
-            run_id: slot.run_id.clone(),
-            member: slot.member.clone(),
-        });
+    let mut started_partitions = Vec::with_capacity(map.slots.len());
+    for res in results {
+        started_partitions.push(res.expect("invariant: every partition launch completed")?);
     }
     Ok(started_partitions)
 }

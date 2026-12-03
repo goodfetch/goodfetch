@@ -1937,4 +1937,29 @@ mod tests {
         .unwrap();
         assert!(super::resolved_carries_session_credentials(&with_creds));
     }
+
+    #[test]
+    fn forwarded_headers_strips_engine_owned_framing_headers() {
+        let mut headers = crate::headers::Headers::new();
+        headers.push("Content-Length", "4");
+        headers.push("Host", "pacing.test");
+        headers.push("Transfer-Encoding", "chunked");
+        headers.push("Connection", "keep-alive");
+        headers.push("Keep-Alive", "timeout=5");
+        headers.push("TE", "trailers");
+        headers.push("Trailer", "expires");
+        headers.push("Upgrade", "h2c");
+        headers.push("Content-Type", "application/json");
+        headers.push("X-Custom", "value");
+
+        let forwarded = super::forwarded_headers(&headers);
+        let pairs: Vec<(&str, &str)> = forwarded
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("content-type", "application/json"), ("x-custom", "value")]
+        );
+    }
 }

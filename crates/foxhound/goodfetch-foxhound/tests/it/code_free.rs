@@ -1294,7 +1294,10 @@ fn under_learned_a_refusal_of_the_transport_resamples_its_label_before_moving_th
                 BTreeSet::from(["browser_fetch".to_owned(), "http".to_owned()])
             )]),
             BTreeSet::new(),
-            BTreeSet::from(["datacenter".to_owned()]),
+            // Without a paid proxy ladder configured (ADR 0128 / story:8-221),
+            // a block that also refuses the browser spends nothing and keeps
+            // the domain at `none`.
+            BTreeSet::new(),
             3,
             vec!["succeeded", "succeeded", "succeeded", "blocked"],
         ),

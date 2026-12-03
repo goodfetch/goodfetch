@@ -400,8 +400,12 @@ fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified()
             &calendar.report["completeness_reasons"],
         ),
         (
-            vec![&month(101)],
-            Some(&102),
+            // HTTP Frontier lessons are noted only when the HTTP run commits
+            // (after its handler returns, issue #1775), so `month(100)`'s
+            // handler admits `month(101)` before the trap closes at batch end,
+            // and `month(101)`'s handler's enqueue of `month(102)` is refused.
+            vec![&month(102)],
+            Some(&103),
             &json!([{
                 "kind": "trap_path",
                 "host": "learning.test",
@@ -412,7 +416,7 @@ fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified()
                     month(1),
                     month(100)
                 ),
-                "merged": [month(101)],
+                "merged": [month(102)],
             }]),
             &json!("unverified"),
             &json!([{
@@ -627,7 +631,10 @@ fn equivalent_forms_merge_only_on_evidence() {
             false,
             [true; 3],
             [(true, true); 3],
-            json!([{ "name": "duplicate", "count": 3 }]),
+            // All four merged URLs (`/forms/slash/3/`, `/forms/docs/{1,2,3}/`)
+            // were admitted before their teaching HTTP run committed (issue
+            // #1775) and merged `skipped` with `duplicate` at batch end.
+            json!([{ "name": "duplicate", "count": 4 }]),
         )
     );
     assert_eq!(
@@ -645,7 +652,7 @@ fn equivalent_forms_merge_only_on_evidence() {
                     on("/forms/slash/2"),
                     on("/forms/slash/2/"),
                 ),
-                "merged": [on("/forms/slash/3/"), on("/forms/docs/3/")],
+                "merged": [on("/forms/slash/3/")],
             },
             {
                 "kind": "equivalent_form",
@@ -694,7 +701,11 @@ fn a_redirect_between_two_forms_teaches_the_form() {
         ),
         (
             Some(&"added".to_owned()),
-            Some(&"duplicate".to_owned()),
+            // `/moved/old`'s redirect lesson is noted when its HTTP run commits
+            // (after its handler returns, issue #1775), so `/moved/next/` is
+            // answered `added` during the handler and merged before fetch at
+            // batch end.
+            Some(&"added".to_owned()),
             vec![on("/moved/old"), on("/moved/next")],
             json!([{
                 "kind": "equivalent_form",

@@ -208,7 +208,9 @@ fn a_blocked_pool_session_is_retired_and_its_replacement_is_a_new_session_withou
                 served("page", "session-1", "browser", "kept=1"),
                 served("page", "session-2", "browser", ""),
             ],
-            json!({ "id": "session-2", "proxy_tier": "datacenter", "revalidate": false }),
+            // Without a paid proxy ladder configured (ADR 0128 / story:8-221),
+            // a 403 retires the Session and opens a fresh one at `none`.
+            json!({ "id": "session-2", "proxy_tier": "none", "revalidate": false }),
             vec!["created", "disposed", "created"],
             &json!("finished")
         )

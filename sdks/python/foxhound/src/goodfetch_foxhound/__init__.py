@@ -28,6 +28,7 @@ reads, starts, patches and logs nothing (ADR 0078).
 """
 
 from goodfetch_collie_client.markers import ExperimentalWarning
+from goodfetch_collie_client.secrets import SecretPlaceholder, secret
 
 from goodfetch_foxhound.crawl import (
     AsyncAttemptRun,
@@ -111,10 +112,12 @@ __all__ = [
     "NothingCommitted",
     "OutcomeKind",
     "OutcomeRequest",
+    "SecretPlaceholder",
     "SinkDelivery",
     "SinkHandler",
     "SinkSettings",
     "SkipReason",
+    "secret",
     "seed",
     "sitemap",
     "syndication",

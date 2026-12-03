@@ -66,8 +66,9 @@ pub use goodfetch_collie_client::{
     EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
     HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator, Money,
     MoneyError, Page, Query, RawCall, Response, Run, RunTrace, RunView, SaveFile, Schedule,
-    Schedules, Schema, SchemaError, SecretRequest, Session, Start, StoredBytes, UsageKind,
-    VerifyWebhookOptions, events, logging, schemars, verify_webhook, verify_webhook_with,
+    Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes,
+    TextInput, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret, verify_webhook,
+    verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;

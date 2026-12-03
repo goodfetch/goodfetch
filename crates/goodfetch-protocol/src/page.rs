@@ -848,13 +848,13 @@ pub struct FillParams {
     pub locator: Locator,
     /// The text the field holds afterwards, or a `%name%` Secret placeholder
     /// (ADR 0092); an empty text clears it (or accompanies `secret`).
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "secret_field" = "secret"))]
     pub value: String,
     /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
     /// resolved at the moment of use only when the target field's frame is on
     /// the placeholder's bound domains and no other code may read the browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
     pub secret: Option<String>,
     /// Whether to skip visibility, enabled and editable checks while keeping
     /// uniqueness and target-kind validation, marking the action unguarded in

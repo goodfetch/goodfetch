@@ -16,6 +16,7 @@ from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
+from goodfetch_collie_client.secrets import SecretPlaceholder
 from goodfetch_collie_client.settings import settings_on_wire
 
 from . import models
@@ -900,13 +901,13 @@ class AsyncLocator(AsyncHandle):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.dblclick", params))
 
-    async def drag_to(self, target: models.Locator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+    async def drag_to(self, target: AsyncLocator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.drag_to")
-        params = models.DragToParams(locator=self._host.id, target=target)
+        params = models.DragToParams(locator=self._host.id, target=target._host.id)
         if not isinstance(force, NotGiven):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.drag_to", params))
@@ -924,17 +925,17 @@ class AsyncLocator(AsyncHandle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("locator.evaluate_all", params)).value
 
-    async def fill(self, value: str, *, force: bool | None | NotGiven = not_given, secret: str | None | NotGiven = not_given) -> models.Acted:
+    async def fill(self, value: str | SecretPlaceholder, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        params = models.FillParams(locator=self._host.id, value=value)
+        params = models.FillParams(locator=self._host.id, value="" if isinstance(value, SecretPlaceholder) else value)
+        if isinstance(value, SecretPlaceholder):
+            params.secret = value.name
         if not isinstance(force, NotGiven):
             params.force = force
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
         return result_of(models.Acted, await self._host.call("locator.fill", params))
 
     async def focus(self) -> models.Acted:
@@ -985,19 +986,19 @@ class AsyncLocator(AsyncHandle):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.press", params))
 
-    async def press_sequentially(self, text: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given, secret: str | None | NotGiven = not_given) -> models.Acted:
+    async def press_sequentially(self, text: str | SecretPlaceholder, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.press_sequentially")
-        params = models.PressSequentiallyParams(locator=self._host.id, text=text)
+        params = models.PressSequentiallyParams(locator=self._host.id, text="" if isinstance(text, SecretPlaceholder) else text)
+        if isinstance(text, SecretPlaceholder):
+            params.secret = text.name
         if not isinstance(delay, NotGiven):
             params.delay = delay
         if not isinstance(force, NotGiven):
             params.force = force
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
         return result_of(models.Acted, await self._host.call("locator.press_sequentially", params))
 
     async def scroll_collect(self, function: str, *, arg: Any | NotGiven = not_given, idle_steps: int | None | NotGiven = not_given, max_rows: int | None | NotGiven = not_given, step_wait: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> models.ScrollCollected:
@@ -2068,13 +2069,13 @@ class Locator(Handle):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.dblclick", params))
 
-    def drag_to(self, target: models.Locator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+    def drag_to(self, target: Locator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.drag_to")
-        params = models.DragToParams(locator=self._host.id, target=target)
+        params = models.DragToParams(locator=self._host.id, target=target._host.id)
         if not isinstance(force, NotGiven):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.drag_to", params))
@@ -2092,17 +2093,17 @@ class Locator(Handle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("locator.evaluate_all", params)).value
 
-    def fill(self, value: str, *, force: bool | None | NotGiven = not_given, secret: str | None | NotGiven = not_given) -> models.Acted:
+    def fill(self, value: str | SecretPlaceholder, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        params = models.FillParams(locator=self._host.id, value=value)
+        params = models.FillParams(locator=self._host.id, value="" if isinstance(value, SecretPlaceholder) else value)
+        if isinstance(value, SecretPlaceholder):
+            params.secret = value.name
         if not isinstance(force, NotGiven):
             params.force = force
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
         return result_of(models.Acted, self._host.call("locator.fill", params))
 
     def focus(self) -> models.Acted:
@@ -2153,19 +2154,19 @@ class Locator(Handle):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.press", params))
 
-    def press_sequentially(self, text: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given, secret: str | None | NotGiven = not_given) -> models.Acted:
+    def press_sequentially(self, text: str | SecretPlaceholder, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.press_sequentially")
-        params = models.PressSequentiallyParams(locator=self._host.id, text=text)
+        params = models.PressSequentiallyParams(locator=self._host.id, text="" if isinstance(text, SecretPlaceholder) else text)
+        if isinstance(text, SecretPlaceholder):
+            params.secret = text.name
         if not isinstance(delay, NotGiven):
             params.delay = delay
         if not isinstance(force, NotGiven):
             params.force = force
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
         return result_of(models.Acted, self._host.call("locator.press_sequentially", params))
 
     def scroll_collect(self, function: str, *, arg: Any | NotGiven = not_given, idle_steps: int | None | NotGiven = not_given, max_rows: int | None | NotGiven = not_given, step_wait: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> models.ScrollCollected:

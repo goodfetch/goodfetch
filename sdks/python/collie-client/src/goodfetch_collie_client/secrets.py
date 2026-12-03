@@ -24,12 +24,31 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AsyncSecretResolver",
+    "SecretPlaceholder",
     "SecretRequest",
     "SecretResolver",
+    "secret",
 ]
 
 SECRETS_RESOLVE = "secrets.resolve"
 """The handler request the engine sends for a `caller:<name>` Secret reference."""
+
+
+@dataclass(frozen=True)
+class SecretPlaceholder:
+    """A Secret placeholder name passed to `fill` and `press_sequentially`.
+
+    ADR 0092. The engine resolves the Secret at the moment of use without
+    exposing its value to program code. Construct with `secret(name)`.
+    """
+
+    name: str
+    """The placeholder's name, bound in `secrets.placeholders`."""
+
+
+def secret(name: str) -> SecretPlaceholder:
+    """Builds a `SecretPlaceholder` bound in `secrets.placeholders` (ADR 0092)."""
+    return SecretPlaceholder(name=name)
 
 
 @dataclass(frozen=True)

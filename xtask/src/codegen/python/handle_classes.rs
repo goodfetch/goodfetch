@@ -64,7 +64,7 @@
 //! repository's type checkers check each against the model's own, which
 //! the handle constructs the params with.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result, bail};
@@ -100,6 +100,7 @@ const RAW_CALL_MODULE: &str = "goodfetch_collie_client.raw_call";
 /// response returns, which reads its body through the page (ADR 0085).
 const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
+const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -182,6 +183,7 @@ struct Imports {
     /// `Response`.
     response: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
+    secrets: bool,
 }
 
 impl Imports {
@@ -376,6 +378,8 @@ struct Signature {
     declared: String,
     /// The constructor call, with every parameter but the optional ones.
     construct: String,
+    /// Pairs of `(param, secret_field)` set on the model when `param` is a `SecretPlaceholder`.
+    secrets: Vec<(String, String)>,
     /// The optional ones, each set on the built model when passed.
     optional: Vec<Optional>,
 }
@@ -455,6 +459,9 @@ fn signature(
     parameters: &Parameters,
     typed: CatalogTyped<'_>,
     id: &HandleId,
+    mode: Mode,
+    secret_params: &BTreeMap<String, String>,
+    handle_params: &BTreeMap<String, &'static str>,
     overload: Overload<'_>,
     imports: &mut Imports,
 ) -> Result<Signature> {
@@ -467,10 +474,24 @@ fn signature(
     };
     let mut declared = Vec::new();
     let mut entries = vec![format!("{}=self._host.id", id.param)];
+    let mut secrets = Vec::new();
     for name in &parameters.positional {
-        let (spelled, passed) = spell(name, imports)?;
-        declared.push(format!("{name}: {spelled}"));
-        entries.push(format!("{name}={passed}"));
+        if let Some(secret_field) = secret_params.get(name) {
+            imports.secrets = true;
+            declared.push(format!("{name}: str | SecretPlaceholder"));
+            entries.push(format!(
+                "{name}=\"\" if isinstance({name}, SecretPlaceholder) else {name}"
+            ));
+            secrets.push((name.clone(), secret_field.clone()));
+        } else if let Some(&namespace) = handle_params.get(name) {
+            let class = format!("{}{}", mode.prefix, pascal(namespace));
+            declared.push(format!("{name}: {class}"));
+            entries.push(format!("{name}={name}._host.id"));
+        } else {
+            let (spelled, passed) = spell(name, imports)?;
+            declared.push(format!("{name}: {spelled}"));
+            entries.push(format!("{name}={passed}"));
+        }
     }
     if !(parameters.named.is_empty() && parameters.optional.is_empty()) {
         declared.push("*".to_owned());
@@ -527,6 +548,7 @@ fn signature(
             text
         }),
         construct: format!("{model}({})", entries.join(", ")),
+        secrets,
         optional,
     })
 }
@@ -535,15 +557,21 @@ fn signature(
 /// expression that names them: the constructor call itself when no
 /// optional parameter follows.
 fn build(signature: &Signature, local: &str, text: &mut String) -> String {
-    if signature.optional.is_empty() {
+    if signature.optional.is_empty() && signature.secrets.is_empty() {
         return signature.construct.clone();
     }
-    let local = if signature.optional.iter().any(|opt| opt.name == local) {
+    let local = if signature.optional.iter().any(|opt| opt.name == local)
+        || signature.secrets.iter().any(|(param, _)| param == local)
+    {
         format!("_{local}")
     } else {
         local.to_owned()
     };
     let _ = writeln!(text, "        {local} = {}", signature.construct);
+    for (param, secret_field) in &signature.secrets {
+        let _ = writeln!(text, "        if isinstance({param}, SecretPlaceholder):");
+        let _ = writeln!(text, "            {local}.{secret_field} = {param}.name");
+    }
     for Optional {
         name,
         passed,
@@ -643,6 +671,9 @@ fn member(
             &member.parameters,
             typed,
             id,
+            mode,
+            &member.secret_params,
+            &member.handle_params,
             overload,
             imports,
         )
@@ -767,6 +798,8 @@ fn builder(
     imports: &mut Imports,
 ) -> Result<String> {
     let built = format!("{}{}", mode.prefix, pascal(&builder.builds));
+    let empty_secrets = BTreeMap::new();
+    let empty_handles = BTreeMap::new();
     let signature = signature(
         layer,
         &builder.builds,
@@ -774,6 +807,9 @@ fn builder(
         &builder.parameters,
         CatalogTyped::default(),
         id,
+        mode,
+        &empty_secrets,
+        &empty_handles,
         Overload::Every,
         imports,
     )?;
@@ -981,6 +1017,9 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
             "from {RUN_COPIES_MODULE} import {}",
             classes.join(", ")
         );
+    }
+    if imports.secrets {
+        let _ = writeln!(text, "from {SECRETS_MODULE} import SecretPlaceholder");
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

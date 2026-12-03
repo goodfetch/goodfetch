@@ -387,6 +387,7 @@ max_error_score = 4
 growth = "on_demand"
 session_concurrency = 4
 affinity = "host"
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [settings.webhook]
 signing = true
@@ -662,3 +663,6 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 
 [group_member.member-a.session]
 source = { kind = "saved_identity", name = "example" }
+
+[group_member.member-a.session.pool]
+sources = [{ kind = "saved_identity", name = "example" }]

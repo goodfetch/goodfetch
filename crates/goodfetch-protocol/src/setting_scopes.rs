@@ -27,6 +27,7 @@ use crate::foxhound::fetch::{
     FETCH_TIER,
 };
 use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
@@ -80,7 +81,7 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 26] = [
+pub const LABEL_SETTINGS: [&Setting; 27] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -106,6 +107,7 @@ pub const LABEL_SETTINGS: [&Setting; 26] = [
     &TIMEOUT_HOOK,
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
+    &SESSION_POOL_SOURCES,
     &SECRETS_PLACEHOLDERS,
 ];
 
@@ -148,7 +150,7 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
 /// 0055 and 0056; #1617): local addresses and their rotation blocks, TLS
 /// files, and browser executable and profile paths. Any other key set at
 /// `[group_member.<name>]` is refused with `setting_not_applicable`.
-pub const GROUP_MEMBER_SETTINGS: [&Setting; 11] = [
+pub const GROUP_MEMBER_SETTINGS: [&Setting; 12] = [
     &EGRESS_LOCAL_ADDRESSES,
     &EGRESS_ROTATION_BLOCK_IPV4,
     &EGRESS_ROTATION_BLOCK_IPV6,
@@ -159,6 +161,7 @@ pub const GROUP_MEMBER_SETTINGS: [&Setting; 11] = [
     &TLS_CLIENT_CERTIFICATES,
     &BROWSER_EXECUTABLE_PATH,
     &SESSION_SOURCE,
+    &SESSION_POOL_SOURCES,
     &ADVERTISE_URL,
 ];
 

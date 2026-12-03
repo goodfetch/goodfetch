@@ -141,6 +141,10 @@ struct Open {
     stored: StoredSession,
     /// Whether its next page is its first since the crawl resumed.
     revalidate: bool,
+    /// Its 0-based ordinal among browser Sessions opened in its pool, used to
+    /// pick its source from `session.pool.sources` (#1081); `None` for
+    /// transport-only Sessions.
+    source_ordinal: Option<u64>,
     /// The host its last request went to, which `session.pool.affinity:
     /// host` prefers; in memory only.
     last_host: Option<String>,
@@ -150,10 +154,11 @@ struct Open {
 }
 
 impl Open {
-    fn new(stored: StoredSession, revalidate: bool) -> Self {
+    fn new(stored: StoredSession, revalidate: bool, source_ordinal: Option<u64>) -> Self {
         Self {
             stored,
             revalidate,
+            source_ordinal,
             last_host: None,
             holds_page: false,
         }
@@ -190,6 +195,9 @@ struct Sessions {
     open: BTreeMap<u64, Open>,
     /// How many it ever opened.
     opened: u64,
+    /// How many browser Sessions it ever opened, for round-robin
+    /// `session.pool.sources` rotation (#1081).
+    browser_opened: u64,
 }
 
 /// How a crawl's Sessions take local addresses (ADR 0044): the Run's
@@ -318,12 +326,19 @@ impl SessionPool {
         for (pool, opened) in stored.opened {
             pools.entry(pool).or_default().opened = opened;
         }
-        for ((pool, position), stored) in stored.open {
+        for (pool, browser_opened) in stored.browser_opened {
+            pools.entry(pool).or_default().browser_opened = browser_opened;
+        }
+        for ((pool, position), session) in stored.open {
+            let source_ordinal = stored
+                .browser_ordinals
+                .get(&(pool.clone(), position))
+                .copied();
             pools
                 .entry(pool)
                 .or_default()
                 .open
-                .insert(position, Open::new(stored, true));
+                .insert(position, Open::new(session, true, source_ordinal));
         }
         Ok(Self {
             entropy,
@@ -405,6 +420,15 @@ impl SessionPool {
             .get(&position)?
             .stored
             .address_ordinal
+    }
+
+    /// The 0-based ordinal of the open browser Session `session` among
+    /// browser Sessions opened in its pool, used for round-robin
+    /// `session.pool.sources` rotation (#1081); `None` for transport-only
+    /// Sessions or closed Sessions.
+    pub fn source_ordinal(&self, session: &SessionId) -> Option<u64> {
+        let (pool, position) = key(session);
+        self.pools.get(&pool)?.open.get(&position)?.source_ordinal
     }
 
     /// The Session of `pool` that serves a request `wanted` at `now`, as
@@ -1005,6 +1029,14 @@ impl SessionPool {
         let address_ordinal = self.opening_ordinal(&id(pool, position), domain_key);
         let sessions = self.pools.entry(pool.clone()).or_default();
         sessions.opened = position;
+        let source_ordinal = match sends_from {
+            SendsFrom::Browser => {
+                let ordinal = sessions.browser_opened;
+                sessions.browser_opened += 1;
+                Some(ordinal)
+            }
+            SendsFrom::Transport => None,
+        };
         let stored = StoredSession {
             proxy_tier: tier,
             sends_from,
@@ -1014,7 +1046,9 @@ impl SessionPool {
             retired_because: None,
             address_ordinal,
         };
-        sessions.open.insert(position, Open::new(stored, false));
+        sessions
+            .open
+            .insert(position, Open::new(stored, false, source_ordinal));
         position
     }
 

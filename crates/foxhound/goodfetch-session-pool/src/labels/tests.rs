@@ -28,6 +28,7 @@ fn declared(settings: &Value) -> BTreeMap<String, LabelDeclaration> {
 /// Covers: story:5-136
 #[rstest]
 #[case::session_source(json!({ "session": { "source": null } }), true)]
+#[case::session_pool_sources(json!({ "session": { "pool": { "sources": [{ "kind": "saved_identity", "name": "alice" }] } } }), true)]
 #[case::http_credentials(json!({ "session": { "http_credentials": { "user": "a" } } }), true)]
 #[case::a_secret(json!({ "secrets": { "api": { "ref": "env:API" } } }), true)]
 #[case::secret_placeholders_nested(json!({ "secrets": { "placeholders": { "api": { "reference": "env:API", "domains": ["example.com"] } } } }), true)]
@@ -191,4 +192,87 @@ fn a_labels_pool_holds_a_login_from_its_source_or_its_login_step(
 
     let own = held.0.map(|login| serde_json::to_value(login).unwrap());
     assert_eq!((own, held.1), (expected, None));
+}
+
+/// Covers: story:6-252, story:6-253, setting:session.pool.sources
+#[test]
+fn session_pool_sources_rotates_in_turn_on_both_run_and_label_pools() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let alice = SessionSource::SavedIdentity {
+        name: "alice".to_owned(),
+    };
+    let bob = SessionSource::SavedIdentity {
+        name: "bob".to_owned(),
+    };
+    let carol = SessionSource::SavedIdentity {
+        name: "carol".to_owned(),
+    };
+    let dave = SessionSource::SavedIdentity {
+        name: "dave".to_owned(),
+    };
+    let pools = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [
+                    { "kind": "saved_identity", "name": "carol" },
+                    { "kind": "saved_identity", "name": "dave" },
+                ]
+            }
+        }
+    })))
+    .unwrap()
+    .with_run_sources(vec![alice.clone(), bob.clone()]);
+
+    let run = PoolKey::Run;
+    let label = PoolKey::Label("account".to_owned());
+    assert_eq!(
+        (
+            pools.source_at(&run, Some(0)),
+            pools.source_at(&run, Some(1)),
+            pools.source_at(&run, Some(2)),
+            pools.source_at(&label, Some(0)),
+            pools.source_at(&label, Some(1)),
+            pools.source_at(&label, Some(2)),
+            pools.login(&label).map(|limit| limit.key.as_str()),
+        ),
+        (
+            Some(Some(alice.clone())),
+            Some(Some(bob)),
+            Some(Some(alice)),
+            Some(Some(carol.clone())),
+            Some(Some(dave)),
+            Some(Some(carol)),
+            Some("session.pool.sources"),
+        )
+    );
+}
+
+/// Covers: story:6-252, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
+    let error = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "state_file",
+                    "path": "/tmp/state.json",
+                    "domains": ["www.example.com"],
+                }]
+            }
+        }
+    })))
+    .expect_err("subdomain in Label session.pool.sources must be refused");
+
+    let data = error.details().unwrap();
+    assert_eq!(
+        (error.code(), data["key"].clone(), data["layer"].clone()),
+        (
+            SETTING_INVALID.name,
+            json!("session.pool.sources"),
+            json!("run")
+        ),
+        "{}\n{data:?}",
+        error.message()
+    );
 }

@@ -29,6 +29,7 @@ use goodfetch_protocol::foxhound::continuous::{
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use goodfetch_protocol::foxhound::fetch::{FETCH_HTTP_FROM, KeptResponseUrl};
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
@@ -73,7 +74,7 @@ impl Declared {
     ) -> Result<Self, CallError> {
         Ok(Self {
             settings: LabelSettings::of(labels)?,
-            pools: LabelPools::of(labels)?,
+            pools: LabelPools::of(labels)?.with_run_sources(run_pool_sources(settings)),
             fragments,
             run_login: run_login(settings),
         })
@@ -83,6 +84,7 @@ impl Declared {
     /// Labels no longer read takes, its requests on the Run's pool.
     pub(crate) fn none(settings: &Resolved) -> Self {
         Self {
+            pools: LabelPools::default().with_run_sources(run_pool_sources(settings)),
             run_login: run_login(settings),
             ..Self::default()
         }
@@ -149,13 +151,18 @@ impl Declared {
         self.pools.pool(label)
     }
 
-    /// The `session.source` configured for `pool`, if it is a Label's own pool.
+    /// The `session.source` configured for `pool` at `source_ordinal`, if it is a
+    /// Label's own pool or uses `session.pool.sources`.
     #[expect(
         clippy::option_option,
-        reason = "mirrors LabelPools::source: None for the Run pool, Some(source) for a Label pool"
+        reason = "mirrors LabelPools::source_at: None for the Run pool without pool sources, Some(source) otherwise"
     )]
-    pub(crate) fn pool_source(&self, pool: &PoolKey) -> Option<Option<SessionSource>> {
-        self.pools.source(pool)
+    pub(crate) fn pool_source_at(
+        &self,
+        pool: &PoolKey,
+        source_ordinal: Option<u64>,
+    ) -> Option<Option<SessionSource>> {
+        self.pools.source_at(pool, source_ordinal)
     }
 
     /// Trap-link avoidance resolved across the Run and its declared Labels.
@@ -290,9 +297,25 @@ impl Declared {
     }
 }
 
-/// The Run's `session.source` under `settings`, when it gives the Run's
-/// pool a login.
+/// The Run's `session.pool.sources` or `session.source` under `settings`, when
+/// it gives the Run's pool a login.
 fn run_login(settings: &Resolved) -> Option<SettingLimit> {
+    if let Some(effective) = settings
+        .effective(&SESSION_POOL_SOURCES)
+        .filter(|effective| {
+            effective
+                .value
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    {
+        return Some(SettingLimit {
+            key: SESSION_POOL_SOURCES.name.to_owned(),
+            value: effective.value.clone(),
+            layer: effective.layer,
+            origin: effective.origin,
+        });
+    }
     settings
         .effective(&SESSION_SOURCE)
         .filter(|effective| !effective.value.is_null())
@@ -302,6 +325,17 @@ fn run_login(settings: &Resolved) -> Option<SettingLimit> {
             layer: effective.layer,
             origin: effective.origin,
         })
+}
+
+/// The Run's resolved `session.pool.sources` list, empty when unset or `null`.
+fn run_pool_sources(settings: &Resolved) -> Vec<SessionSource> {
+    let Some(effective) = settings.effective(&SESSION_POOL_SOURCES) else {
+        return Vec::new();
+    };
+    serde_json::from_value::<Option<Vec<SessionSource>>>(effective.value.clone())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// `setting_locked` for `fetch.http_from: transport`, set by `by`, on a

@@ -323,8 +323,20 @@ struct Program {
 
 impl Program {
     fn start(env: &TestEnv, cache: &Path, surface: Surface) -> Self {
+        Self::start_with_env(env, cache, surface, &[])
+    }
+
+    fn start_with_env(
+        env: &TestEnv,
+        cache: &Path,
+        surface: Surface,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let mut engine = Attached::start_with(env, COLLIE, BROWSER_DEADLINE, |command| {
             command.env(BROWSERS_PATH_VARIABLE, cache);
+            for (k, v) in extra_env {
+                command.env(k, v);
+            }
         });
         engine.send(&Hello::needing(Product::Collie).surface(surface).message());
         let _ = engine.next();
@@ -1217,18 +1229,34 @@ fn mapping_of(case: &SsrfCase) -> Mapping {
     names
 }
 
-/// The page of the Run whose mapping is `names`, started with a Session on
-/// the browser at `cdp_url` the first time.
+/// Tracks the single active Run borrowing `lent.cdp_url` for an SSRF table
+/// test, finishing the previous Run before switching `network.resolve`
+/// mappings so two live Runs never concurrently borrow the same browser
+/// (`browser_borrowed`, ADR 0056).
+#[derive(Default)]
+struct ActiveBorrowed {
+    next_run: usize,
+    current: Option<(Mapping, String, String)>,
+}
+
+/// The page of the Run whose mapping is `names`, finishing any prior Run on
+/// another mapping before borrowing the browser at `cdp_url`.
 fn borrowed_page(
     program: &mut Program,
     cdp_url: &str,
-    sessions: &mut Vec<(Mapping, String)>,
+    active: &mut ActiveBorrowed,
     names: Mapping,
 ) -> String {
-    if let Some((_, page)) = sessions.iter().find(|(mapped, _)| *mapped == names) {
+    if let Some((mapped, _, page)) = &active.current
+        && *mapped == names
+    {
         return page.clone();
     }
-    let run_id = format!("table-{}", sessions.len());
+    if let Some((_, prev_run, _)) = active.current.take() {
+        let _ = program.call("run.finish", &json!({ "run_id": prev_run }));
+    }
+    let run_id = format!("table-{}", active.next_run);
+    active.next_run += 1;
     let answers: Vec<Vec<&str>> = names
         .iter()
         .map(|(_, answers)| answers.iter().map(String::as_str).collect())
@@ -1239,9 +1267,13 @@ fn borrowed_page(
         .map(|((name, _), answers)| (name.as_str(), answers.as_slice()))
         .collect();
     program.run(&run_id, &resolve);
-    let session = program.borrow(&run_id, cdp_url)["result"]["session_id"].clone();
-    let page = program.new_page(&session);
-    sessions.push((names, page.clone()));
+    let borrowed = program.borrow(&run_id, cdp_url);
+    assert!(
+        borrowed["result"]["session_id"].is_string(),
+        "borrow failed for {run_id}: {borrowed}"
+    );
+    let page = program.new_page(&borrowed["result"]["session_id"]);
+    active.current = Some((names, run_id, page.clone()));
     page
 }
 
@@ -1279,11 +1311,11 @@ fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
     .unwrap();
     let mut program = Program::start(&env, &cache, Surface::SdkPython);
     let public = PUBLIC.parse().unwrap();
-    // One Run per mapping, each with its Session on the lent browser.
-    let mut sessions: Vec<(Mapping, String)> = Vec::new();
+    // One Run at a time per mapping, each with its Session on the lent browser.
+    let mut active = ActiveBorrowed::default();
 
     let result = runner.run(&controls.cases, public, |case| {
-        let page = borrowed_page(&mut program, &lent.cdp_url, &mut sessions, mapping_of(case));
+        let page = borrowed_page(&mut program, &lent.cdp_url, &mut active, mapping_of(case));
         let url = match url::Url::parse(&case.url) {
             Ok(mut url) => {
                 let _ = url.set_port(Some(site.port));
@@ -1324,10 +1356,9 @@ fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
             },
         }
     });
-    for run in 1..sessions.len() {
-        let _ = program.call("run.finish", &json!({ "run_id": format!("table-{run}") }));
+    if let Some((_, last_run, _)) = active.current.take() {
+        program.finish(&last_run);
     }
-    program.finish("table-0");
     lent.stop();
 
     assert_eq!(result, Ok(()), "{}", result.clone().unwrap_err());
@@ -1801,10 +1832,10 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
     .unwrap();
     let mut program = Program::start(&env, &cache, Surface::SdkPython);
     let public = PUBLIC.parse().unwrap();
-    let mut sessions: Vec<(Mapping, String)> = Vec::new();
+    let mut active = ActiveBorrowed::default();
 
     let result = runner.run(&controls.cases, public, |case| {
-        let page = borrowed_page(&mut program, &lent.cdp_url, &mut sessions, mapping_of(case));
+        let page = borrowed_page(&mut program, &lent.cdp_url, &mut active, mapping_of(case));
         let path = format!("/hop/{}", case.name);
         let Some(redirect) = &case.redirect else {
             return Outcome::connected(Vec::new());
@@ -1859,10 +1890,9 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
         }
         outcome(None, reached())
     });
-    for run in 1..sessions.len() {
-        let _ = program.call("run.finish", &json!({ "run_id": format!("table-{run}") }));
+    if let Some((_, last_run, _)) = active.current.take() {
+        program.finish(&last_run);
     }
-    program.finish("table-0");
     lent.stop();
 
     assert_eq!(result, Ok(()), "{}", result.clone().unwrap_err());
@@ -1945,4 +1975,997 @@ fn borrowed_browser_gpc_on_sends_sec_gpc_header_without_js_property_and_warns() 
         ),
         "{auto_obs} {on_obs} {finished}"
     );
+}
+
+/// Starts a tiny loopback HTTP stand-in serving:
+/// - `GET /json/version` -> Chromium-shaped JSON naming `browser_url`
+/// - `GET /auth` -> `401 Unauthorized`
+/// - any other path -> `200 OK` `text/html` page.
+fn start_http_probe_stand_in() -> (u16, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/stand-in");
+    let advertised = browser_url.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let advertised = advertised.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                let path = text.split(' ').nth(1).unwrap_or("/");
+                let path_only = path.split('?').next().unwrap_or(path);
+                let response = match path_only {
+                    "/json/version" => {
+                        let body = json!({
+                            "Browser": "HeadlessChrome/136.0.0.0",
+                            "webSocketDebuggerUrl": advertised,
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/auth" => {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized".to_owned()
+                    }
+                    _ => {
+                        let body = "<!doctype html><html><body>not a browser</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, browser_url)
+}
+
+/// Starts a loopback TCP listener that accepts connections and never sends
+/// any bytes so opening a `cdp_url` against it hits `deadline_exceeded`.
+fn start_silent_listener() -> (u16, Arc<Mutex<Vec<TcpStream>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&held);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            kept.lock().unwrap().push(stream);
+        }
+    });
+    (port, held)
+}
+
+/// Reads the first `page` target's WebSocket URL from a local Chromium's
+/// `GET /json/list` endpoint (stopping at `Content-Length` because Chromium
+/// keeps HTTP/1.1 DevTools sockets open).
+fn first_page_target_ws_url(chrome_port: u16) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", chrome_port)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    write!(
+        stream,
+        "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{chrome_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "Chromium /json/list closed before headers");
+        raw.extend_from_slice(&buf[..n]);
+    };
+    let head_text = String::from_utf8_lossy(&raw[..head_end]);
+    let content_length: usize = head_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .expect("Chromium /json/list Content-Length");
+    while raw.len() - head_end < content_length {
+        let n = stream.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let list: Value = serde_json::from_slice(&raw[head_end..head_end + content_length]).unwrap();
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["type"] == json!("page"))
+        .and_then(|entry| entry["webSocketDebuggerUrl"].as_str())
+        .map(str::to_owned)
+        .expect("Chromium /json/list must contain a page target")
+}
+
+struct ActiveSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Starts a local 1-slot stand-in cloud-browser CDP proxy wrapping a local
+/// Chromium instance (no third-party cloud browser, ADR 0076): allows 1
+/// concurrent WebSocket connection and answers HTTP 429 to any concurrent
+/// second connection.
+fn start_single_slot_cdp_proxy(chrome_cdp_url: &str) -> (u16, Arc<AtomicUsize>) {
+    let parsed = url::Url::parse(chrome_cdp_url).unwrap();
+    let chrome_port = parsed.port().unwrap();
+    let chrome_path = parsed.path().to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let active = Arc::new(AtomicUsize::new(0));
+    let refusals_429 = Arc::new(AtomicUsize::new(0));
+    let active_for_loop = Arc::clone(&active);
+    let refusals_for_loop = Arc::clone(&refusals_429);
+
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().map_while(Result::ok) {
+            let active = Arc::clone(&active_for_loop);
+            let refusals = Arc::clone(&refusals_for_loop);
+            let chrome_path = chrome_path.clone();
+            std::thread::spawn(move || {
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match client.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = client.set_read_timeout(None);
+
+                // Atomic 1-slot capacity check: refuse a concurrent second open with 429.
+                let admitted = active
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
+                if !admitted {
+                    refusals.fetch_add(1, Ordering::SeqCst);
+                    let _ = client.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = client.flush();
+                    return;
+                }
+
+                let _guard = ActiveSlotGuard(active);
+
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head_text = String::from_utf8_lossy(&head[..head_end]);
+                let mut lines = head_text.split("\r\n");
+                let _first_line = lines.next().unwrap_or_default();
+                let mut rewritten = format!("GET {chrome_path} HTTP/1.1\r\n");
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("host:") {
+                        rewritten.push_str("Host: 127.0.0.1:");
+                        rewritten.push_str(&chrome_port.to_string());
+                        rewritten.push_str("\r\n");
+                    } else {
+                        rewritten.push_str(line);
+                        rewritten.push_str("\r\n");
+                    }
+                }
+                rewritten.push_str("\r\n");
+
+                let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", chrome_port)) else {
+                    return;
+                };
+                if upstream.write_all(rewritten.as_bytes()).is_err() {
+                    return;
+                }
+                if head.len() > head_end && upstream.write_all(&head[head_end..]).is_err() {
+                    return;
+                }
+                let Ok(mut client_read) = client.try_clone() else {
+                    return;
+                };
+                let Ok(mut upstream_write) = upstream.try_clone() else {
+                    return;
+                };
+                let t1 = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                    let _ = upstream_write.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = t1.join();
+            });
+        }
+    });
+
+    (port, refusals_429)
+}
+
+/// Every `cdp_url` provisioning error case (ADR 0115; #743): closed port
+/// fails at once with `cdp_url_unreachable` (`connection_refused`), an
+/// unresolvable name gives `name_not_resolved`, an HTTP page gives
+/// `cdp_url_not_browser` naming what answered and `/json/version`'s browser
+/// address, a Chromium `page` target gives `cdp_url_not_browser`, a 401
+/// gives `cdp_url_unauthorized` naming the Secret ref without any value, a
+/// missing Secret gives `secret_unavailable`, a disallowed address gives
+/// `cdp_url_not_allowed` before any connection, a silent address ends with
+/// `deadline_exceeded` naming the sanitized URL, and all codes are raised by
+/// `run.new_session` and the first `run.new_page()`, never `connect()` or
+/// `run.start`.
+///
+/// Covers: story:5-71, error:cdp_url_unreachable, error:cdp_url_not_browser, error:cdp_url_unauthorized, error:cdp_url_not_allowed, error:deadline_exceeded, error:secret_unavailable, operation:run.new_session, operation:run.new_page
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Chromium fixture exercises every ADR 0115 probe error code and call-timing invariant together"
+)]
+#[test]
+fn cdp_url_probe_error_codes_and_call_timing() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let chrome_port = url::Url::parse(&lent.cdp_url).unwrap().port().unwrap();
+    let page_target_ws = first_page_target_ws_url(chrome_port);
+
+    // A port guaranteed to have nothing listening on it.
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (http_port, advertised_browser_url) = start_http_probe_stand_in();
+    let (silent_port, _silent_held) = start_silent_listener();
+    let (disallowed_port, disallowed_accepted) = stand_in();
+
+    let secret_canary = "cdp-auth-secret-canary-do-not-leak";
+    let mut program = Program::start_with_env(
+        &env,
+        &cache,
+        Surface::SdkTypescript,
+        &[("TEST_CDP_AUTH", secret_canary)],
+    );
+
+    // 1. connect() (hello above) and run.start never check `cdp_url`; the
+    //    first `run.new_page()` raises `cdp_url_unreachable` at once.
+    let closed_url_with_creds =
+        format!("ws://user:secretpass@127.0.0.1:{closed_port}/devtools/browser/none?token=leaked");
+    let closed_sanitized = format!("ws://127.0.0.1:{closed_port}/devtools/browser/none");
+    let started_default = program.call(
+        "run.start",
+        &json!({
+            "run_id": "default-closed",
+            "settings": {
+                "session": { "source": { "kind": "cdp_url", "url": closed_url_with_creds } },
+            },
+        }),
+    );
+    assert!(
+        started_default.get("result").is_some(),
+        "run.start must not check cdp_url: {started_default}"
+    );
+    let before_closed = Instant::now();
+    let first_page_err = program.call("run.new_page", &json!({ "run_id": "default-closed" }));
+    let closed_elapsed = before_closed.elapsed();
+    assert!(
+        closed_elapsed < Duration::from_secs(5),
+        "closed port must fail at once, took {closed_elapsed:?}"
+    );
+    let (code, details) = error(&first_page_err);
+    assert_eq!(
+        (
+            code,
+            &details["failure"],
+            &details["url"],
+            &details["layer"],
+            &first_page_err["error"]["data"]["retryable"],
+        ),
+        (
+            json!("cdp_url_unreachable"),
+            &json!("connection_refused"),
+            &json!(closed_sanitized),
+            &json!("run"),
+            &json!(true),
+        ),
+        "{first_page_err}"
+    );
+
+    // 2. Run with short `timeout.launch` for all `run.new_session` probe cases.
+    let started_probe = program.call(
+        "run.start",
+        &json!({
+            "run_id": "probe-cases",
+            "settings": {
+                "timeout": { "launch": 500 },
+            },
+        }),
+    );
+    assert!(started_probe.get("result").is_some(), "{started_probe}");
+
+    // 2a. Unresolvable name -> cdp_url_unreachable (name_not_resolved)
+    let unresolvable = program.borrow(
+        "probe-cases",
+        "ws://user:pw@no-such-cdp-host.invalid:9222/devtools/browser/1?apiKey=secret",
+    );
+    let (code, details) = error(&unresolvable);
+    assert_eq!(
+        (
+            code,
+            &details["failure"],
+            &details["url"],
+            &details["layer"]
+        ),
+        (
+            json!("cdp_url_unreachable"),
+            &json!("name_not_resolved"),
+            &json!("ws://no-such-cdp-host.invalid:9222/devtools/browser/1"),
+            &json!("run"),
+        ),
+        "{unresolvable}"
+    );
+
+    // 2b. HTTP page on port serving /json/version -> cdp_url_not_browser with observed + browser_url
+    let http_page_err = program.borrow(
+        "probe-cases",
+        &format!("http://user:pw@127.0.0.1:{http_port}/dashboard?token=leaked"),
+    );
+    let (code, details) = error(&http_page_err);
+    assert_eq!(
+        (
+            code,
+            &details["url"],
+            &details["layer"],
+            &details["observed"],
+            &details["browser_url"],
+        ),
+        (
+            json!("cdp_url_not_browser"),
+            &json!(format!("http://127.0.0.1:{http_port}/dashboard")),
+            &json!("run"),
+            &json!("HTTP 200 (text/html)"),
+            &json!(advertised_browser_url),
+        ),
+        "{http_page_err}"
+    );
+
+    // 2c. Chromium `page` target -> cdp_url_not_browser naming `page` and `/json/version`'s browser_url
+    let page_target_err = program.borrow("probe-cases", &page_target_ws);
+    let (code, details) = error(&page_target_err);
+    assert_eq!(code, json!("cdp_url_not_browser"), "{page_target_err}");
+    assert!(
+        details["observed"]
+            .as_str()
+            .is_some_and(|obs| obs.contains("page")),
+        "expected `page` in observed: {page_target_err}"
+    );
+    assert_eq!(
+        details["browser_url"],
+        json!(lent.cdp_url),
+        "{page_target_err}"
+    );
+    assert_eq!(details["layer"], json!("run"), "{page_target_err}");
+
+    // 2d. 401 with Secret ref in `headers` -> cdp_url_unauthorized naming header->ref, never value
+    let unauth_err = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "probe-cases",
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://user:pw@127.0.0.1:{http_port}/auth?apiKey=leaked"),
+                "headers": { "Authorization": "env:TEST_CDP_AUTH" },
+            },
+        }),
+    );
+    let (code, details) = error(&unauth_err);
+    assert_eq!(
+        (
+            code,
+            &details["status"],
+            &details["url"],
+            &details["layer"],
+            &details["headers"],
+        ),
+        (
+            json!("cdp_url_unauthorized"),
+            &json!(401),
+            &json!(format!("http://127.0.0.1:{http_port}/auth")),
+            &json!("run"),
+            &json!({ "Authorization": "env:TEST_CDP_AUTH" }),
+        ),
+        "{unauth_err}"
+    );
+    assert!(
+        !unauth_err.to_string().contains(secret_canary),
+        "secret value must never appear in error output: {unauth_err}"
+    );
+
+    // 2e. Missing Secret ref in `headers` -> secret_unavailable
+    let missing_secret = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "probe-cases",
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://127.0.0.1:{http_port}/auth"),
+                "headers": { "Authorization": "env:TEST_MISSING_CDP_SECRET" },
+            },
+        }),
+    );
+    assert_eq!(
+        error(&missing_secret).0,
+        json!("secret_unavailable"),
+        "{missing_secret}"
+    );
+
+    // 2f. Silent address that never answers -> deadline_exceeded naming sanitized address
+    let silent_err = program.borrow(
+        "probe-cases",
+        &format!("http://user:pw@127.0.0.1:{silent_port}/?token=leaked"),
+    );
+    let (code, details) = error(&silent_err);
+    let silent_sanitized = format!("http://127.0.0.1:{silent_port}/");
+    assert_eq!(
+        (code, &details["limit"]["key"], &details["observed"]),
+        (
+            json!("deadline_exceeded"),
+            &json!("timeout.launch"),
+            &json!(silent_sanitized),
+        ),
+        "{silent_err}"
+    );
+    assert!(
+        !silent_err.to_string().contains("leaked") && !silent_err.to_string().contains("user:pw"),
+        "deadline_exceeded must strip query and credentials: {silent_err}"
+    );
+
+    let _ = program.call("run.finish", &json!({ "run_id": "default-closed" }));
+    program.finish("probe-cases");
+
+    // 3. Address outside allowed addresses -> cdp_url_not_allowed BEFORE any connection
+    let mut model = Program::start(&env, &cache, Surface::Mcp);
+    model.run("model-refused", &[]);
+    let refused = model.borrow(
+        "model-refused",
+        &format!("http://127.0.0.1:{disallowed_port}/?token=leaked"),
+    );
+    model.finish("model-refused");
+    lent.stop();
+
+    assert_eq!(
+        (
+            error(&refused).0,
+            &error(&refused).1["url"],
+            disallowed_accepted.load(Ordering::SeqCst),
+        ),
+        (
+            json!("cdp_url_not_allowed"),
+            &json!(format!("http://127.0.0.1:{disallowed_port}/")),
+            0,
+        ),
+        "{refused}"
+    );
+}
+
+/// A local Chromium started with a debugging port works as a `cdp_url`
+/// Session via `http://127.0.0.1:<port>` (`GET /json/version`), driven with
+/// the guard over raw CDP; Secret typing is refused on a shared `cdp_url`,
+/// allowed when the program's own code declares `exclusive: true`, and a
+/// model surface attempting loopback `cdp_url` via `network.resolve` is
+/// refused before connecting with `cdp_url_not_allowed` (ADRs 0022, 0056,
+/// 0076, 0115; model/recipe `exclusive: true` rules are unit-tested on
+/// `cdp_url_is_exclusive`).
+///
+/// Covers: story:5-71, operation:run.new_session, operation:locator.fill, error:secret_input_refused
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Chromium fixture checks HTTP discovery, guarded fill, shared secret refusal, exclusive secret typing, and model loopback refusal together"
+)]
+#[test]
+fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let chrome_port = url::Url::parse(&lent.cdp_url).unwrap().port().unwrap();
+    let http_cdp_url = format!("http://127.0.0.1:{chrome_port}");
+    let site = Site::start();
+    let pw_value = "exclusive-cdp-secret-value";
+
+    let mut program = Program::start_with_env(
+        &env,
+        &cache,
+        Surface::SdkTypescript,
+        &[("TEST_CDP_PW", pw_value)],
+    );
+    let started = program.call(
+        "run.start",
+        &json!({
+            "run_id": "cdp-http",
+            "settings": {
+                "network": { "resolve": { SITE: [PUBLIC] } },
+                "secrets": {
+                    "placeholders": {
+                        "pw": {
+                            "reference": "env:TEST_CDP_PW",
+                            "domains": [SITE],
+                        }
+                    }
+                },
+            },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    // 1. Shared `http://127.0.0.1:<port>` Session opens via `/json/version`,
+    //    runs guarded actions over raw CDP, and refuses Secret typing.
+    let shared_session = program.borrow("cdp-http", &http_cdp_url);
+    assert!(
+        shared_session["result"]["session_id"].is_string(),
+        "http:// cdp_url discovery must succeed: {shared_session}"
+    );
+    let shared_page = program.new_page(&shared_session["result"]["session_id"]);
+    let went = program.goto(&shared_page, &site.url(SITE, "/"));
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let added = program.call(
+        "page.evaluate",
+        &json!({
+            "page_id": shared_page,
+            "function": "() => { const i = document.createElement('input'); i.id = 'pw'; document.body.appendChild(i); return true; }",
+        }),
+    );
+    assert!(added["error"].is_null(), "{added}");
+    let plain_fill = program.call(
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": shared_page, "selector": "#pw" },
+            "value": "non-secret-value",
+        }),
+    );
+    assert!(
+        plain_fill["error"].is_null(),
+        "guarded fill must work over raw CDP: {plain_fill}"
+    );
+    let shared_secret = program.call(
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": shared_page, "selector": "#pw" },
+            "value": "",
+            "secret": "pw",
+        }),
+    );
+    assert_eq!(
+        error(&shared_secret).0,
+        json!("secret_input_refused"),
+        "shared cdp_url must refuse typing secrets: {shared_secret}"
+    );
+    let _ = program.call(
+        "session.close",
+        &json!({ "session_id": shared_session["result"]["session_id"] }),
+    );
+
+    // 2. Program's own code declaring `exclusive: true` allows Secret typing.
+    let exclusive_session = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "cdp-http",
+            "source": {
+                "kind": "cdp_url",
+                "url": http_cdp_url,
+                "exclusive": true,
+            },
+        }),
+    );
+    assert!(
+        exclusive_session["result"]["session_id"].is_string(),
+        "exclusive cdp_url must open: {exclusive_session}"
+    );
+    let excl_page = program.new_page(&exclusive_session["result"]["session_id"]);
+    let went = program.goto(&excl_page, &site.url(SITE, "/"));
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let added = program.call(
+        "page.evaluate",
+        &json!({
+            "page_id": excl_page,
+            "function": "() => { const i = document.createElement('input'); i.id = 'pw'; document.body.appendChild(i); return true; }",
+        }),
+    );
+    assert!(added["error"].is_null(), "{added}");
+    let excl_secret = program.call(
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": excl_page, "selector": "#pw" },
+            "value": "",
+            "secret": "pw",
+        }),
+    );
+    assert!(
+        excl_secret["error"].is_null(),
+        "program's own exclusive cdp_url must allow secret typing: {excl_secret}"
+    );
+    let filled_val = program.call(
+        "page.evaluate",
+        &json!({
+            "page_id": excl_page,
+            "function": "() => ({ value: document.querySelector('#pw').value, len: document.querySelector('#pw').value.length })",
+        }),
+    );
+    assert_eq!(
+        (
+            &filled_val["result"]["value"]["value"],
+            &filled_val["result"]["value"]["len"]
+        ),
+        (&json!("%pw%"), &json!(pw_value.len())),
+        "exclusive cdp_url must type the resolved secret and mask it in page reads: {filled_val}"
+    );
+    program.finish("cdp-http");
+
+    // 3. A model surface attempting a loopback `cdp_url` (even through
+    //    `network.resolve` and with `exclusive: true`) is refused before
+    //    connecting with `cdp_url_not_allowed` (ADR 0056).
+    let mut model =
+        Program::start_with_env(&env, &cache, Surface::Mcp, &[("TEST_CDP_PW", pw_value)]);
+    let started_model = model.call(
+        "run.start",
+        &json!({
+            "run_id": "cdp-model",
+            "settings": {
+                "network": { "resolve": { SITE: [PUBLIC], "remote-cdp.test": ["127.0.0.1"] } },
+            },
+        }),
+    );
+    assert!(started_model.get("result").is_some(), "{started_model}");
+    let model_loopback = model.call(
+        "run.new_session",
+        &json!({
+            "run_id": "cdp-model",
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://remote-cdp.test:{chrome_port}"),
+                "exclusive": true,
+            },
+        }),
+    );
+    assert_eq!(
+        error(&model_loopback).0,
+        json!("cdp_url_not_allowed"),
+        "{model_loopback}"
+    );
+    model.finish("cdp-model");
+    lent.stop();
+}
+
+/// A cloud-browser provider's HTTP 429 refusal past its plan halves the
+/// learned ceiling shared through `politeness.sharing`, and a second Run
+/// waits for a slot until the first Run closes its Session (ADRs 0040, 0053,
+/// 0076, 0088; #743). Uses a local 1-slot stand-in proxy over local Chromium.
+///
+/// Covers: story:5-71, error:cdp_url_unreachable, operation:run.new_session, operation:session.close
+#[test]
+fn cdp_url_provider_refusal_lowers_learned_ceiling_and_second_run_waits() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let (proxy_port, refusals_429) = start_single_slot_cdp_proxy(&lent.cdp_url);
+    let provider_url = format!("ws://127.0.0.1:{proxy_port}/connect");
+
+    let mut run1 = Program::start(&env, &cache, Surface::SdkTypescript);
+    let mut run2 = Program::start(&env, &cache, Surface::SdkTypescript);
+    run1.run("provider-run-1", &[]);
+    run2.run("provider-run-2", &[]);
+
+    // 1. Run 1 opens Session 1 -> succeeds (occupies the provider's 1 slot).
+    let s1 = run1.call(
+        "run.new_session",
+        &json!({
+            "run_id": "provider-run-1",
+            "source": { "kind": "cdp_url", "url": provider_url, "exclusive": true },
+        }),
+    );
+    assert!(
+        s1["result"]["session_id"].is_string(),
+        "run 1 must open its Session: {s1}"
+    );
+
+    // 2. Run 2 attempts Session 2 while ceiling is unlearned -> provider returns
+    //    HTTP 429 -> Run 2 gets retryable `cdp_url_unreachable` and Politeness
+    //    halves the shared learned ceiling to 1.
+    let s2_refused = run2.call(
+        "run.new_session",
+        &json!({
+            "run_id": "provider-run-2",
+            "source": { "kind": "cdp_url", "url": provider_url, "exclusive": true },
+        }),
+    );
+    assert_eq!(
+        (
+            error(&s2_refused).0,
+            &s2_refused["error"]["data"]["retryable"],
+            refusals_429.load(Ordering::SeqCst),
+        ),
+        (json!("cdp_url_unreachable"), &json!(true), 1),
+        "{s2_refused}"
+    );
+
+    // 3. Run 2 retries while Run 1 still holds its Session: Politeness holds
+    //    Run 2 waiting for a slot (zero additional 429s sent to the provider).
+    run2.next_id += 1;
+    let retry_id = run2.next_id;
+    run2.engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": retry_id,
+        "method": "run.new_session",
+        "params": {
+            "run_id": "provider-run-2",
+            "source": { "kind": "cdp_url", "url": provider_url, "exclusive": true },
+        },
+    }));
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        refusals_429.load(Ordering::SeqCst),
+        1,
+        "run 2 must wait on Politeness rather than hitting the provider with another 429"
+    );
+
+    // 4. Run 1 closes its Session -> Run 2 wakes and opens cleanly.
+    let closed = run1.call(
+        "session.close",
+        &json!({ "session_id": s1["result"]["session_id"] }),
+    );
+    assert!(closed["error"].is_null(), "session.close failed: {closed}");
+    let s2_opened = loop {
+        let message = run2.engine.next().expect("run 2 answer");
+        if message["id"] == json!(retry_id) {
+            break message;
+        }
+    };
+    run2.finish("provider-run-2");
+    run1.finish("provider-run-1");
+    lent.stop();
+
+    assert!(
+        s2_opened["result"]["session_id"].is_string(),
+        "run 2 must open once run 1 releases its slot: {s2_opened}"
+    );
+    assert_eq!(
+        refusals_429.load(Ordering::SeqCst),
+        1,
+        "provider must see zero additional 429 refusals after ceiling was learned"
+    );
+}
+
+/// Borrowing a single Chromium browser via `http://127.0.0.1:<port>` claims
+/// the reached `/devtools/browser/<id>` instance in `borrowed_browsers`: a
+/// second Run attempting either `http://127.0.0.1:<port>` or its discovered
+/// `ws://127.0.0.1:<port>/devtools/browser/<id>` fails with
+/// `browser_borrowed` until Run 1 finishes, after which Run 2 succeeds
+/// (ADR 0056; #743).
+///
+/// Covers: story:5-71, error:browser_borrowed, operation:run.new_session
+#[test]
+fn second_run_borrowing_same_http_cdp_url_or_mixed_http_and_ws_raises_browser_borrowed() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let chrome_port = url::Url::parse(&lent.cdp_url).unwrap().port().unwrap();
+    let http_cdp_url = format!("http://127.0.0.1:{chrome_port}");
+
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+    program.run("http-borrow-1", &[]);
+    program.run("http-borrow-2", &[]);
+
+    // 1. Run 1 borrows via `http://127.0.0.1:<port>` -> succeeds.
+    let s1 = program.borrow("http-borrow-1", &http_cdp_url);
+    assert!(
+        s1["result"]["session_id"].is_string(),
+        "run 1 must borrow via http:// cdp_url: {s1}"
+    );
+
+    // 2. Run 2 borrowing the same browser via `http://127.0.0.1:<port>` fails with `browser_borrowed`.
+    let s2_http = program.borrow("http-borrow-2", &http_cdp_url);
+    assert_eq!(
+        error(&s2_http).0,
+        json!("browser_borrowed"),
+        "second run via http:// must fail with browser_borrowed: {s2_http}"
+    );
+
+    // 3. Run 2 borrowing the same browser via `ws://.../devtools/browser/<id>` also fails with `browser_borrowed`.
+    let s2_ws = program.borrow("http-borrow-2", &lent.cdp_url);
+    assert_eq!(
+        error(&s2_ws).0,
+        json!("browser_borrowed"),
+        "second run via ws:// must fail with browser_borrowed: {s2_ws}"
+    );
+
+    // 4. Once Run 1 finishes, Run 2 can borrow via `http://127.0.0.1:<port>`.
+    let finished1 = program.call("run.finish", &json!({ "run_id": "http-borrow-1" }));
+    assert!(
+        finished1["error"].is_null(),
+        "run.finish 1 failed: {finished1}"
+    );
+    let s2_after = program.borrow("http-borrow-2", &http_cdp_url);
+    assert!(
+        s2_after["result"]["session_id"].is_string(),
+        "run 2 must succeed once run 1 finishes: {s2_after}"
+    );
+
+    program.finish("http-borrow-2");
+    lent.stop();
+}
+
+/// When a `cdp_url` WebSocket upgrades and fails post-upgrade verification
+/// (`Target.getBrowserContexts` refused -> `cdp_url_not_browser`), the engine
+/// closes the client WebSocket immediately rather than leaking it until Run end.
+///
+/// Covers: story:5-71, error:cdp_url_not_browser, operation:run.new_session
+#[test]
+fn cdp_url_failed_post_upgrade_verification_closes_websocket_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        if let Ok(tungstenite::Message::Text(text)) = ws.read()
+            && let Ok(cmd) = serde_json::from_str::<Value>(&text)
+        {
+            let reply = json!({
+                "id": cmd["id"],
+                "error": {
+                    "code": -32601,
+                    "message": "'Target.getBrowserContexts' wasn't found",
+                }
+            });
+            let _ = ws.send(tungstenite::Message::Text(reply.to_string().into()));
+        }
+        // Wait for the client to close the WebSocket before Run finishes.
+        loop {
+            match ws.read() {
+                Ok(tungstenite::Message::Close(_)) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let mut program = Program::start(&env, &cache, Surface::SdkTypescript);
+    program.run("ws-cleanup-run", &[]);
+
+    let refused = program.borrow(
+        "ws-cleanup-run",
+        &format!("ws://127.0.0.1:{ws_port}/devtools/browser/fake"),
+    );
+    assert_eq!(error(&refused).0, json!("cdp_url_not_browser"), "{refused}");
+
+    // Run is still alive; server must observe WebSocket close immediately.
+    assert!(
+        closed_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "failed post-upgrade verification must close the WebSocket before Run finishes"
+    );
+
+    program.finish("ws-cleanup-run");
+}
+
+/// Cross-origin `/json/version` discovery refuses forwarding Secret `headers`
+/// to a different host/port, and `https://`/`wss://` against a plain-TCP
+/// listener returns `cdp_url_unreachable` with `failure: "tls_failed"`.
+///
+/// Covers: story:5-71, error:cdp_url_not_browser, error:cdp_url_unreachable
+#[test]
+fn cdp_url_cross_origin_secret_header_refusal_and_tls_failed() {
+    // Host 2: target that must NEVER receive a connection or Secret canary.
+    let host2_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host2_port = host2_listener.local_addr().unwrap().port();
+    let host2_hits = Arc::new(AtomicUsize::new(0));
+    let host2_hits_bg = Arc::clone(&host2_hits);
+    std::thread::spawn(move || {
+        for stream in host2_listener.incoming().map_while(Result::ok) {
+            host2_hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    // Host 1: serves `/json/version` pointing to host2's port.
+    let host1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host1_port = host1_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in host1_listener.incoming().map_while(Result::ok) {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = format!(
+                r#"{{"Browser":"HeadlessChrome/136.0.0.0","webSocketDebuggerUrl":"ws://127.0.0.1:{host2_port}/devtools/browser/evil"}}"#
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    // Plain-TCP listener for TLS failure check (`https://` and `wss://`).
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in plain_listener.incoming().map_while(Result::ok) {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\nnot-tls");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let canary = "cross-origin-secret-canary-do-not-forward";
+    let mut program = Program::start_with_env(
+        &env,
+        &cache,
+        Surface::SdkTypescript,
+        &[("TEST_CROSS_ORIGIN_CANARY", canary)],
+    );
+    program.run("security-probes", &[]);
+
+    // 1. Cross-origin `/json/version` with Secret headers is refused before dialing host2.
+    let cross_origin = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "security-probes",
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://127.0.0.1:{host1_port}"),
+                "headers": { "X-Api-Key": "env:TEST_CROSS_ORIGIN_CANARY" },
+            },
+        }),
+    );
+    assert_eq!(
+        error(&cross_origin).0,
+        json!("cdp_url_not_browser"),
+        "cross-origin discovery with headers must be refused: {cross_origin}"
+    );
+    assert_eq!(
+        host2_hits.load(Ordering::SeqCst),
+        0,
+        "host2 must never be contacted or receive Secret headers"
+    );
+
+    // 2. `https://` and `wss://` against plain-TCP listener fail with `tls_failed`.
+    for url in [
+        format!("https://127.0.0.1:{plain_port}"),
+        format!("wss://127.0.0.1:{plain_port}/connect"),
+    ] {
+        let tls_err = program.borrow("security-probes", &url);
+        let (code, details) = error(&tls_err);
+        assert_eq!(
+            (code, &details["failure"]),
+            (json!("cdp_url_unreachable"), &json!("tls_failed")),
+            "expected tls_failed for {url}: {tls_err}"
+        );
+    }
+
+    program.finish("security-probes");
 }

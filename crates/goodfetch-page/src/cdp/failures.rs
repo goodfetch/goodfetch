@@ -20,7 +20,8 @@ use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     BROWSER_LAUNCH_FAILED, BrowserExit, BrowserLaunchFailedDetails, NAVIGATION_FAILED,
-    NavigationFailedDetails, PAGE_CRASHED, PageCrashedDetails,
+    NAVIGATION_INTERRUPTED, NavigationFailedDetails, NavigationInterruptedDetails, PAGE_CRASHED,
+    PageCrashedDetails,
 };
 
 use crate::errors::Call;
@@ -50,6 +51,27 @@ pub(crate) fn call_error(
                 executable: executable.clone(),
                 exit,
             },
+        );
+    }
+    // A page transitioning between documents during a navigation refuses
+    // browser-side commands with "Not attached to an active page": the target
+    // is alive, so if waiting out the navigation did not recover, report
+    // `navigation_interrupted` rather than `page_crashed` (issue #2328).
+    if matches!(
+        failure,
+        Failure::Refused {
+            refusal: Refusal::PageNotActive,
+            ..
+        }
+    ) {
+        let url = match call {
+            Call::Navigation { url } => url.clone(),
+            _ => String::new(),
+        };
+        return CallError::new(
+            &NAVIGATION_INTERRUPTED,
+            "the page navigated while the call was running",
+            &NavigationInterruptedDetails { url },
         );
     }
     let lost = match failure {

@@ -447,7 +447,7 @@ impl ProxyLimits {
 ///
 /// Dropping the future may leave a Permit taken for no request, which its
 /// Run's end or another engine's reclaim gives back.
-async fn taken(
+pub(crate) async fn taken(
     politeness: &Politeness,
     key: &str,
     holder: &Holder,

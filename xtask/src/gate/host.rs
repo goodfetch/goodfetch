@@ -278,11 +278,12 @@ pub(super) fn render_host_explain(
         mold_version.unwrap_or("missing")
     );
 
-    let probe_names: Vec<String> = HOST_PROBES
+    let mut probe_names: Vec<String> = HOST_PROBES
         .iter()
         .chain(TOOLS.iter())
         .map(|args| args.join(" ").replace('\n', "\\n"))
         .collect();
+    probe_names.insert(1, "dpkg-query -W (declared packages)".to_owned());
     let _ = writeln!(
         out,
         "Host fingerprint inputs (secret values excluded):\n  hashed_probes={}\n  hashed_cargo_tools=nextest, {}\n  excluded_launcher_variables={}\n  excluded_step_runner_variables={}\n  excluded_concurrency_variables={}\n",
@@ -476,10 +477,11 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
 
 /// System, runtime, compiler, and linker probes hashed into [`host_fingerprint`].
 /// Includes `mold --version` (`H1`, spec #4334, #4338) so installing, removing,
-/// or upgrading `mold` invalidates reused gate verdicts.
-const HOST_PROBES: [&[&str]; 12] = [
+/// or upgrading `mold` invalidates reused gate verdicts. `dpkg-query` is probed
+/// separately via [`probe_dpkg_packages`] so unrelated OS package updates do
+/// not bust gate records (#4387).
+const HOST_PROBES: [&[&str]; 11] = [
     &["uname", "-srvm"],
-    &["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
     &["node", "--version"],
     &["pnpm", "--version"],
     &["uv", "--version"],
@@ -491,6 +493,189 @@ const HOST_PROBES: [&[&str]; 12] = [
     &["rustc", "-Vv"],
     &["mold", "--version"],
 ];
+
+/// Exact Debian/Ubuntu package names that Goodfetch's gate builds, links,
+/// services, linters, or tests actually depend on (#4387). Unrelated system
+/// packages (such as `libsqlite3-0`, `vim`, or `tzdata`) are excluded so
+/// unattended OS security updates stop invalidating every gate record.
+const DECLARED_DPKG_PACKAGES: &[&str] = &[
+    // C/C++/LLVM/bindgen/linker toolchain and libc
+    "binutils",
+    "binutils-aarch64-linux-gnu",
+    "binutils-mingw-w64-x86-64",
+    "clang",
+    "cmake",
+    "g++",
+    "g++-aarch64-linux-gnu",
+    "gcc",
+    "gcc-aarch64-linux-gnu",
+    "gcc-mingw-w64-x86-64",
+    "libc6",
+    "libc6-dev",
+    "libc6-dev-arm64-cross",
+    "libclang-dev",
+    "libgcc-s1",
+    "libstdc++6",
+    "lld",
+    "make",
+    "mingw-w64-x86-64-dev",
+    "mold",
+    "pkg-config",
+    "pkgconf",
+    "zlib1g",
+    // OS services, confinement, networking, FUSE, and profiling
+    "apparmor",
+    "ca-certificates",
+    "dbus",
+    "dbus-daemon",
+    "fuse3",
+    "gnome-keyring",
+    "iproute2",
+    "libcap2-bin",
+    "libdbus-1-3",
+    "libdbus-1-dev",
+    "libfuse3-dev",
+    "libpam-systemd",
+    "libsecret-1-0",
+    "libsecret-tools",
+    "libssl-dev",
+    "libssl3",
+    "libssl3t64",
+    "lsof",
+    "nftables",
+    "openssl",
+    "strace",
+    "systemd",
+    "systemd-sysv",
+    "util-linux",
+    "valgrind",
+    "xvfb",
+    // Scripting, linting, XML, and VCS tools
+    "curl",
+    "git",
+    "jq",
+    "libxml2-utils",
+    "perl",
+    "shellcheck",
+    "xz-utils",
+    // Runtimes, browsers, containers, databases, and Wine (when OS-installed)
+    "chromium",
+    "chromium-browser",
+    "containerd",
+    "containerd.io",
+    "docker-ce",
+    "docker.io",
+    "nodejs",
+    "podman",
+    "postgresql",
+    "python3",
+    "redis-server",
+    "runc",
+    "valkey",
+    "wine",
+    "wine64",
+    // Browser/Playwright system shared libraries
+    "libasound2",
+    "libasound2t64",
+    "libatk-bridge2.0-0",
+    "libatk-bridge2.0-0t64",
+    "libatk1.0-0",
+    "libatk1.0-0t64",
+    "libatspi2.0-0",
+    "libatspi2.0-0t64",
+    "libcairo2",
+    "libcups2",
+    "libcups2t64",
+    "libdrm2",
+    "libexpat1",
+    "libfontconfig1",
+    "libgbm1",
+    "libglib2.0-0",
+    "libglib2.0-0t64",
+    "libgtk-3-0",
+    "libgtk-3-0t64",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+];
+
+/// Versioned/ABI-suffixed Debian/Ubuntu package prefixes for declared gate
+/// dependencies (such as `clang-21`, `gcc-15`, `libllvm21`, `libclang-21-dev`,
+/// `libfuse3-4`, `openjdk-21-jre-headless`).
+const DECLARED_DPKG_PREFIXES: &[&str] = &[
+    "binutils-",
+    "clang-",
+    "g++-",
+    "gcc-",
+    "libclang-",
+    "libclang1-",
+    "libfuse3-",
+    "libgcc-",
+    "libllvm",
+    "libstdc++-",
+    "libxml2",
+    "lld-",
+    "openjdk-",
+    "postgresql-",
+    "python3.",
+];
+
+fn is_declared_dpkg_package(package: &str) -> bool {
+    let base = package.split_once(':').map_or(package, |(name, _)| name);
+    DECLARED_DPKG_PACKAGES.contains(&base)
+        || DECLARED_DPKG_PREFIXES
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+}
+
+/// Filters `dpkg-query -W -f=${Package}=${Version}\n` output down to the
+/// declared gate dependency packages in deterministic sorted order (#4387).
+pub(super) fn filter_dpkg_packages(stdout: &str) -> String {
+    let mut kept: Vec<&str> = stdout
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_some_and(|(pkg, _)| is_declared_dpkg_package(pkg))
+        })
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    kept.join("\n")
+}
+
+fn probe_dpkg_packages_with(root: &Path, program: &OsStr) -> FingerprintInput {
+    let mut hasher = Sha256::new();
+    if let Ok(output) = Process::new(program)
+        .args(["-W", "-f=${Package}=${Version}\n"])
+        .current_dir(root)
+        .output()
+    {
+        hasher.update(output.status.code().unwrap_or(-1).to_le_bytes());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let filtered = filter_dpkg_packages(&stdout);
+        hasher.update(filtered.as_bytes());
+        hasher.update(&output.stderr);
+    } else {
+        hasher.update(b"missing");
+    }
+    FingerprintInput {
+        name: "probe:dpkg-query".to_owned(),
+        digest: format!("{:x}", hasher.finalize()),
+    }
+}
+
+fn probe_dpkg_packages(root: &Path) -> FingerprintInput {
+    probe_dpkg_packages_with(root, OsStr::new("dpkg-query"))
+}
 
 /// One hashed input that contributes to a host fingerprint (`M3`, #4319):
 /// only its stable `name` and lowercase hex SHA-256 `digest` are persisted,
@@ -677,6 +862,7 @@ pub(super) fn host_fingerprint_details(
             ]),
         );
     }
+    inputs.insert(1, probe_dpkg_packages(root));
     // Pyright, mypy and pytest run on the environment's Python, which no
     // file of the tree pins and the system's `python3` need not be.
     let mut files = vec![("file:.venv/pyvenv.cfg", Some(root.join(".venv/pyvenv.cfg")))];
@@ -868,5 +1054,158 @@ mod tests {
             ("GOODFETCH_WINDOWS_SCCACHE_SIZE", "15G"),
         ]);
         assert_eq!(baseline, with_excluded);
+    }
+
+    #[test]
+    fn dpkg_probe_ignores_unrelated_packages_and_tracks_declared_dependencies() {
+        let base_packages = concat!(
+            "gcc=4:15.2.0-5ubuntu1\n",
+            "libclang-21-dev=1:21.1.8-6ubuntu1\n",
+            "libsqlite3-0=3.46.1-1ubuntu1\n",
+            "openjdk-21-jre-headless=21.0.13.1+2-1~26.04.1\n",
+            "valgrind=1:3.25.0-1ubuntu1\n",
+            "vim=2:9.1.0-1ubuntu1\n",
+        );
+        let unrelated_bumped = concat!(
+            "gcc=4:15.2.0-5ubuntu1\n",
+            "libclang-21-dev=1:21.1.8-6ubuntu1\n",
+            "libsqlite3-0=3.46.1-1ubuntu2\n",
+            "openjdk-21-jre-headless=21.0.13.1+2-1~26.04.1\n",
+            "tzdata=2026c-0ubuntu0.26.04\n",
+            "valgrind=1:3.25.0-1ubuntu1\n",
+            "vim=2:9.1.0-1ubuntu2\n",
+        );
+        let declared_bumped = concat!(
+            "gcc=4:15.2.0-5ubuntu1\n",
+            "libclang-21-dev=1:21.1.8-6ubuntu1\n",
+            "libsqlite3-0=3.46.1-1ubuntu1\n",
+            "openjdk-21-jre-headless=21.0.13.1+2-1~26.04.1\n",
+            "valgrind=1:3.25.1-1ubuntu1\n",
+            "vim=2:9.1.0-1ubuntu1\n",
+        );
+
+        let base_filtered = filter_dpkg_packages(base_packages);
+        let unrelated_filtered = filter_dpkg_packages(unrelated_bumped);
+        let declared_filtered = filter_dpkg_packages(declared_bumped);
+
+        assert_eq!(
+            base_filtered, unrelated_filtered,
+            "unrelated Ubuntu package updates (libsqlite3-0, vim, tzdata) must not change dpkg fingerprint"
+        );
+        assert_ne!(
+            base_filtered, declared_filtered,
+            "updating a declared gate dependency (valgrind) must invalidate dpkg fingerprint"
+        );
+        assert!(
+            !base_filtered.contains("libsqlite3-0"),
+            "libsqlite3-0 must be excluded: {base_filtered}"
+        );
+        assert!(
+            base_filtered.contains("gcc=4:15.2.0-5ubuntu1")
+                && base_filtered.contains("libclang-21-dev=1:21.1.8-6ubuntu1")
+                && base_filtered.contains("openjdk-21-jre-headless=21.0.13.1+2-1~26.04.1")
+                && base_filtered.contains("valgrind=1:3.25.0-1ubuntu1"),
+            "declared packages must be retained: {base_filtered}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dpkg_probe_command_preserves_fingerprint_across_unrelated_package_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_dpkg = dir.path().join("dpkg-query");
+        let write_fake = |packages: &str| {
+            let script = format!("#!/bin/sh\ncat <<'EOF'\n{packages}EOF\n");
+            std::fs::write(&fake_dpkg, script).expect("write fake dpkg-query");
+            let mut perms = std::fs::metadata(&fake_dpkg).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_dpkg, perms).expect("chmod");
+        };
+
+        write_fake("libc6=2.43-2ubuntu2.7\nlibsqlite3-0=3.46.1-1\nvalgrind=1:3.25.0-1\n");
+        let fp1 = probe_dpkg_packages_with(dir.path(), fake_dpkg.as_os_str());
+
+        write_fake(
+            "libc6=2.43-2ubuntu2.7\nlibsqlite3-0=3.46.1-2\nunattended-upgrades=2.12\nvalgrind=1:3.25.0-1\n",
+        );
+        let fp2 = probe_dpkg_packages_with(dir.path(), fake_dpkg.as_os_str());
+
+        write_fake("libc6=2.43-2ubuntu2.8\nlibsqlite3-0=3.46.1-1\nvalgrind=1:3.25.0-1\n");
+        let fp3 = probe_dpkg_packages_with(dir.path(), fake_dpkg.as_os_str());
+
+        assert_eq!(fp1.name, "probe:dpkg-query");
+        assert_eq!(
+            fp1.digest, fp2.digest,
+            "unrelated package updates must keep probe:dpkg-query digest identical"
+        );
+        assert_ne!(
+            fp1.digest, fp3.digest,
+            "declared libc6 update must change probe:dpkg-query digest"
+        );
+    }
+
+    #[test]
+    fn dpkg_filter_tracks_versioned_compilers_llvm_and_runtime_libs() {
+        let packages = concat!(
+            "binutils-x86-64-linux-gnu=2.45-1ubuntu1\n",
+            "bubblewrap=0.11.0-1\n",
+            "clang-21=1:21.1.8-6ubuntu1\n",
+            "containerd.io=1.7.25-1\n",
+            "docker-ce=5:28.0.0-1\n",
+            "g++-15=15.2.0-16ubuntu1\n",
+            "gcc-15=15.2.0-16ubuntu1\n",
+            "gcc-mingw-w64-x86-64-posix=14.2.0-1\n",
+            "libdbus-1-3=1.16.2-1\n",
+            "libexpat1=2.7.1-1\n",
+            "libfontconfig1=2.15.0-1\n",
+            "libglib2.0-0t64=2.84.0-1\n",
+            "libllvm21=1:21.1.8-6ubuntu1\n",
+            "libnspr4=2:4.36-1\n",
+            "libseccomp2=2.5.5-1\n",
+            "libx11-xcb1=2:1.8.10-1\n",
+            "libxext6=2:1.3.4-1\n",
+            "libxml2-16=2.14.3-1\n",
+            "lld-21=1:21.1.8-6ubuntu1\n",
+            "postgresql-17=17.4-1\n",
+            "python3.13=3.13.2-1\n",
+            "zlib1g=1:1.3.dfsg-1\n",
+        );
+
+        let filtered = filter_dpkg_packages(packages);
+        for expected in [
+            "binutils-x86-64-linux-gnu=",
+            "clang-21=",
+            "containerd.io=",
+            "docker-ce=",
+            "g++-15=",
+            "gcc-15=",
+            "gcc-mingw-w64-x86-64-posix=",
+            "libdbus-1-3=",
+            "libexpat1=",
+            "libfontconfig1=",
+            "libglib2.0-0t64=",
+            "libllvm21=",
+            "libnspr4=",
+            "libx11-xcb1=",
+            "libxext6=",
+            "libxml2-16=",
+            "lld-21=",
+            "postgresql-17=",
+            "python3.13=",
+            "zlib1g=",
+        ] {
+            assert!(
+                filtered.contains(expected),
+                "expected versioned/runtime dependency `{expected}` to be tracked: {filtered}"
+            );
+        }
+        for dropped in ["bubblewrap=", "libseccomp2="] {
+            assert!(
+                !filtered.contains(dropped),
+                "disproved non-dependency `{dropped}` must remain excluded: {filtered}"
+            );
+        }
     }
 }

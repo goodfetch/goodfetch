@@ -54,6 +54,24 @@ export async function assertAccessibilityFooterLink(page: Page): Promise<void> {
 }
 
 /**
+ * Deterministically partitions `paths` into `shardCount` disjoint shards and
+ * returns shard `shardIndex` (`0 <= shardIndex < shardCount`).
+ */
+export function shardSitemapPages(
+  paths: readonly string[],
+  shardIndex: number,
+  shardCount: number,
+): string[] {
+  if (!Number.isInteger(shardCount) || shardCount < 1) {
+    throw new RangeError(`shardCount must be a positive integer, got ${shardCount}`);
+  }
+  if (!Number.isInteger(shardIndex) || shardIndex < 0 || shardIndex >= shardCount) {
+    throw new RangeError(`shardIndex must be in 0..${shardCount - 1}, got ${shardIndex}`);
+  }
+  return paths.filter((_, index) => index % shardCount === shardIndex);
+}
+
+/**
  * Traverses every sitemap path in a single pass, verifying HTTP 200, React
  * hydration, and the footer accessibility-statement link on the same loaded
  * page.

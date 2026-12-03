@@ -1384,3 +1384,159 @@ fn justfile_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
         "loom must reject 0 grants and fall back to 4/4:\n{loom_default}"
     );
 }
+
+const FETCH_ASSET_SCRIPTS: [&str; 20] = [
+    "ci/lightpanda-fetch.sh",
+    "ci/chrome-for-testing-fetch.sh",
+    "ci/claude-code-fetch.sh",
+    "ci/local-models-fetch.sh",
+    "ci/toxiproxy-fetch.sh",
+    "ci/lychee-fetch.sh",
+    "ci/alpine/fetch.sh",
+    "ci/integrations/fetch.sh",
+    "ci/source-build/fetch.sh",
+    "ci/valkey/fetch.sh",
+    "ci/object-storage/fetch.sh",
+    "ci/rustfs/fetch.sh",
+    "ci/fake-gcs/fetch.sh",
+    "ci/azurite/fetch.sh",
+    "ci/postgres/fetch.sh",
+    "ci/mariadb/fetch.sh",
+    "ci/sftp/fetch.sh",
+    "ci/ftp/fetch.sh",
+    "ci/registry/fetch.sh",
+    "ci/pypiserver/fetch.sh",
+];
+
+const FETCH_ASSET_PINS: [&str; 20] = [
+    "crates/foxhound/goodfetch-fetch-tier/src/light_browser/pins.json",
+    "crates/goodfetch-collie/src/pins.json",
+    "test-support/claude-code/pins.toml",
+    "test-support/local-models/pins.toml",
+    "test-support/toxiproxy/pins.toml",
+    "test-support/lychee/pins.toml",
+    "ci/alpine/image.toml",
+    "ci/integrations/images.toml",
+    "ci/source-build/Containerfile",
+    "ci/valkey/image.toml",
+    "ci/object-storage/images.toml",
+    "ci/rustfs/image.toml",
+    "ci/fake-gcs/image.toml",
+    "ci/azurite/image.toml",
+    "ci/postgres/image.toml",
+    "ci/mariadb/image.toml",
+    "ci/sftp/image.toml",
+    "ci/ftp/image.toml",
+    "ci/registry/image.toml",
+    "ci/pypiserver/image.toml",
+];
+
+fn setup_fetch_assets_fixture() -> tempfile::TempDir {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
+    let fixture = tempfile::tempdir().expect("creating fetch-assets fixture dir");
+    let root = fixture.path();
+
+    for rel in ["ci/fetch-assets.sh", "ci/container.sh"] {
+        let src = std::fs::read_to_string(repo_root.join(rel)).expect("reading ci script");
+        write_executable(&root.join(rel), &src);
+    }
+    for script in FETCH_ASSET_SCRIPTS {
+        let body = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"{script}\" >> \"${{TEST_RUN_LOG}}\"\nif [[ \"${{TEST_FAIL_SCRIPT:-}}\" == \"{script}\" ]]; then\n  echo \"boom from {script}\" >&2\n  exit 42\nfi\n"
+        );
+        write_executable(&root.join(script), &body);
+    }
+    for pin in FETCH_ASSET_PINS {
+        let path = root.join(pin);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("pin = \"{pin}\"\n")).unwrap();
+    }
+    fixture
+}
+
+#[test]
+fn fetch_assets_stamps_skips_on_hit_invalidates_on_change_and_skips_stamp_on_failure() {
+    let fixture = setup_fetch_assets_fixture();
+    let root = fixture.path();
+    let fetch_assets_dst = root.join("ci/fetch-assets.sh");
+    let stamp_dir = root.join("stamps");
+    let stamp_file = stamp_dir.join("fetch-assets.stamp");
+    let run_log = root.join("runs.log");
+
+    let run_fetch = |extra_env: &[(&str, &str)]| {
+        std::fs::write(&run_log, "").unwrap();
+        let mut cmd = std::process::Command::new(&fetch_assets_dst);
+        cmd.current_dir(root)
+            .env("GOODFETCH_FETCH_STAMP_DIR", &stamp_dir)
+            .env("GOODFETCH_FETCH_JOBS", "4")
+            .env("TEST_RUN_LOG", &run_log)
+            .env_remove("GOODFETCH_FETCH_FORCE")
+            .env_remove("GOODFETCH_FETCH_LOCAL_MODELS")
+            .env_remove("TEST_FAIL_SCRIPT");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("running ci/fetch-assets.sh")
+    };
+    let read_runs = || -> Vec<String> {
+        std::fs::read_to_string(&run_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // 1. Cold run executes all 20 scripts and writes the stamp.
+    let cold = run_fetch(&[]);
+    assert!(
+        cold.status.success(),
+        "cold run failed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(read_runs().len(), 20);
+    assert!(stamp_file.is_file());
+
+    // 2. Second run hits the stamp and executes zero scripts.
+    let hit = run_fetch(&[]);
+    assert!(hit.status.success());
+    assert_eq!(read_runs(), Vec::<String>::new());
+
+    // 3. GOODFETCH_FETCH_FORCE=1 bypasses the stamp.
+    let forced = run_fetch(&[("GOODFETCH_FETCH_FORCE", "1")]);
+    assert!(forced.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 4. Editing a pin file invalidates the stamp.
+    std::fs::write(root.join("ci/valkey/image.toml"), "pin = \"updated\"\n").unwrap();
+    let pin_miss = run_fetch(&[]);
+    assert!(pin_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 5. Editing a fetch script invalidates the stamp.
+    let lychee_path = root.join("ci/lychee-fetch.sh");
+    let mut lychee_text = std::fs::read_to_string(&lychee_path).unwrap();
+    lychee_text.push_str("# bumped\n");
+    write_executable(&lychee_path, &lychee_text);
+    let script_miss = run_fetch(&[]);
+    assert!(script_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 6. Changing a GOODFETCH_FETCH_* env var invalidates the stamp.
+    let env_miss = run_fetch(&[("GOODFETCH_FETCH_LOCAL_MODELS", "yes")]);
+    assert!(env_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 7. Failure propagates cleanly and does NOT write the stamp.
+    std::fs::remove_file(&stamp_file).unwrap();
+    let failed = run_fetch(&[("TEST_FAIL_SCRIPT", "ci/postgres/fetch.sh")]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("ci/postgres/fetch.sh")
+            && stderr.contains("boom from ci/postgres/fetch.sh"),
+        "failure stderr must surface failing script and its log:\n{stderr}"
+    );
+    assert!(!stamp_file.exists());
+}

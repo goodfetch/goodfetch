@@ -266,7 +266,7 @@ pub(crate) fn select_filters(
         .flat_map(variants::of)
         .collect();
     let chosen = select::chosen(active, &choice);
-    let (filters, _) = select::filters(&chosen);
+    let (filters, _) = select::filters(&chosen, None);
     Ok(filters)
 }
 
@@ -937,7 +937,7 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
     {
         apply_t2_smoke_dedup(environment, evidence_dir, &mut chosen, carried.as_ref())?;
     }
-    let (filters, unrun) = select::filters(&chosen);
+    let (filters, unrun) = select::filters(&chosen, carried.as_ref());
     for variant in unrun {
         output::error(&format!(
             "skipped: {variant}, since no runner runs its surface's variants yet"
@@ -972,13 +972,14 @@ fn apply_t2_smoke_dedup(
         carried,
     );
     for skipped in &dedup.skipped {
-        chosen.retain(|variant| select::runner(&variant.surface) != Some(skipped.runner));
+        let skipped_ids: BTreeSet<&str> = skipped.variants.iter().map(String::as_str).collect();
+        chosen.retain(|variant| !skipped_ids.contains(variant.id().as_str()));
         let short_head = &skipped.head[..skipped.head.len().min(12)];
         output::error(&format!(
-            "note[smoke-dedup] {}: skipped smoke-journeys half — verified t2-suite evidence on {short_head} ({}) proved all {} smoke variant(s): {}",
+            "note[smoke-dedup] {}: skipped {} proved smoke variant(s) — verified t2-suite evidence on {short_head} ({}) proved: {}",
             skipped.runner.name(),
-            skipped.junit_path.display(),
             skipped.variants.len(),
+            skipped.junit_path.display(),
             skipped.variants.join(", ")
         ));
     }

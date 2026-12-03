@@ -17,6 +17,17 @@ const PROMPT_FOLDERS: [&str; 2] = ["skills", CATALOG_CRATE];
 /// The crate whose types are the catalog, from which the docs' reference and
 /// samples are generated too.
 pub(super) const CATALOG_CRATE: &str = "crates/goodfetch-protocol";
+
+pub(crate) use crate::tree::UNPUBLISHED_DOCS_FOLDERS;
+
+/// Whether `path` (repository-relative, forward slashes) lives under `docs/`
+/// and feeds the Docusaurus docs site.
+pub(crate) fn is_published_docs_path(path: &str) -> bool {
+    path.starts_with("docs/")
+        && !UNPUBLISHED_DOCS_FOLDERS
+            .iter()
+            .any(|folder| path.starts_with(folder))
+}
 const PROMPT_SEGMENTS: [&str; 2] = ["prompts", "request-snapshots"];
 
 /// What the visual job reads besides its tests and the code they exercise:

@@ -1,7 +1,7 @@
 //! Integration tests for `xtask test-tiers` and `.config/nextest.toml`
 //! cost-tier filtersets and suite profiles (spec `#4187`, `#4207`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::workspace::{Workspace, finding};
@@ -97,6 +97,96 @@ default-filter = "all()"
 }
 
 #[test]
+fn unlisted_doctest_crate_fails_test_tiers_check() {
+    let nextest = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest, "mod fast;\n");
+    workspace.write(
+        "ci/just/test.just",
+        b"_test-doctests *packages:\n    #!/usr/bin/env bash\n    doctest_crates=()\n",
+    );
+    workspace.write(
+        "sample/src/lib.rs",
+        b"/// Example:\n/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn add() -> usize { 2 }\n",
+    );
+
+    let outcome = workspace.xtask(&["test-tiers"]);
+
+    assert_eq!(
+        outcome.code, 1,
+        "stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("unlisted-doctest-crate", "sample")]
+    );
+}
+
+#[test]
+fn listed_doctest_crate_and_text_only_fence_pass_test_tiers_check() {
+    let nextest = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest, "mod fast;\n");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"sample\", \"textonly\"]\nresolver = \"3\"\n",
+    );
+    workspace.write(
+        "textonly/Cargo.toml",
+        b"[package]\nname = \"textonly\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write(
+        "textonly/src/lib.rs",
+        b"/// Diagram:\n/// ```text\n/// a -> b\n/// ```\npub fn diagram() {}\n",
+    );
+    workspace.write(
+        "ci/just/test.just",
+        b"_test-doctests *packages:\n    #!/usr/bin/env bash\n    doctest_crates=(sample)\n",
+    );
+    workspace.write(
+        "sample/src/lib.rs",
+        b"/// Example:\n/// ```rust\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn add() -> usize { 2 }\n",
+    );
+
+    let outcome = workspace.xtask(&["test-tiers"]);
+
+    assert_eq!(
+        outcome.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+}
+
+#[test]
 fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -113,6 +203,47 @@ fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
         String::from_utf8_lossy(&xtask.stdout),
         String::from_utf8_lossy(&xtask.stderr)
     );
+}
+
+/// Returns prebuilt `(binaries-metadata.json, cargo-metadata.json)` when the
+/// enclosing gate exported them and the binaries metadata includes `package`.
+fn prebuilt_nextest_metadata_for(package: &str) -> Option<(PathBuf, PathBuf)> {
+    let bin_meta = PathBuf::from(std::env::var_os(
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+    )?);
+    let cargo_meta = PathBuf::from(std::env::var_os(
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+    )?);
+    if !bin_meta.is_file() || !cargo_meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&bin_meta).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let binaries = parsed.get("rust-binaries")?.as_object()?;
+    let pkg_prefix = format!("{package}::");
+    let covers_package = binaries
+        .keys()
+        .any(|id| id == package || id.starts_with(&pkg_prefix));
+    covers_package.then_some((bin_meta, cargo_meta))
+}
+
+/// Extracts only the `package`'s sections from `cargo nextest list` plain-text
+/// output (`<binary-id>:` headers followed by indented test names).
+fn filter_nextest_list_for_package(stdout: &str, package: &str) -> String {
+    let pkg_prefix = format!("{package}::");
+    let mut out = String::new();
+    let mut in_package = false;
+    for line in stdout.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            let binary_id = line.trim().trim_end_matches(':');
+            in_package = binary_id == package || binary_id.starts_with(&pkg_prefix);
+        }
+        if in_package {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 #[rstest::rstest]
@@ -132,32 +263,49 @@ fn nextest_cost_and_suite_profiles_resolve_expected_tests(
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits directly under the workspace root");
-    let output = goodfetch_test_support::child_cargo::command_with_target_dir(
-        "cargo",
-        repo_root.join("target/tmp/test-tiers-nextest"),
-    )
-    .current_dir(repo_root)
-    .env("GOODFETCH_TEST_TOOLS", "")
-    .env("NEXTEST_NO_PAGER", "1")
-    .args([
-        "nextest",
-        "list",
-        "--no-pager",
-        "--cargo-quiet",
-        "-P",
-        profile,
-        "-p",
-        package,
-    ])
-    .output()
-    .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"));
+    let output = if let Some((bin_meta, cargo_meta)) = prebuilt_nextest_metadata_for(package) {
+        goodfetch_test_support::child_cargo::command("cargo")
+            .current_dir(repo_root)
+            .env("GOODFETCH_TEST_TOOLS", "")
+            .env("NEXTEST_NO_PAGER", "1")
+            .args(["nextest", "list", "--no-pager", "--binaries-metadata"])
+            .arg(&bin_meta)
+            .arg("--cargo-metadata")
+            .arg(&cargo_meta)
+            .args(["-P", profile])
+            .output()
+            .unwrap_or_else(|e| {
+                panic!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
+            })
+    } else {
+        // Give each parallel test case its own isolated scratch target dir so
+        // cases never contend on a shared `.cargo-lock` (#4382).
+        let scratch = tempfile::tempdir().expect("creating isolated nextest scratch dir");
+        goodfetch_test_support::child_cargo::command_with_target_dir("cargo", scratch.path())
+            .current_dir(repo_root)
+            .env("GOODFETCH_TEST_TOOLS", "")
+            .env("NEXTEST_NO_PAGER", "1")
+            .args([
+                "nextest",
+                "list",
+                "--no-pager",
+                "--cargo-quiet",
+                "-P",
+                profile,
+                "-p",
+                package,
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"))
+    };
     assert!(
         output.status.success(),
         "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = filter_nextest_list_for_package(&raw_stdout, package);
     match expected_substring {
         Some(substr) => assert!(
             stdout.contains(substr),

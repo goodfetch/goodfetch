@@ -328,8 +328,30 @@ fn load_expected_inventory(
     let mut expected: ExpectedMap = BTreeMap::new();
     let mut listed_owners: OwnerMap = BTreeMap::new();
     let mut listing_faults = false;
-    for runner in requested_runners {
-        let bytes = match load_listing_bytes(*runner, arguments, environment, selection) {
+    let cache = (!has_explicit_listings(arguments))
+        .then(|| listing::probe_cache(root))
+        .flatten();
+    let raw_listings: Vec<(Runner, Result<Option<Vec<u8>>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = requested_runners
+            .iter()
+            .copied()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || {
+                    (
+                        runner,
+                        load_listing_bytes(runner, arguments, environment, selection, cache),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: listing worker thread panicked"))
+            .collect()
+    });
+    for (runner, loaded) in raw_listings {
+        let bytes = match loaded {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 output::error(&format!(
@@ -350,9 +372,9 @@ fn load_expected_inventory(
                 continue;
             }
         };
-        match parse_expected_listing(*runner, root, &bytes) {
+        match parse_expected_listing(runner, root, &bytes) {
             Ok(listed) => accumulate_expected_filtered(
-                *runner,
+                runner,
                 &listed,
                 workspace_members,
                 &quarantined,
@@ -958,6 +980,7 @@ fn load_listing_bytes(
     arguments: &Arguments,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Option<Vec<u8>>> {
     let explicit = match runner {
         Runner::Nextest => arguments.nextest_listing.as_ref(),
@@ -986,7 +1009,7 @@ fn load_listing_bytes(
         }
         return Ok(None);
     }
-    live_listing_bytes(runner, &arguments.step, environment, selection).map(Some)
+    live_listing_bytes(runner, &arguments.step, environment, selection, cache).map(Some)
 }
 
 fn test_suite_for_step(step: &str) -> &'static str {
@@ -1002,6 +1025,7 @@ fn live_listing_bytes(
     step: &str,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Vec<u8>> {
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
     let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
@@ -1026,7 +1050,8 @@ fn live_listing_bytes(
             extra_env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1"));
         }
     }
-    listing::output_with_options(
+    listing::output_with_cache(
+        cache,
         runner,
         environment.root.as_path(),
         &environment.cargo,

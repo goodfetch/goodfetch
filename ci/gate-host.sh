@@ -251,7 +251,7 @@ gate_derive_runner_grants() {
 
   local ram_cap=$((mem_gib / 2))
   ((ram_cap >= 1)) || ram_cap=1
-  local formal=$((cores / 2))
+  local formal=$((cores / 4))
   ((formal >= 1)) || formal=1
   ((formal <= 8)) || formal=8
   ((ram_cap < formal)) && formal=$ram_cap

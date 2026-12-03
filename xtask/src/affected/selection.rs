@@ -7,8 +7,8 @@ use std::fmt;
 use std::path::Path;
 
 use super::path_rules::{
-    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_python_file,
-    is_typescript_file, is_visual_input, reaches_model,
+    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_published_docs_path,
+    is_python_file, is_typescript_file, is_visual_input, reaches_model,
 };
 use super::vitest_tiers::select_vitest_t2_tiers;
 use super::workspace::{Crate, Ecosystem, Package, Workspace};
@@ -411,7 +411,7 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
     };
     let mut everything = false;
     for path in paths {
-        if path.is_in("docs")
+        if is_published_docs_path(path.as_str())
             || path.is_in("website")
             || path.is_in(CATALOG_CRATE)
             || is_package_readme(path)

@@ -217,6 +217,7 @@ journeys *arguments:
     # its own, so a `--tag` run lists none.
     listings=()
     if [[ -z "$tag" ]]; then
+      export GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-pre-merge}"
       {{ _xtask }} journeys listings --out "$scratch/listings" \
         --cargo-profile {{ test_profile }}
       listings=(--listings "$scratch/listings")
@@ -255,6 +256,9 @@ journeys *arguments:
       rm -f "${reports[@]/#/target/}"
     fi
     status=0
+    if $smoke; then
+      export GOODFETCH_JOURNEYS_PARALLEL=1
+    fi
     if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
       GOODFETCH_EVIDENCE_STEP="${GOODFETCH_EVIDENCE_STEP:-smoke-journeys}" "$just" {{ _just_xtask }} test pre-merge || status=$?
       if [[ -n "$junit" ]]; then
@@ -809,6 +813,126 @@ test suite *packages:
         if [[ -n "$evidence_dir" ]] && { [[ ${#select_nextest[@]} -gt 0 ]] || [[ "${packages[0]:-}" == --workspace ]]; }; then
           nextest_no_tests=fail
         fi
+        active_selected_runners=0
+        if [[ "${GOODFETCH_JOURNEYS_PARALLEL:-0}" == 1 && -n "${GOODFETCH_TEST_SELECTION:-}" ]]; then
+          $rust && ((active_selected_runners += 1)) || true
+          $vitest_runs && ((active_selected_runners += 1)) || true
+          $playwright_runs && ((active_selected_runners += 1)) || true
+          $python && ((active_selected_runners += 1)) || true
+        fi
+        if (( active_selected_runners > 1 )); then
+          # Parallel smoke-journeys execution (`GE5`, #4383): spawn each
+          # remaining selected runner concurrently with isolated log/status
+          # files, wait for all to complete, then capture JUnit artifacts and
+          # emit one unified evidence manifest in deterministic runner order.
+          par_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-smoke-par.XXXXXX")
+          cleanup_par_dir() { rm -rf "$par_dir"; }
+          trap cleanup_par_dir EXIT
+          pid_nextest="" pid_vitest="" pid_playwright="" pid_pytest=""
+          if $rust; then
+            [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
+            (
+              rc=0
+              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
+                --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/nextest.rc"
+              if [[ $rc -ne 0 && $rc -ne 100 ]]; then
+                printf 'nextest-crash:%s\n' "$rc" > "$par_dir/nextest.non_test"
+              fi
+            ) >"$par_dir/nextest.log" 2>&1 &
+            pid_nextest=$!
+          fi
+          if $vitest_runs; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+            vitest_empty_guard=()
+            if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_vitest[@]} -gt 0 ]] || [[ ${#vitest[@]} -eq 0 ]]; }; then
+              vitest_empty_guard=(--passWithNoTests=false)
+            fi
+            vitest_tier=()
+            if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 && -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
+              vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
+            fi
+            (
+              rc=0
+              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/vitest.rc"
+            ) >"$par_dir/vitest.log" 2>&1 &
+            pid_vitest=$!
+          fi
+          if $playwright_runs; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/playwright.xml
+            playwright_empty_flag=(--pass-with-no-tests)
+            if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_playwright[@]} -gt 0 ]] || [[ ${#vitest_folders[@]} -eq 0 && ${#playwright_files[@]} -eq 0 ]]; }; then
+              playwright_empty_flag=()
+            fi
+            (
+              rc=0
+              pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+              printf '%s\n' "$rc" > "$par_dir/playwright.rc"
+            ) >"$par_dir/playwright.log" 2>&1 &
+            pid_playwright=$!
+          fi
+          if $python; then
+            [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+            (
+              rc=0
+              uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+              if [[ $rc -eq 5 ]]; then
+                if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
+                  printf 'pytest-no-tests:5\n' > "$par_dir/pytest.non_test"
+                else
+                  rc=0
+                fi
+              fi
+              printf '%s\n' "$rc" > "$par_dir/pytest.rc"
+            ) >"$par_dir/pytest.log" 2>&1 &
+            pid_pytest=$!
+          fi
+          [[ -z "$pid_nextest" ]] || wait "$pid_nextest" || true
+          [[ -z "$pid_vitest" ]] || wait "$pid_vitest" || true
+          [[ -z "$pid_playwright" ]] || wait "$pid_playwright" || true
+          [[ -z "$pid_pytest" ]] || wait "$pid_pytest" || true
+          collect_parallel_runner() {
+            local rname=$1 rlabel=$2 junit_src=$3 rc=1 line=""
+            if [[ -s "$par_dir/${rname}.log" ]]; then
+              cat "$par_dir/${rname}.log"
+            fi
+            if [[ -s "$par_dir/${rname}.rc" ]]; then
+              rc=$(tr -d '[:space:]' < "$par_dir/${rname}.rc")
+            fi
+            if [[ -s "$par_dir/${rname}.non_test" ]]; then
+              mkdir -p target
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                echo "$line" >> target/non-junit-failure.txt
+                evidence_non_test+=("$line")
+              done < "$par_dir/${rname}.non_test"
+            fi
+            evidence_capture_runner "$rname" "$rc" "$junit_src"
+            if [[ $rc -ne 0 ]]; then
+              failed_runners+=("$rlabel")
+              [[ $first_failure -ne 0 ]] || first_failure=$rc
+            fi
+          }
+          if $rust; then
+            collect_parallel_runner nextest nextest "target/nextest/${nextest_profile}/junit.xml"
+          fi
+          if $vitest_runs; then
+            collect_parallel_runner vitest Vitest target/junit/vitest.xml
+          fi
+          if $playwright_runs; then
+            collect_parallel_runner playwright Playwright target/junit/playwright.xml
+          fi
+          if $python; then
+            collect_parallel_runner pytest pytest target/junit/pytest.xml
+          fi
+          cleanup_par_dir
+          trap - EXIT
+          rust=false
+          vitest_runs=false
+          playwright_runs=false
+          python=false
+        fi
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           # `cargo insta test` hands nextest no filterset, so a selection runs
@@ -828,51 +952,108 @@ test suite *packages:
               for ((i = 1; i < ${#packages[@]}; i += 2)); do unified_names+=("${packages[i]}"); done
             fi
           fi
-          nextest_exit_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-nextest-exit.XXXXXX")
-          rm -f "$nextest_exit_file"
-          if $use_unified_workspace; then
-            if [[ "$unreferenced" != ignore ]]; then
-              unified_ref_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-insta-refs.XXXXXX")
-              GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
-                GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
-                INSTA_SNAPSHOT_REFERENCES_FILE="$unified_ref_dir/refs.txt" \
-                NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
-                --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+          bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
+          cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
+          lpt_cfg="${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-}"
+          meta_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE:-}"
+          meta_cargo_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE:-}"
+          meta_profile_ok=false
+          if [[ "$meta_profile" == ci || "$meta_profile" == default || "$meta_profile" == t3 || "$meta_profile" == "$nextest_profile" ]]; then
+            if [[ -z "$meta_cargo_profile" || "$meta_cargo_profile" == "{{ test_profile }}" ]]; then
+              meta_profile_ok=true
+            fi
+          fi
+          if $meta_profile_ok && [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+            nextest_prebuilt_args=(--binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" --profile "$nextest_profile")
+            if [[ -n "$lpt_cfg" && -s "$lpt_cfg" ]]; then
+              nextest_prebuilt_args+=(--tool-config-file "goodfetch:$lpt_cfg")
+            fi
+            pkg_filter=""
+            if [[ "${packages[0]}" == -p ]]; then
+              pkg_names=()
+              for ((i = 1; i < ${#packages[@]}; i += 2)); do
+                pkg_names+=("${packages[i]}")
+                pkg_filter="${pkg_filter:+$pkg_filter | }package(=${packages[i]})"
+              done
+              nextest_prebuilt_args+=(-E "$pkg_filter")
+            fi
+            nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
+            prebuilt_ref_dir=""
+            if [[ "$unreferenced" != ignore && -z "${INSTA_SNAPSHOT_REFERENCES_FILE:-}" ]]; then
+              prebuilt_ref_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-insta-refs.XXXXXX")
+              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no \
+                INSTA_SNAPSHOT_REFERENCES_FILE="$prebuilt_ref_dir/refs.txt" \
+                "$nextest_bin" nextest run "${nextest_prebuilt_args[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
             else
-              GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no \
+                "$nextest_bin" nextest run "${nextest_prebuilt_args[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+            fi
+            nextest_raw="$nextest"
+            insta_status="$nextest"
+            evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
+            if [[ -n "$prebuilt_ref_dir" ]]; then
+              if [[ $nextest -eq 0 ]]; then
+                unref_status=0
+                if [[ "${packages[0]}" == -p ]]; then
+                  {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${pkg_names[@]}" || unref_status=$?
+                else
+                  all_pkgs=$(jq -r '.workspace_members as $m | .packages[] | select(.id as $id | $m | index($id)) | .name' "$cargo_meta")
+                  mapfile -t ws_pkgs <<< "$all_pkgs"
+                  {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${ws_pkgs[@]}" || unref_status=$?
+                fi
+                if [[ $unref_status -ne 0 ]]; then
+                  insta_status=$unref_status
+                fi
+              fi
+              rm -rf "$prebuilt_ref_dir"
+            fi
+          else
+            nextest_exit_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-nextest-exit.XXXXXX")
+            rm -f "$nextest_exit_file"
+            if $use_unified_workspace; then
+              if [[ "$unreferenced" != ignore ]]; then
+                unified_ref_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-insta-refs.XXXXXX")
+                GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                  GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+                  INSTA_SNAPSHOT_REFERENCES_FILE="$unified_ref_dir/refs.txt" \
+                  NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
+                  --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+                  --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+              else
+                GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                  GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+                  NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
+                  --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+                  --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+              fi
+            else
+              INSTA_CARGO_NEXTEST_BIN="$PWD/ci/insta-nextest-wrapper.sh" \
                 GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
-                NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
+                NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
                 --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
                 --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
             fi
-          else
-            INSTA_CARGO_NEXTEST_BIN="$PWD/ci/insta-nextest-wrapper.sh" \
-              GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
-              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-              --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
-          fi
-          if [[ -s "$nextest_exit_file" ]]; then
-            nextest_raw=$(tr -d '[:space:]' <"$nextest_exit_file")
-          fi
-          rm -f "$nextest_exit_file"
-          if [[ -n "$nextest_raw" ]]; then
-            nextest=$nextest_raw
-          else
-            nextest=$insta_status
-          fi
-          evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
-          if $use_unified_workspace && [[ "$unreferenced" != ignore ]]; then
-            if [[ $nextest -eq 0 && $insta_status -eq 0 ]]; then
-              unref_status=0
-              {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
-              if [[ $unref_status -ne 0 ]]; then
-                insta_status=$unref_status
-                [[ -n "$nextest_raw" ]] || nextest_raw=0
-              fi
+            if [[ -s "$nextest_exit_file" ]]; then
+              nextest_raw=$(tr -d '[:space:]' <"$nextest_exit_file")
             fi
-            rm -rf "$unified_ref_dir"
+            rm -f "$nextest_exit_file"
+            if [[ -n "$nextest_raw" ]]; then
+              nextest=$nextest_raw
+            else
+              nextest=$insta_status
+            fi
+            evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
+            if $use_unified_workspace && [[ "$unreferenced" != ignore ]]; then
+              if [[ $nextest -eq 0 && $insta_status -eq 0 ]]; then
+                unref_status=0
+                {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
+                if [[ $unref_status -ne 0 ]]; then
+                  insta_status=$unref_status
+                  [[ -n "$nextest_raw" ]] || nextest_raw=0
+                fi
+              fi
+              rm -rf "$unified_ref_dir"
+            fi
           fi
           if [[ "${GOODFETCH_TEST_SKIP_DOCTESTS:-0}" != 1 ]]; then
             doc_args=()
@@ -1092,7 +1273,22 @@ _repeat count *selection:
         ended=0
         case "$runner" in
           nextest)
-            cargo nextest run --workspace --profile ci --cargo-profile {{ test_profile }} "${selected[@]}" || ended=$?
+            bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
+            cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
+            lpt_cfg="${GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG:-}"
+            meta_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE:-}"
+            meta_cargo_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE:-}"
+            if [[ "$meta_profile" == ci || "$meta_profile" == default || "$meta_profile" == t3 ]] \
+              && [[ -z "$meta_cargo_profile" || "$meta_cargo_profile" == "{{ test_profile }}" ]] \
+              && [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+              repeat_meta_args=(--binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" --profile ci)
+              if [[ -n "$lpt_cfg" && -s "$lpt_cfg" ]]; then
+                repeat_meta_args+=(--tool-config-file "goodfetch:$lpt_cfg")
+              fi
+              "${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}" nextest run "${repeat_meta_args[@]}" "${selected[@]}" || ended=$?
+            else
+              cargo nextest run --workspace --profile ci --cargo-profile {{ test_profile }} "${selected[@]}" || ended=$?
+            fi
             report=target/nextest/ci/junit.xml name=nextest-ci ;;
           vitest)
             pnpm exec vitest run "${vitest_order[@]}" "${selected[@]}" || ended=$?
@@ -1374,38 +1570,34 @@ _test-tools *arguments:
 _quarantine-exclude:
     {{ _xtask }} quarantine exclude
 
-# Runs Rust doctests over the selected library crates (or `--workspace` when
-# none are named), with the local Proving ground and docs-samples count
-# reporting. Hoisted once after all Rust chunks in chunked T2/pre-merge runs
-# (Spec #4301 / #4307).
+# Runs Rust doctests over the crates that carry them (`doctest_crates`),
+# intersected with any requested packages, with the local Proving ground and
+# docs-samples count reporting. Hoisted once after all Rust chunks in chunked
+# T2/pre-merge runs (Spec #4301 / #4307; scoped in Spec #4378 / #4383 GE5).
+# `xtask test-tiers` parses `doctest_crates=(...)` and fails closed if any
+# unlisted workspace library crate adds a doctest.
 [positional-arguments]
 _test-doctests *packages:
     #!/usr/bin/env bash
     set -euo pipefail
+    doctest_crates=(goodfetch-collie goodfetch-collie-client goodfetch-foxhound goodfetch-test-support)
     doc_packages=()
     if [[ $# -eq 0 ]]; then
-      doc_packages=(--workspace)
-    else
-      libraries=$(cargo metadata --no-deps --format-version 1 \
-        | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
-      for pkg in "$@"; do
-        if grep -qxF -- "$pkg" <<< "$libraries"; then doc_packages+=(-p "$pkg"); fi
+      for pkg in "${doctest_crates[@]}"; do
+        doc_packages+=(-p "$pkg")
       done
-      all_libs=true
-      while IFS= read -r lib; do
-        [[ -z "$lib" ]] && continue
-        found=false
+    else
+      for crate in "${doctest_crates[@]}"; do
         for pkg in "$@"; do
-          if [[ "$pkg" == "$lib" ]]; then found=true; break; fi
+          if [[ "$pkg" == "$crate" ]]; then
+            doc_packages+=(-p "$crate")
+            break
+          fi
         done
-        if ! $found; then all_libs=false; break; fi
-      done <<< "$libraries"
-      if $all_libs && [[ ${#doc_packages[@]} -gt 0 ]]; then
-        doc_packages=(--workspace)
-      fi
+      done
     fi
     if [[ ${#doc_packages[@]} -eq 0 ]]; then
-      echo "Doctests: no selected package has a library target"
+      echo "Doctests: no selected package carries Rust doctests"
       exit 0
     fi
     doc_env_pid=""
@@ -1482,8 +1674,33 @@ _test-doctests *packages:
     trap - EXIT
     exit "$doc_status"
 
+# Compiles workspace test binaries once and emits nextest binaries/cargo
+# metadata plus an ephemeral LPT priority `--tool-config-file` (`GE2`, #4380).
+[positional-arguments]
+_test-nextest-prepare nextest_profile out_dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nextest_profile=$1
+    out_dir=$2
+    mkdir -p "$out_dir"
+    cargo metadata --format-version 1 > "$out_dir/cargo-metadata.json"
+    cargo nextest list --list-type binaries-only --message-format json --workspace \
+      --profile "$nextest_profile" --cargo-profile {{ test_profile }} > "$out_dir/binaries-metadata.json"
+    printf '%s\n' "$nextest_profile" > "$out_dir/profile.txt"
+    printf '%s\n' '{{ test_profile }}' > "$out_dir/cargo-profile.txt"
+    if head_oid=$(git rev-parse --verify --quiet HEAD 2>/dev/null); then
+      printf '%s\n' "$head_oid" > "$out_dir/head.txt"
+    else
+      rm -f "$out_dir/head.txt"
+    fi
+    if ! {{ _xtask }} gate nextest-lpt \
+      --binaries-metadata "$out_dir/binaries-metadata.json" \
+      --out "$out_dir/lpt-priority.toml"; then
+      rm -f "$out_dir/lpt-priority.toml"
+    fi
+
 # Judges unreferenced insta snapshots once across all Rust chunks of a
-# chunked `pre-merge` run (Spec #4301 / #4307).
+# chunked `pre-merge` run (Spec #4301 / #4307; GE2 #4380).
 [positional-arguments]
 _test-unreferenced-snapshots quarantine_file references_dir *packages:
     #!/usr/bin/env bash
@@ -1491,6 +1708,16 @@ _test-unreferenced-snapshots quarantine_file references_dir *packages:
     quarantine_file=$1
     references_dir=$2
     shift 2
+    cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
+    if [[ -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+      q_args=()
+      [[ -z "$quarantine_file" ]] || q_args=(--quarantine-file "$quarantine_file")
+      exec {{ _xtask }} gate unreferenced-snapshots \
+        --cargo-metadata "$cargo_meta" \
+        --references-dir "$references_dir" \
+        ${q_args[@]+"${q_args[@]}"} \
+        "$@"
+    fi
     ref_files=()
     for f in "$references_dir"/*.txt; do
       [[ -f "$f" ]] && ref_files+=("$f")

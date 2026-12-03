@@ -29,6 +29,7 @@ pub(crate) use compile_scope::{
 };
 pub(crate) use git::Range;
 pub(crate) use parts::ChangedParts;
+pub(crate) use path_rules::UNPUBLISHED_DOCS_FOLDERS;
 pub(crate) use readers::{literal_readers, tests_read_elsewhere};
 pub(crate) use selection::{Job, Selection, selectable_job_ids, strip_runner_prefix, tests_folder};
 use workspace::{Ecosystem, Workspace};

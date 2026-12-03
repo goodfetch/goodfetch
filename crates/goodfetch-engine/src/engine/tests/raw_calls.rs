@@ -483,3 +483,63 @@ fn a_raw_call_refused_with_too_many_calls_is_recorded_in_its_runs_trace() {
         })]
     );
 }
+
+/// Every raw call — `run.start`, a live-Run handler call, and a pre-handler
+/// refused raw call — flushes its line to `trace/calls.jsonl` before its RPC
+/// reply returns, so a reader inspecting the Run folder immediately after the
+/// reply never races an in-flight background trace write (ADR 0099).
+/// Covers: story:11-181
+#[test]
+fn raw_calls_are_flushed_to_trace_before_replying() {
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(pages()));
+    let calls_path = run_folder(&env, RUN).join(RUN_TRACE_CALLS);
+
+    attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+
+        let started = call(&mut client, 1, "run.start", raw(&json!({ "run_id": RUN }))).await;
+        assert!(started.get("result").is_some(), "{started}");
+        assert_eq!(
+            raw_call_lines(&calls_path),
+            [json!({ "operation": "run.start", "raw": true, "ended": "answered" })],
+            "raw run.start must flush trace/calls.jsonl before replying"
+        );
+
+        let usage = call(&mut client, 2, "run.usage", raw(&json!({ "run_id": RUN }))).await;
+        assert!(usage.get("result").is_some(), "{usage}");
+        assert_eq!(
+            raw_call_lines(&calls_path),
+            [
+                json!({ "operation": "run.start", "raw": true, "ended": "answered" }),
+                json!({ "operation": "run.usage", "raw": true, "ended": "answered" }),
+            ],
+            "raw run.usage must flush trace/calls.jsonl before replying"
+        );
+
+        let refused = call(
+            &mut client,
+            3,
+            "crawl.start",
+            raw(&json!({ "run_id": RUN })),
+        )
+        .await;
+        assert_eq!(refused["error"]["data"]["code"], json!("not_in_product"));
+        assert_eq!(
+            raw_call_lines(&calls_path),
+            [
+                json!({ "operation": "run.start", "raw": true, "ended": "answered" }),
+                json!({ "operation": "run.usage", "raw": true, "ended": "answered" }),
+                json!({
+                    "operation": "crawl.start",
+                    "raw": true,
+                    "ended": { "failed": "not_in_product" },
+                }),
+            ],
+            "refused raw call must flush trace/calls.jsonl before replying"
+        );
+
+        call(&mut client, 4, "run.finish", json!({ "run_id": RUN })).await;
+    });
+}

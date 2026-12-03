@@ -92,7 +92,8 @@ impl RawCall {
                 None => handler.await,
             };
             if let Some(line) = line {
-                line.write(answered.as_ref().map(drop).map_err(CallError::code));
+                line.write_flushed(answered.as_ref().map(drop).map_err(CallError::code))
+                    .await;
             } else if let Ok(ref ok) = answered {
                 self.record_started(ok).await;
             }
@@ -117,7 +118,10 @@ impl RawCall {
             return;
         };
         match run.trace.calls().await {
-            Ok(log) => log.raw_call(self.operation, self.arrived_at, Ok(())),
+            Ok(log) => {
+                log.write_flushed(self.operation, self.arrived_at, Ok(()))
+                    .await;
+            }
             Err(error) => tracing::warn!(
                 %error,
                 operation = self.operation,
@@ -154,11 +158,14 @@ pub(super) async fn record_refused(
         return;
     };
     match run.trace.calls().await {
-        Ok(log) => log.raw_call(
-            operation,
-            connection.engine.clock().timestamp(),
-            Err(error_code),
-        ),
+        Ok(log) => {
+            log.write_flushed(
+                operation,
+                connection.engine.clock().timestamp(),
+                Err(error_code),
+            )
+            .await;
+        }
         Err(error) => tracing::warn!(
             %error,
             operation,

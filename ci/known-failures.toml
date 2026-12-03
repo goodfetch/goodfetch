@@ -868,13 +868,6 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 
 [[failure]]
 runner = "nextest"
-id = "xtask::it compare::the_report_shows_the_load_each_trial_started_at"
-issue = "#4259"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
 id = "xtask::it docs_reference::docs_site_render_generates_scoped_reference_pages_for_each_product"
 issue = "#4259"
 recorded_at = "2026-11-30"

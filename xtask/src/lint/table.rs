@@ -6,6 +6,132 @@
 
 use std::fmt;
 
+use anyhow::{Result, bail};
+
+/// How `xtask lint` scopes the workspace `clippy` check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClippyScope {
+    /// Default unscoped `cargo clippy --workspace`.
+    #[default]
+    Workspace,
+    /// Omit `clippy` when zero workspace crates changed since the signed
+    /// ancestor green record.
+    Skip,
+    /// Scope `clippy` to `-p <crates>...` with optional unified `--features`.
+    Crates {
+        crates: Vec<String>,
+        features: Vec<String>,
+    },
+}
+
+/// Optional fail-closed scoping for `ExclusiveTarget` checks in `xtask lint`
+/// (spec #4360 / #4364, SC1).
+///
+/// The default is unscoped: `clippy` checks `--workspace` and every
+/// `ExclusiveTarget` check runs. Scoped options are supplied only by planned
+/// `T1`/`T2` gate runs backed by a signed ancestor green record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LintScope {
+    pub(crate) clippy: ClippyScope,
+    /// Omits `clippy-excluded` when neither `kennel/` nor
+    /// `connection-library/` nor their Cargo/protocol dependencies changed.
+    pub(crate) skip_clippy_excluded: bool,
+    /// Omits `xtask-codegen` when no codegen input changed.
+    pub(crate) skip_codegen: bool,
+    /// Omits `xtask-compat` when neither `compat/` nor any compat writer crate
+    /// changed.
+    pub(crate) skip_compat: bool,
+}
+
+impl ClippyScope {
+    /// Builds a validated [`ClippyScope`] from CLI flags, failing closed on
+    /// contradictory flag combinations.
+    pub(crate) fn from_cli(
+        scope_crates: Vec<String>,
+        clippy_features: Vec<String>,
+        skip_clippy: bool,
+    ) -> Result<Self> {
+        if skip_clippy {
+            if !scope_crates.is_empty() {
+                bail!("--skip-clippy cannot be combined with --scope-crates");
+            }
+            if !clippy_features.is_empty() {
+                bail!("--clippy-features cannot be combined with --skip-clippy");
+            }
+            Ok(Self::Skip)
+        } else if scope_crates.is_empty() {
+            if !clippy_features.is_empty() {
+                bail!("--clippy-features requires --scope-crates");
+            }
+            Ok(Self::Workspace)
+        } else {
+            Ok(Self::Crates {
+                crates: scope_crates,
+                features: clippy_features,
+            })
+        }
+    }
+}
+
+fn validate_crate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("invalid crate name `{name}` in --scope-crates");
+    }
+    Ok(())
+}
+
+fn validate_feature_name(feature: &str) -> Result<()> {
+    if feature.is_empty()
+        || feature.starts_with('-')
+        || !feature
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        bail!("invalid feature name `{feature}` in --clippy-features");
+    }
+    Ok(())
+}
+
+fn clippy_command(scope: &LintScope) -> Result<String> {
+    match &scope.clippy {
+        ClippyScope::Workspace | ClippyScope::Skip => {
+            Ok("cargo clippy --workspace --all-targets --all-features -- -D warnings".to_owned())
+        }
+        ClippyScope::Crates { crates, features } => {
+            if crates.is_empty() {
+                bail!("--scope-crates requires at least one crate name");
+            }
+            for name in crates {
+                validate_crate_name(name)?;
+            }
+            for feat in features {
+                validate_feature_name(feat)?;
+            }
+            let mut parts = vec!["cargo".to_owned(), "clippy".to_owned()];
+            for name in crates {
+                parts.push("-p".to_owned());
+                parts.push(name.clone());
+            }
+            if !features.is_empty() {
+                parts.push("--features".to_owned());
+                parts.push(features.join(","));
+            }
+            parts.extend(
+                ["--all-targets", "--all-features", "--", "-D", "warnings"]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            Ok(parts.join(" "))
+        }
+    }
+}
+
 /// Lint profile selectable via `xtask lint --profile <profile>`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
@@ -154,14 +280,28 @@ fn xtask(
 }
 
 /// Returns the canonical declarative lint check table for `profile`.
+#[cfg(test)]
+pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<CheckSpec> {
+    checks_for_profile_scoped(profile, cargo_profile, &LintScope::default())
+        .expect("invariant: default LintScope is always valid")
+}
+
+/// Returns the canonical declarative lint check table for `profile` with
+/// optional fail-closed scoping applied to `ExclusiveTarget` checks.
 #[expect(
     clippy::too_many_lines,
     reason = "single canonical declarative table of every repository lint check"
 )]
-pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<CheckSpec> {
+pub(crate) fn checks_for_profile_scoped(
+    profile: Profile,
+    cargo_profile: &str,
+    scope: &LintScope,
+) -> Result<Vec<CheckSpec>> {
     use Profile::{All, Documents, Drift, Fmt, Types};
     use ResourceClass::{ExclusiveTarget, ReadOnly};
     use TokenScope::{QuarantineOnly, Scrubbed};
+
+    let clippy_cmd = clippy_command(scope)?;
 
     let all_checks = vec![
         // --- Formatting (`fmt-check`, `lint-documents`, `lint`) ---
@@ -517,7 +657,7 @@ pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<C
             &[All],
             &["cargo-lock"],
             ExclusiveTarget,
-            "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+            &clippy_cmd,
         ),
         shell(
             "clippy-excluded",
@@ -770,8 +910,15 @@ pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<C
         ),
     ];
 
-    all_checks
+    Ok(all_checks
         .into_iter()
         .filter(|check| check.in_profile(profile))
-        .collect()
+        .filter(|check| match check.name.as_str() {
+            "clippy" => !matches!(scope.clippy, ClippyScope::Skip),
+            "clippy-excluded" => !scope.skip_clippy_excluded,
+            "xtask-codegen" => !scope.skip_codegen,
+            "xtask-compat" => !scope.skip_compat,
+            _ => true,
+        })
+        .collect())
 }

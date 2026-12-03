@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test as base } from "@playwright/test";
 import { expect, test, watchPageErrors } from "@goodfetch/test-support/playwright";
 import { serveStatic, type StaticServer } from "@goodfetch/test-support/serve-static";
-import { sweepSitemapPages, type SiteUrls } from "../sitemap-sweep.ts";
+import { shardSitemapPages, sweepSitemapPages, type SiteUrls } from "../sitemap-sweep.ts";
 
 interface FixtureSite {
   readonly dir: string;
@@ -111,5 +111,19 @@ test.describe("single-pass sitemap sweep", () => {
     } finally {
       await fixture.close();
     }
+  });
+
+  test("shards sitemap pages disjointly with complete coverage", () => {
+    const pages = Array.from({ length: 25 }, (_, i) => `page-${i}.html`);
+    const shardCount = 8;
+    const seen: string[] = [];
+    for (let shard = 0; shard < shardCount; shard++) {
+      seen.push(...shardSitemapPages(pages, shard, shardCount));
+    }
+    expect(seen).toHaveLength(pages.length);
+    expect(new Set(seen)).toEqual(new Set(pages));
+    expect(() => shardSitemapPages(pages, 0, 0)).toThrow(RangeError);
+    expect(() => shardSitemapPages(pages, -1, 8)).toThrow(RangeError);
+    expect(() => shardSitemapPages(pages, 8, 8)).toThrow(RangeError);
   });
 });

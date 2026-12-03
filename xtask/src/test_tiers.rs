@@ -5,9 +5,15 @@
 //! `tests/it/main.rs` must belong to exactly one of the four declarative cost
 //! tier profiles in `.config/nextest.toml` (`hermetic`, `browser`, `container`,
 //! `heavy`), the three suite profiles (`t2`, `smoke`, `t3`) must be present,
-//! and every non-unit Vitest test across the workspace must carry exactly one
+//! every non-unit Vitest test across the workspace must carry exactly one
 //! canonical cost tag (`hermetic`, `browser`, `container`, `registry`)
-//! registered under `strictTags: true` in `vitest.config.ts`.
+//! registered under `strictTags: true` in `vitest.config.ts`, and every
+//! workspace library crate carrying Rust doctests must be listed in
+//! `doctest_crates=(...)` in `ci/just/test.just`.
+//!
+//! Size: one concern, `xtask test-tiers` workspace soundness verification
+//! (nextest cost-tier/suite parity, Vitest cost-tag completeness, and scoped
+//! `_test-doctests` allowlist verification) together with its unit tests.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -31,6 +37,9 @@ const NEXTEST_CONFIG: &str = ".config/nextest.toml";
 
 /// Path to Vitest's root configuration, relative to the workspace root.
 const VITEST_CONFIG: &str = "vitest.config.ts";
+
+/// Path to the test justfile defining `_test-doctests` and `doctest_crates=(...)`.
+const TEST_JUST: &str = "ci/just/test.just";
 
 /// Declarative cost/dependency tier for Rust `tests/it/` integration modules
 /// and non-unit Vitest suites.
@@ -157,15 +166,19 @@ pub(crate) fn tier_filter_expr(root: &Path, tier: CostTier) -> Result<String> {
 /// zero unknown entries, and verifies that every non-unit Vitest test carries
 /// exactly one canonical cost tag (`hermetic`, `browser`, `container`,
 /// `registry`) under `strictTags: true`.
-pub(crate) fn check(root: &Path, cargo: &OsStr) -> Result<Vec<Finding>> {
+pub(crate) fn check(root: &Path, cargo: &OsStr, rust_only: bool) -> Result<Vec<Finding>> {
     let config_path = root.join(NEXTEST_CONFIG);
     let nextest_toml = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
-    let workspace_modules = discover_workspace_it_modules(root, cargo)?;
+    let packages = metadata::packages(cargo, root)?;
+    let workspace_modules = discover_workspace_it_modules(&packages)?;
     let smoke_ids = discover_smoke_journey_ids(root)?;
     let mut findings =
         check_workspace_with_smoke(&nextest_toml, &workspace_modules, smoke_ids.as_ref())?;
-    findings.extend(check_vitest_workspace(root)?);
+    if !rust_only {
+        findings.extend(check_vitest_workspace(root)?);
+    }
+    findings.extend(check_doctest_crates(root, &packages)?);
     Ok(findings)
 }
 
@@ -401,13 +414,11 @@ fn discover_smoke_journey_ids(root: &Path) -> Result<Option<BTreeSet<String>>> {
 /// Discovers every workspace package with a `tests/it/main.rs` integration test
 /// target and reads its declared top-level modules.
 fn discover_workspace_it_modules(
-    root: &Path,
-    cargo: &OsStr,
+    packages: &[metadata::Package],
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let packages = metadata::packages(cargo, root)?;
     let mut map = BTreeMap::new();
     for package in packages {
-        for target in package.targets {
+        for target in &package.targets {
             if !target.kind.iter().any(|kind| kind == "test") || target.name != "it" {
                 continue;
             }
@@ -432,6 +443,468 @@ fn discover_workspace_it_modules(
         }
     }
     Ok(map)
+}
+
+/// Fail-closed soundness check for `_test-doctests`'s `doctest_crates=(...)`
+/// allowlist in `ci/just/test.just` (Spec `#4378` / `#4383` GE5).
+///
+/// When `ci/just/test.just` is present, parses `doctest_crates=(...)`, verifies
+/// every listed crate is a workspace library crate, and scans every workspace
+/// library crate's Rust sources for doctest triggers:
+/// - Rust fenced code blocks (following rustdoc's info-string rules),
+/// - indented code blocks inside doc comments,
+/// - `#[cfg(doctest)]` attributes, and
+/// - `#[doc = include_str!(...)]` / `#![doc = include_str!(...)]`.
+fn check_doctest_crates(root: &Path, packages: &[metadata::Package]) -> Result<Vec<Finding>> {
+    let test_just_path = root.join(TEST_JUST);
+    if !test_just_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let test_just = std::fs::read_to_string(&test_just_path)
+        .with_context(|| format!("reading {}", test_just_path.display()))?;
+
+    let mut findings = Vec::new();
+    let Some(listed) = parse_doctest_crates(&test_just) else {
+        findings.push(Finding::new(
+            "missing-doctest-crates",
+            TEST_JUST,
+            "ci/just/test.just must define `doctest_crates=(...)` in `_test-doctests` so `xtask test-tiers` can verify doctest coverage",
+        ));
+        return Ok(findings);
+    };
+
+    let mut lib_roots: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
+    for package in packages {
+        for target in &package.targets {
+            let is_lib = target
+                .kind
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"));
+            if !is_lib {
+                continue;
+            }
+            if let Some(dir) = target.src_path.parent() {
+                lib_roots.entry(package.name.clone()).or_default().push(dir);
+            }
+        }
+    }
+
+    for crate_name in &listed {
+        if !lib_roots.contains_key(crate_name) {
+            findings.push(Finding::new(
+                "unknown-doctest-crate",
+                crate_name,
+                format!(
+                    "listed in `doctest_crates=(...)` in {TEST_JUST} but is not a workspace library crate"
+                ),
+            ));
+        }
+    }
+
+    for (crate_name, dirs) in &lib_roots {
+        if listed.contains(crate_name) {
+            continue;
+        }
+        let mut trigger: Option<(String, &'static str)> = None;
+        for dir in dirs {
+            if let Some(found) = scan_dir_for_doctests(root, dir)? {
+                trigger = Some(found);
+                break;
+            }
+        }
+        if let Some((rel_path, reason)) = trigger {
+            findings.push(Finding::new(
+                "unlisted-doctest-crate",
+                crate_name,
+                format!(
+                    "{rel_path} contains a Rust doctest ({reason}), but `{crate_name}` is not listed in `doctest_crates=(...)` in {TEST_JUST}"
+                ),
+            ));
+        }
+    }
+
+    Ok(findings)
+}
+
+/// Parses `doctest_crates=(crate-a crate-b ...)` from a non-comment line of
+/// `ci/just/test.just`.
+pub(crate) fn parse_doctest_crates(test_just: &str) -> Option<BTreeSet<String>> {
+    let mut lines = test_just.lines();
+    let mut collected = String::new();
+    let mut found = false;
+    while let Some(raw_line) = lines.next() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let code = trimmed.split('#').next().unwrap_or("");
+        if let Some(after) = code.strip_prefix("doctest_crates=(") {
+            found = true;
+            if let Some((inside, _)) = after.split_once(')') {
+                collected.push_str(inside);
+                break;
+            }
+            collected.push_str(after);
+            collected.push('\n');
+            for next_line in lines.by_ref() {
+                let next_code = next_line.split('#').next().unwrap_or("");
+                if let Some((inside, _)) = next_code.split_once(')') {
+                    collected.push_str(inside);
+                    break;
+                }
+                collected.push_str(next_code);
+                collected.push('\n');
+            }
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut crates = BTreeSet::new();
+    for token in collected.split_whitespace() {
+        let trimmed = token.trim_matches(|ch| ch == '"' || ch == '\'');
+        if !trimmed.is_empty() {
+            crates.insert(trimmed.to_owned());
+        }
+    }
+    Some(crates)
+}
+
+/// Recursively scans `dir` for `.rs` files containing any Rust doctest trigger.
+fn scan_dir_for_doctests(root: &Path, dir: &Path) -> Result<Option<(String, &'static str)>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut entries: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        entries.push(entry?.path());
+    }
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if let Some(found) = scan_dir_for_doctests(root, &path)? {
+                return Ok(Some(found));
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if let Some(reason) = source_doctest_trigger(&source) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Ok(Some((rel, reason)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the first doctest trigger found in a Rust source file, if any.
+pub(crate) fn source_doctest_trigger(source: &str) -> Option<&'static str> {
+    if has_cfg_doctest_attr(source) {
+        return Some("#[cfg(doctest)]");
+    }
+    if has_doc_include_str(source) {
+        return Some("#[doc = include_str!(...)]");
+    }
+    for block in extract_doc_blocks(source) {
+        if let Some(reason) = doc_block_trigger(&block) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Detects `#[cfg(doctest)]` or `#[cfg(... doctest ...)]` outside line comments.
+fn has_cfg_doctest_attr(source: &str) -> bool {
+    let mut compact = String::with_capacity(source.len());
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for ch in code.chars() {
+            if !ch.is_whitespace() {
+                compact.push(ch);
+            }
+        }
+    }
+    let mut rest = compact.as_str();
+    while let Some(idx) = rest.find("#[cfg(").or_else(|| rest.find("#![cfg(")) {
+        let after_start = if rest[idx..].starts_with("#![cfg(") {
+            &rest[idx + 7..]
+        } else {
+            &rest[idx + 6..]
+        };
+        let mut depth: usize = 1;
+        let mut end = after_start.len();
+        for (offset, ch) in after_start.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = offset;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &after_start[..end];
+        if contains_ident_token(inner, "doctest") {
+            return true;
+        }
+        rest = &after_start[end..];
+    }
+    false
+}
+
+/// Detects `#[doc = include_str!(...)]` or `#![doc = include_str!(...)]`.
+fn has_doc_include_str(source: &str) -> bool {
+    let mut compact = String::with_capacity(source.len());
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for ch in code.chars() {
+            if !ch.is_whitespace() {
+                compact.push(ch);
+            }
+        }
+    }
+    compact.contains("#[doc=include_str!(") || compact.contains("#![doc=include_str!(")
+}
+
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after = abs + nlen;
+        let after_ok =
+            after == bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Extracts contiguous doc comment blocks (`///`, `//!`, `/** ... */`,
+/// `/*! ... */`) from Rust source, preserving raw lines for markdown analysis.
+fn extract_doc_blocks(source: &str) -> Vec<Vec<String>> {
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut current_kind: Option<&str> = None;
+    let mut in_block_doc = false;
+    let mut block_doc_lines: Vec<String> = Vec::new();
+
+    for raw_line in source.lines() {
+        if in_block_doc {
+            if let Some(end) = raw_line.find("*/") {
+                block_doc_lines.push(strip_block_doc_star(&raw_line[..end]).to_owned());
+                blocks.push(std::mem::take(&mut block_doc_lines));
+                in_block_doc = false;
+            } else {
+                block_doc_lines.push(strip_block_doc_star(raw_line).to_owned());
+            }
+            continue;
+        }
+
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("///") && !trimmed.starts_with("////") {
+            if current_kind != Some("///") && !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            current_kind = Some("///");
+            current.push(trimmed[3..].to_owned());
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("//!") {
+            if current_kind != Some("//!") && !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            current_kind = Some("//!");
+            current.push(rest.to_owned());
+            continue;
+        }
+
+        if !current.is_empty() {
+            blocks.push(std::mem::take(&mut current));
+            current_kind = None;
+        }
+
+        let block_start = if trimmed.starts_with("/**")
+            && !trimmed.starts_with("/***")
+            && !trimmed.starts_with("/**/")
+        {
+            Some(&trimmed[3..])
+        } else {
+            trimmed.strip_prefix("/*!")
+        };
+        if let Some(rest) = block_start {
+            if let Some(end) = rest.find("*/") {
+                blocks.push(vec![rest[..end].to_owned()]);
+            } else {
+                in_block_doc = true;
+                block_doc_lines.push(rest.to_owned());
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    if !block_doc_lines.is_empty() {
+        blocks.push(block_doc_lines);
+    }
+    blocks
+}
+
+fn strip_block_doc_star(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    trimmed.strip_prefix('*').unwrap_or(line)
+}
+
+/// Scans one unindented doc comment block for Rust fenced code blocks or
+/// `CommonMark` indented code blocks.
+fn doc_block_trigger(raw_lines: &[String]) -> Option<&'static str> {
+    let min_indent = raw_lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.bytes().take_while(|b| *b == b' ').count())
+        .min()
+        .unwrap_or(0);
+
+    let mut active_fence: Option<(u8, usize)> = None;
+    let mut prev_blank = true;
+    let mut in_list_item = false;
+
+    for raw in raw_lines {
+        let line = if raw.trim().is_empty() {
+            ""
+        } else {
+            let strip = min_indent.min(raw.bytes().take_while(|b| *b == b' ').count());
+            &raw[strip..]
+        };
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            let trimmed_start = line.trim_start_matches(' ');
+            let leading = line.len() - trimmed_start.len();
+            if leading <= 3 {
+                let run = trimmed_start
+                    .bytes()
+                    .take_while(|b| *b == fence_char)
+                    .count();
+                if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+                    active_fence = None;
+                    prev_blank = false;
+                }
+            }
+            continue;
+        }
+
+        if line.is_empty() {
+            prev_blank = true;
+            continue;
+        }
+
+        // Check for fenced code block opening (up to 3 leading spaces).
+        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+        let after_spaces = &line[leading_spaces..];
+        if leading_spaces <= 3 {
+            let first = after_spaces.as_bytes().first().copied();
+            if matches!(first, Some(b'`' | b'~')) {
+                let fence_char = first.unwrap_or(b'`');
+                let run = after_spaces
+                    .bytes()
+                    .take_while(|b| *b == fence_char)
+                    .count();
+                if run >= 3 {
+                    let info = after_spaces[run..].trim();
+                    // CommonMark: backtick fence info strings cannot contain backticks.
+                    if fence_char != b'`' || !info.contains('`') {
+                        if is_rustdoc_fence_info(info) {
+                            return Some("Rust fenced doc block");
+                        }
+                        active_fence = Some((fence_char, run));
+                        prev_blank = false;
+                        in_list_item = false;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // CommonMark indented code block: 4+ spaces or leading tab after a blank
+        // line (or at start of doc block) when not continuing a list item.
+        let is_indented = leading_spaces >= 4 || line.starts_with('\t');
+        if prev_blank && is_indented && !in_list_item {
+            return Some("indented doc code block");
+        }
+
+        in_list_item = is_list_item_start(after_spaces) || (in_list_item && leading_spaces >= 2);
+        prev_blank = false;
+    }
+
+    None
+}
+
+fn is_list_item_start(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && trimmed
+            .as_bytes()
+            .get(digits)
+            .is_some_and(|b| *b == b'.' || *b == b')')
+        && trimmed
+            .as_bytes()
+            .get(digits + 1)
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+}
+
+/// Applies rustdoc's fenced code block language-tag rules (`LangString`):
+/// an empty info string or one containing only recognized rustdoc attributes
+/// (`rust`, `no_run`, `should_panic`, `ignore`, `ignore-*`, `compile_fail`,
+/// `edition2015`..`edition2024`, `standalone_crate`, `test_harness`,
+/// `allow_fail`, or `E0NNN` error codes) is compiled/tested as a Rust doctest.
+fn is_rustdoc_fence_info(info: &str) -> bool {
+    let tokens: Vec<&str> = info
+        .split([',', ' ', '\t'])
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|tok| is_rustdoc_token(tok))
+}
+
+fn is_rustdoc_token(token: &str) -> bool {
+    matches!(
+        token,
+        "rust"
+            | "no_run"
+            | "should_panic"
+            | "ignore"
+            | "compile_fail"
+            | "edition2015"
+            | "edition2018"
+            | "edition2021"
+            | "edition2024"
+            | "standalone_crate"
+            | "test_harness"
+            | "allow_fail"
+    ) || token.starts_with("ignore-")
+        || (token.len() == 5
+            && token.starts_with('E')
+            && token[1..].bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Pure validation core comparing `.config/nextest.toml` against the workspace
@@ -1107,6 +1580,84 @@ mod inline {
                 CostTier::Container,
                 CostTier::Registry
             ]),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_doctest_crates_from_test_just() {
+        let snippet = r"
+# Comment mentioning doctest_crates=(...) must be ignored.
+_test-doctests *packages:
+    #!/usr/bin/env bash
+    doctest_crates=(goodfetch-collie goodfetch-foxhound)
+";
+        assert_eq!(
+            parse_doctest_crates(snippet),
+            Some(BTreeSet::from([
+                "goodfetch-collie".to_owned(),
+                "goodfetch-foxhound".to_owned()
+            ]))
+        );
+        assert_eq!(
+            parse_doctest_crates("doctest_crates=()"),
+            Some(BTreeSet::new())
+        );
+        assert_eq!(
+            parse_doctest_crates("# doctest_crates=(only-comment)"),
+            None
+        );
+        assert_eq!(parse_doctest_crates("no_allowlist_here"), None);
+    }
+
+    #[test]
+    fn detects_rust_doctest_triggers_and_ignores_non_rust_fences() {
+        // Bare fence -> Rust doctest.
+        assert_eq!(
+            source_doctest_trigger("/// ```\n/// let x = 1;\n/// ```\npub fn a() {}\n"),
+            Some("Rust fenced doc block")
+        );
+        // Rustdoc attribute fences -> Rust doctest.
+        assert_eq!(
+            source_doctest_trigger("/// ```no_run,edition2024\n/// fn main() {}\n/// ```\n"),
+            Some("Rust fenced doc block")
+        );
+        // Non-Rust fence (even with indented body) -> NOT a Rust doctest.
+        assert_eq!(
+            source_doctest_trigger(
+                "/// ```text\n///\n///     not rust code\n/// ```\npub fn b() {}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            source_doctest_trigger("/// ```bash\n/// echo hi\n/// ```\npub fn c() {}\n"),
+            None
+        );
+        // Indented doc block after blank line -> Rust doctest.
+        assert_eq!(
+            source_doctest_trigger("/// Example:\n///\n///     let x = 1;\npub fn d() {}\n"),
+            Some("indented doc code block")
+        );
+        // List continuation is not an indented code block.
+        assert_eq!(
+            source_doctest_trigger(
+                "/// - item one\n///\n///   continued paragraph\npub fn e() {}\n"
+            ),
+            None
+        );
+        // #[cfg(doctest)] -> Rust doctest.
+        assert_eq!(
+            source_doctest_trigger("#[cfg(doctest)]\nfn hidden_doc() {}\n"),
+            Some("#[cfg(doctest)]")
+        );
+        // #![doc = include_str!(...)] -> Rust doctest.
+        assert_eq!(
+            source_doctest_trigger("#![doc = include_str!(\"../README.md\")]\n"),
+            Some("#[doc = include_str!(...)]")
+        );
+        // Regular 4-slash comment with fence is not a doc comment.
+        assert_eq!(
+            source_doctest_trigger("//// ```\n//// let x = 1;\n//// ```\n"),
             None
         );
     }

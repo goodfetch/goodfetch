@@ -218,7 +218,7 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "release",
         "ci-test",
         "msrv",
-        "x86_64-unknown-linux-musl",
+        "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
         "docs-samples",
@@ -228,7 +228,14 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
             "registry missing {expected}: {entries:?}"
         );
     }
-    for excluded in ["miri", "loom", "junit", "tlc", "docs-samples-counts"] {
+    for excluded in [
+        "miri",
+        "loom",
+        "junit",
+        "tlc",
+        "docs-samples-counts",
+        "x86_64-unknown-linux-musl",
+    ] {
         assert!(
             !entries.contains(&excluded),
             "registry must exclude {excluded}: {entries:?}"
@@ -286,7 +293,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
 
     let preserved = [
         "target/debug/sentinel",
-        "target/x86_64-unknown-linux-musl/sentinel",
+        "target/musl-check/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
         "target/docs-samples/manifest.json",
@@ -298,6 +305,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/tlc/state.txt",
         "target/skipped.txt",
         "target/docs-samples-counts/trycmd-collie.json",
+        "target/x86_64-unknown-linux-musl/sentinel",
     ];
     for rel in preserved.iter().chain(&ephemeral) {
         let path = wt.join(rel);
@@ -330,6 +338,446 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
             "expected ephemeral {rel} to be deleted on checkout"
         );
     }
+}
+
+/// Runs `cargo` in `dir` targeting `dir/target` cleanly (no inherited `CARGO_TARGET_DIR`,
+/// offline, `CARGO_INCREMENTAL=0` as in `ci/gate-build-env.sh`), returning combined stderr.
+fn run_fixture_cargo(dir: &Path, args: &[&str]) -> std::process::Output {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    goodfetch_test_support::child_cargo::command(cargo)
+        .args(args)
+        .current_dir(dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC_WRAPPER", "")
+        .output()
+        .unwrap()
+}
+
+/// Creates a two-crate workspace (`core_lib` + `leaf_app`) with three commits:
+/// `(pr_a_v1, pr_b_modifies_core, pr_a_v2_modifies_leaf_only)`.
+fn init_two_crate_pr_fixture() -> (crate::workspace::Workspace, String, String, String) {
+    let workspace = repository();
+    // Match the real repo's `.gitignore` (`/target` without trailing slash) and
+    // ignore generated `Cargo.lock` so `cargo test --no-run` leaves the worktree clean.
+    workspace.write(".gitignore", b"/target\n/Cargo.lock\n");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"core_lib\", \"leaf_app\"]\nresolver = \"2\"\n",
+    );
+    workspace.write(
+        "core_lib/Cargo.toml",
+        b"[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    workspace.write(
+        "core_lib/src/lib.rs",
+        b"pub fn answer() -> u32 { 41 }\n#[test]\nfn core_ok() { assert_eq!(answer(), 41); }\n",
+    );
+    workspace.write(
+        "leaf_app/Cargo.toml",
+        b"[package]\nname = \"leaf_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    workspace.write(
+        "leaf_app/src/main.rs",
+        b"fn main() { println!(\"{}\", core_lib::answer()); }\n#[test]\nfn leaf_v1() { assert_eq!(core_lib::answer() + 1, 42); }\n",
+    );
+    workspace.git(&["add", "."]);
+    workspace.git(&["commit", "--quiet", "-m", "PR A v1"]);
+    let pr_a_v1 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // PR B branch from PR A v1 modifying `core_lib/src/lib.rs`.
+    workspace.git(&["checkout", "--quiet", "-b", "pr-b"]);
+    workspace.write(
+        "core_lib/src/lib.rs",
+        b"pub fn answer() -> u32 { 99 }\n#[test]\nfn core_ok() { assert_eq!(answer(), 99); }\n",
+    );
+    workspace.git(&["add", "core_lib/src/lib.rs"]);
+    workspace.git(&["commit", "--quiet", "-m", "PR B modifies core_lib"]);
+    let pr_b = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // PR A v2 branch from PR A v1 modifying ONLY `leaf_app/src/main.rs` (`core_lib` untouched).
+    workspace.git(&["checkout", "--quiet", "-b", "pr-a-v2", &pr_a_v1]);
+    workspace.write(
+        "leaf_app/src/main.rs",
+        b"fn main() { println!(\"{}\", core_lib::answer() + 2); }\n#[test]\nfn leaf_v2() { assert_eq!(core_lib::answer() + 2, 43); }\n",
+    );
+    workspace.git(&["add", "leaf_app/src/main.rs"]);
+    workspace.git(&["commit", "--quiet", "-m", "PR A v2 modifies leaf_app only"]);
+    let pr_a_v2 = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    (workspace, pr_a_v1, pr_b, pr_a_v2)
+}
+
+/// Checks out `commit` into `workspace`'s merge-gate worktree under target-pool `slot`.
+fn checkout_target_pool_slot(
+    workspace: &crate::workspace::Workspace,
+    pool_dir: &Path,
+    commit: &str,
+    slot: &str,
+) -> String {
+    let run = format!(
+        "source '{}'; gate_worktree_checkout '{}' '{}'; printf 'outcome=%s|restored=%s\\n' \"${{gate_target_pool_outcome:-}}\" \"${{gate_target_pool_mtimes_restored:-}}\"",
+        script().display(),
+        commit,
+        slot
+    );
+    let out = workspace
+        .command("bash")
+        .args(["-c", &run])
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+        .env("GOODFETCH_GATE_TARGET_CACHE_DIR", pool_dir)
+        .env("GOODFETCH_GATE_TARGET_SLOTS", "2")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "checkout {slot} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// End-to-end TC1 fixture test (`#4365`): interleaved PR A -> PR B -> PR A checkouts
+/// through `ci/gate-worktree.sh` + `xtask gate target-pool` keep PR A's unchanged
+/// `core_lib` crate Cargo `Fresh` (zero recompilation, exact parked mtime restored)
+/// while recompiling only PR A's modified `leaf_app` crate.
+#[test]
+fn interleaved_pr_target_pool_keeps_unchanged_crate_fresh_and_recompiles_changed_crate() {
+    let (workspace, pr_a_v1, pr_b, pr_a_v2) = init_two_crate_pr_fixture();
+    let pool_dir = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate-targets");
+    let wt = workspace.path().join(".claude/worktrees/merge-gate");
+
+    // 1. Check out PR A v1 in slot `pr-1` and build tests.
+    let out_a1 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v1, "pr-1");
+    assert!(out_a1.contains("outcome=miss"), "{out_a1}");
+    let build_a1 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace"]);
+    assert!(
+        build_a1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_a1.stderr)
+    );
+    let core_mtime_a1 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // Ensure filesystem timestamp advances before PR B checkout overwrites `core_lib/src/lib.rs`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // 2. Interleave PR B in slot `pr-2` modifying `core_lib` and build PR B.
+    let out_b = checkout_target_pool_slot(&workspace, &pool_dir, &pr_b, "pr-2");
+    assert!(out_b.contains("outcome=miss"), "{out_b}");
+    let build_b = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace"]);
+    assert!(
+        build_b.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_b.stderr)
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // 3. Switch back to PR A v2 in slot `pr-1`: `core_lib` blob matches PR A v1, `leaf_app` changed.
+    let out_a2 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v2, "pr-1");
+    assert!(out_a2.contains("outcome=hit"), "{out_a2}");
+    let core_mtime_a2 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        core_mtime_a2, core_mtime_a1,
+        "core_lib/src/lib.rs mtime must be restored to PR A v1's parked timestamp"
+    );
+
+    let build_a2 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace", "-v"]);
+    assert!(
+        build_a2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_a2.stderr)
+    );
+    let build_a2_stderr = String::from_utf8_lossy(&build_a2.stderr);
+    assert!(
+        build_a2_stderr.contains("Fresh core_lib"),
+        "expected unchanged core_lib to stay Fresh:\n{build_a2_stderr}"
+    );
+    assert!(
+        !build_a2_stderr.contains("Compiling core_lib"),
+        "core_lib must NOT be recompiled:\n{build_a2_stderr}"
+    );
+    assert!(
+        build_a2_stderr.contains("Compiling leaf_app"),
+        "modified leaf_app must be recompiled:\n{build_a2_stderr}"
+    );
+
+    // Run `leaf_app`'s updated test to confirm the new behavior compiled and passes.
+    let test_a2 = run_fixture_cargo(&wt, &["test", "-p", "leaf_app"]);
+    assert!(
+        test_a2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&test_a2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&test_a2.stdout).contains("test leaf_v2 ... ok"),
+        "{}",
+        String::from_utf8_lossy(&test_a2.stdout)
+    );
+}
+
+/// External `GOODFETCH_GATE_TARGET_CACHE_DIR` symlink mode (`#4365`): keeps
+/// `$worktree/target -> $pool/active` intact across `git clean` and slot swaps,
+/// preserves `ci/preserved-target-dirs.txt` entries per slot, and wipes ephemeral
+/// outputs (`junit`, `miri`, `docs-samples-counts`, etc.) inside the activated slot.
+#[test]
+fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ephemeral_dirs() {
+    let workspace = repository();
+    // Match the real repository's `.gitignore` line 8 (`/target` without slash so symlinks are ignored).
+    workspace.write(".gitignore", b"/target\n");
+    workspace.write("file.txt", b"v1\n");
+    workspace.git(&["add", "."]);
+    workspace.git(&["commit", "--quiet", "-m", "v1"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let external_pool = tempfile::tempdir().unwrap();
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let checkout_slot = |slot: &str| {
+        let run = format!(
+            "source '{}'; gate_worktree_checkout '{}' '{}'",
+            script().display(),
+            head,
+            slot
+        );
+        let out = workspace
+            .command("bash")
+            .args(["-c", &run])
+            .env("GOODFETCH_XTASK_BIN", xtask_bin)
+            .env("GOODFETCH_GATE_TARGET_CACHE_DIR", external_pool.path())
+            .env("GOODFETCH_GATE_TARGET_SYMLINK_MODE", "1")
+            .env("GOODFETCH_GATE_TARGET_SLOTS", "2")
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "checkout {slot} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let wt = workspace.path().join(".claude/worktrees/merge-gate");
+    checkout_slot("pr-1");
+    let target_link = wt.join("target");
+    assert!(
+        std::fs::symlink_metadata(&target_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "expected $worktree/target to be a symlink in external-pool mode"
+    );
+    assert_eq!(
+        std::fs::read_link(&target_link).unwrap(),
+        external_pool.path().join("active")
+    );
+
+    // Populate preserved and ephemeral entries in pr-1's slot.
+    for rel in [
+        "target/debug/pr1-keep",
+        "target/windows-check/win-keep",
+        "target/junit/stale.xml",
+        "target/miri/stale",
+        "target/docs-samples-counts/stale.json",
+    ] {
+        let p = wt.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"data").unwrap();
+    }
+
+    // Switch to pr-2, then back to pr-1.
+    checkout_slot("pr-2");
+    assert!(
+        std::fs::symlink_metadata(&target_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "git clean must not delete $worktree/target symlink"
+    );
+    assert!(!wt.join("target/debug/pr1-keep").exists());
+
+    checkout_slot("pr-1");
+    assert!(wt.join("target/debug/pr1-keep").is_file());
+    assert!(wt.join("target/windows-check/win-keep").is_file());
+    for ephemeral in [
+        "target/junit/stale.xml",
+        "target/miri/stale",
+        "target/docs-samples-counts/stale.json",
+    ] {
+        assert!(
+            !wt.join(ephemeral).exists(),
+            "expected ephemeral entry {ephemeral} to be wiped on slot activation"
+        );
+    }
+}
+
+/// End-to-end TC2 fixture test (`#4366`): `xtask gate target-pool on-merge` promotes a
+/// merged PR's active slot to `main-seed` atomically (capturing clean mtimes), and the
+/// next brand-new PR claims `main-seed` in `O(1)` time (`outcome=seed-hit`) with
+/// unchanged crates staying Cargo `Fresh` and zero copy cost.
+#[test]
+fn on_merge_promotes_to_main_seed_and_new_pr_claims_warm_cache_with_fresh_unchanged_crate() {
+    let (workspace, pr_a_v1, _pr_b, pr_a_v2) = init_two_crate_pr_fixture();
+    let pool_dir = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate-targets");
+    let wt = workspace.path().join(".claude/worktrees/merge-gate");
+
+    // 1. PR #1 checks out `pr_a_v1` and compiles both crates.
+    let out_1 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v1, "pr-1");
+    assert!(out_1.contains("outcome=miss"), "{out_1}");
+    let build_1 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace"]);
+    assert!(
+        build_1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_1.stderr)
+    );
+    let core_mtime_1 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // 2. PR #1 merges -> `on-merge` promotes `pr-1` atomically to `main-seed`.
+    let on_merge = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "gate",
+            "target-pool",
+            "on-merge",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--pool-dir",
+            pool_dir.to_str().unwrap(),
+            "--key",
+            "pr-1",
+            "--max-slots",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        on_merge.status.success(),
+        "on-merge failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&on_merge.stdout),
+        String::from_utf8_lossy(&on_merge.stderr)
+    );
+    let on_merge_stdout = String::from_utf8(on_merge.stdout).unwrap();
+    assert!(
+        on_merge_stdout.contains("action=promoted"),
+        "{on_merge_stdout}"
+    );
+    assert!(pool_dir.join("slots/main-seed").is_dir());
+    assert!(!wt.join("target").exists());
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // 3. Brand-new PR #2 arrives on `pr_a_v2` (only `leaf_app` changed; `core_lib` matches `main`).
+    let out_2 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v2, "pr-2");
+    assert!(out_2.contains("outcome=seed-hit"), "{out_2}");
+    assert!(!pool_dir.join("slots/main-seed").exists());
+    let core_mtime_2 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        core_mtime_2, core_mtime_1,
+        "brand-new PR claiming main-seed must restore mtime of unchanged core_lib"
+    );
+
+    let build_2 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace", "-v"]);
+    assert!(
+        build_2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_2.stderr)
+    );
+    let stderr_2 = String::from_utf8_lossy(&build_2.stderr);
+    assert!(
+        stderr_2.contains("Fresh core_lib"),
+        "expected unchanged core_lib to stay Fresh after main-seed handoff:\n{stderr_2}"
+    );
+    assert!(
+        !stderr_2.contains("Compiling core_lib"),
+        "core_lib must NOT be recompiled:\n{stderr_2}"
+    );
+    assert!(
+        stderr_2.contains("Compiling leaf_app"),
+        "modified leaf_app must recompile:\n{stderr_2}"
+    );
+}
+
+#[test]
+fn target_pool_prune_closed_runs_gh_in_worktree_cwd() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = repository();
+    let wt = workspace.path().to_path_buf();
+    let pool_dir = tempfile::tempdir().unwrap();
+    let outside_cwd = tempfile::tempdir().unwrap();
+    let stand_in = tempfile::tempdir().unwrap();
+    let pwd_log = stand_in.path().join("gh-pwd.txt");
+
+    // Pre-populate a parked `pr-4321` slot so `prune-closed` queries `gh` for PR 4321.
+    std::fs::create_dir_all(pool_dir.path().join("slots/pr-4321")).unwrap();
+    let gh_script = format!(
+        "#!/bin/sh\npwd -P >\"{}\"\necho MERGED\n",
+        pwd_log.display()
+    );
+    let gh_path = stand_in.path().join("gh");
+    std::fs::write(&gh_path, gh_script).unwrap();
+    std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "gate",
+            "target-pool",
+            "prune-closed",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--pool-dir",
+            pool_dir.path().to_str().unwrap(),
+        ])
+        .current_dir(outside_cwd.path())
+        .env("PATH", &path_env)
+        .env("GIT_DIR", "/nonexistent/bogus-git-dir")
+        .output()
+        .expect("run xtask gate target-pool prune-closed");
+
+    assert!(
+        out.status.success(),
+        "prune-closed failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded_pwd = std::fs::read_to_string(&pwd_log).expect("gh must have been invoked");
+    let expected_wt = std::fs::canonicalize(&wt).unwrap();
+    let actual_wt = std::fs::canonicalize(recorded_pwd.trim()).unwrap();
+    assert_eq!(
+        actual_wt, expected_wt,
+        "gh must run in --worktree CWD, not caller CWD"
+    );
+    assert!(
+        !pool_dir.path().join("slots/pr-4321").exists(),
+        "merged PR slot should have been pruned"
+    );
 }
 
 /// A gate worktree keeps its npm packages from one gate to the next, but

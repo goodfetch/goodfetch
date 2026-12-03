@@ -1,0 +1,3048 @@
+//! Deterministic transitive content-key engine for Level 1 sub-block caching
+//! and Level 2 per-test journal invalidation across all gate tiers (ADR 0135,
+//! spec `#4371` / `#4372`).
+//!
+//! Decouples cache identity from positional chunking by hashing canonical
+//! logical `subblock_id`s over committed git blob OIDs (`HEAD^{tree}`),
+//! transitive Cargo/TypeScript/Python dependency closures, Cargo dep-info
+//! (failing closed to `HEAD^{tree}` whenever required dep-info is missing),
+//! string-literal unowned file readers, `host_fingerprint`, `quarantine.toml`,
+//! `ci/known-failures.toml`, and tier-appropriate `GOODFETCH_ORDER_SEED`.
+//!
+//! Size: single cohesive concern — canonical sub-block identity, deterministic
+//! SHA-256 input digestion, and fail-closed dep-info/reader closure rules.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+)]
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Phase B MR3/MR5/MR6 wires subblock_key into dag_exec and t3-run (#4371)"
+    )
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::Path;
+use std::process::Stdio;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use sha2::{Digest as _, Sha256};
+
+use super::evidence::{Read as EvidenceRead, RustInputs};
+use super::plan::Layer;
+use crate::affected::{self, Job, RepoPath, WorkspaceMembers, strip_runner_prefix};
+use crate::git;
+use crate::runners::Runner;
+
+/// Domain prefix for Level 1/2 sub-block content keys (`goodfetch-subblock-v1`).
+const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-subblock-v1\n";
+
+/// Shared test harness and runtime inputs hashed into every sub-block key.
+const SHARED_HARNESS_INPUTS: [&str; 20] = [
+    ".config/nextest.toml",
+    ".cargo",
+    "rust-toolchain.toml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "quarantine.toml",
+    "ci/gate-build-env.sh",
+    "ci/just/test.just",
+    "ci/just/gate.just",
+    "justfile",
+    "ci/nextest-skips.sh",
+    "ci/quick-nextest.sh",
+    "ci/insta-nextest-wrapper.sh",
+    "ci/doctest-run.sh",
+    "ci/doctest-env.sh",
+    "proving-ground/pages",
+    "proving-ground/fixtures",
+    "test-support/fixtures",
+    "chromium",
+    concat!(crate::products::collie_folder!(), "/src/pins.json"),
+];
+
+/// Runner-affecting `xtask` files and module folders hashed into every
+/// sub-block key (sub-blocks owning `xtask` additionally hash all of `xtask/`).
+const XTASK_RUNNER_INPUTS: [&str; 17] = [
+    "xtask/Cargo.toml",
+    "xtask/src/quarantine.rs",
+    "xtask/src/quarantine",
+    "xtask/src/test_tools.rs",
+    "xtask/src/test_tools",
+    "xtask/src/docs_samples.rs",
+    "xtask/src/docs_samples",
+    "xtask/src/journeys.rs",
+    "xtask/src/journeys",
+    "xtask/src/stress.rs",
+    "xtask/src/stress",
+    "xtask/src/repeat.rs",
+    "xtask/src/repeat",
+    "xtask/src/runners.rs",
+    "xtask/src/runners",
+    "xtask/src/known_failures.rs",
+    "xtask/src/known_failures",
+];
+
+/// Core test-tools binary crates whose `built_from` closures are hashed into
+/// `smoke-journeys`, `t3-journeys`, and `t3-conformance` sub-blocks.
+const SMOKE_TEST_TOOL_CRATES: [&str; 6] = [
+    crate::products::COLLIE.package,
+    crate::products::FOXHOUND.package,
+    "goodfetch-proving-ground",
+    "goodfetch-test-env",
+    "goodfetch-scripted-engine",
+    "goodfetch-scripted-plugin",
+];
+
+/// Workspace-hack crates that affect Cargo feature unification across workspace
+/// builds when present.
+const WORKSPACE_HACK_CRATES: [&str; 2] =
+    ["goodfetch-workspace-hack", "goodfetch-dev-workspace-hack"];
+
+/// Source extensions scanned for unowned file string literals.
+const LITERAL_SOURCE_EXTENSIONS: [&str; 7] = ["rs", "ts", "tsx", "mts", "js", "mjs", "py"];
+
+/// Validated 64-character lowercase hexadecimal SHA-256 content key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ContentKey(String);
+
+impl ContentKey {
+    /// Parses and validates a 64-character lowercase hex SHA-256 content key.
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        ensure!(
+            Self::is_valid(raw),
+            "invalid sub-block content key {raw:?}: expected 64 lowercase hexadecimal characters"
+        );
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns whether `raw` is a canonical 64-char lowercase hex SHA-256.
+    pub(crate) fn is_valid(raw: &str) -> bool {
+        raw.len() == 64
+            && raw
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContentKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated canonical logical sub-block identifier (e.g., `nextest:goodfetch-engine`,
+/// `vitest:sdks/typescript/collie`, `vitest::unowned`, `smoke:nextest`,
+/// `stress:t2:nextest:goodfetch-engine`, `t3-nextest:goodfetch-foxhound`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SubblockId(String);
+
+impl SubblockId {
+    /// Validates and constructs a [`SubblockId`]. Rejects empty strings,
+    /// control/whitespace characters, backslashes, and `..` path traversal.
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= 256,
+            "invalid subblock_id {raw:?}: must be 1..=256 bytes"
+        );
+        ensure!(
+            !raw.bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\'),
+            "invalid subblock_id {raw:?}: contains whitespace, control character, or backslash"
+        );
+        ensure!(
+            !raw.contains(".."),
+            "invalid subblock_id {raw:?}: must not contain `..`"
+        );
+        ensure!(
+            !raw.starts_with('/') && !raw.ends_with('/'),
+            "invalid subblock_id {raw:?}: must not start or end with `/`"
+        );
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Filesystem-safe deterministic slug suitable for journal filenames and
+    /// evidence directory labels (zero path separators, collision-free via
+    /// short SHA-256 suffix when punctuation is normalized).
+    pub(crate) fn slug(&self) -> String {
+        let mut safe = String::with_capacity(self.0.len() + 10);
+        for ch in self.0.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                safe.push(ch);
+            } else {
+                safe.push('_');
+            }
+        }
+        let hash = format!("{:x}", Sha256::digest(self.0.as_bytes()));
+        format!("{safe}-{}", &hash[..8])
+    }
+}
+
+impl fmt::Display for SubblockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Gate suite / tier envelope included in every sub-block key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SubblockSuite {
+    Quick,
+    PreMerge,
+    T2,
+    T3,
+    Release,
+}
+
+impl SubblockSuite {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::PreMerge => "pre-merge",
+            Self::T2 => "t2",
+            Self::T3 => "t3",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// Stress execution tier for `stress:<tier>:<runner>:<member>` sub-blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StressTier {
+    T2,
+    T3,
+}
+
+impl StressTier {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::T2 => "t2",
+            Self::T3 => "t3",
+        }
+    }
+}
+
+/// Canonical logical sub-block kind determining its `subblock_id`, runner
+/// label, and exact transitive input closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubblockKind {
+    Nextest {
+        krate: String,
+    },
+    Rustdoc {
+        krate: String,
+    },
+    Vitest {
+        /// Workspace package folder (`None` for `vitest::unowned`).
+        package: Option<String>,
+    },
+    Playwright {
+        /// Workspace package folder (`None` for `playwright::unowned`).
+        package: Option<String>,
+    },
+    Pytest {
+        /// Workspace package folder (`None` for `pytest::unowned`).
+        package: Option<String>,
+    },
+    Smoke {
+        runner: Runner,
+        /// Canonical lines from `selection.tsv` for this runner.
+        selection_lines: Vec<String>,
+        /// Owning workspace members for selected smoke tests.
+        owning_members: BTreeSet<String>,
+    },
+    Stress {
+        tier: StressTier,
+        runner: Runner,
+        member: String,
+        /// `(required_count, test_id)` pairs selected by `xtask stress select`.
+        selected_tests: Vec<(u32, String)>,
+    },
+    T3Nextest {
+        krate: String,
+    },
+    T3Docker {
+        krate: String,
+    },
+    T3Vitest {
+        package: Option<String>,
+    },
+    T3Playwright {
+        package: Option<String>,
+    },
+    T3Pytest {
+        package: Option<String>,
+    },
+    T3Journeys {
+        runner: Runner,
+        owning_members: BTreeSet<String>,
+    },
+    T3Conformance {
+        runner: Runner,
+        owning_members: BTreeSet<String>,
+    },
+    T3Visual,
+    T3LintDocs,
+}
+
+impl SubblockKind {
+    /// Canonical `subblock_id` string for this kind.
+    pub(crate) fn subblock_id(&self) -> Result<SubblockId> {
+        let raw = match self {
+            Self::Nextest { krate } => format!("nextest:{krate}"),
+            Self::Rustdoc { krate } => format!("rustdoc:{krate}"),
+            Self::Vitest { package: Some(pkg) } => format!("vitest:{}", strip_runner_prefix(pkg)),
+            Self::Vitest { package: None } => "vitest::unowned".to_owned(),
+            Self::Playwright { package: Some(pkg) } => {
+                format!("playwright:{}", strip_runner_prefix(pkg))
+            }
+            Self::Playwright { package: None } => "playwright::unowned".to_owned(),
+            Self::Pytest { package: Some(pkg) } => format!("pytest:{}", strip_runner_prefix(pkg)),
+            Self::Pytest { package: None } => "pytest::unowned".to_owned(),
+            Self::Smoke { runner, .. } => format!("smoke:{}", runner.name()),
+            Self::Stress {
+                tier,
+                runner,
+                member,
+                ..
+            } => format!(
+                "stress:{}:{}:{}",
+                tier.as_str(),
+                runner.name(),
+                strip_runner_prefix(member)
+            ),
+            Self::T3Nextest { krate } => format!("t3-nextest:{krate}"),
+            Self::T3Docker { krate } => format!("t3-docker:{krate}"),
+            Self::T3Vitest { package: Some(pkg) } => {
+                format!("t3-vitest:{}", strip_runner_prefix(pkg))
+            }
+            Self::T3Vitest { package: None } => "t3-vitest::unowned".to_owned(),
+            Self::T3Playwright { package: Some(pkg) } => {
+                format!("t3-playwright:{}", strip_runner_prefix(pkg))
+            }
+            Self::T3Playwright { package: None } => "t3-playwright::unowned".to_owned(),
+            Self::T3Pytest { package: Some(pkg) } => {
+                format!("t3-pytest:{}", strip_runner_prefix(pkg))
+            }
+            Self::T3Pytest { package: None } => "t3-pytest::unowned".to_owned(),
+            Self::T3Journeys { runner, .. } => format!("t3-journeys:{}", runner.name()),
+            Self::T3Conformance { runner, .. } => format!("t3-conformance:{}", runner.name()),
+            Self::T3Visual => "t3-visual".to_owned(),
+            Self::T3LintDocs => "t3-lint-docs".to_owned(),
+        };
+        SubblockId::parse(&raw)
+    }
+
+    /// Canonical runner label for the common envelope.
+    pub(crate) const fn runner_name(&self) -> &'static str {
+        match self {
+            Self::Nextest { .. } | Self::T3Nextest { .. } | Self::T3Docker { .. } => "nextest",
+            Self::Rustdoc { .. } => "rustdoc",
+            Self::Vitest { .. } | Self::T3Vitest { .. } => "vitest",
+            Self::Playwright { .. } | Self::T3Playwright { .. } | Self::T3Visual => "playwright",
+            Self::Pytest { .. } | Self::T3Pytest { .. } => "pytest",
+            Self::Smoke { runner, .. }
+            | Self::Stress { runner, .. }
+            | Self::T3Journeys { runner, .. }
+            | Self::T3Conformance { runner, .. } => match runner {
+                Runner::Nextest => "nextest",
+                Runner::Vitest => "vitest",
+                Runner::Playwright => "playwright",
+                Runner::Pytest => "pytest",
+            },
+            Self::T3LintDocs => "lint-docs",
+        }
+    }
+
+    const fn stress_tier(&self) -> Option<StressTier> {
+        match self {
+            Self::Stress { tier, .. } => Some(*tier),
+            _ => None,
+        }
+    }
+
+    const fn uses_nextest_skipped(&self) -> bool {
+        matches!(
+            self,
+            Self::Nextest { .. }
+                | Self::T3Nextest { .. }
+                | Self::T3Docker { .. }
+                | Self::Smoke {
+                    runner: Runner::Nextest,
+                    ..
+                }
+                | Self::Stress {
+                    runner: Runner::Nextest,
+                    ..
+                }
+                | Self::T3Journeys {
+                    runner: Runner::Nextest,
+                    ..
+                }
+                | Self::T3Conformance {
+                    runner: Runner::Nextest,
+                    ..
+                }
+        )
+    }
+
+    fn owns_xtask(&self) -> bool {
+        match self {
+            Self::Nextest { krate }
+            | Self::Rustdoc { krate }
+            | Self::T3Nextest { krate }
+            | Self::T3Docker { krate } => krate == "xtask",
+            Self::Stress { member, .. } => strip_runner_prefix(member) == "xtask",
+            Self::Smoke { owning_members, .. }
+            | Self::T3Journeys { owning_members, .. }
+            | Self::T3Conformance { owning_members, .. } => owning_members.contains("xtask"),
+            _ => false,
+        }
+    }
+}
+
+/// Complete specification of a single logical sub-block whose content key is
+/// being computed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubblockSpec {
+    /// Gate step name (`"quick"`, `"t2-suite"`, `"pre-merge"`, `"smoke-journeys"`,
+    /// `"stress"`, `"t3-run"`, ...).
+    pub(crate) step: String,
+    pub(crate) kind: SubblockKind,
+    pub(crate) suite: SubblockSuite,
+    pub(crate) layer: Layer,
+    pub(crate) nextest_profile: Option<String>,
+    pub(crate) cargo_profile: Option<String>,
+    /// Vitest cost-tag filter active in `t2-suite`.
+    pub(crate) vitest_t2_tags_filter: Option<String>,
+    /// `GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS` for `rustdoc:<crate>`.
+    pub(crate) docs_samples_expected_products: Option<String>,
+    /// `GOODFETCH_DOCS_AXE_SEPARATE` for Playwright `website` sub-blocks.
+    pub(crate) docs_axe_separate: Option<String>,
+    /// `GOODFETCH_DOCS_LINKS_SEPARATE` for Playwright `website` sub-blocks.
+    pub(crate) docs_links_separate: Option<String>,
+}
+
+/// Sorted snapshot of every tracked `(repo_path, git_blob_oid)` in `HEAD^{tree}`,
+/// loaded once with a single `git ls-tree -r -z` invocation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GitTreeIndex {
+    entries: Vec<(String, String)>,
+}
+
+impl GitTreeIndex {
+    /// Reads all tracked blob `(path, oid)` entries from `tree`.
+    pub(crate) fn from_git(root: &Path, tree: &str) -> Result<Self> {
+        let raw = git::bytes(root, &["ls-tree", "-r", "-z", tree])
+            .with_context(|| format!("listing tracked blobs in git tree {tree}"))?;
+        let text = String::from_utf8(raw).context("git ls-tree output is not UTF-8")?;
+        let mut entries = Vec::new();
+        for record in text.split('\0').filter(|entry| !entry.is_empty()) {
+            let Some((meta, path)) = record.split_once('\t') else {
+                bail!("malformed git ls-tree record: {record:?}");
+            };
+            let mut parts = meta.split_whitespace();
+            let _mode = parts.next();
+            let _kind = parts.next();
+            let Some(oid) = parts.next() else {
+                bail!("malformed git ls-tree metadata: {meta:?}");
+            };
+            entries.push((path.to_owned(), oid.to_owned()));
+        }
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(Self { entries })
+    }
+
+    /// Returns the git blob OID of `path`, if tracked.
+    pub(crate) fn blob(&self, path: &str) -> Option<&str> {
+        self.entries
+            .binary_search_by(|(candidate, _)| candidate.as_str().cmp(path))
+            .ok()
+            .map(|idx| self.entries[idx].1.as_str())
+    }
+
+    /// Iterates every tracked `(path, oid)` equal to or nested inside `prefix`.
+    pub(crate) fn under<'a>(&'a self, prefix: &'a str) -> Vec<(&'a str, &'a str)> {
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let start = self
+            .entries
+            .partition_point(|(path, _)| path.as_str() < trimmed);
+        let mut out = Vec::new();
+        for (path, oid) in &self.entries[start..] {
+            if path == trimmed {
+                out.push((path.as_str(), oid.as_str()));
+            } else if let Some(rest) = path.strip_prefix(trimmed) {
+                if rest.starts_with('/') {
+                    out.push((path.as_str(), oid.as_str()));
+                } else if rest.as_bytes().first().is_some_and(|&byte| byte > b'/') {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Iterates every tracked `(path, oid)` in deterministic sorted order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .map(|(path, oid)| (path.as_str(), oid.as_str()))
+    }
+}
+
+/// Precomputed lookup tables shared across all sub-blocks of a gate invocation
+/// so `RustInputs::reached`, unowned path/directory-prefix indexing, and
+/// `git cat-file --batch` blob reads happen once instead of $O(N^2)$ per crate.
+pub(crate) struct PrecomputedKeyData {
+    missing_dep_info: BTreeMap<String, EvidenceRead>,
+    unowned_index: UnownedLiteralIndex,
+    source_blobs: BTreeMap<String, String>,
+}
+
+impl PrecomputedKeyData {
+    /// Builds all precomputed indexes for `(root, workspace, tree_index, rust_inputs)`
+    /// in a single pass + a single `git cat-file --batch` invocation.
+    pub(crate) fn build(
+        root: &Path,
+        workspace: &WorkspaceMembers,
+        tree_index: &GitTreeIndex,
+        rust_inputs: Option<&RustInputs>,
+    ) -> Result<Self> {
+        let missing_dep_info = rust_inputs
+            .map(|inputs| inputs.reached(workspace, &BTreeSet::new()))
+            .unwrap_or_default();
+        let unowned_index = UnownedLiteralIndex::build(workspace, tree_index);
+        let source_oids: BTreeSet<&str> = if unowned_index.is_empty() {
+            BTreeSet::new()
+        } else {
+            tree_index
+                .iter()
+                .filter(|(path, _)| is_literal_source_path(path))
+                .map(|(_, oid)| oid)
+                .collect()
+        };
+        let source_blobs = git_cat_file_batch(root, &source_oids)?;
+        Ok(Self {
+            missing_dep_info,
+            unowned_index,
+            source_blobs,
+        })
+    }
+}
+
+/// Inverted index over tracked unowned files (excluding `rnd/`) supporting
+/// exact-path, directory-prefix, and file-name literal lookup in $O(\log U)$.
+#[derive(Clone, Debug)]
+struct UnownedLiteralIndex {
+    entries: Vec<(String, String)>,
+    by_exact_path: BTreeMap<String, usize>,
+    by_dir_prefix: BTreeMap<String, Vec<usize>>,
+    by_file_name: BTreeMap<String, Vec<usize>>,
+}
+
+impl UnownedLiteralIndex {
+    fn build(workspace: &WorkspaceMembers, tree_index: &GitTreeIndex) -> Self {
+        let mut entries = Vec::new();
+        let mut by_exact_path = BTreeMap::new();
+        let mut by_dir_prefix: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_file_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+        for (path, oid) in tree_index.iter() {
+            if workspace.owner(path).is_some() || RepoPath::new(path).is_in("rnd") {
+                continue;
+            }
+            let idx = entries.len();
+            entries.push((path.to_owned(), oid.to_owned()));
+            by_exact_path.insert(path.to_owned(), idx);
+
+            let parts: Vec<&str> = path.split('/').collect();
+            if let Some(name) = parts.last() {
+                by_file_name
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+            for end in 1..parts.len() {
+                let folder = parts[..end].join("/");
+                by_dir_prefix.entry(folder).or_default().push(idx);
+            }
+        }
+
+        Self {
+            entries,
+            by_exact_path,
+            by_dir_prefix,
+            by_file_name,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn match_literal(&self, literal: &str, matched: &mut BTreeSet<usize>) {
+        let trimmed = literal.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut exact_or_dir = false;
+        if let Some(&idx) = self.by_exact_path.get(trimmed) {
+            matched.insert(idx);
+            exact_or_dir = true;
+        }
+        if let Some(indices) = self.by_dir_prefix.get(trimmed) {
+            matched.extend(indices.iter().copied());
+            exact_or_dir = true;
+        }
+        if !exact_or_dir && !literal.ends_with('/') {
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if let Some(indices) = self.by_file_name.get(name) {
+                matched.extend(indices.iter().copied());
+            }
+        }
+    }
+}
+
+/// Shared immutable context for computing deterministic content keys across all
+/// sub-blocks of a gate invocation without re-running `git ls-tree` or
+/// `tests_read_elsewhere` per sub-block.
+#[derive(Clone, Copy)]
+pub(crate) struct SubblockKeyContext<'a> {
+    pub(crate) root: &'a Path,
+    /// Full 40-hex commit OID of verified clean `HEAD`.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "carried for clean-HEAD verification and Phase B callers (#4371)"
+        )
+    )]
+    pub(crate) head: &'a str,
+    /// Full 40-hex git tree OID (`HEAD^{tree}`) used as the fail-closed
+    /// fallback whenever required Cargo dep-info is missing.
+    pub(crate) tree: &'a str,
+    pub(crate) tree_index: &'a GitTreeIndex,
+    /// Full 64-hex `xtask::gate::host::host_fingerprint`.
+    pub(crate) host_fingerprint: &'a str,
+    pub(crate) workspace: &'a WorkspaceMembers,
+    /// Cargo dep-info and `rerun-if-changed` inputs (`None` fails closed to
+    /// `HEAD^{tree}` for Rust sub-blocks).
+    pub(crate) rust_inputs: Option<&'a RustInputs>,
+    /// Crates whose `tests/` folder is referenced outside `tests/`
+    /// (`affected::tests_read_elsewhere`, preserving `#2238` everywhere else).
+    pub(crate) tests_read_elsewhere: &'a BTreeSet<String>,
+    /// Optional `GOODFETCH_ORDER_SEED` (hashed only on tiers requiring seeded
+    /// order; omitted on `T2` outside `Layer::Release` per `P12`/`N7`).
+    pub(crate) order_seed: Option<&'a str>,
+    /// Precomputed digest of `target/skipped.txt` (when omitted, read from disk
+    /// under `root/target/skipped.txt`).
+    pub(crate) skipped_txt_digest: Option<&'a str>,
+    /// Precomputed digest of `target/docs-samples/manifest.json` (when omitted,
+    /// read from disk under `root/target/docs-samples/manifest.json`).
+    pub(crate) docs_samples_manifest_digest: Option<&'a str>,
+    /// Precomputed digest of `target/docs-site/build` (when omitted, computed
+    /// from disk under `root/target/docs-site/build`).
+    pub(crate) docs_site_build_digest: Option<&'a str>,
+    /// Optional precomputed per-invocation lookup tables (`PrecomputedKeyData::build`)
+    /// eliminating repeated `RustInputs::reached`, unowned-index builds, and
+    /// `git cat-file --batch` calls across sub-blocks.
+    pub(crate) precomputed: Option<&'a PrecomputedKeyData>,
+}
+
+impl SubblockKeyContext<'_> {
+    /// Builds [`PrecomputedKeyData`] for this context's `(root, workspace,
+    /// tree_index, rust_inputs)`.
+    pub(crate) fn precompute(&self) -> Result<PrecomputedKeyData> {
+        PrecomputedKeyData::build(self.root, self.workspace, self.tree_index, self.rust_inputs)
+    }
+
+    /// Discovers every workspace crate whose `tests/` files are referenced
+    /// outside its own `tests/` folder via [`affected::tests_read_elsewhere`].
+    pub(crate) fn discover_tests_read_elsewhere(
+        root: &Path,
+        workspace: &WorkspaceMembers,
+        tree_index: &GitTreeIndex,
+    ) -> Result<BTreeSet<String>> {
+        let mut tests_paths = Vec::new();
+        for (path, _) in tree_index.iter() {
+            let repo_path = RepoPath::new(path);
+            if workspace.tests_owner(&repo_path).is_some() {
+                tests_paths.push(repo_path);
+            }
+        }
+        let reached = affected::tests_read_elsewhere(root, workspace, &tests_paths)?;
+        Ok(reached.into_keys().collect())
+    }
+}
+
+/// Output of [`compute_subblock_key_detailed`], exposing whether missing Cargo
+/// dep-info forced a fail-closed `HEAD^{tree}` pin (disallowing cross-commit
+/// reuse while still permitting same-commit resume).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComputedSubblockKey {
+    pub(crate) subblock_id: SubblockId,
+    pub(crate) content_key: ContentKey,
+    pub(crate) pinned_to_tree: bool,
+    pub(crate) pin_reason: Option<String>,
+}
+
+/// Computes the pure deterministic SHA-256 [`ContentKey`] for `spec` under `ctx`.
+///
+/// Fails closed to pinning `HEAD^{tree}` whenever a Rust sub-block (or any
+/// transitive dependency crate it relies on) lacks required Cargo dep-info, so
+/// missing dep-info can never cause a cross-commit false cache hit.
+pub(crate) fn compute_subblock_key(
+    ctx: &SubblockKeyContext<'_>,
+    spec: &SubblockSpec,
+) -> Result<ContentKey> {
+    Ok(compute_subblock_key_detailed(ctx, spec)?.content_key)
+}
+
+/// Computes the deterministic [`ContentKey`] together with fail-closed
+/// dep-info pin metadata for observability and caching policy decisions.
+pub(crate) fn compute_subblock_key_detailed(
+    ctx: &SubblockKeyContext<'_>,
+    spec: &SubblockSpec,
+) -> Result<ComputedSubblockKey> {
+    ensure!(
+        !ctx.host_fingerprint.trim().is_empty(),
+        "subblock content key requires a non-empty host_fingerprint"
+    );
+    ensure!(
+        !ctx.tree.trim().is_empty(),
+        "subblock content key requires a non-empty git tree OID"
+    );
+
+    let subblock_id = spec.kind.subblock_id()?;
+    let mut hasher = Sha256::new();
+    hasher.update(CONTENT_KEY_DOMAIN);
+
+    hash_common_envelope(ctx, &mut hasher, spec, &subblock_id)?;
+
+    let mut pin_reason: Option<String> = None;
+    hash_kind_inputs(ctx, &mut hasher, spec, &mut pin_reason)?;
+
+    let pinned_to_tree = pin_reason.is_some();
+    if let Some(reason) = &pin_reason {
+        hash_field(&mut hasher, "fail_closed_tree", ctx.tree);
+        hash_field(&mut hasher, "fail_closed_reason", reason);
+    }
+
+    let content_key = ContentKey(format!("{:x}", hasher.finalize()));
+    Ok(ComputedSubblockKey {
+        subblock_id,
+        content_key,
+        pinned_to_tree,
+        pin_reason,
+    })
+}
+
+fn hash_common_envelope(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    spec: &SubblockSpec,
+    subblock_id: &SubblockId,
+) -> Result<()> {
+    hash_field(hasher, "step", &spec.step);
+    hash_field(hasher, "subblock_id", subblock_id.as_str());
+    hash_field(hasher, "runner", spec.kind.runner_name());
+    hash_field(hasher, "suite", spec.suite.as_str());
+    hash_field(hasher, "layer", spec.layer.name());
+    hash_opt_field(hasher, "nextest_profile", spec.nextest_profile.as_deref());
+    hash_opt_field(hasher, "cargo_profile", spec.cargo_profile.as_deref());
+    if spec.step == "t2-suite" || spec.suite == SubblockSuite::T2 {
+        hash_opt_field(
+            hasher,
+            "vitest_t2_tags_filter",
+            spec.vitest_t2_tags_filter.as_deref(),
+        );
+    }
+    if let Some(tier) = spec.kind.stress_tier() {
+        hash_field(hasher, "stress_tier", tier.as_str());
+    }
+    hash_field(hasher, "host_fingerprint", ctx.host_fingerprint);
+
+    for path in SHARED_HARNESS_INPUTS {
+        hash_tree_path(hasher, "shared", ctx.tree_index, path);
+    }
+    if includes_known_failures(spec) {
+        hash_tree_path(
+            hasher,
+            "known_failures",
+            ctx.tree_index,
+            "ci/known-failures.toml",
+        );
+    }
+    if spec.kind.owns_xtask() {
+        hash_tree_path(hasher, "xtask_all", ctx.tree_index, "xtask");
+    } else {
+        for path in XTASK_RUNNER_INPUTS {
+            hash_tree_path(hasher, "xtask_runner", ctx.tree_index, path);
+        }
+    }
+    if spec.kind.uses_nextest_skipped() {
+        let skipped = resolve_file_digest(ctx.root, "target/skipped.txt", ctx.skipped_txt_digest)?;
+        hash_field(hasher, "skipped_txt", &skipped);
+    }
+    Ok(())
+}
+
+fn hash_kind_inputs(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    match &spec.kind {
+        SubblockKind::Nextest { krate }
+        | SubblockKind::T3Nextest { krate }
+        | SubblockKind::T3Docker { krate } => {
+            hash_rust_subblock(ctx, hasher, krate, false, spec, pin_reason)?;
+        }
+        SubblockKind::Rustdoc { krate } => {
+            hash_rust_subblock(ctx, hasher, krate, true, spec, pin_reason)?;
+        }
+        SubblockKind::Vitest { package } | SubblockKind::T3Vitest { package } => {
+            hash_vitest_subblock(ctx, hasher, package.as_deref(), spec)?;
+        }
+        SubblockKind::Playwright { package } | SubblockKind::T3Playwright { package } => {
+            hash_playwright_subblock(ctx, hasher, package.as_deref(), spec)?;
+        }
+        SubblockKind::Pytest { package } | SubblockKind::T3Pytest { package } => {
+            hash_pytest_subblock(ctx, hasher, package.as_deref(), spec)?;
+        }
+        SubblockKind::Smoke {
+            runner,
+            selection_lines,
+            owning_members,
+        } => {
+            hash_smoke_subblock(
+                ctx,
+                hasher,
+                *runner,
+                selection_lines,
+                owning_members,
+                spec,
+                pin_reason,
+            )?;
+        }
+        SubblockKind::Stress {
+            runner,
+            member,
+            selected_tests,
+            ..
+        } => {
+            hash_stress_subblock(
+                ctx,
+                hasher,
+                *runner,
+                member,
+                selected_tests,
+                spec,
+                pin_reason,
+            )?;
+        }
+        SubblockKind::T3Journeys {
+            runner,
+            owning_members,
+        } => {
+            hash_journeys_like_subblock(
+                ctx,
+                hasher,
+                *runner,
+                owning_members,
+                &[],
+                spec,
+                pin_reason,
+            )?;
+        }
+        SubblockKind::T3Conformance {
+            runner,
+            owning_members,
+        } => {
+            hash_tree_path(hasher, "conformance", ctx.tree_index, "conformance");
+            hash_journeys_like_subblock(
+                ctx,
+                hasher,
+                *runner,
+                owning_members,
+                &[],
+                spec,
+                pin_reason,
+            )?;
+        }
+        SubblockKind::T3Visual => {
+            hash_t3_visual_subblock(ctx, hasher, spec)?;
+        }
+        SubblockKind::T3LintDocs => {
+            hash_t3_lint_docs_subblock(ctx, hasher);
+        }
+    }
+    Ok(())
+}
+
+fn hash_t3_visual_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    spec: &SubblockSpec,
+) -> Result<()> {
+    hash_tree_path(hasher, "visual", ctx.tree_index, "ci/visual");
+    for path in ctx.workspace.job_input_paths(Job::Visual) {
+        hash_tree_path(hasher, "visual_job", ctx.tree_index, &path);
+    }
+    hash_playwright_common(ctx, hasher)?;
+    hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+    Ok(())
+}
+
+fn hash_t3_lint_docs_subblock(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256) {
+    for path in [
+        "docs",
+        "website",
+        "TESTING.md",
+        "GLOSSARY.md",
+        "STYLE.md",
+        "xtask/modules.toml",
+        ".config/nextest.toml",
+    ] {
+        hash_tree_path(hasher, "lint_docs", ctx.tree_index, path);
+    }
+}
+
+/// Whether `ci/known-failures.toml` influences this sub-block (`t2-suite`,
+/// `smoke-journeys`, `stress:t2`).
+fn includes_known_failures(spec: &SubblockSpec) -> bool {
+    spec.step == "t2-suite"
+        || spec.step == "smoke-journeys"
+        || matches!(spec.kind, SubblockKind::Smoke { .. })
+        || matches!(
+            spec.kind,
+            SubblockKind::Stress {
+                tier: StressTier::T2,
+                ..
+            }
+        )
+        || spec.suite == SubblockSuite::T2
+}
+
+/// Whether a TS/Python sub-block hashes `GOODFETCH_ORDER_SEED`:
+/// - `Form::T2` (`SubblockSuite::T2`) outside `Layer::Release`: seedless (`P12`/`N7`)
+/// - `Quick`, `PreMerge`, `T3`, `Release`, or `Layer::Release`: seeded
+/// - `Stress` on shuffled runners (Vitest/Playwright/pytest): seeded
+fn requires_order_seed(spec: &SubblockSpec, is_shuffled_runner: bool) -> bool {
+    if !is_shuffled_runner {
+        return false;
+    }
+    if matches!(spec.kind, SubblockKind::Stress { .. }) {
+        return true;
+    }
+    if spec.layer == Layer::Release {
+        return true;
+    }
+    !matches!(spec.suite, SubblockSuite::T2)
+}
+
+fn hash_order_seed_if_needed(
+    hasher: &mut Sha256,
+    order_seed: Option<&str>,
+    spec: &SubblockSpec,
+    is_shuffled_runner: bool,
+) {
+    if requires_order_seed(spec, is_shuffled_runner) {
+        hash_opt_field(hasher, "order_seed", order_seed);
+    }
+}
+
+/// Hashes a Rust crate sub-block (`nextest:<crate>`, `rustdoc:<crate>`,
+/// `t3-nextest:<crate>`, `t3-docker:<crate>`).
+fn hash_rust_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    krate: &str,
+    is_rustdoc: bool,
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    let crate_folder = ctx.workspace.folder(krate);
+    if let Some(folder) = &crate_folder {
+        hash_tree_path(hasher, "own_crate", ctx.tree_index, folder);
+    } else {
+        set_pin(
+            pin_reason,
+            format!("unknown workspace crate `{krate}` cannot resolve folder"),
+        );
+    }
+
+    // Transitive Cargo dependency closure (normal + build + dev + runs executables'
+    // built_from closure) + workspace-hack crates.
+    let mut dep_crates = ctx.workspace.transitive_dependency_crates(krate);
+    let all_crates = ctx.workspace.crate_names();
+    for hack in WORKSPACE_HACK_CRATES {
+        if all_crates.contains(hack) {
+            dep_crates.insert(hack.to_owned());
+        }
+    }
+
+    let mut hashed_crate_folders = BTreeSet::new();
+    let mut literal_folders: Vec<(String, bool)> = Vec::new();
+    if let Some(folder) = &crate_folder {
+        hashed_crate_folders.insert(folder.clone());
+        literal_folders.push((folder.clone(), true));
+    }
+
+    for dep in &dep_crates {
+        if dep == krate {
+            continue;
+        }
+        if let Some(dep_folder) = ctx.workspace.folder(dep) {
+            hashed_crate_folders.insert(dep_folder.clone());
+            let include_tests = ctx.tests_read_elsewhere.contains(dep);
+            literal_folders.push((dep_folder.clone(), include_tests));
+            hash_crate_folder(
+                hasher,
+                "dep_crate",
+                ctx.tree_index,
+                &dep_folder,
+                include_tests,
+            );
+        }
+    }
+
+    // Non-Rust folders declared via `[package.metadata.goodfetch] reads` and
+    // their runtime transitive packages.
+    for folder in ctx.workspace.transitive_dependency_folders(krate) {
+        if !hashed_crate_folders.contains(&folder) {
+            hash_tree_path(hasher, "reads_pkg", ctx.tree_index, &folder);
+            literal_folders.push((folder, true));
+        }
+    }
+
+    // Cargo dep-info + rerun-if-changed (fail-closed to HEAD^{tree} when missing).
+    hash_rust_dep_info(
+        ctx,
+        hasher,
+        krate,
+        crate_folder.as_deref(),
+        &dep_crates,
+        pin_reason,
+    );
+
+    // String-literal unowned file readers inside the crate and its transitive
+    // dependency folders (reading committed git blobs, never dirty disk).
+    hash_literal_readers(ctx, hasher, &literal_folders)?;
+
+    // `docs-samples` manifest digest for Product crates (`goodfetch-collie` /
+    // `goodfetch-foxhound`).
+    if is_product_rust_crate(krate) {
+        let manifest_digest = resolve_file_digest(
+            ctx.root,
+            "target/docs-samples/manifest.json",
+            ctx.docs_samples_manifest_digest,
+        )?;
+        hash_field(hasher, "docs_samples_manifest", &manifest_digest);
+    }
+
+    if is_rustdoc {
+        hash_opt_field(
+            hasher,
+            "docs_samples_expected_products",
+            spec.docs_samples_expected_products.as_deref(),
+        );
+    }
+
+    Ok(())
+}
+
+fn is_product_rust_crate(krate: &str) -> bool {
+    krate == crate::products::COLLIE.package || krate == crate::products::FOXHOUND.package
+}
+
+/// Hashes Cargo dep-info files outside `<crate_folder>` for `krate` and its
+/// transitive dependency crates; sets `pin_reason` fail-closed whenever dep-info
+/// is absent or incomplete.
+fn hash_rust_dep_info(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    krate: &str,
+    own_folder: Option<&str>,
+    dep_crates: &BTreeSet<String>,
+    pin_reason: &mut Option<String>,
+) {
+    let Some(rust_inputs) = ctx.rust_inputs else {
+        set_pin(
+            pin_reason,
+            format!("missing Cargo dep-info for `{krate}` (no RustInputs loaded)"),
+        );
+        return;
+    };
+
+    // Calling `reached` with an empty changed set returns ONLY crates that have
+    // missing dep-info (either none at all, or a required test target missing).
+    let owned_missing_map;
+    let missing_map = if let Some(pre) = ctx.precomputed {
+        &pre.missing_dep_info
+    } else {
+        owned_missing_map = rust_inputs.reached(ctx.workspace, &BTreeSet::new());
+        &owned_missing_map
+    };
+    if let Some(read) = missing_map.get(krate)
+        && read.missing_dep_info
+    {
+        set_pin(
+            pin_reason,
+            format!("missing Cargo dep-info for `{krate}`: {}", read.why),
+        );
+        return;
+    }
+
+    let mut external_paths: BTreeSet<&str> = BTreeSet::new();
+    let own_prefix = own_folder.map(RepoPath::new);
+
+    if let Some(inputs) = rust_inputs.crate_inputs(krate) {
+        for path in inputs {
+            if own_prefix
+                .as_ref()
+                .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
+            {
+                external_paths.insert(path.as_str());
+            }
+        }
+    }
+    if let Some(inputs) = rust_inputs.test_inputs(krate) {
+        for path in inputs {
+            if own_prefix
+                .as_ref()
+                .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
+            {
+                external_paths.insert(path.as_str());
+            }
+        }
+    }
+
+    for dep in dep_crates {
+        if dep == krate {
+            continue;
+        }
+        let Some(dep_inputs) = rust_inputs.crate_inputs(dep) else {
+            // A dependency crate that wasn't built or has no lib dep-info fails closed.
+            if !WORKSPACE_HACK_CRATES.contains(&dep.as_str()) {
+                set_pin(
+                    pin_reason,
+                    format!(
+                        "missing Cargo dep-info for transitive dependency `{dep}` of `{krate}`"
+                    ),
+                );
+                return;
+            }
+            continue;
+        };
+        let dep_folder = ctx.workspace.folder(dep).map(RepoPath::new);
+        for path in dep_inputs {
+            if dep_folder
+                .as_ref()
+                .is_none_or(|prefix| !RepoPath::new(path.as_str()).is_in(prefix.as_str()))
+            {
+                external_paths.insert(path.as_str());
+            }
+        }
+    }
+
+    for path in external_paths {
+        if let Some(oid) = ctx.tree_index.blob(path) {
+            hash_kv(hasher, "dep_info_blob", path, oid);
+        } else {
+            // Generated or untracked file read by build/test: hash its disk
+            // digest if present, or mark absent.
+            let full = ctx.root.join(path);
+            if let Ok(bytes) = std::fs::read(&full) {
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                hash_kv(hasher, "dep_info_disk", path, &digest);
+            } else {
+                hash_kv(hasher, "dep_info_absent", path, "absent");
+            }
+        }
+    }
+}
+
+fn hash_vitest_common(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256) {
+    for path in [
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "package.json",
+        "vitest.config.ts",
+    ] {
+        hash_tree_path(hasher, "vitest_cfg", ctx.tree_index, path);
+    }
+    hash_root_matching(hasher, "tsconfig", ctx.tree_index, |path| {
+        !path.contains('/')
+            && path.starts_with("tsconfig")
+            && Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    });
+    hash_root_matching(hasher, "vitest_cfg_extra", ctx.tree_index, |path| {
+        !path.contains('/') && path.starts_with("vitest.config.") && path != "vitest.config.ts"
+    });
+}
+
+fn hash_vitest_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    package: Option<&str>,
+    spec: &SubblockSpec,
+) -> Result<()> {
+    hash_vitest_common(ctx, hasher);
+    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".test.")?;
+
+    if let Some(pkg) = package {
+        let bare = strip_runner_prefix(pkg);
+        if matches!(bare, "sdks/typescript/collie" | "sdks/typescript/foxhound") {
+            let manifest_digest = resolve_file_digest(
+                ctx.root,
+                "target/docs-samples/manifest.json",
+                ctx.docs_samples_manifest_digest,
+            )?;
+            hash_field(hasher, "docs_samples_manifest", &manifest_digest);
+        }
+    }
+
+    hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+    Ok(())
+}
+
+fn hash_playwright_common(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256) -> Result<()> {
+    for path in [
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "package.json",
+        "playwright.config.ts",
+        "ci/visual/image.toml",
+    ] {
+        hash_tree_path(hasher, "playwright_cfg", ctx.tree_index, path);
+    }
+    super::docs_axe::hash_playwright_browsers_json(ctx.root, hasher)?;
+    Ok(())
+}
+
+fn hash_playwright_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    package: Option<&str>,
+    spec: &SubblockSpec,
+) -> Result<()> {
+    hash_playwright_common(ctx, hasher)?;
+    hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".spec.")?;
+
+    if package.map(strip_runner_prefix) == Some("website") {
+        let build_digest = match ctx.docs_site_build_digest {
+            Some(digest) => digest.to_owned(),
+            None => digest_directory_if_present(&ctx.root.join("target/docs-site/build"))?,
+        };
+        hash_field(hasher, "docs_site_build", &build_digest);
+        hash_opt_field(
+            hasher,
+            "docs_axe_separate",
+            spec.docs_axe_separate.as_deref(),
+        );
+        hash_opt_field(
+            hasher,
+            "docs_links_separate",
+            spec.docs_links_separate.as_deref(),
+        );
+    }
+
+    hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+    Ok(())
+}
+
+fn hash_pytest_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    package: Option<&str>,
+    spec: &SubblockSpec,
+) -> Result<()> {
+    for path in ["uv.lock", "pyproject.toml"] {
+        hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, path);
+    }
+    hash_ancestor_conftest_files(ctx.tree_index, hasher, package);
+    hash_non_rust_member_closure(ctx, hasher, package, "pytest:", ".py")?;
+
+    if let Some(pkg) = package {
+        let bare = strip_runner_prefix(pkg);
+        if matches!(bare, "sdks/python/collie" | "sdks/python/foxhound") {
+            let manifest_digest = resolve_file_digest(
+                ctx.root,
+                "target/docs-samples/manifest.json",
+                ctx.docs_samples_manifest_digest,
+            )?;
+            hash_field(hasher, "docs_samples_manifest", &manifest_digest);
+        }
+    }
+
+    hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+    Ok(())
+}
+
+/// Hashes `<pkg>` + transitive workspace packages + `loaded_by_every_run` +
+/// `Package::runs` Rust executable `built_from` closures (excluding `tests/`
+/// unless `tests_read_elsewhere`) + string-literal unowned readers.
+fn hash_non_rust_member_closure(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    package: Option<&str>,
+    prefix_hint: &str,
+    unowned_marker: &str,
+) -> Result<()> {
+    let Some(pkg) = package else {
+        // Unowned tests: hash all tracked unowned files in matching test trees
+        // (including sibling unowned helpers), plus every workspace member of
+        // that ecosystem with its `transitive_dependency_folders` (including
+        // `loaded_by_every_run`), `transitive_dependency_crates` (`runs`
+        // closures), and string-literal unowned readers.
+        let mut unowned_test_dirs = BTreeSet::new();
+        for (path, oid) in ctx.tree_index.iter() {
+            if ctx.workspace.owner(path).is_none()
+                && !RepoPath::new(path).is_in("rnd")
+                && path.contains(unowned_marker)
+            {
+                hash_kv(hasher, "unowned_test", path, oid);
+                if let Some((parent, _)) = path.rsplit_once('/')
+                    && !parent.is_empty()
+                {
+                    unowned_test_dirs.insert(parent.to_owned());
+                }
+            }
+        }
+        let mut literal_folders: Vec<(String, bool)> = Vec::new();
+        for dir in &unowned_test_dirs {
+            for (path, oid) in ctx.tree_index.under(dir) {
+                if ctx.workspace.owner(path).is_none() && !RepoPath::new(path).is_in("rnd") {
+                    hash_kv(hasher, "unowned_tree_file", path, oid);
+                }
+            }
+            literal_folders.push((dir.clone(), true));
+        }
+
+        let target_kind = if prefix_hint == "pytest:" {
+            affected::Kind::Python
+        } else {
+            affected::Kind::TypeScript
+        };
+        let mut all_crate_deps = BTreeSet::new();
+        let mut all_pkg_folders = BTreeSet::new();
+        for (member, kind) in ctx.workspace.all() {
+            if kind != target_kind {
+                continue;
+            }
+            all_crate_deps.extend(ctx.workspace.transitive_dependency_crates(&member));
+            all_pkg_folders.extend(ctx.workspace.transitive_dependency_folders(&member));
+        }
+
+        let mut crate_folders = BTreeSet::new();
+        for dep in &all_crate_deps {
+            if let Some(folder) = ctx.workspace.folder(dep) {
+                crate_folders.insert(folder.clone());
+                let include_tests = ctx.tests_read_elsewhere.contains(dep);
+                literal_folders.push((folder.clone(), include_tests));
+                hash_crate_folder(
+                    hasher,
+                    "unowned_runs_crate",
+                    ctx.tree_index,
+                    &folder,
+                    include_tests,
+                );
+            }
+        }
+        for folder in &all_pkg_folders {
+            if !crate_folders.contains(folder) {
+                hash_tree_path(hasher, "unowned_pkg_closure", ctx.tree_index, folder);
+                literal_folders.push((folder.clone(), true));
+            }
+        }
+        hash_literal_readers(ctx, hasher, &literal_folders)?;
+        return Ok(());
+    };
+
+    let qualified = resolve_member_key(ctx.workspace, pkg, prefix_hint);
+    let crate_deps = ctx.workspace.transitive_dependency_crates(&qualified);
+    let mut crate_folders = BTreeSet::new();
+    let mut literal_folders: Vec<(String, bool)> = Vec::new();
+    for dep in &crate_deps {
+        if let Some(folder) = ctx.workspace.folder(dep) {
+            crate_folders.insert(folder.clone());
+            let include_tests = ctx.tests_read_elsewhere.contains(dep);
+            literal_folders.push((folder.clone(), include_tests));
+            hash_crate_folder(hasher, "runs_crate", ctx.tree_index, &folder, include_tests);
+        }
+    }
+
+    let folders = ctx.workspace.transitive_dependency_folders(&qualified);
+    let bare = strip_runner_prefix(pkg);
+    if folders.is_empty() {
+        hash_tree_path(hasher, "pkg_direct", ctx.tree_index, bare);
+        literal_folders.push((bare.to_owned(), true));
+    } else {
+        for folder in &folders {
+            if !crate_folders.contains(folder) {
+                hash_tree_path(hasher, "pkg_closure", ctx.tree_index, folder);
+                literal_folders.push((folder.clone(), true));
+            }
+        }
+    }
+
+    hash_literal_readers(ctx, hasher, &literal_folders)
+}
+
+fn hash_smoke_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    runner: Runner,
+    selection_lines: &[String],
+    owning_members: &BTreeSet<String>,
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    hash_journeys_like_subblock(
+        ctx,
+        hasher,
+        runner,
+        owning_members,
+        selection_lines,
+        spec,
+        pin_reason,
+    )
+}
+
+fn hash_journeys_like_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    runner: Runner,
+    owning_members: &BTreeSet<String>,
+    selection_lines: &[String],
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    let mut sorted_lines = selection_lines.to_vec();
+    sorted_lines.sort();
+    sorted_lines.dedup();
+    for line in &sorted_lines {
+        hash_field(hasher, "selection_line", line);
+    }
+
+    // `goodfetch-protocol` journeys catalog.
+    if let Some(proto_folder) = ctx.workspace.folder("goodfetch-protocol") {
+        hash_crate_folder(
+            hasher,
+            "journeys_catalog",
+            ctx.tree_index,
+            &proto_folder,
+            ctx.tests_read_elsewhere.contains("goodfetch-protocol"),
+        );
+    } else {
+        hash_tree_path(
+            hasher,
+            "journeys_catalog",
+            ctx.tree_index,
+            "crates/goodfetch-protocol",
+        );
+    }
+
+    // All 6 core test-tools executables' transitive `built_from` closures.
+    let mut tool_crates = BTreeSet::new();
+    for tool_crate in SMOKE_TEST_TOOL_CRATES {
+        tool_crates.extend(ctx.workspace.transitive_dependency_crates(tool_crate));
+    }
+    for krate in &tool_crates {
+        if let Some(folder) = ctx.workspace.folder(krate) {
+            let include_tests = ctx.tests_read_elsewhere.contains(krate);
+            hash_crate_folder(hasher, "test_tool", ctx.tree_index, &folder, include_tests);
+        }
+    }
+
+    // Every owning member of selected smoke/journey tests.
+    for member in owning_members {
+        match ctx.workspace.kind(member) {
+            Some(affected::Kind::Crate) => {
+                hash_rust_subblock(ctx, hasher, member, false, spec, pin_reason)?;
+            }
+            Some(affected::Kind::TypeScript) => {
+                hash_non_rust_member_closure(ctx, hasher, Some(member), "ts:", ".test.")?;
+            }
+            Some(affected::Kind::Python) => {
+                hash_non_rust_member_closure(ctx, hasher, Some(member), "pytest:", ".py")?;
+            }
+            None => {
+                hash_tree_path(
+                    hasher,
+                    "smoke_owner_direct",
+                    ctx.tree_index,
+                    strip_runner_prefix(member),
+                );
+            }
+        }
+    }
+
+    match runner {
+        Runner::Nextest => {}
+        Runner::Vitest => {
+            hash_vitest_common(ctx, hasher);
+            hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+        }
+        Runner::Playwright => {
+            hash_playwright_common(ctx, hasher)?;
+            hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+        }
+        Runner::Pytest => {
+            hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, "uv.lock");
+            hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, "pyproject.toml");
+            hash_ancestor_conftest_files(ctx.tree_index, hasher, None);
+            for member in owning_members {
+                if ctx.workspace.kind(member) == Some(affected::Kind::Python) {
+                    hash_ancestor_conftest_files(ctx.tree_index, hasher, Some(member));
+                }
+            }
+            hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
+        }
+    }
+
+    Ok(())
+}
+
+fn hash_stress_subblock(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    runner: Runner,
+    member: &str,
+    selected_tests: &[(u32, String)],
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    let mut sorted = selected_tests.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for (count, test_id) in &sorted {
+        hash_kv(hasher, "stress_test", &count.to_string(), test_id);
+    }
+
+    match runner {
+        Runner::Nextest => {
+            hash_rust_subblock(
+                ctx,
+                hasher,
+                strip_runner_prefix(member),
+                false,
+                spec,
+                pin_reason,
+            )?;
+        }
+        Runner::Vitest => {
+            hash_vitest_subblock(ctx, hasher, Some(member), spec)?;
+        }
+        Runner::Playwright => {
+            hash_playwright_subblock(ctx, hasher, Some(member), spec)?;
+        }
+        Runner::Pytest => {
+            hash_pytest_subblock(ctx, hasher, Some(member), spec)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_member_key(workspace: &WorkspaceMembers, member: &str, prefix_hint: &str) -> String {
+    if workspace.kind(member).is_some() {
+        return member.to_owned();
+    }
+    let prefixed = format!("{prefix_hint}{member}");
+    if workspace.kind(&prefixed).is_some() {
+        return prefixed;
+    }
+    member.to_owned()
+}
+
+/// Hashes all tracked blobs in `folder`, excluding `<folder>/tests/` unless
+/// `include_tests` is true (`#2238`).
+fn hash_crate_folder(
+    hasher: &mut Sha256,
+    tag: &str,
+    index: &GitTreeIndex,
+    folder: &str,
+    include_tests: bool,
+) {
+    let trimmed = folder.trim_end_matches('/');
+    let tests_prefix = format!("{trimmed}/tests/");
+    let blobs = index.under(trimmed);
+    if blobs.is_empty() {
+        hash_kv(hasher, tag, trimmed, "absent");
+        return;
+    }
+    for (path, oid) in blobs {
+        if !include_tests && (path.starts_with(&tests_prefix) || path == format!("{trimmed}/tests"))
+        {
+            continue;
+        }
+        hash_kv(hasher, tag, path, oid);
+    }
+}
+
+/// Hashes root `conftest.py` and every tracked ancestor `conftest.py` along
+/// `package`'s directory chain.
+fn hash_ancestor_conftest_files(index: &GitTreeIndex, hasher: &mut Sha256, package: Option<&str>) {
+    let mut candidates = BTreeSet::new();
+    candidates.insert("conftest.py".to_owned());
+    if let Some(pkg) = package {
+        let bare = strip_runner_prefix(pkg).trim_end_matches('/');
+        let mut prefix = String::new();
+        for segment in bare.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
+            candidates.insert(format!("{prefix}/conftest.py"));
+        }
+    }
+    for candidate in candidates {
+        hash_tree_path(hasher, "conftest", index, &candidate);
+    }
+}
+
+fn is_literal_source_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| LITERAL_SOURCE_EXTENSIONS.contains(&ext))
+}
+
+/// Scans committed source blobs inside `folders` (each paired with whether its
+/// `tests/` subfolder is included) for string literals naming any tracked
+/// unowned file or directory prefix in `ctx.tree_index`, and hashes the git
+/// blob OID of each matched unowned file.
+fn hash_literal_readers(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    folders: &[(String, bool)],
+) -> Result<()> {
+    let owned_index;
+    let index = if let Some(pre) = ctx.precomputed {
+        &pre.unowned_index
+    } else {
+        owned_index = UnownedLiteralIndex::build(ctx.workspace, ctx.tree_index);
+        &owned_index
+    };
+    if index.is_empty() || folders.is_empty() {
+        return Ok(());
+    }
+
+    let mut source_files: Vec<(&str, &str, &str)> = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut needed_oids = BTreeSet::new();
+    for (folder, include_tests) in folders {
+        let trimmed = folder.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tests_prefix = format!("{trimmed}/tests/");
+        let tests_exact = format!("{trimmed}/tests");
+        for (path, oid) in ctx.tree_index.under(trimmed) {
+            if !*include_tests && (path.starts_with(&tests_prefix) || path == tests_exact) {
+                continue;
+            }
+            let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !LITERAL_SOURCE_EXTENSIONS.contains(&ext) {
+                continue;
+            }
+            if seen_paths.insert(path) {
+                source_files.push((path, oid, ext));
+                if ctx.precomputed.is_none() {
+                    needed_oids.insert(oid);
+                }
+            }
+        }
+    }
+    if source_files.is_empty() {
+        return Ok(());
+    }
+
+    let owned_blobs;
+    let blobs = if let Some(pre) = ctx.precomputed {
+        &pre.source_blobs
+    } else {
+        owned_blobs = git_cat_file_batch(ctx.root, &needed_oids)?;
+        &owned_blobs
+    };
+
+    let mut matched_indices = BTreeSet::new();
+    let mut literals = Vec::new();
+    for (_, oid, ext) in source_files {
+        let Some(text) = blobs.get(oid) else {
+            continue;
+        };
+        let markers: &[&str] = if ext == "py" {
+            &["#"]
+        } else {
+            &["//", "/*", "*"]
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if markers.iter().any(|marker| trimmed.starts_with(marker)) {
+                continue;
+            }
+            literals.clear();
+            extract_quoted_literals(line, ext, &mut literals);
+            for lit in &literals {
+                index.match_literal(lit, &mut matched_indices);
+            }
+        }
+    }
+
+    for idx in matched_indices {
+        let (path, oid) = &index.entries[idx];
+        hash_kv(hasher, "literal_read", path, oid);
+    }
+    Ok(())
+}
+
+/// Extracts quoted string literal contents from one source line using
+/// extension-aware delimiters (avoiding Rust `'a` lifetime false splits).
+fn extract_quoted_literals(line: &str, ext: &str, out: &mut Vec<String>) {
+    let quotes: &[u8] = match ext {
+        "rs" => b"\"",
+        "py" => b"\"'",
+        _ => b"\"'`",
+    };
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quotes.contains(&byte) {
+            let delimiter = byte;
+            i += 1;
+            let start = i;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == delimiter {
+                    if let Ok(lit) = std::str::from_utf8(&bytes[start..i])
+                        && !lit.is_empty()
+                    {
+                        out.push(lit.to_owned());
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Reads UTF-8 git blobs for `oids` in a single `git cat-file --batch` call.
+fn git_cat_file_batch(root: &Path, oids: &BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
+    if oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut child = git::command(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning git cat-file --batch")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("taking stdin of git cat-file --batch")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("taking stdout of git cat-file --batch")?;
+
+    let mut blobs = BTreeMap::new();
+    let read_result: Result<()> = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            for oid in oids {
+                writeln!(stdin, "{oid}")?;
+            }
+            drop(stdin);
+            Ok(())
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        loop {
+            header.clear();
+            let n = reader
+                .read_line(&mut header)
+                .context("reading header from git cat-file --batch")?;
+            if n == 0 {
+                break;
+            }
+            let line = header.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            if kind == "missing" {
+                continue;
+            }
+            let Some(size_str) = parts.next() else {
+                bail!("malformed git cat-file --batch header: {line:?}");
+            };
+            let size: usize = size_str
+                .parse()
+                .with_context(|| format!("parsing blob size in {line:?}"))?;
+            let mut buf = vec![0_u8; size];
+            reader
+                .read_exact(&mut buf)
+                .with_context(|| format!("reading {size} bytes for git blob {oid}"))?;
+            let mut trailing = [0_u8; 1];
+            reader
+                .read_exact(&mut trailing)
+                .with_context(|| format!("reading trailing newline for git blob {oid}"))?;
+            if kind == "blob"
+                && let Ok(text) = String::from_utf8(buf)
+            {
+                blobs.insert(oid.to_owned(), text);
+            }
+        }
+
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("git cat-file --batch writer thread panicked"))?
+            .context("writing OIDs to git cat-file --batch")?;
+        Ok(())
+    });
+
+    let output = child
+        .wait_with_output()
+        .context("waiting for git cat-file --batch")?;
+    read_result?;
+    if !output.status.success() {
+        bail!(
+            "git cat-file --batch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(blobs)
+}
+
+fn resolve_file_digest(
+    root: &Path,
+    relative: &str,
+    override_digest: Option<&str>,
+) -> Result<String> {
+    if let Some(digest) = override_digest {
+        return Ok(digest.to_owned());
+    }
+    let path = root.join(relative);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(format!("{:x}", Sha256::digest(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("absent".to_owned()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn digest_directory_if_present(dir: &Path) -> Result<String> {
+    if !dir.is_dir() {
+        return Ok("absent".to_owned());
+    }
+    let mut files = Vec::new();
+    collect_regular_files(dir, dir, &mut files)?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    for (rel, full) in files {
+        let bytes = std::fs::read(&full)
+            .with_context(|| format!("reading built artifact {}", full.display()))?;
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_regular_files(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_regular_files(base, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .with_context(|| format!("stripping {} from {}", base.display(), path.display()))?;
+            let normalized = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((normalized, path));
+        }
+    }
+    Ok(())
+}
+
+fn hash_tree_path(hasher: &mut Sha256, tag: &str, index: &GitTreeIndex, path: &str) {
+    let entries = index.under(path);
+    if entries.is_empty() {
+        hash_kv(hasher, tag, path, "absent");
+        return;
+    }
+    for (entry_path, oid) in entries {
+        hash_kv(hasher, tag, entry_path, oid);
+    }
+}
+
+fn hash_root_matching(
+    hasher: &mut Sha256,
+    tag: &str,
+    index: &GitTreeIndex,
+    predicate: impl Fn(&str) -> bool,
+) {
+    for (path, oid) in index.iter() {
+        if predicate(path) {
+            hash_kv(hasher, tag, path, oid);
+        }
+    }
+}
+
+fn set_pin(slot: &mut Option<String>, reason: String) {
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
+fn hash_field(hasher: &mut Sha256, tag: &str, value: &str) {
+    hasher.update((tag.len() as u64).to_le_bytes());
+    hasher.update(tag.as_bytes());
+    hasher.update(b":");
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+    hasher.update(b"\n");
+}
+
+fn hash_opt_field(hasher: &mut Sha256, tag: &str, value: Option<&str>) {
+    match value {
+        Some(v) => hash_field(hasher, tag, v),
+        None => hash_field(hasher, tag, "<none>"),
+    }
+}
+
+fn hash_kv(hasher: &mut Sha256, tag: &str, key: &str, value: &str) {
+    hasher.update((tag.len() as u64).to_le_bytes());
+    hasher.update(tag.as_bytes());
+    hasher.update(b":");
+    hasher.update((key.len() as u64).to_le_bytes());
+    hasher.update(key.as_bytes());
+    hasher.update(b"=");
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+    hasher.update(b"\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    const HOST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HOST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Creates a minimal real Cargo + pnpm + uv fixture repository with git
+    /// history:
+    /// - `crates/lib-a` (library crate with `src/lib.rs` and `tests/it.rs`)
+    /// - `crates/app-b` (depends on `lib-a`, reads `TESTING.md` literal)
+    /// - `crates/unrelated-c` (independent crate)
+    /// - `crates/tool-bin` (executable crate run by `packages/ts-pkg`)
+    /// - `packages/ts-pkg` (pnpm package running `tool-bin`)
+    /// - `packages/py-pkg` (uv package)
+    fn make_fixture_repo() -> (
+        tempfile::TempDir,
+        WorkspaceMembers,
+        String,
+        String,
+        GitTreeIndex,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write(
+            root,
+            "Cargo.toml",
+            r#"[workspace]
+resolver = "2"
+members = [
+  "crates/lib-a",
+  "crates/app-b",
+  "crates/unrelated-c",
+  "crates/tool-bin",
+]
+"#,
+        );
+        write(
+            root,
+            "crates/lib-a/Cargo.toml",
+            r#"[package]
+name = "lib-a"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn value() -> u32 { 1 }\n",
+        );
+        write(
+            root,
+            "crates/lib-a/tests/it.rs",
+            "#[test]\nfn it_works() { assert_eq!(lib_a::value(), 1); }\n",
+        );
+
+        write(
+            root,
+            "crates/app-b/Cargo.toml",
+            r#"[package]
+name = "app-b"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lib-a = { path = "../lib-a" }
+"#,
+        );
+        write(
+            root,
+            "crates/app-b/src/lib.rs",
+            "pub const DOC: &str = \"TESTING.md\";\npub fn run() -> u32 { lib_a::value() + 1 }\n",
+        );
+
+        write(
+            root,
+            "crates/unrelated-c/Cargo.toml",
+            r#"[package]
+name = "unrelated-c"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(
+            root,
+            "crates/unrelated-c/src/lib.rs",
+            "pub fn other() -> u32 { 42 }\n",
+        );
+
+        write(
+            root,
+            "crates/tool-bin/Cargo.toml",
+            r#"[package]
+name = "tool-bin"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(root, "crates/tool-bin/src/main.rs", "fn main() {}\n");
+
+        write(root, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+        write(root, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write(root, "package.json", r#"{"name":"fixture","private":true}"#);
+        write(root, "vitest.config.ts", "export default {};\n");
+        write(root, "playwright.config.ts", "export default {};\n");
+        write(
+            root,
+            "packages/ts-pkg/package.json",
+            r#"{"name":"@fixture/ts-pkg","version":"0.0.0","goodfetch":{"runs":["tool-bin"]}}"#,
+        );
+        write(
+            root,
+            "packages/ts-pkg/src/index.test.ts",
+            "export const x = 1;\n",
+        );
+
+        write(
+            root,
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"packages/py-pkg\"]\n",
+        );
+        write(root, "uv.lock", "version = 1\n");
+        write(root, "conftest.py", "# root conftest\n");
+        write(
+            root,
+            "packages/py-pkg/pyproject.toml",
+            "[project]\nname = \"py-pkg\"\nversion = \"0.1.0\"\n[tool.goodfetch]\nruns = [\"tool-bin\"]\n",
+        );
+        write(root, "packages/py-pkg/test_ok.py", "def test_ok(): pass\n");
+
+        write(root, "quarantine.toml", "# empty\n");
+        write(root, "ci/known-failures.toml", "# empty\n");
+        write(root, "TESTING.md", "# Testing\n");
+        write(root, "UNRELATED.md", "# Unrelated\n");
+
+        init_and_commit(root);
+        let head = git::line(root, &["rev-parse", "HEAD"]).unwrap();
+        let tree = git::line(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let index = GitTreeIndex::from_git(root, &tree).unwrap();
+        let workspace = WorkspaceMembers::read(OsStr::new("cargo"), root).unwrap();
+        (dir, workspace, head, tree, index)
+    }
+
+    fn write(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn init_and_commit(root: &Path) {
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+    }
+
+    fn commit_all(root: &Path, msg: &str) -> (String, String, GitTreeIndex) {
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", msg]);
+        let head = git::line(root, &["rev-parse", "HEAD"]).unwrap();
+        let tree = git::line(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let index = GitTreeIndex::from_git(root, &tree).unwrap();
+        (head, tree, index)
+    }
+
+    fn run_git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Creates synthetic Cargo dep-info files under `root/target/debug/deps/`
+    /// so `evidence::rust_inputs` sees complete dep-info for all crates.
+    fn write_complete_dep_info(root: &Path, extra_app_b_read: Option<&str>) -> RustInputs {
+        let canonical = std::fs::canonicalize(root).unwrap();
+        let target = canonical.join("target");
+        let deps = target.join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+
+        let lib_a_src = canonical.join("crates/lib-a/src/lib.rs");
+        let lib_a_it = canonical.join("crates/lib-a/tests/it.rs");
+        let app_b_src = canonical.join("crates/app-b/src/lib.rs");
+        let unrelated_src = canonical.join("crates/unrelated-c/src/lib.rs");
+        let tool_src = canonical.join("crates/tool-bin/src/main.rs");
+
+        std::fs::write(
+            deps.join("lib_a-0001.d"),
+            format!("lib_a: {}\n", lib_a_src.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            deps.join("it-0002.d"),
+            format!("it: {}\n", lib_a_it.display()),
+        )
+        .unwrap();
+        let mut app_b_line = format!("app_b: {}", app_b_src.display());
+        if let Some(extra) = extra_app_b_read {
+            app_b_line.push(' ');
+            app_b_line.push_str(&canonical.join(extra).display().to_string());
+        }
+        app_b_line.push('\n');
+        std::fs::write(deps.join("app_b-0003.d"), app_b_line).unwrap();
+        std::fs::write(
+            deps.join("unrelated_c-0004.d"),
+            format!("unrelated_c: {}\n", unrelated_src.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            deps.join("tool_bin-0005.d"),
+            format!("tool_bin: {}\n", tool_src.display()),
+        )
+        .unwrap();
+
+        let members = WorkspaceMembers::read(OsStr::new("cargo"), &canonical).unwrap();
+        super::super::evidence::rust_inputs(&canonical, OsStr::new("cargo"), &target, &members)
+            .unwrap()
+    }
+
+    fn base_rust_spec(krate: &str, suite: SubblockSuite) -> SubblockSpec {
+        SubblockSpec {
+            step: match suite {
+                SubblockSuite::Quick => "quick".to_owned(),
+                SubblockSuite::T2 => "t2-suite".to_owned(),
+                SubblockSuite::PreMerge => "pre-merge".to_owned(),
+                SubblockSuite::T3 => "t3-run".to_owned(),
+                SubblockSuite::Release => "release".to_owned(),
+            },
+            kind: SubblockKind::Nextest {
+                krate: krate.to_owned(),
+            },
+            suite,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        }
+    }
+
+    #[test]
+    fn subblock_id_validates_and_builds_safe_slugs() {
+        let id = SubblockId::parse("vitest:sdks/typescript/collie").unwrap();
+        let slug = id.slug();
+        assert!(!slug.contains('/'));
+        assert!(!slug.contains(':'));
+        assert!(SubblockId::parse("").is_err());
+        assert!(SubblockId::parse("nextest:../escape").is_err());
+        assert!(SubblockId::parse("nextest:bad\tid").is_err());
+
+        let valid_key = ContentKey::parse(HOST_A).unwrap();
+        assert_eq!(valid_key.as_str(), HOST_A);
+        assert!(ContentKey::parse("short").is_err());
+        assert!(ContentKey::parse(&HOST_A.to_ascii_uppercase()).is_err());
+
+        // Exercise canonical IDs across all SubblockKind, SubblockSuite, and StressTier variants.
+        let kinds = [
+            SubblockKind::Rustdoc {
+                krate: "app-b".to_owned(),
+            },
+            SubblockKind::Vitest { package: None },
+            SubblockKind::Playwright { package: None },
+            SubblockKind::Playwright {
+                package: Some("website".to_owned()),
+            },
+            SubblockKind::Pytest { package: None },
+            SubblockKind::T3Nextest {
+                krate: "app-b".to_owned(),
+            },
+            SubblockKind::T3Docker {
+                krate: "app-b".to_owned(),
+            },
+            SubblockKind::T3Vitest { package: None },
+            SubblockKind::T3Playwright { package: None },
+            SubblockKind::T3Pytest { package: None },
+            SubblockKind::T3Journeys {
+                runner: Runner::Nextest,
+                owning_members: BTreeSet::new(),
+            },
+            SubblockKind::T3Conformance {
+                runner: Runner::Nextest,
+                owning_members: BTreeSet::new(),
+            },
+            SubblockKind::T3Visual,
+            SubblockKind::T3LintDocs,
+            SubblockKind::Stress {
+                tier: StressTier::T3,
+                runner: Runner::Nextest,
+                member: "app-b".to_owned(),
+                selected_tests: Vec::new(),
+            },
+        ];
+        for kind in kinds {
+            assert_ne!(kind.subblock_id().unwrap().as_str(), "");
+        }
+        assert_eq!(SubblockSuite::T3.as_str(), "t3");
+        assert_eq!(SubblockSuite::Release.as_str(), "release");
+    }
+
+    fn make_ctx<'a>(
+        root: &'a Path,
+        head: &'a str,
+        tree: &'a str,
+        tree_index: &'a GitTreeIndex,
+        workspace: &'a WorkspaceMembers,
+        rust_inputs: Option<&'a RustInputs>,
+        tests_read_elsewhere: &'a BTreeSet<String>,
+    ) -> SubblockKeyContext<'a> {
+        SubblockKeyContext {
+            root,
+            head,
+            tree,
+            tree_index,
+            host_fingerprint: HOST_A,
+            workspace,
+            rust_inputs,
+            tests_read_elsewhere,
+            order_seed: Some("seed-1"),
+            skipped_txt_digest: Some("none"),
+            docs_samples_manifest_digest: Some("none"),
+            docs_site_build_digest: None,
+            precomputed: None,
+        }
+    }
+
+    #[test]
+    fn rust_key_preserves_2238_and_unrelated_edits_and_respects_tests_read_elsewhere() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+        let empty =
+            SubblockKeyContext::discover_tests_read_elsewhere(root, &workspace, &idx1).unwrap();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let r1 = compute_subblock_key_detailed(&ctx1, &spec).unwrap();
+        assert!(!r1.pinned_to_tree);
+
+        // Unrelated crate + unrelated unowned doc MUST NOT invalidate `app-b`.
+        write(
+            root,
+            "crates/unrelated-c/src/lib.rs",
+            "pub fn other() -> u32 { 99 }\n",
+        );
+        write(root, "UNRELATED.md", "# Changed unrelated doc\n");
+        let (head2, tree2, idx2) = commit_all(root, "edit unrelated");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        assert_eq!(
+            r1.content_key,
+            compute_subblock_key(&ctx2, &spec).unwrap(),
+            "unrelated crate/file edit must preserve ContentKey"
+        );
+
+        // Editing `lib-a/tests/it.rs` preserves `app-b` (#2238) unless flagged.
+        write(
+            root,
+            "crates/lib-a/tests/it.rs",
+            "#[test]\nfn it_works() { assert_eq!(lib_a::value(), 1); /* edited */ }\n",
+        );
+        let (head3, tree3, idx3) = commit_all(root, "edit dep tests only");
+        let ctx3 = SubblockKeyContext {
+            head: &head3,
+            tree: &tree3,
+            tree_index: &idx3,
+            ..ctx2
+        };
+        assert_eq!(
+            r1.content_key,
+            compute_subblock_key(&ctx3, &spec).unwrap(),
+            "dependency tests/-only edit must preserve #2238 ContentKey"
+        );
+
+        let mut flagged = BTreeSet::new();
+        flagged.insert("lib-a".to_owned());
+        let ctx2_flagged = SubblockKeyContext {
+            tests_read_elsewhere: &flagged,
+            ..ctx2
+        };
+        let ctx3_flagged = SubblockKeyContext {
+            tests_read_elsewhere: &flagged,
+            ..ctx3
+        };
+        assert_ne!(
+            compute_subblock_key(&ctx2_flagged, &spec).unwrap(),
+            compute_subblock_key(&ctx3_flagged, &spec).unwrap(),
+            "tests_read_elsewhere must include dependency tests/ in ContentKey"
+        );
+    }
+
+    #[test]
+    fn rust_key_invalidates_on_transitive_dep_src_literal_reader_and_own_src() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let k1 = compute_subblock_key(&ctx1, &spec).unwrap();
+
+        // Transitive dep src edit busts key.
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn value() -> u32 { 2 }\n",
+        );
+        let (head2, tree2, idx2) = commit_all(root, "edit dep src");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        let k2 = compute_subblock_key(&ctx2, &spec).unwrap();
+        assert_ne!(
+            k1, k2,
+            "transitive dependency src edit must bust ContentKey"
+        );
+
+        // Literal-read unowned file edit busts key.
+        write(root, "TESTING.md", "# Updated Testing\n");
+        let (head3, tree3, idx3) = commit_all(root, "edit TESTING.md");
+        let ctx3 = SubblockKeyContext {
+            head: &head3,
+            tree: &tree3,
+            tree_index: &idx3,
+            ..ctx2
+        };
+        let k3 = compute_subblock_key(&ctx3, &spec).unwrap();
+        assert_ne!(
+            k2, k3,
+            "literal-read unowned file edit must bust ContentKey"
+        );
+
+        // Own source edit busts key.
+        write(
+            root,
+            "crates/app-b/src/lib.rs",
+            "pub const DOC: &str = \"TESTING.md\";\npub fn run() -> u32 { lib_a::value() + 2 }\n",
+        );
+        let (head4, tree4, idx4) = commit_all(root, "edit app-b src");
+        let ctx4 = SubblockKeyContext {
+            head: &head4,
+            tree: &tree4,
+            tree_index: &idx4,
+            ..ctx3
+        };
+        assert_ne!(
+            k3,
+            compute_subblock_key(&ctx4, &spec).unwrap(),
+            "own crate edit must bust ContentKey"
+        );
+    }
+
+    #[test]
+    fn missing_dep_info_fails_closed_to_head_tree() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(root, &head1, &tree1, &idx1, &workspace, None, &empty);
+        let r1 = compute_subblock_key_detailed(&ctx1, &spec).unwrap();
+        assert!(
+            r1.pinned_to_tree,
+            "missing RustInputs must pin to HEAD^{{tree}}"
+        );
+
+        write(root, "UNRELATED.md", "# Touched\n");
+        let (head2, tree2, idx2) = commit_all(root, "unrelated commit");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        let r2 = compute_subblock_key_detailed(&ctx2, &spec).unwrap();
+        assert!(r2.pinned_to_tree);
+        assert_ne!(
+            r1.content_key, r2.content_key,
+            "missing dep-info must not reuse across commits"
+        );
+    }
+
+    #[test]
+    fn host_fingerprint_quarantine_and_known_failures_invalidation() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx_a = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let t2_rust = base_rust_spec("app-b", SubblockSuite::T2);
+        let t1_rust = base_rust_spec("app-b", SubblockSuite::Quick);
+        let t3_rust = base_rust_spec("app-b", SubblockSuite::PreMerge);
+
+        let ctx_b = SubblockKeyContext {
+            host_fingerprint: HOST_B,
+            ..ctx_a
+        };
+        assert_ne!(
+            compute_subblock_key(&ctx_a, &t2_rust).unwrap(),
+            compute_subblock_key(&ctx_b, &t2_rust).unwrap(),
+            "host_fingerprint change must bust ContentKey"
+        );
+
+        // `ci/known-failures.toml` edit busts T2, preserves T1 & T3 PreMerge.
+        let k_t2_before = compute_subblock_key(&ctx_a, &t2_rust).unwrap();
+        let k_t1_before = compute_subblock_key(&ctx_a, &t1_rust).unwrap();
+        let k_t3_before = compute_subblock_key(&ctx_a, &t3_rust).unwrap();
+        write(root, "ci/known-failures.toml", "# added known failure\n");
+        let (head2, tree2, idx2) = commit_all(root, "edit known-failures");
+        let ctx_kf = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx_a
+        };
+        assert_ne!(
+            k_t2_before,
+            compute_subblock_key(&ctx_kf, &t2_rust).unwrap(),
+            "known-failures.toml edit must bust T2"
+        );
+        assert_eq!(
+            k_t1_before,
+            compute_subblock_key(&ctx_kf, &t1_rust).unwrap(),
+            "known-failures.toml edit must preserve T1 quick"
+        );
+        assert_eq!(
+            k_t3_before,
+            compute_subblock_key(&ctx_kf, &t3_rust).unwrap(),
+            "known-failures.toml edit must preserve T3 pre-merge"
+        );
+
+        // `quarantine.toml` edit busts all tiers.
+        let k_t1_pre_q = compute_subblock_key(&ctx_kf, &t1_rust).unwrap();
+        write(root, "quarantine.toml", "# quarantined\n");
+        let (head3, tree3, idx3) = commit_all(root, "edit quarantine");
+        let ctx_q = SubblockKeyContext {
+            head: &head3,
+            tree: &tree3,
+            tree_index: &idx3,
+            ..ctx_kf
+        };
+        assert_ne!(
+            k_t1_pre_q,
+            compute_subblock_key(&ctx_q, &t1_rust).unwrap(),
+            "quarantine.toml edit must bust ContentKey"
+        );
+    }
+
+    #[test]
+    fn non_rust_order_seed_and_runs_binary_invalidation() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let vitest_t2 = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Vitest {
+                package: Some("packages/ts-pkg".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: Some("hermetic".to_owned()),
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let vitest_t3 = SubblockSpec {
+            step: "pre-merge".to_owned(),
+            suite: SubblockSuite::PreMerge,
+            ..vitest_t2.clone()
+        };
+        let ctx_seed2 = SubblockKeyContext {
+            order_seed: Some("seed-2"),
+            ..ctx1
+        };
+        assert_eq!(
+            compute_subblock_key(&ctx1, &vitest_t2).unwrap(),
+            compute_subblock_key(&ctx_seed2, &vitest_t2).unwrap(),
+            "Vitest in Form::T2 must stay seedless per P12"
+        );
+        assert_ne!(
+            compute_subblock_key(&ctx1, &vitest_t3).unwrap(),
+            compute_subblock_key(&ctx_seed2, &vitest_t3).unwrap(),
+            "Vitest in Form::All/PreMerge must include GOODFETCH_ORDER_SEED"
+        );
+
+        let py_spec = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Pytest {
+                package: Some("packages/py-pkg".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let ts_before = compute_subblock_key(&ctx1, &vitest_t2).unwrap();
+        let py_before = compute_subblock_key(&ctx1, &py_spec).unwrap();
+        write(
+            root,
+            "crates/tool-bin/src/main.rs",
+            "fn main() { let _ = 1; }\n",
+        );
+        let (head2, tree2, idx2) = commit_all(root, "edit tool-bin");
+        let ctx_tool = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        assert_ne!(
+            ts_before,
+            compute_subblock_key(&ctx_tool, &vitest_t2).unwrap(),
+            "runs binary crate edit must bust Vitest package"
+        );
+        assert_ne!(
+            py_before,
+            compute_subblock_key(&ctx_tool, &py_spec).unwrap(),
+            "runs binary crate edit must bust pytest package"
+        );
+    }
+
+    #[test]
+    fn dep_info_external_file_read_busts_key_when_edited() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, Some("UNRELATED.md"));
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let k1 = compute_subblock_key(&ctx1, &spec).unwrap();
+        write(root, "UNRELATED.md", "# Modified via include_str\n");
+        let (head2, tree2, idx2) = commit_all(root, "edit dep-info file");
+        let ctx2 = SubblockKeyContext {
+            head: &head2,
+            tree: &tree2,
+            tree_index: &idx2,
+            ..ctx1
+        };
+        assert_ne!(
+            k1,
+            compute_subblock_key(&ctx2, &spec).unwrap(),
+            "file listed in Cargo dep-info must bust ContentKey"
+        );
+    }
+
+    #[test]
+    fn smoke_subblock_key_captures_selection_and_is_seedless_for_nextest() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let ctx_seed_b = SubblockKeyContext {
+            order_seed: Some("seed-b"),
+            ..ctx1
+        };
+
+        let mut owners = BTreeSet::new();
+        owners.insert("app-b".to_owned());
+        let smoke1 = SubblockSpec {
+            step: "smoke-journeys".to_owned(),
+            kind: SubblockKind::Smoke {
+                runner: Runner::Nextest,
+                selection_lines: vec!["nextest\tapp-b::it a".to_owned()],
+                owning_members: owners.clone(),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let smoke2 = SubblockSpec {
+            kind: SubblockKind::Smoke {
+                runner: Runner::Nextest,
+                selection_lines: vec![
+                    "nextest\tapp-b::it a".to_owned(),
+                    "nextest\tapp-b::it b".to_owned(),
+                ],
+                owning_members: owners,
+            },
+            ..smoke1.clone()
+        };
+        assert_eq!(
+            compute_subblock_key(&ctx1, &smoke1).unwrap(),
+            compute_subblock_key(&ctx_seed_b, &smoke1).unwrap(),
+            "smoke:nextest must be seedless"
+        );
+        assert_ne!(
+            compute_subblock_key(&ctx1, &smoke1).unwrap(),
+            compute_subblock_key(&ctx1, &smoke2).unwrap(),
+            "smoke selection change must bust ContentKey"
+        );
+    }
+
+    #[test]
+    fn stress_subblock_key_captures_counts_and_shuffled_runner_order_seed() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx1 = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let ctx_seed_b = SubblockKeyContext {
+            order_seed: Some("seed-b"),
+            ..ctx1
+        };
+
+        let stress_rust = SubblockSpec {
+            step: "stress".to_owned(),
+            kind: SubblockKind::Stress {
+                tier: StressTier::T2,
+                runner: Runner::Nextest,
+                member: "app-b".to_owned(),
+                selected_tests: vec![(20, "app-b::it a".to_owned())],
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let stress_rust_count = SubblockSpec {
+            kind: SubblockKind::Stress {
+                tier: StressTier::T2,
+                runner: Runner::Nextest,
+                member: "app-b".to_owned(),
+                selected_tests: vec![(10, "app-b::it a".to_owned())],
+            },
+            ..stress_rust.clone()
+        };
+        assert_eq!(
+            compute_subblock_key(&ctx1, &stress_rust).unwrap(),
+            compute_subblock_key(&ctx_seed_b, &stress_rust).unwrap(),
+            "stress nextest must be seedless"
+        );
+        assert_ne!(
+            compute_subblock_key(&ctx1, &stress_rust).unwrap(),
+            compute_subblock_key(&ctx1, &stress_rust_count).unwrap(),
+            "stress required_count change must bust ContentKey"
+        );
+
+        let stress_vitest = SubblockSpec {
+            step: "stress".to_owned(),
+            kind: SubblockKind::Stress {
+                tier: StressTier::T2,
+                runner: Runner::Vitest,
+                member: "packages/ts-pkg".to_owned(),
+                selected_tests: vec![(10, "suite > test_a".to_owned())],
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        assert_ne!(
+            compute_subblock_key(&ctx1, &stress_vitest).unwrap(),
+            compute_subblock_key(&ctx_seed_b, &stress_vitest).unwrap(),
+            "stress vitest must include GOODFETCH_ORDER_SEED"
+        );
+    }
+
+    #[test]
+    fn unowned_subblock_key_invalidates_on_ecosystem_pkg_and_sibling_helper() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let empty = BTreeSet::new();
+        let unowned_spec = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Vitest { package: None },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        write(root, "extra-tests/unowned.test.ts", "export const a = 1;\n");
+        write(root, "extra-tests/helper.ts", "export const h = 1;\n");
+        let (h_base, t_base, idx_base) = commit_all(root, "add unowned test and sibling helper");
+        let ctx_base = make_ctx(root, &h_base, &t_base, &idx_base, &workspace, None, &empty);
+        let key_base = compute_subblock_key(&ctx_base, &unowned_spec).unwrap();
+
+        // Editing sibling unowned helper inside the same test tree must bust ::unowned.
+        write(root, "extra-tests/helper.ts", "export const h = 2;\n");
+        let (h_sib, t_sib, idx_sib) = commit_all(root, "edit sibling unowned helper");
+        let ctx_sib = make_ctx(root, &h_sib, &t_sib, &idx_sib, &workspace, None, &empty);
+        let key_sib = compute_subblock_key(&ctx_sib, &unowned_spec).unwrap();
+        assert_ne!(
+            key_base, key_sib,
+            "editing sibling helper in unowned test tree must invalidate vitest::unowned"
+        );
+
+        // Editing an ecosystem workspace package (`packages/ts-pkg`) must bust ::unowned.
+        write(root, "packages/ts-pkg/index.ts", "export const x = 999;\n");
+        let (h_pkg, t_pkg, idx_pkg) = commit_all(root, "edit ts ecosystem workspace package");
+        let ctx_pkg = make_ctx(root, &h_pkg, &t_pkg, &idx_pkg, &workspace, None, &empty);
+        let key_pkg = compute_subblock_key(&ctx_pkg, &unowned_spec).unwrap();
+        assert_ne!(
+            key_sib, key_pkg,
+            "editing ecosystem workspace package must invalidate vitest::unowned"
+        );
+        let _ = (head1, tree1, idx1);
+    }
+
+    #[test]
+    fn literal_readers_match_dir_literals_dep_crates_rust_attrs_and_committed_blobs() {
+        let (dir, workspace, _, _, _) = make_fixture_repo();
+        let root = dir.path();
+        // Unowned files under `skills/` and `docs/guide.md`.
+        write(root, "skills/alpha/SKILL.md", "skill v1\n");
+        write(root, "docs/guide.md", "guide v1\n");
+        // Transitive dep `lib-a` references directory literal `"skills"` AND
+        // uses a Rust `#[doc = include_str!("../../docs/guide.md")]` attribute.
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "#[doc = include_str!(\"../../docs/guide.md\")]\n\
+             pub fn skills_dir() -> &'static str { \"skills\" }\n",
+        );
+        let (h1, t1, idx1) = commit_all(root, "add dir literal and rust attr in dep crate");
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let spec = base_rust_spec("app-b", SubblockSuite::T2);
+
+        let ctx1 = make_ctx(
+            root,
+            &h1,
+            &t1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let pre1 = ctx1.precompute().unwrap();
+        let ctx1_pre = SubblockKeyContext {
+            precomputed: Some(&pre1),
+            ..ctx1
+        };
+        let key1 = compute_subblock_key(&ctx1, &spec).unwrap();
+        let key1_pre = compute_subblock_key(&ctx1_pre, &spec).unwrap();
+        assert_eq!(
+            key1, key1_pre,
+            "PrecomputedKeyData must produce identical ContentKey"
+        );
+
+        // Dirtying worktree disk without committing MUST NOT change key for `idx1`
+        // (proving committed git blobs are read via `git cat-file --batch`).
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn skills_dir() -> &'static str { \"unrelated\" }\n",
+        );
+        let key1_dirty_disk = compute_subblock_key(&ctx1, &spec).unwrap();
+        assert_eq!(
+            key1, key1_dirty_disk,
+            "hash_literal_readers must read committed git blobs, not dirty worktree disk"
+        );
+        // Restore lib-a before committing unowned edits.
+        write(
+            root,
+            "crates/lib-a/src/lib.rs",
+            "#[doc = include_str!(\"../../docs/guide.md\")]\n\
+             pub fn skills_dir() -> &'static str { \"skills\" }\n",
+        );
+
+        // Editing an unowned file inside `"skills"` must invalidate `app-b` via dep `lib-a`.
+        write(root, "skills/alpha/SKILL.md", "skill v2\n");
+        let (h2, t2, idx2) = commit_all(root, "edit file under skills dir");
+        let ctx2 = make_ctx(
+            root,
+            &h2,
+            &t2,
+            &idx2,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let key2 = compute_subblock_key(&ctx2, &spec).unwrap();
+        assert_ne!(
+            key1, key2,
+            "directory literal in transitive dep crate must invalidate consumer ContentKey"
+        );
+
+        // Editing `docs/guide.md` referenced by `#[doc = include_str!(...)]` must invalidate `app-b`.
+        write(root, "docs/guide.md", "guide v2\n");
+        let (h3, t3, idx3) = commit_all(root, "edit doc referenced by #[doc = include_str!]");
+        let ctx3 = make_ctx(
+            root,
+            &h3,
+            &t3,
+            &idx3,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let key3 = compute_subblock_key(&ctx3, &spec).unwrap();
+        assert_ne!(
+            key2, key3,
+            "Rust #[doc = include_str!(...)] attribute must not be stripped as a comment"
+        );
+    }
+
+    #[test]
+    fn smoke_vitest_and_pytest_include_full_config_and_conftest_closures() {
+        let (dir, workspace, _, _, _) = make_fixture_repo();
+        let root = dir.path();
+        write(root, "pnpm-workspace.yaml", "packages: ['packages/*']\n");
+        write(root, "tsconfig.json", "{}\n");
+        write(root, "conftest.py", "ROOT_CONFTEST = 1\n");
+        let (h1, t1, idx1) = commit_all(root, "add vitest workspace/tsconfig and root conftest");
+        let empty = BTreeSet::new();
+
+        let smoke_vitest = SubblockSpec {
+            step: "smoke-journeys".to_owned(),
+            kind: SubblockKind::Smoke {
+                runner: Runner::Vitest,
+                selection_lines: vec!["vitest-core".to_owned()],
+                owning_members: BTreeSet::new(),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+        };
+        let smoke_pytest = SubblockSpec {
+            kind: SubblockKind::Smoke {
+                runner: Runner::Pytest,
+                selection_lines: vec!["pytest-core".to_owned()],
+                owning_members: BTreeSet::new(),
+            },
+            ..smoke_vitest.clone()
+        };
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let k_vitest_1 = compute_subblock_key(&ctx1, &smoke_vitest).unwrap();
+        let k_pytest_1 = compute_subblock_key(&ctx1, &smoke_pytest).unwrap();
+
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            "packages: ['packages/*']\ncatalog:\n  vitest: 5.0.6\n",
+        );
+        let (h2, t2, idx2) = commit_all(root, "bump vitest catalog in pnpm-workspace.yaml");
+        let ctx2 = make_ctx(root, &h2, &t2, &idx2, &workspace, None, &empty);
+        assert_ne!(
+            k_vitest_1,
+            compute_subblock_key(&ctx2, &smoke_vitest).unwrap(),
+            "smoke:vitest must invalidate on pnpm-workspace.yaml change"
+        );
+
+        write(root, "conftest.py", "ROOT_CONFTEST = 2\n");
+        let (h3, t3, idx3) = commit_all(root, "edit root conftest.py");
+        let ctx3 = make_ctx(root, &h3, &t3, &idx3, &workspace, None, &empty);
+        assert_ne!(
+            k_pytest_1,
+            compute_subblock_key(&ctx3, &smoke_pytest).unwrap(),
+            "smoke:pytest must invalidate on ancestor conftest.py change"
+        );
+    }
+}

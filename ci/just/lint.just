@@ -35,8 +35,8 @@ lint-types:
 # via `ci/lint.sh`, running read-only checks concurrently up to the gate CPU
 # budget while serializing Cargo/target-mutating checks and isolating GitHub
 # token access strictly to `xtask-quarantine` (spec #4334, #4335).
-lint:
-    ci/lint.sh all {{ test_profile }}
+lint *args:
+    ci/lint.sh all {{ test_profile }} {{ args }}
 
 # Writes the Proving ground's task list of each seed the Journey catalog uses
 # to journeys/tasks/, from the commit's Proving ground, and removes the list of

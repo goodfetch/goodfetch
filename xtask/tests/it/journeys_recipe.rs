@@ -188,19 +188,158 @@ esac
 #[test]
 fn standalone_journeys_smoke_executes_all_selected_runners_unconditionally() {
     let (workspace, _) = smoke_recipe_workspace();
+    let vitest_args_log = workspace.path().join("vitest-args.log");
+    let stand_in = workspace.path().join("stand-in");
+    write_executable(
+        &stand_in.join("pnpm"),
+        &format!(
+            "#!/bin/sh\necho vitest >>\"{}\"\nprintf '%s\\n' \"$@\" >\"{}\"\nexit 0\n",
+            workspace.path().join("ran.log").display(),
+            vitest_args_log.display(),
+        ),
+    );
 
     let outcome = journeys(&workspace, &["--smoke", "--junit", "reports"]);
 
     assert_eq!(outcome.code, 0, "{}{}", outcome.stdout, outcome.stderr);
     let ran = workspace.read_text("ran.log");
-    let runners: Vec<&str> = ran.lines().collect();
+    let mut runners: Vec<&str> = ran.lines().collect();
+    runners.sort_unstable();
     assert_eq!(
         runners,
-        vec!["nextest", "vitest", "pytest"],
+        vec!["nextest", "pytest", "vitest"],
         "standalone `just journeys --smoke` must run all runners:\nstdout:{}\nstderr:{}",
         outcome.stdout,
         outcome.stderr
     );
+    let vitest_args = workspace.read_text("vitest-args.log");
+    assert!(
+        vitest_args
+            .lines()
+            .any(|line| line == "sdks/typescript/collie/tests/journeys/J-001.test.ts"),
+        "vitest must receive exact carrying file path:\n{vitest_args}"
+    );
+}
+
+fn install_parallel_smoke_stand_ins(workspace: &Workspace) -> std::path::PathBuf {
+    let stand_in = workspace.path().join("stand-in");
+    let barrier = workspace.path().join("barrier");
+    std::fs::create_dir_all(&barrier).unwrap();
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let barrier_wait = format!(
+        r#"wait_all() {{
+  : >"{barrier}/$1"
+  i=0
+  while [ $i -lt 50 ]; do
+    if [ -f "{barrier}/nextest" ] && [ -f "{barrier}/vitest" ] && [ -f "{barrier}/pytest" ]; then
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  echo "error: parallel barrier timed out for $1" >&2
+  return 1
+}}"#,
+        barrier = barrier.display(),
+    );
+    let cargo = format!(
+        r#"#!/bin/sh
+{barrier_wait}
+case "$*" in
+  *" journeys listings "*)
+    out=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--out" ]; then out="$arg"; fi
+      prev="$arg"
+    done
+    mkdir -p "$out"
+    cat >"$out/nextest.json" <<'EOF'
+{{ "rust-suites": {{ "goodfetch-collie::it": {{ "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": {{ "journeys::j001::cli": {{}} }} }} }} }}
+EOF
+    cat >"$out/vitest.json" <<'EOF'
+[{{ "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript", "tags": ["J-001", "sdk-typescript"] }}]
+EOF
+    cat >"$out/pytest.json" <<'EOF'
+{{ "tests": [{{ "id": "sdks/python/collie/tests/journeys/test_j001.py::test_j001_sdk_python", "journey": [{{ "id": "J-001", "surface": "sdk-python" }}] }}] }}
+EOF
+    exit 0 ;;
+  *" journeys select "*)
+    while [ "$1" != "journeys" ]; do shift; done
+    exec "{xtask_bin}" "$@" ;;
+  *" quarantine exclude"*)
+    echo '{{"nextest": [], "vitest": [], "playwright": [], "pytest": []}}'
+    exit 0 ;;
+  "nextest run "*)
+    wait_all nextest || exit 1
+    mkdir -p target/nextest/ci
+    printf '<testsuites><testsuite name="goodfetch-collie::it"><testcase classname="goodfetch-collie::it" name="journeys::j001::cli"/></testsuite></testsuites>\n' > target/nextest/ci/junit.xml
+    exit 0 ;;
+esac
+"#
+    );
+    write_executable(&stand_in.join("cargo"), &cargo);
+    write_executable(
+        &stand_in.join("pnpm"),
+        &format!(
+            r#"#!/bin/sh
+{barrier_wait}
+wait_all vitest || exit 1
+mkdir -p target/junit
+printf '<testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript"/></testsuite></testsuites>\n' > target/junit/vitest.xml
+exit 0
+"#
+        ),
+    );
+    write_executable(
+        &stand_in.join("uv"),
+        &format!(
+            r#"#!/bin/sh
+{barrier_wait}
+wait_all pytest || exit 1
+mkdir -p target/junit
+printf '<testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python"/></testsuite></testsuites>\n' > target/junit/pytest.xml
+exit 0
+"#
+        ),
+    );
+    stand_in
+}
+
+#[test]
+fn journeys_smoke_runs_runners_in_parallel_with_isolated_evidence_manifest() {
+    let (workspace, _) = smoke_recipe_workspace();
+    let stand_in = install_parallel_smoke_stand_ins(&workspace);
+
+    let output = workspace
+        .just(&stand_in)
+        .args(["journeys", "--smoke", "--junit", "reports"])
+        .env("HOME", workspace.path())
+        .env("GOODFETCH_EVIDENCE_DIR", "evidence-out")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "parallel smoke-journeys barrier must succeed:\nstdout:{stdout}\nstderr:{stderr}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("evidence-out/manifest.json"))
+            .expect("valid manifest.json");
+    let mut recorded: Vec<&str> = manifest["runners"]
+        .as_array()
+        .expect("runners array")
+        .iter()
+        .filter_map(|r| r["runner"].as_str())
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(recorded, vec!["nextest", "pytest", "vitest"]);
+    assert!(workspace.read("reports/nextest.xml").is_some());
+    assert!(workspace.read("reports/vitest.xml").is_some());
+    assert!(workspace.read("reports/pytest.xml").is_some());
 }
 
 #[test]

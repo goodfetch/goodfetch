@@ -69,8 +69,18 @@ pub(crate) struct Crate {
     pub(crate) built_from: BTreeSet<String>,
     /// Its bench targets' names.
     pub(crate) benches: BTreeSet<String>,
+    /// Its example targets' names (used by `compile_scope` for
+    /// `include_benches_examples` and dynamic `compat-writer` / `compat-*`
+    /// closure discovery).
+    pub(crate) examples: BTreeSet<String>,
     /// Whether it builds an executable (a `bin` target).
     pub(crate) executable: bool,
+    /// Whether any target declares Cargo kind `"proc-macro"` (dynamic
+    /// detection for fail-closed `compile_scope`, `#4364`).
+    pub(crate) proc_macro: bool,
+    /// Repository-relative paths of `custom-build` targets (`build.rs` or
+    /// custom `package.build` scripts), dynamically read from `cargo metadata`.
+    pub(crate) build_scripts: BTreeSet<RepoPath>,
     /// The crates whose executables its tests run through the test tool
     /// manifest, from `[package.metadata.goodfetch] runs`: a change to one
     /// reaches its tests, not its bench targets or its dependants (issue
@@ -325,10 +335,26 @@ fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>
                     .filter(|target| target.kind.iter().any(|kind| kind == "bench"))
                     .map(|target| target.name.clone())
                     .collect(),
+                examples: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "example"))
+                    .map(|target| target.name.clone())
+                    .collect(),
                 executable: package
                     .targets
                     .iter()
                     .any(|target| target.kind.iter().any(|kind| kind == "bin")),
+                proc_macro: package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.iter().any(|kind| kind == "proc-macro")),
+                build_scripts: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+                    .filter_map(|target| relative(root, &target.src_path).ok())
+                    .collect(),
                 runs: package.runs().into_iter().collect(),
                 reads,
             })

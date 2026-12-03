@@ -520,3 +520,58 @@ fn nested_cross_target_profiles_are_pruned_under_time_and_free_space_sweeps() {
         }
     }
 }
+
+/// Multi-target `--free-gb` sweep across an active `target/` and multiple parked
+/// target-slot pool directories removes stale units across all targets while
+/// protecting recently-read units within `--keep-hours` and `stress-base` (`TC2`, `#4366`).
+#[test]
+fn multi_target_free_space_sweep_cleans_active_and_parked_slots_while_protecting_recent_and_stress_base()
+ {
+    let workspace = Workspace::from_fixture("empty");
+    let active_old = library(&workspace, "target/debug", "active_old", DEAD, 30);
+    let active_recent = library(&workspace, "target/debug", "active_recent", LIVE, 1);
+    let parked1_old = library(&workspace, "pool/slots/pr-1/debug", "parked1_old", DEAD, 30);
+    let parked1_recent = library(
+        &workspace,
+        "pool/slots/pr-1/debug",
+        "parked1_recent",
+        LIVE,
+        1,
+    );
+    let parked2_old = library(&workspace, "pool/slots/pr-2/debug", "parked2_old", DEAD, 30);
+    let parked2_stress_base = library(
+        &workspace,
+        "pool/slots/pr-2/stress-base/debug",
+        "stress_base",
+        DEAD,
+        72,
+    );
+
+    let outcome = workspace.xtask(&[
+        "sweep-target",
+        "--target",
+        "target",
+        "--target",
+        "pool/slots/pr-1",
+        "--target",
+        "pool/slots/pr-2",
+        "--free-gb",
+        ALWAYS_UNDER,
+        "--keep-hours",
+        "3",
+        "--leave",
+        "stress-base",
+    ]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    for stale in active_old.iter().chain(&parked1_old).chain(&parked2_old) {
+        assert!(!exists(&workspace, stale), "expected stale {stale} removed");
+    }
+    for kept in active_recent
+        .iter()
+        .chain(&parked1_recent)
+        .chain(&parked2_stress_base)
+    {
+        assert!(exists(&workspace, kept), "expected kept {kept} preserved");
+    }
+}

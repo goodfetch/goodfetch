@@ -182,6 +182,9 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
          if [ -n \"$GOODFETCH_GATE_HOSTED_RECORDS\" ]; then\n\
            echo \"hosted records of $GOODFETCH_GATE_REPOSITORY:$(cd \"$GOODFETCH_GATE_HOSTED_RECORDS\" && find . -type f | sort | tr '\\n' ' ')\" >>\"{calls}\"\n\
          fi\n\
+         if [ -n \"${{GOODFETCH_GATE_NO_RESUME:-}}\" ] && [ -f \"{record_no_resume}\" ]; then\n\
+           echo \"no-resume $GOODFETCH_GATE_NO_RESUME\" >>\"{calls}\"\n\
+         fi\n\
          if [ \"$1\" = pre-merge ]; then\n\
            alone=\"\"\n\
            if mkdir \"{running}\" 2>/dev/null; then alone=1; else echo \"$*\" >>\"{together}\"; fi\n\
@@ -252,6 +255,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         orphan_fd8 = folder.join("orphan-fd8").display(),
         orphan_pid = folder.join("orphan-pid").display(),
         fd8_state = folder.join("fd8-state").display(),
+        record_no_resume = folder.join("record-no-resume").display(),
     )
 }
 
@@ -525,7 +529,46 @@ fn after_a_green_gate_the_target_is_swept_under_the_gates_lock() {
     );
     assert!(call(&run, "just pre-merge quick") < sweep);
     assert!(call(&run, "gh pr merge") < sweep);
+    let cache_gc = call(
+        &run,
+        "cargo run --quiet --locked --bin xtask -- gate cache-gc",
+    );
+    assert!(
+        run.calls[cache_gc].contains("--max-age-hours 48 --max-gib 2"),
+        "expected cache-gc with 48h/2GiB bounds: {}",
+        run.calls[cache_gc]
+    );
+    assert!(sweep < cache_gc);
     assert!(!gate_lock(&workspace).exists());
+}
+
+#[test]
+fn merge_pr_no_resume_forwards_env_and_runs_cache_gc_on_exit() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("record-no-resume"), "").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &["--no-resume"],
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.calls.iter().any(|c| c == "no-resume 1"),
+        "expected --no-resume to export GOODFETCH_GATE_NO_RESUME=1 to just pre-merge: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.contains("gate cache-gc --records")
+                && c.contains("--max-age-hours 48 --max-gib 2")),
+        "expected on_exit cache-gc invocation: {:?}",
+        run.calls
+    );
 }
 
 #[test]
@@ -1028,6 +1071,7 @@ fn forms(run: &Run) -> Vec<&str> {
 #[rstest]
 #[case::past_cap(&["--past-cap"], Some(0), "t2")]
 #[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
+#[case::no_resume(&["--no-resume"], Some(0), "t2")]
 #[case::quick(&["--quick"], Some(0), "quick")]
 #[case::quick_after_past_cap(&["--past-cap", "--quick"], Some(0), "quick")]
 #[case::past_cap_after_quick(&["--quick", "--past-cap"], Some(0), "quick")]
@@ -2355,6 +2399,28 @@ fn verified_reused_origins_appear_in_the_merge_commit_body() {
     );
 }
 
+#[test]
+fn verified_resume_audit_note_appears_in_the_merge_commit_body() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("verdict-origins"),
+        "origin\taaa111\nresume-audit\tADR 0064 resumed FAIL->PASS tests (1): nextest: crate-a::unit flaky\n",
+    )
+    .unwrap();
+
+    let run = merge(&workspace, &stand_in, &[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let all_calls = run.calls.join("\n");
+    assert!(
+        all_calls.contains("gh pr merge")
+            && all_calls
+                .contains("ADR 0064 resumed FAIL->PASS tests (1): nextest: crate-a::unit flaky"),
+        "merge commit body must surface verified resume-audit note:\n{all_calls}"
+    );
+}
+
 /// Pre-lock pre-filter (spec #4185, issue 4196): a pull request failing any of
 /// `dco`, `commit-messages`, `floor-guard`, or `commit-leaks` exits non-zero
 /// with a clear diagnostic and never creates or touches the merge worktree
@@ -3206,6 +3272,102 @@ fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
         observed.calls
     );
 }
+
+/// End-to-end TC2 (`#4366`) lifecycle in `ci/merge-pr.sh`:
+/// 1. First PR merge activates `pr-7` (`outcome=miss`), promotes it to `main-seed` on merge,
+///    and records additive `target_pool` telemetry in `goodfetch-gate-timings.jsonl`.
+/// 2. Second brand-new PR (`pr-8`) claims `main-seed` (`outcome=seed-hit`), promotes `pr-8`
+///    to `main-seed` (replacing prior seed atomically), and `xtask budgets --timings` summarizes
+///    both runs cleanly.
+#[test]
+fn merge_gate_promotes_slot_on_merge_and_records_target_pool_telemetry_for_budgets() {
+    let (workspace, head) = pull_request();
+    workspace.git(&["update-ref", "refs/pull/8/head", &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    let pool_dir = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate-targets");
+    let pool_arg = pool_dir.to_str().unwrap().to_owned();
+    let timings_path = workspace.path().join("gate-timings-pool.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // 1. Merge PR #7 -> miss, promoted to `main-seed` after `gh pr merge`.
+    let run1 = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_XTASK_BIN", xtask_bin),
+            ("GOODFETCH_GATE_TARGET_CACHE_DIR", &pool_arg),
+            ("GOODFETCH_GATE_TARGET_SLOTS", "2"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run1.code, Some(0), "{}{}", run1.stdout, run1.stderr);
+    assert!(
+        pool_dir.join("slots/main-seed").is_dir(),
+        "expected pr-7 slot promoted to main-seed after gh pr merge"
+    );
+
+    // 2. Merge brand-new PR #8 -> claims `main-seed` (`outcome=seed-hit`) and re-promotes to `main-seed`.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/merge-pr.sh");
+    let out2 = workspace
+        .command(script)
+        .arg("8")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env(
+            "GOODFETCH_GATE_BACKSTOP_LOG",
+            workspace.path().join("no-backstop"),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GOODFETCH_XTASK_BIN", xtask_bin)
+        .env("GOODFETCH_GATE_TARGET_CACHE_DIR", &pool_arg)
+        .env("GOODFETCH_GATE_TARGET_SLOTS", "2")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0")
+        .env("GOODFETCH_GATE_TIMINGS", &timings_arg)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "PR #8 merge failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        pool_dir.join("slots/main-seed").is_dir(),
+        "expected pr-8 slot promoted to main-seed after gh pr merge"
+    );
+
+    let raw = std::fs::read_to_string(&timings_path).expect("timings JSONL written");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid v2 JSONL"))
+        .collect();
+    assert_eq!(records.len(), 2, "timings:\n{raw}");
+    assert_eq!(records[0]["target_pool"]["slot_key"], "pr-7");
+    assert_eq!(records[0]["target_pool"]["outcome"], "miss");
+    assert_eq!(records[0]["target_pool"]["slots_active"], 1);
+    assert_eq!(records[1]["target_pool"]["slot_key"], "pr-8");
+    assert_eq!(records[1]["target_pool"]["outcome"], "seed-hit");
+    assert_eq!(records[1]["target_pool"]["slots_active"], 1);
+
+    // Feed emitted JSONL directly into `xtask budgets --timings`.
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings-pool.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains(
+            "gate-timing target-pool: 2 runs, hit-rate 50.0% (hit 0, seed-hit 1, miss 1, evicted 0, degraded-single 0,"
+        ),
+        "expected target-pool summary in budgets --timings:\n{}",
+        report.stdout
+    );
+}
+
 /// `#4370` (AS3): `ci/merge-pr.sh` closes FD 8 on its spawned gate subshell so
 /// a detached descendant that outlives the gate never holds the shared
 /// `quiet share` lock (`unknown holder` lockout).

@@ -43,6 +43,59 @@ pub(crate) struct TrackedBuildEnv {
     pub(crate) tmpdir: Option<String>,
 }
 
+impl TrackedBuildEnv {
+    fn from_lookup(variable: &impl Fn(&str) -> Option<OsString>) -> Self {
+        let string = |name: &str| variable(name).and_then(|value| value.into_string().ok());
+        Self {
+            cargo_incremental: string("CARGO_INCREMENTAL"),
+            cargo_profile_dev_debug: string("CARGO_PROFILE_DEV_DEBUG"),
+            cargo_profile_test_debug: string("CARGO_PROFILE_TEST_DEBUG"),
+            linux_x86_64_rustflags: string("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
+            sccache_verbatim_env_deps: string("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"),
+            rustc_wrapper: string("RUSTC_WRAPPER"),
+            goodfetch_sccache: string("GOODFETCH_SCCACHE"),
+            tmpdir: string("TMPDIR"),
+        }
+    }
+}
+
+/// Gate resume and cache bypass flags read once from the process environment
+/// (`GOODFETCH_GATE_NO_RESUME`, `GOODFETCH_GATE_FULL`; ADR 0059, `#4374`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GateCacheEnv {
+    pub(crate) no_resume: bool,
+    pub(crate) full: bool,
+}
+
+/// Target-pool configuration variables read from the process environment once
+/// by `main` (ADR 0059; spec #4360).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetPoolEnv {
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) max_slots: Option<String>,
+    pub(crate) min_free_gb: Option<String>,
+    pub(crate) headroom_gb: Option<String>,
+    pub(crate) symlink_mode: bool,
+}
+
+impl TargetPoolEnv {
+    fn from_lookup(variable: impl Fn(&str) -> Option<OsString>) -> Self {
+        Self {
+            cache_dir: variable("GOODFETCH_GATE_TARGET_CACHE_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            max_slots: variable("GOODFETCH_GATE_TARGET_SLOTS")
+                .and_then(|value| value.into_string().ok()),
+            min_free_gb: variable("GOODFETCH_GATE_MIN_FREE_GB")
+                .and_then(|value| value.into_string().ok()),
+            headroom_gb: variable("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB")
+                .and_then(|value| value.into_string().ok()),
+            symlink_mode: variable("GOODFETCH_GATE_TARGET_SYMLINK_MODE")
+                .is_some_and(|value| value == "1"),
+        }
+    }
+}
+
 pub(crate) struct Environment {
     /// The names of the process's `GOODFETCH_*` variables, which a
     /// measured executable runs without, as shipped: an engine stops on one
@@ -81,6 +134,11 @@ pub(crate) struct Environment {
     pub(crate) t3_state: Option<PathBuf>,
     /// `GOODFETCH_ORDER_SEED`, when set and non-empty: test order seed.
     pub(crate) order_seed: Option<String>,
+    /// `GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS`, when set and non-empty:
+    /// expected product list for docs-samples rustdoc verification.
+    pub(crate) docs_samples_expected_products: Option<String>,
+    /// `GOODFETCH_STRESS_TIER`, when set and non-empty: stress tier override (`t2`/`t3`).
+    pub(crate) stress_tier: Option<String>,
     /// `GOODFETCH_TEST_SEED`, when set and non-empty: `Entropy` seed.
     pub(crate) test_seed: Option<String>,
     /// `GOODFETCH_STEPS_DIR`, when set and non-empty: keep-going log directory
@@ -96,8 +154,12 @@ pub(crate) struct Environment {
     pub(crate) xtask_bin: Option<PathBuf>,
     /// `GOODFETCH_GATE_CORES`, when set and valid: gate core budget override.
     pub(crate) gate_cores: Option<usize>,
+    /// Gate cache & resume bypass flags (`GOODFETCH_GATE_NO_RESUME`, `GOODFETCH_GATE_FULL`).
+    pub(crate) gate_cache: GateCacheEnv,
     /// Non-secret tracked gate build environment variables (`ci/gate-build-env.sh`).
     pub(crate) tracked_build_env: TrackedBuildEnv,
+    /// Target-pool configuration variables (`GOODFETCH_GATE_TARGET_*`, `GOODFETCH_GATE_MIN_FREE_GB`).
+    pub(crate) target_pool_env: TargetPoolEnv,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -147,6 +209,12 @@ impl Environment {
             order_seed: variable("GOODFETCH_ORDER_SEED")
                 .and_then(|value| value.into_string().ok())
                 .filter(|value| !value.trim().is_empty()),
+            docs_samples_expected_products: variable("GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty()),
+            stress_tier: variable("GOODFETCH_STRESS_TIER")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.trim().is_empty()),
             test_seed: variable("GOODFETCH_TEST_SEED")
                 .and_then(|value| value.into_string().ok())
                 .filter(|value| !value.trim().is_empty()),
@@ -167,22 +235,12 @@ impl Environment {
                 .and_then(|value| value.into_string().ok())
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|cores| *cores > 0),
-            tracked_build_env: TrackedBuildEnv {
-                cargo_incremental: variable("CARGO_INCREMENTAL")
-                    .and_then(|value| value.into_string().ok()),
-                cargo_profile_dev_debug: variable("CARGO_PROFILE_DEV_DEBUG")
-                    .and_then(|value| value.into_string().ok()),
-                cargo_profile_test_debug: variable("CARGO_PROFILE_TEST_DEBUG")
-                    .and_then(|value| value.into_string().ok()),
-                linux_x86_64_rustflags: variable("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
-                    .and_then(|value| value.into_string().ok()),
-                sccache_verbatim_env_deps: variable("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
-                    .and_then(|value| value.into_string().ok()),
-                rustc_wrapper: variable("RUSTC_WRAPPER").and_then(|value| value.into_string().ok()),
-                goodfetch_sccache: variable("GOODFETCH_SCCACHE")
-                    .and_then(|value| value.into_string().ok()),
-                tmpdir: variable("TMPDIR").and_then(|value| value.into_string().ok()),
+            gate_cache: GateCacheEnv {
+                no_resume: is_truthy_flag(variable("GOODFETCH_GATE_NO_RESUME").as_deref()),
+                full: variable("GOODFETCH_GATE_FULL").is_some_and(|value| !value.is_empty()),
             },
+            tracked_build_env: TrackedBuildEnv::from_lookup(&variable),
+            target_pool_env: TargetPoolEnv::from_lookup(variable),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
@@ -224,4 +282,17 @@ impl Environment {
 /// Whether `name` is a Goodfetch variable.
 fn is_goodfetch(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with("GOODFETCH_")
+}
+
+/// Whether an optional flag environment variable is set to a truthy value
+/// (non-empty and not `"0"`, `"false"`, or `"no"`).
+fn is_truthy_flag(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+    })
 }

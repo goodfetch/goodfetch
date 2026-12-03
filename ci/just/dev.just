@@ -404,7 +404,7 @@ mcp-matrix:
     set -euo pipefail
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
-    pnpm exec vitest run --project integration conformance/mcp/tests/client-matrix.test.ts
+    pnpm exec vitest run --project integration conformance/mcp/tests/client-matrix-*.test.ts
     uv run pytest conformance/mcp/python/tests/integration/test_client_matrix.py
     cargo nextest run --ignore-default-filter -P quick -p goodfetch-collie --test it mcp_matrix
 

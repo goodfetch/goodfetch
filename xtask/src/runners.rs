@@ -6,15 +6,30 @@
 //! `xtask repeat` all name tests this way.
 #![expect(
     clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+    reason = "xtask is synchronous; the blocking-fs, process, and std::env::var* (ADR 0059) bans target async/library crates (STYLE.md)"
 )]
 
+mod cache;
 pub(crate) mod listing;
 
 use std::fmt;
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
+
+/// Options controlling how a runner lists workspace tests.
+#[derive(Default)]
+pub(crate) struct ListingOptions<'a> {
+    pub(crate) cargo_profile: Option<&'a str>,
+    pub(crate) nextest_profile: Option<&'a str>,
+    pub(crate) target_directory: Option<&'a Path>,
+    pub(crate) changed_since: Option<&'a str>,
+    pub(crate) test_suite: Option<&'a str>,
+    pub(crate) quick: bool,
+    pub(crate) extra_args: &'a [String],
+    pub(crate) extra_env: &'a [(&'a str, &'a str)],
+}
 
 /// A test runner: the quarantine list, the stress run and the gate name
 /// tests by it.
@@ -276,12 +291,24 @@ fn is_heavy_script_e2e(test: &TestId, test_file: Option<&str>, tags: &[String]) 
             || normalized.contains("n8n-integration")
             || normalized == "test-support/typescript/tests/integrations.test.ts"
             || normalized.ends_with("/test-support/typescript/tests/integrations.test.ts")
-            || normalized == "conformance/mcp/tests/client-matrix.test.ts"
-            || normalized.ends_with("/conformance/mcp/tests/client-matrix.test.ts")
+            || is_mcp_client_matrix_test(&normalized)
             || normalized == "conformance/mcp/tests/inspector.test.ts"
             || normalized.ends_with("/conformance/mcp/tests/inspector.test.ts")
     };
     test_file.is_some_and(matches_marker) || matches_marker(test.as_str())
+}
+
+fn is_mcp_client_matrix_test(normalized: &str) -> bool {
+    let tail = normalized
+        .strip_prefix("conformance/mcp/tests/")
+        .or_else(|| {
+            normalized
+                .rsplit_once("/conformance/mcp/tests/")
+                .map(|(_, tail)| tail)
+        });
+    tail.is_some_and(|file| {
+        !file.contains('/') && file.starts_with("client-matrix") && file.ends_with(".test.ts")
+    })
 }
 
 /// Evaluates Vitest declarative cost tags: `browser`, `container`, and
@@ -332,7 +359,21 @@ fn is_heavy_bench_valgrind(binary: &str, name: &str) -> bool {
 }
 
 fn is_heavy_xtask_harness(binary: &str, name: &str) -> bool {
-    binary == "xtask::it" && has_segment_prefix(name, &["stress::", "gate_hardening::"])
+    binary == "xtask::it"
+        && has_segment_prefix(
+            name,
+            &[
+                "stress::",
+                "gate_hardening::",
+                "pre_merge::",
+                "merge_pr::",
+                "subblock_resume::",
+                "gate::",
+                "quick::",
+                "test_recipe::",
+                "t3_triage::",
+            ],
+        )
 }
 
 fn is_heavy_nextest_name(name: &str) -> bool {
@@ -586,6 +627,13 @@ mod tests {
             "goodfetch-bench::it http_parse::parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available",
             "xtask::it stress::a_green_stress_run_runs_every_iteration_of_each_count_on_one_test_tools_build",
             "xtask::it gate_hardening::every_gate_step_turns_red_on_a_planted_break",
+            "xtask::it pre_merge::runs_chunked_t2_suite",
+            "xtask::it merge_pr::surfaces_resume_audit_in_commit_body",
+            "xtask::it subblock_resume::l2_nextest_resume_fail_to_pass_blocks_l1_emits_audit_and_ingests_raw_attempts",
+            "xtask::it gate::plan_reuses_green_steps",
+            "xtask::it quick::a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick",
+            "xtask::it test_recipe::runs_selected_packages",
+            "xtask::it t3_triage::classifies_flaky_and_bisects_deterministic",
         ];
         for raw in nextest_heavy {
             let id = TestId::parse(Runner::Nextest, raw).unwrap();
@@ -619,7 +667,23 @@ mod tests {
                 vec!["hermetic".to_owned()],
             ),
             (
-                "conformance/mcp/tests/client-matrix.test.ts",
+                "conformance/mcp/tests/client-matrix-collie-stdio.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-collie-http.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-foxhound-stdio.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-foxhound-http.test.ts",
+                vec!["hermetic".to_owned()],
+            ),
+            (
+                "conformance/mcp/tests/client-matrix-negotiation.test.ts",
                 vec!["hermetic".to_owned()],
             ),
             (
@@ -632,6 +696,15 @@ mod tests {
                 "expected HeavyT3 classification for Vitest `{path}`"
             );
         }
+        assert!(
+            !is_heavy_test_with_tags(
+                Runner::Vitest,
+                &vitest_id,
+                Some("conformance/mcp/tests/conformance.test.ts"),
+                &["hermetic".to_owned()],
+            ),
+            "unrelated conformance.test.ts must stay lightweight"
+        );
 
         // Heavy Python journeys stay HeavyT3 with or without an explicit test_file.
         for raw in [

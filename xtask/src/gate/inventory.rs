@@ -328,8 +328,30 @@ fn load_expected_inventory(
     let mut expected: ExpectedMap = BTreeMap::new();
     let mut listed_owners: OwnerMap = BTreeMap::new();
     let mut listing_faults = false;
-    for runner in requested_runners {
-        let bytes = match load_listing_bytes(*runner, arguments, environment, selection) {
+    let cache = (!has_explicit_listings(arguments))
+        .then(|| listing::probe_cache(root))
+        .flatten();
+    let raw_listings: Vec<(Runner, Result<Option<Vec<u8>>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = requested_runners
+            .iter()
+            .copied()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || {
+                    (
+                        runner,
+                        load_listing_bytes(runner, arguments, environment, selection, cache),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: listing worker thread panicked"))
+            .collect()
+    });
+    for (runner, loaded) in raw_listings {
+        let bytes = match loaded {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 output::error(&format!(
@@ -350,9 +372,9 @@ fn load_expected_inventory(
                 continue;
             }
         };
-        match parse_expected_listing(*runner, root, &bytes) {
+        match parse_expected_listing(runner, root, &bytes) {
             Ok(listed) => accumulate_expected_filtered(
-                *runner,
+                runner,
                 &listed,
                 workspace_members,
                 &quarantined,
@@ -621,7 +643,7 @@ fn read_quarantined_ids(root: &Path) -> Result<BTreeSet<(Runner, String)>> {
         .collect())
 }
 
-fn read_nextest_service_skips(root: &Path) -> Vec<String> {
+pub(super) fn read_nextest_service_skips(root: &Path) -> Vec<String> {
     let path = root.join("target/skipped.txt");
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -668,8 +690,10 @@ fn member_for_location(
 ) -> String {
     match location {
         Location::Target { package, .. } => package.clone(),
-        Location::File(Some(path)) => member_for_file(runner, path, members),
-        Location::File(None) => UNOWNED.to_owned(),
+        Location::File {
+            path: Some(path), ..
+        } => member_for_file(runner, path, members),
+        Location::File { path: None, .. } => UNOWNED.to_owned(),
     }
 }
 
@@ -958,6 +982,7 @@ fn load_listing_bytes(
     arguments: &Arguments,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Option<Vec<u8>>> {
     let explicit = match runner {
         Runner::Nextest => arguments.nextest_listing.as_ref(),
@@ -986,7 +1011,7 @@ fn load_listing_bytes(
         }
         return Ok(None);
     }
-    live_listing_bytes(runner, &arguments.step, environment, selection).map(Some)
+    live_listing_bytes(runner, &arguments.step, environment, selection, cache).map(Some)
 }
 
 fn test_suite_for_step(step: &str) -> &'static str {
@@ -1002,6 +1027,7 @@ fn live_listing_bytes(
     step: &str,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Vec<u8>> {
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
     let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
@@ -1024,7 +1050,8 @@ fn live_listing_bytes(
     } else {
         Vec::new()
     };
-    listing::output_with_options(
+    listing::output_with_cache(
+        cache,
         runner,
         environment.root.as_path(),
         &environment.cargo,

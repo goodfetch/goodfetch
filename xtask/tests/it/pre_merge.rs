@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 28] = [
+const ALL_HOST_CALLS: [&str; 29] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -63,6 +63,7 @@ const ALL_HOST_CALLS: [&str; 28] = [
     "docs-site-links",
     "docs-site-axe",
     "_docs-samples-extract",
+    "_test-nextest-prepare ci target/t2-metadata",
     "test pre-merge --rust-only",
     "_test-tools",
     "test pre-merge --shuffled-all --playwright-only",
@@ -80,9 +81,11 @@ fn is_split_non_rust_call(call: &str) -> bool {
         || call.ends_with(" --pytest-only")
 }
 
-/// Normalizes the order of contiguous split non-Rust runner calls
-/// (`--playwright-only`, `--pytest-only`, `--vitest-only`) which overlap
-/// concurrently on hosts with `>= 20` allocated cores.
+/// Normalizes the order of concurrent calls:
+/// - contiguous split non-Rust runner calls (`--playwright-only`, `--pytest-only`, `--vitest-only`)
+/// - `docs-site-axe`, which runs concurrently with `docs-site-links` and `pre-merge`
+///   after `docs-site-build` (#4387): when both `docs-site-links` and `docs-site-axe`
+///   appear after `docs-site-build`, place `docs-site-axe` immediately after `docs-site-links`.
 fn normalize_non_rust_order(mut calls: Vec<String>) -> Vec<String> {
     let mut i = 0;
     while i < calls.len() {
@@ -95,6 +98,18 @@ fn normalize_non_rust_order(mut calls: Vec<String>) -> Vec<String> {
         } else {
             i += 1;
         }
+    }
+    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
+        calls.iter().position(|c| c == "docs-site-build"),
+        calls.iter().position(|c| c == "docs-site-links"),
+        calls.iter().position(|c| c == "docs-site-axe"),
+    ) && axe_pos > build_pos
+        && links_pos > build_pos
+        && axe_pos != links_pos + 1
+    {
+        let axe = calls.remove(axe_pos);
+        let new_links_pos = calls.iter().position(|c| c == "docs-site-links").unwrap();
+        calls.insert(new_links_pos + 1, axe);
     }
     calls
 }
@@ -611,7 +626,7 @@ fn without_all_the_suites_run_over_what_changed() {
         ]
     );
     assert_eq!(
-        host,
+        normalize_non_rust_order(host),
         calls_between(HOST_SETUP, &CHANGED_HOST_CALLS, &["_skips-report"])
     );
 }
@@ -625,7 +640,7 @@ fn the_quick_form_runs_the_checks_every_change_needs_and_nothing_beside() {
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(
-        run.calls,
+        normalize_non_rust_order(run.calls),
         calls_between(HOST_SETUP, &QUICK_CALLS, &["_skips-report"])
     );
 }
@@ -779,7 +794,7 @@ fn the_docs_form_runs_only_the_checks_that_read_documents_and_commits() {
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(
-        run.calls,
+        normalize_non_rust_order(run.calls),
         calls_between(HOST_SETUP, &DOCS_CALLS, &["_skips-report"])
     );
     assert_eq!(
@@ -850,7 +865,10 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
     );
 
     assert_eq!(run.code, Some(3), "{}", run.stderr);
-    assert_eq!(run.calls, calls_between(setup, calls, &["_skips-report"]));
+    assert_eq!(
+        normalize_non_rust_order(run.calls),
+        calls_between(setup, calls, &["_skips-report"])
+    );
     assert!(
         run.stderr.ends_with(&format!(
             "error: the gate is red: 1 step failed, and every other step ran\n{}",
@@ -899,7 +917,7 @@ const RECORDED_STEPS: [&str; 30] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 27] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 28] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -919,6 +937,7 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 27] = [
     "docs-site-links",
     "docs-site-axe",
     "_docs-samples-extract",
+    "_test-nextest-prepare ci target/t2-metadata",
     "test pre-merge --rust-only",
     "_test-tools",
     "test pre-merge --shuffled-all --playwright-only",
@@ -1025,7 +1044,22 @@ fn one_red_step(call: &str, step: &str, recorded_red: &[&str], host_calls: &[&st
             (words.next().unwrap(), words.next().unwrap())
         })
         .collect();
-    let recorded: Vec<&str> = records.iter().map(|(recorded, _)| *recorded).collect();
+    let mut recorded: Vec<&str> = records.iter().map(|(recorded, _)| *recorded).collect();
+    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
+        recorded.iter().position(|s| *s == "docs-site-build"),
+        recorded.iter().position(|s| *s == "docs-site-links"),
+        recorded.iter().position(|s| *s == "docs-site-axe"),
+    ) && axe_pos > build_pos
+        && links_pos > build_pos
+        && axe_pos != links_pos + 1
+    {
+        let axe = recorded.remove(axe_pos);
+        let new_links_pos = recorded
+            .iter()
+            .position(|s| *s == "docs-site-links")
+            .unwrap();
+        recorded.insert(new_links_pos + 1, axe);
+    }
     assert_eq!(recorded, RECORDED_STEPS);
     assert!(
         records
@@ -1200,7 +1234,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    26,
+    27,
     "`stress.members=`"
 )]
 #[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]
@@ -1948,7 +1982,7 @@ fn after_a_red_nextest_run_the_pre_merge_suite_still_runs_the_doctests(
     assert!(
         run.calls
             .iter()
-            .any(|call| call.starts_with("cargo test --workspace --doc ")),
+            .any(|call| call.starts_with("cargo test ") && call.contains(" --doc ")),
         "{:?}",
         run.calls
     );
@@ -3190,7 +3224,7 @@ fn docs_form_enforces_narrowing_vars_records_steps_ingests_junit_and_honors_not_
     let full_docs = pre_merge(&workspace, &stand_in, &["docs"]);
     assert_eq!(full_docs.code, Some(0), "{}", full_docs.stderr);
     assert_eq!(
-        full_docs.calls,
+        normalize_non_rust_order(full_docs.calls),
         calls_between(HOST_SETUP, &DOCS_CALLS, &["_skips-report"])
     );
     let expected_recorded: Vec<String> = [
@@ -3208,7 +3242,14 @@ fn docs_form_enforces_narrowing_vars_records_steps_ingests_junit_and_honors_not_
     .map(|step| format!("_gate-record merge planned {step} pass"))
     .collect();
     assert_eq!(full_docs.gate[0], "_gate-plan docs merge");
-    assert_eq!(full_docs.gate[1..], expected_recorded);
+    let mut actual_recorded = full_docs.gate[1..].to_vec();
+    if let Some(pos) = actual_recorded.windows(2).position(|w| {
+        w[0] == "_gate-record merge planned docs-site-axe pass"
+            && w[1] == "_gate-record merge planned docs-site-links pass"
+    }) {
+        actual_recorded.swap(pos, pos + 1);
+    }
+    assert_eq!(actual_recorded, expected_recorded);
     let raw_calls = std::fs::read_to_string(stand_in.join("calls")).unwrap();
     assert!(
         raw_calls
@@ -3605,7 +3646,7 @@ fn run_split_non_rust_overlap_probe(
 }
 
 #[rstest]
-#[case::overlap_24(24, true, 12, 12, 12)]
+#[case::overlap_24(24, true, 6, 9, 9)]
 #[case::serial_12(12, false, 6, 8, 8)]
 #[case::serial_19(19, false, 9, 12, 12)]
 fn t2_split_non_rust_dag_overlaps_at_24_cores_and_serializes_at_12_and_19_cores(
@@ -3804,6 +3845,8 @@ struct SignedLedgerFixture {
     stand_in: PathBuf,
 }
 
+const SIGNED_LEDGER_CARGO_LOCK: &[u8] = b"# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"crate-a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"crate-b\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"crate-c\"\nversion = \"0.1.0\"\n";
+
 fn setup_signed_ledger_workspace() -> SignedLedgerFixture {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
@@ -3834,6 +3877,7 @@ fn setup_signed_ledger_workspace() -> SignedLedgerFixture {
         "pypkg/pyproject.toml",
         b"[project]\nname = \"pypkg\"\nversion = \"0.1.0\"\n",
     );
+    workspace.write("Cargo.lock", SIGNED_LEDGER_CARGO_LOCK);
     workspace.write(
         ".gitignore",
         b"/target\n/stand-in\n/runner-temp\n/records\n/gate-records\n/gate.key\n",
@@ -5762,7 +5806,7 @@ fn t2_gate_deduplicates_smoke_journeys_when_t2_suite_proves_all_smoke_variants()
     100,
     false,
     true,
-    &["nextest", "vitest", "pytest"]
+    &["nextest"]
 )]
 #[case::omitted_pytest_variant(
     Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
@@ -5782,8 +5826,9 @@ fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_
     #[case] expected_runners: &[&str],
 ) {
     // When `t2_exit == 100`, put an unlisted failure in nextest JUnit with
-    // `GOODFETCH_OBSERVE_T2=1` so `evaluate_t2_ratchet` records `waived`, which
-    // must fail closed for N2 dedup.
+    // `GOODFETCH_OBSERVE_T2=1` so `evaluate_t2_ratchet` records `waived`:
+    // under GE5 (#4383), individually passing smoke variants in Vitest/pytest
+    // still deduplicate while failing/omitted/reused proofs fail closed.
     let nextest_xml = (t2_exit == 100).then_some(
         r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::unlisted_new_bug"><failure message="new"/></testcase></testsuite></testsuites>"#,
     );
@@ -5896,7 +5941,9 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
         run_a.stderr
     );
 
-    // (b) strict T2 pass: vitest exits 1 (known failure), pytest exits 0 -> ["nextest", "vitest"]
+    // (b) strict T2 pass: vitest exits 1 (unrelated known failure in
+    // known-failures.toml while J-001@sdk-typescript passed), pytest exits 0
+    // -> GE5 (#4383) deduplicates both vitest and pytest -> ["nextest"]
     let (run_b, runners_b) = run_t2_dedup_manifest_case(
         &T2SmokeDedupConfig {
             nextest_xml: None,
@@ -5920,9 +5967,40 @@ fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
     );
     assert_eq!(
         runners_b,
-        vec!["nextest", "vitest"],
-        "clean pytest must deduplicate while failing vitest stays in smoke-journeys:\nstderr:\n{}",
+        vec!["nextest"],
+        "passing smoke variant in vitest must deduplicate despite unrelated known vitest failure:\nstderr:\n{}",
         run_b.stderr
+    );
+
+    // (c) fail-closed: when the smoke variant itself fails (even if listed in
+    // known-failures.toml), vitest MUST NOT be deduplicated -> ["nextest", "vitest"]
+    let vitest_smoke_fail = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"><failure message="smoke broken"/></testcase></testsuite></testsuites>"#;
+    let (run_c, runners_c) = run_t2_dedup_manifest_case(
+        &T2SmokeDedupConfig {
+            nextest_xml: None,
+            nextest_exit: 0,
+            vitest_xml: Some(vitest_smoke_fail),
+            vitest_exit: 1,
+            pytest_xml: Some(pytest_ok),
+            pytest_exit: 0,
+            t2_reused: false,
+        },
+        Some(
+            "[[failure]]\nrunner = \"vitest\"\nid = \"J-001@sdk-typescript\"\nissue = 4259\nrecorded_at = \"2026-11-30\"\nreason = \"Smoke variant failing in T2.\"",
+        ),
+    );
+    assert_eq!(
+        run_c.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run_c.stdout,
+        run_c.stderr
+    );
+    assert_eq!(
+        runners_c,
+        vec!["nextest", "vitest"],
+        "failing smoke variant itself must never be deduplicated:\nstderr:\n{}",
+        run_c.stderr
     );
 }
 

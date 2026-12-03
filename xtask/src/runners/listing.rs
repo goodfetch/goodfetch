@@ -12,7 +12,17 @@ use std::process::{Command, Output};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
+use super::cache::{self, CleanHeadCache};
 use super::{Runner, TestId};
+
+pub(crate) use super::ListingOptions;
+pub(crate) use super::cache::CleanHeadCache as ListingCache;
+
+/// Probes `root` once for an immutable clean-`HEAD` listing cache so parallel
+/// runner batches avoid repeating `git status` per runner.
+pub(crate) fn probe_cache(root: &Path) -> Option<ListingCache> {
+    CleanHeadCache::probe(root)
+}
 
 /// Every test `runner` lists in the workspace at `root`.
 pub(crate) fn tests(
@@ -50,9 +60,13 @@ pub(crate) enum Location {
         kind: String,
         name: String,
     },
-    /// A file, as a `/`-separated path from the workspace's folder; `None`
-    /// when it lies outside it.
-    File(Option<String>),
+    /// A file, as a `/`-separated path from the workspace's folder (`None`
+    /// when it lies outside it), plus an optional 1-based source line number
+    /// when the runner's listing reports task locations (Vitest).
+    File {
+        path: Option<String>,
+        line: Option<u32>,
+    },
 }
 
 /// What `runner` prints when it lists the workspace's tests. With
@@ -77,19 +91,6 @@ pub(crate) fn output(
         target_directory,
         changed_since,
     )
-}
-
-/// Options controlling how a runner lists workspace tests.
-#[derive(Default)]
-pub(crate) struct ListingOptions<'a> {
-    pub(crate) cargo_profile: Option<&'a str>,
-    pub(crate) nextest_profile: Option<&'a str>,
-    pub(crate) target_directory: Option<&'a Path>,
-    pub(crate) changed_since: Option<&'a str>,
-    pub(crate) test_suite: Option<&'a str>,
-    pub(crate) quick: bool,
-    pub(crate) extra_args: &'a [String],
-    pub(crate) extra_env: &'a [(&'a str, &'a str)],
 }
 
 /// Like [`output`], additionally passing `--profile <nextest_profile>` to
@@ -117,15 +118,130 @@ pub(crate) fn output_with_nextest_profile(
     )
 }
 
-/// Lists the workspace's tests for `runner` using [`ListingOptions`].
+/// Lists the workspace's tests for `runner` using [`ListingOptions`], reusing
+/// the immutable per-`HEAD` cache when `root` is a clean git worktree.
 pub(crate) fn output_with_options(
     runner: Runner,
     root: &Path,
     cargo: &OsStr,
     options: &ListingOptions<'_>,
 ) -> Result<Vec<u8>> {
+    let cache = options
+        .target_directory
+        .is_none()
+        .then(|| CleanHeadCache::probe(root))
+        .flatten();
+    output_with_cache(cache.as_ref(), runner, root, cargo, options)
+}
+
+/// Like [`output_with_options`], reusing a pre-probed [`ListingCache`].
+pub(crate) fn output_with_cache(
+    cache: Option<&ListingCache>,
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    options: &ListingOptions<'_>,
+) -> Result<Vec<u8>> {
+    let active_cache = cache.filter(|_| options.target_directory.is_none());
+    let key = active_cache.map(|c| c.key(runner, options));
+    if let (Some(c), Some(k)) = (active_cache, key.as_deref())
+        && let Some(cached) = c.read_output(k)
+    {
+        return Ok(cached);
+    }
+
     let (mut command, description, allowed) = build_command(runner, root, cargo, options)?;
-    Ok(run(&mut command, description, allowed)?.stdout)
+    let capture_pytest_markers = runner == Runner::Pytest
+        && active_cache.is_some()
+        && has_goodfetch_pytest_plugin(root)
+        && !options
+            .extra_args
+            .iter()
+            .any(|arg| arg.starts_with("--marker-listing"));
+    let marker_file = if capture_pytest_markers {
+        let tmp = tempfile::NamedTempFile::new()
+            .context("creating temporary file for pytest marker listing")?;
+        command.arg(format!("--marker-listing={}", tmp.path().display()));
+        Some(tmp)
+    } else {
+        None
+    };
+
+    let stdout = run(&mut command, description, allowed)?.stdout;
+    if let (Some(c), Some(k)) = (active_cache, key.as_deref()) {
+        c.write_output(k, &stdout);
+        if let Some(tmp) = marker_file
+            && let Ok(markers) = std::fs::read(tmp.path())
+            && !markers.is_empty()
+        {
+            c.write_markers(k, &markers);
+        }
+    }
+    Ok(stdout)
+}
+
+/// Returns pytest's `--marker-listing` JSON for `root`, sharing the exact
+/// per-`HEAD` cache entry (both stdout and marker JSON) with
+/// [`output_with_cache`] for [`Runner::Pytest`].
+pub(crate) fn pytest_marker_listing_with_cache(
+    cache: Option<&ListingCache>,
+    root: &Path,
+    options: &ListingOptions<'_>,
+) -> Result<Vec<u8>> {
+    let active_cache = cache.filter(|_| options.target_directory.is_none());
+    let key = active_cache.map(|c| c.key(Runner::Pytest, options));
+    if let (Some(c), Some(k)) = (active_cache, key.as_deref())
+        && let Some(cached) = c.read_markers(k)
+    {
+        return Ok(cached);
+    }
+    let tmp = tempfile::NamedTempFile::new()
+        .context("creating temporary file for pytest marker listing")?;
+    let (mut command, description, allowed) =
+        build_command(Runner::Pytest, root, OsStr::new("cargo"), options)?;
+    command.arg(format!("--marker-listing={}", tmp.path().display()));
+    let stdout = run(&mut command, description, allowed)?.stdout;
+    let markers = std::fs::read(tmp.path())
+        .with_context(|| format!("reading pytest marker listing {}", tmp.path().display()))?;
+    if let (Some(c), Some(k)) = (active_cache, key.as_deref()) {
+        c.write_output(k, &stdout);
+        c.write_markers(k, &markers);
+    }
+    Ok(markers)
+}
+
+fn has_goodfetch_pytest_plugin(root: &Path) -> bool {
+    root.join("test-support/python/src/goodfetch_test_support/plugin.py")
+        .is_file()
+}
+
+fn prebuilt_nextest_metadata(options: &ListingOptions<'_>) -> Option<(PathBuf, PathBuf)> {
+    if options.target_directory.is_some() {
+        return None;
+    }
+    let bin = PathBuf::from(cache::resolve_env(
+        options,
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+    )?);
+    let cargo_meta = PathBuf::from(cache::resolve_env(
+        options,
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+    )?);
+    let built_profile =
+        cache::resolve_env(options, "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE")?;
+    if !bin.is_file() || !cargo_meta.is_file() {
+        return None;
+    }
+    if let Some(requested_cargo_profile) = options.cargo_profile {
+        let built_cargo_profile =
+            cache::resolve_env(options, "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE")?;
+        if built_cargo_profile != requested_cargo_profile {
+            return None;
+        }
+    }
+    let compatible = matches!(built_profile.as_str(), "ci" | "default" | "t3")
+        || options.nextest_profile == Some(built_profile.as_str());
+    compatible.then_some((bin, cargo_meta))
 }
 
 /// Builds the listing [`Command`] for `runner` along with its human label and
@@ -139,17 +255,34 @@ pub(crate) fn build_command(
     match runner {
         Runner::Nextest => {
             let mut command = crate::child_cargo::command(cargo);
-            command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
-            if let Some(profile) = options.nextest_profile {
-                command.args(["--profile", profile]);
-            }
-            if let Some(profile) = options.cargo_profile {
-                command.args(["--cargo-profile", profile]);
-            }
-            if let Some(folder) = options.target_directory {
-                command.env("CARGO_TARGET_DIR", folder);
+            if let Some((bin_meta, cargo_meta)) = prebuilt_nextest_metadata(options) {
+                command.args([
+                    OsStr::new("nextest"),
+                    OsStr::new("list"),
+                    OsStr::new("--binaries-metadata"),
+                    bin_meta.as_os_str(),
+                    OsStr::new("--cargo-metadata"),
+                    cargo_meta.as_os_str(),
+                    OsStr::new("--message-format"),
+                    OsStr::new("json"),
+                ]);
+                if let Some(profile) = options.nextest_profile {
+                    command.args(["--profile", profile]);
+                }
+            } else {
+                command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
+                if let Some(profile) = options.nextest_profile {
+                    command.args(["--profile", profile]);
+                }
+                if let Some(profile) = options.cargo_profile {
+                    command.args(["--cargo-profile", profile]);
+                }
+                if let Some(folder) = options.target_directory {
+                    command.env("CARGO_TARGET_DIR", folder);
+                }
             }
             command.args(options.extra_args);
+            command.envs(options.extra_env.iter().copied());
             command.current_dir(root);
             Ok((command, "cargo nextest list", &[0]))
         }
@@ -170,6 +303,7 @@ pub(crate) fn build_command(
                 command.env("GOODFETCH_TEST_SUITE", suite);
             }
             command.args(options.extra_args);
+            command.envs(options.extra_env.iter().copied());
             command.current_dir(root);
             Ok((command, "vitest list", &[0]))
         }
@@ -201,6 +335,7 @@ pub(crate) fn build_command(
                 command.env("GOODFETCH_TEST_SUITE", suite);
             }
             command.args(options.extra_args);
+            command.envs(options.extra_env.iter().copied());
             Ok((command, PYTEST_COLLECTION, &[0, 5]))
         }
     }
@@ -326,6 +461,8 @@ struct VitestTest {
     tags: Vec<String>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
 }
 
 fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
@@ -343,7 +480,10 @@ fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Liste
         })
         .map(|test| Listed {
             test: TestId(test.name),
-            location: Location::File(relative(&root, &test.file)),
+            location: Location::File {
+                path: relative(&root, &test.file),
+                line: test.line,
+            },
             tags: test.tags,
         })
         .collect())
@@ -400,7 +540,10 @@ fn collect_playwright(
     for spec in &suite.specs {
         tests.push(Listed {
             test: TestId(format!("{title} › {}", spec.title)),
-            location: Location::File(file.cloned()),
+            location: Location::File {
+                path: file.cloned(),
+                line: None,
+            },
             tags: Vec::new(),
         });
     }
@@ -418,7 +561,10 @@ fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
             let id = line.trim();
             Listed {
                 test: TestId(id.to_owned()),
-                location: Location::File(id.split_once("::").map(|(file, _)| file.to_owned())),
+                location: Location::File {
+                    path: id.split_once("::").map(|(file, _)| file.to_owned()),
+                    line: None,
+                },
                 tags: Vec::new(),
             }
         })
@@ -588,5 +734,406 @@ mod tests {
                 Runner::Nextest => unreachable!(),
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn init_clean_git_repo(root: &Path) {
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@goodfetch.dev"],
+            vec!["config", "user.name", "Test User"],
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_head_caches_runner_listing_and_invalidates_on_env_manifest_or_dirty_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(root.join("test-support/python/src/goodfetch_test_support"))
+            .unwrap();
+        std::fs::write(
+            root.join("test-support/python/src/goodfetch_test_support/plugin.py"),
+            "# plugin\n",
+        )
+        .unwrap();
+        let counter = root.join("target/pytest-invocations.log");
+        write_executable(
+            &root.join(".venv/bin/pytest"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$(dirname "{counter}")"
+echo "hit" >> "{counter}"
+marker=""
+for arg in "$@"; do
+  case "$arg" in
+    --marker-listing=*) marker="${{arg#--marker-listing=}}" ;;
+  esac
+done
+if [[ -n "$marker" ]]; then
+  printf '{{"tests":[{{"id":"tests/test_a.py::test_one","journey":[]}}]}}\n' > "$marker"
+fi
+echo "tests/test_a.py::test_one"
+"#,
+                counter = counter.display()
+            ),
+        );
+        init_clean_git_repo(root);
+
+        let opts = ListingOptions {
+            test_suite: Some("pre-merge"),
+            ..ListingOptions::default()
+        };
+        let first = output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &opts).unwrap();
+        let second = output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &opts).unwrap();
+        assert_eq!(first, second);
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "second identical listing on clean HEAD must hit the per-HEAD cache"
+        );
+
+        // Changing GOODFETCH_TEST_SUITE must miss the cache.
+        let release_opts = ListingOptions {
+            test_suite: Some("release"),
+            ..ListingOptions::default()
+        };
+        let _ =
+            output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &release_opts).unwrap();
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            2,
+            "different GOODFETCH_TEST_SUITE must compute a distinct cache key"
+        );
+
+        // Writing target/docs-samples/manifest.json must miss the cache.
+        let manifest = root.join("target/docs-samples/manifest.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, r#"{"samples":[{"id":"s1"}]}"#).unwrap();
+        let _ = output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &opts).unwrap();
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            3,
+            "changing target/docs-samples/manifest.json must invalidate pytest listing cache"
+        );
+
+        // Dirtying a tracked file must bypass the cache completely.
+        std::fs::write(
+            root.join("test-support/python/src/goodfetch_test_support/plugin.py"),
+            "# modified\n",
+        )
+        .unwrap();
+        let _ = output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &opts).unwrap();
+        let _ = output_with_options(Runner::Pytest, root, OsStr::new("cargo"), &opts).unwrap();
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            5,
+            "dirty worktree must bypass per-HEAD listing cache"
+        );
+    }
+
+    #[test]
+    fn nextest_build_command_uses_prebuilt_metadata_only_when_profile_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin_meta = root.join("binaries-metadata.json");
+        let cargo_meta = root.join("cargo-metadata.json");
+        std::fs::write(&bin_meta, "{}").unwrap();
+        std::fs::write(&cargo_meta, "{}").unwrap();
+        let bin_str = bin_meta.display().to_string();
+        let cargo_str = cargo_meta.display().to_string();
+
+        // Compatible: built for t2 + test cargo-profile, requesting t2 + test -> uses --binaries-metadata & omits --workspace.
+        let env_t2 = [
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+                bin_str.as_str(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+                cargo_str.as_str(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE", "test"),
+        ];
+        let opts_t2 = ListingOptions {
+            cargo_profile: Some("test"),
+            nextest_profile: Some("t2"),
+            extra_env: &env_t2,
+            ..ListingOptions::default()
+        };
+        let (cmd, _, _) =
+            build_command(Runner::Nextest, root, OsStr::new("cargo"), &opts_t2).unwrap();
+        let args: Vec<&str> = cmd.get_args().filter_map(OsStr::to_str).collect();
+        assert!(
+            args.contains(&"--binaries-metadata"),
+            "compatible profile must use --binaries-metadata: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--workspace"),
+            "--binaries-metadata must omit --workspace: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--cargo-profile"),
+            "--binaries-metadata must omit --cargo-profile: {args:?}"
+        );
+
+        // Incompatible: built for t2, requesting unfiltered workspace (None) -> falls back to --workspace.
+        let opts_full = ListingOptions {
+            cargo_profile: Some("test"),
+            nextest_profile: None,
+            extra_env: &env_t2,
+            ..ListingOptions::default()
+        };
+        let (cmd_full, _, _) =
+            build_command(Runner::Nextest, root, OsStr::new("cargo"), &opts_full).unwrap();
+        let args_full: Vec<&str> = cmd_full.get_args().filter_map(OsStr::to_str).collect();
+        assert!(
+            !args_full.contains(&"--binaries-metadata"),
+            "t2-only binaries metadata must not be reused for unfiltered workspace listing: {args_full:?}"
+        );
+        assert!(
+            args_full.contains(&"--workspace"),
+            "fallback listing must include --workspace: {args_full:?}"
+        );
+    }
+
+    #[test]
+    fn nextest_build_command_checks_cargo_profile_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin_meta = root.join("binaries-metadata.json");
+        let cargo_meta = root.join("cargo-metadata.json");
+        std::fs::write(&bin_meta, "{}").unwrap();
+        std::fs::write(&cargo_meta, "{}").unwrap();
+        let bin_str = bin_meta.display().to_string();
+        let cargo_str = cargo_meta.display().to_string();
+
+        let env_t2 = [
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+                bin_str.as_str(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+                cargo_str.as_str(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE", "test"),
+        ];
+
+        // Incompatible: cargo_profile mismatch (built for test, requesting release) -> falls back to --workspace.
+        let opts_wrong_cargo = ListingOptions {
+            cargo_profile: Some("release"),
+            nextest_profile: Some("t2"),
+            extra_env: &env_t2,
+            ..ListingOptions::default()
+        };
+        let (cmd_wrong_cargo, _, _) = build_command(
+            Runner::Nextest,
+            root,
+            OsStr::new("cargo"),
+            &opts_wrong_cargo,
+        )
+        .unwrap();
+        let args_wrong_cargo: Vec<&str> = cmd_wrong_cargo
+            .get_args()
+            .filter_map(OsStr::to_str)
+            .collect();
+        assert!(
+            !args_wrong_cargo.contains(&"--binaries-metadata"),
+            "mismatched cargo_profile metadata must not be reused: {args_wrong_cargo:?}"
+        );
+        assert!(
+            args_wrong_cargo.contains(&"--workspace"),
+            "mismatched cargo_profile fallback must include --workspace: {args_wrong_cargo:?}"
+        );
+
+        // Incompatible: missing GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE when cargo_profile is requested -> falls back.
+        let env_missing_cargo = [
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+                bin_str.as_str(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+                cargo_str.as_str(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+        ];
+        let opts_missing_cargo = ListingOptions {
+            cargo_profile: Some("test"),
+            nextest_profile: Some("t2"),
+            extra_env: &env_missing_cargo,
+            ..ListingOptions::default()
+        };
+        let (cmd_missing_cargo, _, _) = build_command(
+            Runner::Nextest,
+            root,
+            OsStr::new("cargo"),
+            &opts_missing_cargo,
+        )
+        .unwrap();
+        let args_missing_cargo: Vec<&str> = cmd_missing_cargo
+            .get_args()
+            .filter_map(OsStr::to_str)
+            .collect();
+        assert!(
+            !args_missing_cargo.contains(&"--binaries-metadata"),
+            "missing cargo_profile env must fail closed when cargo_profile is requested: {args_missing_cargo:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_stdout_and_marker_listing_share_one_cached_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(root.join("test-support/python/src/goodfetch_test_support"))
+            .unwrap();
+        std::fs::write(
+            root.join("test-support/python/src/goodfetch_test_support/plugin.py"),
+            "# plugin\n",
+        )
+        .unwrap();
+        let counter = root.join("target/pytest-shared.log");
+        write_executable(
+            &root.join(".venv/bin/pytest"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$(dirname "{counter}")"
+echo "run" >> "{counter}"
+marker=""
+for arg in "$@"; do
+  case "$arg" in
+    --marker-listing=*) marker="${{arg#--marker-listing=}}" ;;
+  esac
+done
+if [[ -n "$marker" ]]; then
+  printf '{{"tests":[{{"id":"tests/test_shared.py::test_ok","journey":[]}}]}}\n' > "$marker"
+fi
+echo "tests/test_shared.py::test_ok"
+"#,
+                counter = counter.display()
+            ),
+        );
+        init_clean_git_repo(root);
+
+        let cache = probe_cache(root);
+        assert!(cache.is_some(), "clean git repo must produce a cache");
+        let opts = ListingOptions {
+            test_suite: Some("pre-merge"),
+            ..ListingOptions::default()
+        };
+        let stdout = output_with_cache(
+            cache.as_ref(),
+            Runner::Pytest,
+            root,
+            OsStr::new("cargo"),
+            &opts,
+        )
+        .unwrap();
+        let markers = pytest_marker_listing_with_cache(cache.as_ref(), root, &opts).unwrap();
+        assert!(String::from_utf8_lossy(&stdout).contains("tests/test_shared.py::test_ok"));
+        assert!(String::from_utf8_lossy(&markers).contains("tests/test_shared.py::test_ok"));
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "stdout and marker listing must share one pytest --collect-only run"
+        );
+    }
+
+    #[test]
+    fn vitest_listing_plumbs_line_numbers_into_location_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let test_file = root.join("sdks/typescript/collie/src/sample.test.ts");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::write(&test_file, "// test\n").unwrap();
+
+        let payload = serde_json::json!([
+            {
+                "name": "suite > with line",
+                "file": test_file,
+                "project": "unit",
+                "tags": ["hermetic"],
+                "mode": "run",
+                "line": 42
+            },
+            {
+                "name": "suite > null line",
+                "file": test_file,
+                "project": "unit",
+                "tags": [],
+                "mode": "run",
+                "line": null
+            },
+            {
+                "name": "suite > omitted line",
+                "file": test_file,
+                "project": "unit",
+                "tags": [],
+                "mode": "run"
+            }
+        ]);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let listed = parse_executable(Runner::Vitest, root, &bytes).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(matches!(
+            &listed[0].location,
+            Location::File {
+                path: Some(path),
+                line: Some(42),
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(matches!(
+            &listed[1].location,
+            Location::File {
+                path: Some(path),
+                line: None,
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(matches!(
+            &listed[2].location,
+            Location::File {
+                path: Some(path),
+                line: None,
+            } if path == "sdks/typescript/collie/src/sample.test.ts"
+        ));
+        assert!(
+            VITEST_LISTING_SCRIPT.contains("includeTaskLocation: true")
+                && VITEST_LISTING_SCRIPT.contains("test.location?.line"),
+            "vitest-listing.mjs must enable includeTaskLocation and emit test.location?.line"
+        );
     }
 }

@@ -10,16 +10,21 @@
 //! Each case keeps its first failure and what it printed, which the failure
 //! summary shows. A file that is not well-formed XML, or holds no test
 //! suite, is an error, never an empty file.
+//!
+//! Size: one concern — JUnit XML parsing, canonical runner test-ID naming,
+//! per-crate nextest splitting, and deterministic multi-attempt JUnit merging.
 
 pub(crate) mod manifest;
 
-use anyhow::{Context as _, Result, bail};
+use std::collections::BTreeMap;
+
+use anyhow::{Context as _, Result, bail, ensure};
 use quick_xml::escape::resolve_predefined_entity;
-use quick_xml::events::{BytesRef, BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 
 /// How a test case ended, as its JUnit file says.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Ending {
     Passed,
     /// A `<failure>` or an `<error>`.
@@ -106,9 +111,20 @@ pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
     if runner == "nextest" {
         return None;
     }
-    stem.strip_prefix(runner)?
+    let suffix = stem
+        .strip_prefix(runner)?
         .strip_prefix('-')
-        .filter(|runtime| !runtime.is_empty())
+        .filter(|runtime| !runtime.is_empty())?;
+    // Level 2 raw attempt archives (`<runner>-attempt-<n>.xml`) share the host
+    // config with normal single-attempt JUnit reports so `xtask results scan`
+    // groups FAIL and PASS attempts together for flake detection (ADR 0064).
+    if suffix
+        .strip_prefix("attempt-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(suffix)
 }
 
 /// Where the text being read goes.
@@ -361,6 +377,717 @@ fn pytest_node_id(class: &str, name: &str) -> String {
     format!("{id}::{clean_name}")
 }
 
+/// Extracts the owning Cargo crate name from a nextest `<testsuite name="...">`
+/// attribute (stripping any trailing `@stress-<digits>` iteration suffix and
+/// taking the prefix before `::`).
+pub(crate) fn nextest_crate_of_suite(suite: &str) -> Result<&str> {
+    let base = strip_nextest_stress_suffix(suite).trim();
+    ensure!(
+        !base.is_empty(),
+        "nextest <testsuite> has an empty name attribute"
+    );
+    let krate = base.split_once("::").map_or(base, |(krate, _)| krate);
+    ensure!(
+        !krate.is_empty(),
+        "nextest <testsuite name={suite:?}> has an empty crate prefix"
+    );
+    Ok(krate)
+}
+
+#[derive(Default)]
+struct CrateSplitAcc {
+    suites_xml: Vec<u8>,
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    time_seconds: f64,
+}
+
+#[derive(Default)]
+struct SplitState {
+    by_crate: BTreeMap<String, CrateSplitAcc>,
+    depth: usize,
+    active: Option<(String, usize)>,
+    active_case_depth: Option<usize>,
+    case_failed: bool,
+    case_errored: bool,
+}
+
+impl SplitState {
+    fn handle_start(&mut self, element: &BytesStart<'_>) -> Result<()> {
+        if self.active.is_none() && element.local_name().as_ref() == b"testsuite" {
+            let suite_name = attribute(element, "name")?
+                .context("nextest <testsuite> is missing a `name` attribute")?;
+            let krate = nextest_crate_of_suite(&suite_name)?.to_owned();
+            let acc = self.by_crate.entry(krate.clone()).or_default();
+            if !acc.suites_xml.is_empty() {
+                acc.suites_xml.push(b'\n');
+            }
+            Writer::new(&mut acc.suites_xml)
+                .write_event(Event::Start(element.to_owned()))
+                .context("writing split <testsuite> start")?;
+            self.active = Some((krate, self.depth));
+        } else if let Some((ref krate, _)) = self.active {
+            let acc = self
+                .by_crate
+                .get_mut(krate)
+                .expect("invariant: active crate exists in accumulator");
+            if element.local_name().as_ref() == b"testcase" {
+                acc.tests += 1;
+                if let Some(time) = attribute(element, "time")?
+                    && let Ok(secs) = time.parse::<f64>()
+                {
+                    acc.time_seconds += secs;
+                }
+                self.active_case_depth = Some(self.depth);
+                self.case_failed = false;
+                self.case_errored = false;
+            } else if self.active_case_depth.is_some() {
+                record_case_outcome(
+                    &mut self.case_failed,
+                    &mut self.case_errored,
+                    acc,
+                    element.local_name().as_ref(),
+                );
+            }
+            Writer::new(&mut acc.suites_xml)
+                .write_event(Event::Start(element.to_owned()))
+                .context("writing split JUnit start element")?;
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn handle_empty(&mut self, element: &BytesStart<'_>) -> Result<()> {
+        if self.active.is_none() && element.local_name().as_ref() == b"testsuite" {
+            let suite_name = attribute(element, "name")?
+                .context("nextest <testsuite> is missing a `name` attribute")?;
+            let krate = nextest_crate_of_suite(&suite_name)?.to_owned();
+            let acc = self.by_crate.entry(krate).or_default();
+            if !acc.suites_xml.is_empty() {
+                acc.suites_xml.push(b'\n');
+            }
+            Writer::new(&mut acc.suites_xml)
+                .write_event(Event::Empty(element.to_owned()))
+                .context("writing split empty <testsuite>")?;
+        } else if let Some((ref krate, _)) = self.active {
+            let acc = self
+                .by_crate
+                .get_mut(krate)
+                .expect("invariant: active crate exists in accumulator");
+            if element.local_name().as_ref() == b"testcase" {
+                acc.tests += 1;
+                if let Some(time) = attribute(element, "time")?
+                    && let Ok(secs) = time.parse::<f64>()
+                {
+                    acc.time_seconds += secs;
+                }
+            } else if self.active_case_depth.is_some() {
+                record_case_outcome(
+                    &mut self.case_failed,
+                    &mut self.case_errored,
+                    acc,
+                    element.local_name().as_ref(),
+                );
+            }
+            Writer::new(&mut acc.suites_xml)
+                .write_event(Event::Empty(element.to_owned()))
+                .context("writing split JUnit empty element")?;
+        }
+        Ok(())
+    }
+
+    fn handle_end(&mut self, element: &BytesEnd<'_>) -> Result<()> {
+        self.depth = self.depth.saturating_sub(1);
+        if let Some((ref krate, start_depth)) = self.active {
+            let acc = self
+                .by_crate
+                .get_mut(krate)
+                .expect("invariant: active crate exists in accumulator");
+            Writer::new(&mut acc.suites_xml)
+                .write_event(Event::End(element.to_owned()))
+                .context("writing split JUnit end element")?;
+            if self.active_case_depth == Some(self.depth) {
+                self.active_case_depth = None;
+                self.case_failed = false;
+                self.case_errored = false;
+            }
+            if self.depth == start_depth && element.local_name().as_ref() == b"testsuite" {
+                self.active = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn record_case_outcome(
+    case_failed: &mut bool,
+    case_errored: &mut bool,
+    acc: &mut CrateSplitAcc,
+    tag: &[u8],
+) {
+    match tag {
+        b"failure" if !*case_failed => {
+            acc.failures += 1;
+            *case_failed = true;
+        }
+        b"error" if !*case_errored => {
+            acc.errors += 1;
+            *case_errored = true;
+        }
+        _ => {}
+    }
+}
+
+/// Splits a batched nextest JUnit XML document into one well-formed JUnit XML
+/// document per Cargo crate (`<testsuite name="<crate>::...">`), recomputing
+/// each crate's `<testsuites tests=... failures=... errors=... time=...>`
+/// summary attributes and verifying strict round-trip [`test_cases`] parity
+/// (count and `(test_id, ending)` multiset) before returning (`#4373`).
+pub(crate) fn split_nextest_by_crate(text: &str) -> Result<BTreeMap<String, String>> {
+    let input_cases = test_cases("nextest", text)?;
+    let mut state = SplitState::default();
+    let mut reader = Reader::from_str(text);
+
+    loop {
+        let event = reader.read_event().context("parsing the JUnit XML")?;
+        match &event {
+            Event::Eof => break,
+            Event::Start(element) => state.handle_start(element)?,
+            Event::Empty(element) => state.handle_empty(element)?,
+            Event::End(element) => state.handle_end(element)?,
+            other => {
+                if let Some((ref krate, _)) = state.active {
+                    let acc = state
+                        .by_crate
+                        .get_mut(krate)
+                        .expect("invariant: active crate exists in accumulator");
+                    Writer::new(&mut acc.suites_xml)
+                        .write_event(other.borrow())
+                        .context("writing split JUnit content event")?;
+                }
+            }
+        }
+    }
+
+    let mut result = BTreeMap::new();
+    for (krate, acc) in state.by_crate {
+        let xml = wrap_testsuites(
+            acc.tests,
+            acc.failures,
+            acc.errors,
+            acc.time_seconds,
+            &acc.suites_xml,
+        )?;
+        result.insert(krate, xml);
+    }
+
+    verify_split_round_trip(&input_cases, &result)?;
+    Ok(result)
+}
+
+fn wrap_testsuites(
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    time_seconds: f64,
+    inner_suites: &[u8],
+) -> Result<String> {
+    let mut out = Vec::with_capacity(inner_suites.len() + 160);
+    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let mut root = BytesStart::new("testsuites");
+    let tests_s = tests.to_string();
+    let failures_s = failures.to_string();
+    let errors_s = errors.to_string();
+    let time_s = format!("{time_seconds:.3}");
+    root.push_attribute(("tests", tests_s.as_str()));
+    root.push_attribute(("failures", failures_s.as_str()));
+    root.push_attribute(("errors", errors_s.as_str()));
+    root.push_attribute(("time", time_s.as_str()));
+    {
+        let mut writer = Writer::new(&mut out);
+        writer
+            .write_event(Event::Start(root))
+            .context("writing <testsuites> start")?;
+    }
+    if !inner_suites.is_empty() {
+        out.push(b'\n');
+        out.extend_from_slice(inner_suites);
+        out.push(b'\n');
+    }
+    {
+        let mut writer = Writer::new(&mut out);
+        writer
+            .write_event(Event::End(BytesEnd::new("testsuites")))
+            .context("writing <testsuites> end")?;
+    }
+    out.push(b'\n');
+    String::from_utf8(out).context("encoding split JUnit XML as UTF-8")
+}
+
+fn verify_split_round_trip(
+    input_cases: &[TestCase],
+    split: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut expected: BTreeMap<(&str, Ending), usize> = BTreeMap::new();
+    for case in input_cases {
+        *expected
+            .entry((case.test.as_str(), case.ending))
+            .or_default() += 1;
+    }
+
+    let mut actual_owned: BTreeMap<(String, Ending), usize> = BTreeMap::new();
+    let mut total_split = 0_usize;
+    for (krate, xml) in split {
+        let cases = test_cases("nextest", xml)
+            .with_context(|| format!("round-trip parsing split JUnit XML for crate `{krate}`"))?;
+        let declared = declared_tests(xml)
+            .with_context(|| format!("reading split <testsuites tests=...> for `{krate}`"))?;
+        ensure!(
+            declared == Some(cases.len()),
+            "split JUnit XML for `{krate}` declared {declared:?} tests but parsed {}",
+            cases.len()
+        );
+        for case in &cases {
+            let suite_crate = nextest_crate_of_suite(&case.suite)?;
+            ensure!(
+                suite_crate == krate,
+                "split JUnit XML for `{krate}` contained test `{}` belonging to `{suite_crate}`",
+                case.test
+            );
+            *actual_owned
+                .entry((case.test.clone(), case.ending))
+                .or_default() += 1;
+        }
+        total_split += cases.len();
+    }
+
+    ensure!(
+        total_split == input_cases.len(),
+        "nextest JUnit split lost or duplicated test cases: input had {}, split total had {total_split}",
+        input_cases.len()
+    );
+    let actual_borrowed: BTreeMap<(&str, Ending), usize> = actual_owned
+        .iter()
+        .map(|((test, ending), count)| ((test.as_str(), *ending), *count))
+        .collect();
+    ensure!(
+        actual_borrowed == expected,
+        "nextest JUnit split round-trip mismatch between input and per-crate test cases"
+    );
+    Ok(())
+}
+
+/// One chronological attempt's JUnit XML passed to [`merge_attempt_junits`].
+#[derive(Clone, Debug)]
+pub(crate) struct AttemptJunit<'a> {
+    /// 1-based attempt number from the signed journal.
+    pub(crate) attempt_n: u32,
+    /// Raw JUnit XML text emitted by the runner for this attempt.
+    pub(crate) xml: &'a str,
+}
+
+/// One raw `<failure>` or `<error>` record captured from an individual attempt
+/// (preserved even when a later resumed attempt turns that test green, ADR 0064).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawFailureRecord {
+    pub(crate) attempt_n: u32,
+    pub(crate) test: String,
+    pub(crate) suite: String,
+    pub(crate) classname: String,
+    pub(crate) message: Option<String>,
+    pub(crate) text: String,
+}
+
+/// A test that failed in an earlier attempt and passed in a later attempt
+/// within the same merge sequence (ADR 0064).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MergedFailToPass {
+    pub(crate) test: String,
+    pub(crate) failed_attempt: u32,
+    pub(crate) passed_attempt: u32,
+}
+
+/// Deterministic merged JUnit XML plus preserved raw failure history and
+/// `FAIL -> PASS` transitions (`#4375`).
+#[derive(Clone, Debug)]
+pub(crate) struct MergedJunit {
+    pub(crate) xml: String,
+    pub(crate) tests: usize,
+    pub(crate) failures: usize,
+    pub(crate) errors: usize,
+    pub(crate) skipped: usize,
+    pub(crate) time_seconds: f64,
+    pub(crate) raw_failure_records: Vec<RawFailureRecord>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Phase B MR5 inspects fail_to_pass from merged JUnit (#4371)"
+        )
+    )]
+    pub(crate) fail_to_pass: Vec<MergedFailToPass>,
+}
+
+struct CapturedCase {
+    test: String,
+    suite: String,
+    ending: Ending,
+    has_failure: bool,
+    has_error: bool,
+    time_seconds: f64,
+    xml_bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MergeAccumulator {
+    latest_by_test: BTreeMap<String, Vec<CapturedCase>>,
+    last_failed_attempt: BTreeMap<String, u32>,
+    fail_to_pass: BTreeMap<String, MergedFailToPass>,
+    raw_failure_records: Vec<RawFailureRecord>,
+}
+
+/// Deterministically merges chronological JUnit XML attempts for `runner`
+/// using latest-attempt-wins per canonical test ID, recomputing `<testsuites>`
+/// and `<testsuite>` summary counts, preserving every raw `<testcase>` XML
+/// payload, retaining every raw failure record across attempts without
+/// dropping prior failures (ADR 0064), and verifying strict round-trip
+/// [`test_cases`] parity (`#4375`).
+pub(crate) fn merge_attempt_junits(
+    runner: &str,
+    attempts: &[AttemptJunit<'_>],
+) -> Result<MergedJunit> {
+    ensure!(
+        !attempts.is_empty(),
+        "cannot merge JUnit attempts: at least one attempt XML is required"
+    );
+    let mut prev_attempt = 0_u32;
+    for attempt in attempts {
+        ensure!(
+            attempt.attempt_n > prev_attempt,
+            "JUnit merge attempts must have strictly increasing positive attempt numbers (got {} after {prev_attempt})",
+            attempt.attempt_n
+        );
+        prev_attempt = attempt.attempt_n;
+    }
+
+    let mut acc = MergeAccumulator::default();
+    for attempt in attempts {
+        ingest_merge_attempt(runner, attempt, &mut acc)?;
+    }
+
+    render_merged_junit(runner, acc)
+}
+
+fn ingest_merge_attempt(
+    runner: &str,
+    attempt: &AttemptJunit<'_>,
+    acc: &mut MergeAccumulator,
+) -> Result<()> {
+    let parsed = test_cases(runner, attempt.xml)
+        .with_context(|| format!("parsing JUnit XML for attempt {}", attempt.attempt_n))?;
+    for case in &parsed {
+        if case.ending == Ending::Failed {
+            let (message, text) = case
+                .first_failure
+                .as_ref()
+                .map_or((None, String::new()), |f| {
+                    (f.message.clone(), f.text.clone())
+                });
+            acc.raw_failure_records.push(RawFailureRecord {
+                attempt_n: attempt.attempt_n,
+                test: case.test.clone(),
+                suite: case.suite.clone(),
+                classname: case.classname.clone(),
+                message,
+                text,
+            });
+        }
+    }
+
+    let captured = capture_attempt_cases(runner, attempt.xml).with_context(|| {
+        format!(
+            "capturing raw <testcase> elements for attempt {}",
+            attempt.attempt_n
+        )
+    })?;
+    ensure!(
+        captured.len() == parsed.len(),
+        "JUnit capture count mismatch on attempt {}: captured {}, parsed {}",
+        attempt.attempt_n,
+        captured.len(),
+        parsed.len()
+    );
+
+    let mut grouped: BTreeMap<String, Vec<CapturedCase>> = BTreeMap::new();
+    for case in captured {
+        grouped.entry(case.test.clone()).or_default().push(case);
+    }
+
+    for (test_id, cases) in grouped {
+        let any_failed = cases.iter().any(|c| c.ending == Ending::Failed);
+        let all_passed = !cases.is_empty() && cases.iter().all(|c| c.ending == Ending::Passed);
+        if any_failed {
+            acc.last_failed_attempt
+                .insert(test_id.clone(), attempt.attempt_n);
+        } else if all_passed && let Some(&failed_attempt) = acc.last_failed_attempt.get(&test_id) {
+            acc.fail_to_pass.insert(
+                test_id.clone(),
+                MergedFailToPass {
+                    test: test_id.clone(),
+                    failed_attempt,
+                    passed_attempt: attempt.attempt_n,
+                },
+            );
+        }
+        acc.latest_by_test.insert(test_id, cases);
+    }
+    Ok(())
+}
+
+fn render_merged_junit(runner: &str, acc: MergeAccumulator) -> Result<MergedJunit> {
+    let mut by_suite: BTreeMap<String, Vec<CapturedCase>> = BTreeMap::new();
+    let mut expected_multiset: BTreeMap<(String, Ending), usize> = BTreeMap::new();
+    let mut total_tests = 0_usize;
+    let mut total_failures = 0_usize;
+    let mut total_errors = 0_usize;
+    let mut total_skipped = 0_usize;
+    let mut total_time = 0.0_f64;
+
+    for cases in acc.latest_by_test.into_values() {
+        for case in cases {
+            total_tests += 1;
+            if case.has_failure {
+                total_failures += 1;
+            }
+            if case.has_error {
+                total_errors += 1;
+            }
+            if case.ending == Ending::Skipped {
+                total_skipped += 1;
+            }
+            total_time += case.time_seconds;
+            *expected_multiset
+                .entry((case.test.clone(), case.ending))
+                .or_default() += 1;
+            by_suite.entry(case.suite.clone()).or_default().push(case);
+        }
+    }
+
+    let mut suites_xml = Vec::new();
+    for (suite_name, cases) in &by_suite {
+        if !suites_xml.is_empty() {
+            suites_xml.push(b'\n');
+        }
+        write_merged_testsuite(suite_name, cases, &mut suites_xml)?;
+    }
+    let xml = wrap_testsuites(
+        total_tests,
+        total_failures,
+        total_errors,
+        total_time,
+        &suites_xml,
+    )?;
+
+    verify_merge_round_trip(runner, &xml, total_tests, &expected_multiset)?;
+
+    Ok(MergedJunit {
+        xml,
+        tests: total_tests,
+        failures: total_failures,
+        errors: total_errors,
+        skipped: total_skipped,
+        time_seconds: total_time,
+        raw_failure_records: acc.raw_failure_records,
+        fail_to_pass: acc.fail_to_pass.into_values().collect(),
+    })
+}
+
+fn capture_attempt_cases(runner: &str, text: &str) -> Result<Vec<CapturedCase>> {
+    let mut reader = Reader::from_str(text);
+    let mut suite = String::new();
+    let mut cases = Vec::new();
+    let mut active: Option<(CapturedCase, usize)> = None;
+    let mut depth = 0_usize;
+
+    loop {
+        let event = reader.read_event().context("parsing the JUnit XML")?;
+        match event {
+            Event::Eof => break,
+            Event::Start(element) => {
+                if active.is_none() && element.local_name().as_ref() == b"testsuite" {
+                    let raw_suite = attribute(&element, "name")?.unwrap_or_default();
+                    suite = if runner == "nextest" {
+                        strip_nextest_stress_suffix(&raw_suite).to_owned()
+                    } else {
+                        raw_suite
+                    };
+                } else if active.is_none() && element.local_name().as_ref() == b"testcase" {
+                    let parsed = test_case(runner, &suite, &element)?;
+                    let mut xml_bytes = Vec::new();
+                    Writer::new(&mut xml_bytes)
+                        .write_event(Event::Start(element.to_owned()))
+                        .context("writing captured <testcase> start")?;
+                    active = Some((
+                        CapturedCase {
+                            test: parsed.test,
+                            suite: parsed.suite,
+                            ending: Ending::Passed,
+                            has_failure: false,
+                            has_error: false,
+                            time_seconds: parsed.duration_seconds,
+                            xml_bytes,
+                        },
+                        depth,
+                    ));
+                } else if let Some((ref mut case, _)) = active {
+                    update_captured_outcome(case, element.local_name().as_ref());
+                    Writer::new(&mut case.xml_bytes)
+                        .write_event(Event::Start(element.to_owned()))
+                        .context("writing captured <testcase> child start")?;
+                }
+                depth += 1;
+            }
+            Event::Empty(element) => {
+                if active.is_none() && element.local_name().as_ref() == b"testsuite" {
+                    let raw_suite = attribute(&element, "name")?.unwrap_or_default();
+                    suite = if runner == "nextest" {
+                        strip_nextest_stress_suffix(&raw_suite).to_owned()
+                    } else {
+                        raw_suite
+                    };
+                } else if active.is_none() && element.local_name().as_ref() == b"testcase" {
+                    let parsed = test_case(runner, &suite, &element)?;
+                    let mut xml_bytes = Vec::new();
+                    Writer::new(&mut xml_bytes)
+                        .write_event(Event::Empty(element.to_owned()))
+                        .context("writing captured empty <testcase>")?;
+                    cases.push(CapturedCase {
+                        test: parsed.test,
+                        suite: parsed.suite,
+                        ending: Ending::Passed,
+                        has_failure: false,
+                        has_error: false,
+                        time_seconds: parsed.duration_seconds,
+                        xml_bytes,
+                    });
+                } else if let Some((ref mut case, _)) = active {
+                    update_captured_outcome(case, element.local_name().as_ref());
+                    Writer::new(&mut case.xml_bytes)
+                        .write_event(Event::Empty(element.to_owned()))
+                        .context("writing captured <testcase> child empty")?;
+                }
+            }
+            Event::End(element) => {
+                depth = depth.saturating_sub(1);
+                if let Some((ref mut case, start_depth)) = active {
+                    Writer::new(&mut case.xml_bytes)
+                        .write_event(Event::End(element.clone()))
+                        .context("writing captured <testcase> end")?;
+                    if depth == start_depth
+                        && element.local_name().as_ref() == b"testcase"
+                        && let Some((finished, _)) = active.take()
+                    {
+                        cases.push(finished);
+                    }
+                }
+            }
+            other => {
+                if let Some((ref mut case, _)) = active {
+                    Writer::new(&mut case.xml_bytes)
+                        .write_event(other.borrow())
+                        .context("writing captured <testcase> content")?;
+                }
+            }
+        }
+    }
+    Ok(cases)
+}
+
+fn update_captured_outcome(case: &mut CapturedCase, tag: &[u8]) {
+    match tag {
+        b"failure" => {
+            case.ending = Ending::Failed;
+            case.has_failure = true;
+        }
+        b"error" => {
+            case.ending = Ending::Failed;
+            case.has_error = true;
+        }
+        b"skipped" if case.ending == Ending::Passed => {
+            case.ending = Ending::Skipped;
+        }
+        _ => {}
+    }
+}
+
+fn write_merged_testsuite(
+    suite_name: &str,
+    cases: &[CapturedCase],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let tests_s = cases.len().to_string();
+    let failures_s = cases.iter().filter(|c| c.has_failure).count().to_string();
+    let errors_s = cases.iter().filter(|c| c.has_error).count().to_string();
+    let skipped_s = cases
+        .iter()
+        .filter(|c| c.ending == Ending::Skipped)
+        .count()
+        .to_string();
+    let time_s = format!("{:.3}", cases.iter().map(|c| c.time_seconds).sum::<f64>());
+
+    let mut start = BytesStart::new("testsuite");
+    start.push_attribute(("name", suite_name));
+    start.push_attribute(("tests", tests_s.as_str()));
+    start.push_attribute(("failures", failures_s.as_str()));
+    start.push_attribute(("errors", errors_s.as_str()));
+    start.push_attribute(("skipped", skipped_s.as_str()));
+    start.push_attribute(("time", time_s.as_str()));
+    Writer::new(&mut *out)
+        .write_event(Event::Start(start))
+        .context("writing merged <testsuite> start")?;
+    for case in cases {
+        out.extend_from_slice(b"\n  ");
+        out.extend_from_slice(&case.xml_bytes);
+    }
+    out.push(b'\n');
+    Writer::new(&mut *out)
+        .write_event(Event::End(BytesEnd::new("testsuite")))
+        .context("writing merged <testsuite> end")?;
+    Ok(())
+}
+
+fn verify_merge_round_trip(
+    runner: &str,
+    merged_xml: &str,
+    expected_total: usize,
+    expected_multiset: &BTreeMap<(String, Ending), usize>,
+) -> Result<()> {
+    let parsed = test_cases(runner, merged_xml).context("round-trip parsing merged JUnit XML")?;
+    let declared = declared_tests(merged_xml).context("reading merged <testsuites tests=...>")?;
+    ensure!(
+        declared == Some(parsed.len()),
+        "merged JUnit XML declared {declared:?} tests but parsed {}",
+        parsed.len()
+    );
+    ensure!(
+        parsed.len() == expected_total,
+        "merged JUnit XML lost or duplicated test cases: expected {expected_total}, got {}",
+        parsed.len()
+    );
+    let mut actual_multiset: BTreeMap<(String, Ending), usize> = BTreeMap::new();
+    for case in &parsed {
+        *actual_multiset
+            .entry((case.test.clone(), case.ending))
+            .or_default() += 1;
+    }
+    ensure!(
+        actual_multiset == *expected_multiset,
+        "merged JUnit XML round-trip mismatch against expected latest-attempt-wins multiset"
+    );
+    Ok(())
+}
+
 fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
     for attribute in element.attributes() {
         let attribute = attribute.context("parsing an attribute")?;
@@ -379,7 +1106,10 @@ fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
 mod tests {
     use rstest::rstest;
 
-    use super::{Ending, file_runtime, pytest_node_id, strip_nextest_stress_suffix, test_cases};
+    use super::{
+        AttemptJunit, Ending, MergedFailToPass, declared_tests, file_runtime, merge_attempt_junits,
+        pytest_node_id, split_nextest_by_crate, strip_nextest_stress_suffix, test_cases,
+    };
 
     #[rstest]
     #[case::module_function("tests.test_page", "test_title", "tests/test_page.py::test_title")]
@@ -462,5 +1192,320 @@ mod tests {
         assert_eq!(cases[1].suite, "goodfetch-engine::it");
         assert_eq!(cases[1].test, "goodfetch-engine::it flaky::races");
         assert_eq!(cases[1].ending, Ending::Failed);
+    }
+
+    #[test]
+    fn split_nextest_by_crate_partitions_suites_recomputes_totals_and_preserves_payload() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="1" errors="0" time="1.5">
+  <testsuite name="goodfetch-engine" tests="2" failures="0" time="0.3">
+    <testcase classname="goodfetch-engine" name="unit::alpha" time="0.1"/>
+    <testcase classname="goodfetch-engine" name="unit::beta" time="0.2">
+      <system-out><![CDATA[seed=42 & <ok>]]></system-out>
+    </testcase>
+  </testsuite>
+  <testsuite name="goodfetch-page::it" tests="2" failures="1" time="0.9">
+    <testcase classname="goodfetch-page::it" name="nav::passes" time="0.4"/>
+    <testcase classname="goodfetch-page::it" name="nav::fails" time="0.5">
+      <failure message="assertion &lt;failed&gt;">left != right &amp; more</failure>
+    </testcase>
+  </testsuite>
+  <testsuite name="goodfetch-engine::it@stress-0" tests="1" failures="0" time="0.3">
+    <testcase classname="goodfetch-engine::it" name="it::skipped_case" time="0.3">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+
+        let split = split_nextest_by_crate(xml).unwrap();
+        assert_eq!(
+            split.keys().cloned().collect::<Vec<_>>(),
+            vec!["goodfetch-engine", "goodfetch-page"]
+        );
+
+        let engine_xml = &split["goodfetch-engine"];
+        assert_eq!(declared_tests(engine_xml).unwrap(), Some(3));
+        assert!(engine_xml.contains(r#"failures="0""#), "{engine_xml}");
+        let engine_cases = test_cases("nextest", engine_xml).unwrap();
+        assert_eq!(engine_cases.len(), 3);
+        assert_eq!(engine_cases[0].test, "goodfetch-engine unit::alpha");
+        assert_eq!(engine_cases[1].stdout, "seed=42 & <ok>");
+        assert_eq!(
+            engine_cases[2].test,
+            "goodfetch-engine::it it::skipped_case"
+        );
+        assert_eq!(engine_cases[2].ending, Ending::Skipped);
+
+        let page_xml = &split["goodfetch-page"];
+        assert_eq!(declared_tests(page_xml).unwrap(), Some(2));
+        assert!(page_xml.contains(r#"failures="1""#), "{page_xml}");
+        let page_cases = test_cases("nextest", page_xml).unwrap();
+        assert_eq!(page_cases.len(), 2);
+        assert_eq!(page_cases[1].ending, Ending::Failed);
+        assert_eq!(
+            page_cases[1]
+                .first_failure
+                .as_ref()
+                .and_then(|f| f.message.as_deref()),
+            Some("assertion <failed>")
+        );
+        assert_eq!(
+            page_cases[1]
+                .first_failure
+                .as_ref()
+                .map(|f| f.text.as_str()),
+            Some("left != right & more")
+        );
+    }
+
+    #[test]
+    fn split_nextest_by_crate_rejects_missing_suite_name_and_truncated_xml() {
+        let missing_name = r#"<testsuites tests="1"><testsuite tests="1"><testcase name="a"/></testsuite></testsuites>"#;
+        assert!(split_nextest_by_crate(missing_name).is_err());
+
+        let truncated = r#"<testsuites tests="1"><testsuite name="crate::it"><testcase name="a"/>"#;
+        assert!(split_nextest_by_crate(truncated).is_err());
+
+        let empty = r#"<testsuites tests="0"/>"#;
+        assert!(split_nextest_by_crate(empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_attempt_junits_combines_prior_pass_and_resumed_pass_while_keeping_raw_failures() {
+        let attempt_1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="1" errors="0" time="1.200">
+  <testsuite name="goodfetch-engine::it" tests="3" failures="1" time="1.200">
+    <testcase classname="goodfetch-engine::it" name="nav::beta" time="0.200">
+      <system-out><![CDATA[seed=7 & <ok>]]></system-out>
+    </testcase>
+    <testcase classname="goodfetch-engine::it" name="nav::alpha" time="0.500">
+      <failure message="timed out &lt;100ms&gt;">deadline exceeded &amp; closed</failure>
+    </testcase>
+    <testcase classname="goodfetch-engine::it" name="nav::gamma" time="0.500"/>
+  </testsuite>
+</testsuites>"#;
+        let attempt_2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="0" errors="0" time="0.400">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="0" time="0.400">
+    <testcase classname="goodfetch-engine::it" name="nav::delta" time="0.150"/>
+    <testcase classname="goodfetch-engine::it" name="nav::alpha" time="0.250"/>
+  </testsuite>
+</testsuites>"#;
+
+        let merged = merge_attempt_junits(
+            "nextest",
+            &[
+                AttemptJunit {
+                    attempt_n: 1,
+                    xml: attempt_1,
+                },
+                AttemptJunit {
+                    attempt_n: 2,
+                    xml: attempt_2,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(merged.tests, 4);
+        assert_eq!(merged.failures, 0);
+        assert_eq!(merged.errors, 0);
+        assert_eq!(merged.skipped, 0);
+        assert!((merged.time_seconds - 1.100).abs() < 1e-6);
+        assert_eq!(declared_tests(&merged.xml).unwrap(), Some(4));
+
+        // Deterministic canonical order by test ID.
+        let cases = test_cases("nextest", &merged.xml).unwrap();
+        let ids: Vec<(&str, Ending)> = cases.iter().map(|c| (c.test.as_str(), c.ending)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("goodfetch-engine::it nav::alpha", Ending::Passed),
+                ("goodfetch-engine::it nav::beta", Ending::Passed),
+                ("goodfetch-engine::it nav::delta", Ending::Passed),
+                ("goodfetch-engine::it nav::gamma", Ending::Passed),
+            ]
+        );
+        assert_eq!(cases[1].stdout, "seed=7 & <ok>");
+
+        // Raw failure record from attempt 1 is NEVER dropped (ADR 0064).
+        assert_eq!(merged.raw_failure_records.len(), 1);
+        assert_eq!(merged.raw_failure_records[0].attempt_n, 1);
+        assert_eq!(
+            merged.raw_failure_records[0].test,
+            "goodfetch-engine::it nav::alpha"
+        );
+        assert_eq!(
+            merged.raw_failure_records[0].message.as_deref(),
+            Some("timed out <100ms>")
+        );
+        assert_eq!(
+            merged.raw_failure_records[0].text,
+            "deadline exceeded & closed"
+        );
+        assert_eq!(
+            merged.fail_to_pass,
+            vec![MergedFailToPass {
+                test: "goodfetch-engine::it nav::alpha".to_owned(),
+                failed_attempt: 1,
+                passed_attempt: 2,
+            }]
+        );
+
+        // Byte-for-byte determinism across repeated merges.
+        let merged_again = merge_attempt_junits(
+            "nextest",
+            &[
+                AttemptJunit {
+                    attempt_n: 1,
+                    xml: attempt_1,
+                },
+                AttemptJunit {
+                    attempt_n: 2,
+                    xml: attempt_2,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged.xml, merged_again.xml);
+    }
+
+    #[test]
+    fn merge_attempt_junits_preserves_vitest_playwright_and_pytest_identities_and_persistent_failures()
+     {
+        let vitest_1 = r#"<testsuites tests="2" failures="1">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="2" failures="1">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > ok" time="0.1"/>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky" time="0.2">
+      <failure message="boom">err1</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        let vitest_2 = r#"<testsuites tests="1" failures="1">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="1" failures="1">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky" time="0.2">
+      <failure message="still boom">err2</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        let merged_v = merge_attempt_junits(
+            "vitest",
+            &[
+                AttemptJunit {
+                    attempt_n: 1,
+                    xml: vitest_1,
+                },
+                AttemptJunit {
+                    attempt_n: 2,
+                    xml: vitest_2,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged_v.tests, 2);
+        assert_eq!(merged_v.failures, 1);
+        assert_eq!(merged_v.fail_to_pass, []);
+        assert_eq!(merged_v.raw_failure_records.len(), 2);
+
+        let playwright_1 = r#"<testsuites tests="1" failures="0">
+  <testsuite name="e2e/home.spec.ts" tests="1" failures="0">
+    <testcase classname="e2e/home.spec.ts" name="Home › loads" time="0.3"/>
+  </testsuite>
+</testsuites>"#;
+        let playwright_2 = r#"<testsuites tests="1" failures="0">
+  <testsuite name="e2e/nav.spec.ts" tests="1" failures="0">
+    <testcase classname="e2e/nav.spec.ts" name="Nav › clicks" time="0.2"/>
+  </testsuite>
+</testsuites>"#;
+        let merged_playwright = merge_attempt_junits(
+            "playwright",
+            &[
+                AttemptJunit {
+                    attempt_n: 1,
+                    xml: playwright_1,
+                },
+                AttemptJunit {
+                    attempt_n: 2,
+                    xml: playwright_2,
+                },
+            ],
+        )
+        .unwrap();
+        let playwright_cases = test_cases("playwright", &merged_playwright.xml).unwrap();
+        assert_eq!(
+            playwright_cases
+                .iter()
+                .map(|c| c.test.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "e2e/home.spec.ts › Home › loads",
+                "e2e/nav.spec.ts › Nav › clicks"
+            ]
+        );
+
+        let pytest_1 = r#"<testsuites><testsuite name="pytest" tests="1" failures="0">
+  <testcase classname="sdks.python.collie.tests.test_a" name="test_one" time="0.1"/>
+</testsuite></testsuites>"#;
+        let pytest_2 = r#"<testsuites><testsuite name="pytest" tests="1" failures="0">
+  <testcase classname="sdks.python.collie.tests.test_b" name="test_two" time="0.2"/>
+</testsuite></testsuites>"#;
+        let merged_pytest = merge_attempt_junits(
+            "pytest",
+            &[
+                AttemptJunit {
+                    attempt_n: 1,
+                    xml: pytest_1,
+                },
+                AttemptJunit {
+                    attempt_n: 2,
+                    xml: pytest_2,
+                },
+            ],
+        )
+        .unwrap();
+        let pytest_cases = test_cases("pytest", &merged_pytest.xml).unwrap();
+        assert_eq!(
+            pytest_cases
+                .iter()
+                .map(|c| c.test.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "sdks/python/collie/tests/test_a.py::test_one",
+                "sdks/python/collie/tests/test_b.py::test_two",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_attempt_junits_rejects_empty_out_of_order_and_truncated_attempts() {
+        assert!(merge_attempt_junits("nextest", &[]).is_err());
+
+        let valid = r#"<testsuites tests="0"/>"#;
+        assert!(
+            merge_attempt_junits(
+                "nextest",
+                &[
+                    AttemptJunit {
+                        attempt_n: 2,
+                        xml: valid
+                    },
+                    AttemptJunit {
+                        attempt_n: 2,
+                        xml: valid
+                    },
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            merge_attempt_junits(
+                "nextest",
+                &[AttemptJunit {
+                    attempt_n: 1,
+                    xml: "<testsuites><testsuite name=\"a\"><testcase name=\"x\"/>"
+                }],
+            )
+            .is_err()
+        );
     }
 }

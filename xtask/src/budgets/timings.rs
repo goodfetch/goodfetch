@@ -29,6 +29,29 @@ pub(crate) enum GateExecutionMode {
     Full,
 }
 
+/// Outcome of one merge-gate target-slot pool activation (`TC2`, spec `#4360` / `#4366`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum TargetPoolOutcome {
+    Hit,
+    SeedHit,
+    Miss,
+    Evicted,
+    DegradedSingle,
+}
+
+/// Additive per-run merge-gate target-slot pool telemetry emitted in schema v2
+/// JSONL records (`TC2`, spec `#4360` / `#4366`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetPoolTelemetry {
+    pub(crate) slot_key: String,
+    pub(crate) outcome: TargetPoolOutcome,
+    pub(crate) mtimes_restored: u64,
+    pub(crate) slots_active: u32,
+    pub(crate) free_gb_before: u64,
+}
+
 /// Pressure stall indicator (`some` and optional `full` cumulative stall
 /// totals in microseconds) read from a cgroup v2 `*.pressure` file (`M2`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -370,6 +393,8 @@ pub(crate) struct GateTimingRecord {
     pub(crate) tail: Vec<TimingSpan>,
     #[serde(default)]
     pub(crate) cargo_builds: Vec<TimingSpan>,
+    #[serde(default)]
+    pub(crate) target_pool: Option<TargetPoolTelemetry>,
 }
 
 #[cfg(test)]
@@ -495,6 +520,33 @@ impl SplitDistribution {
     }
 }
 
+/// Aggregated merge-gate target-slot pool outcomes across recorded runs that
+/// carried `target_pool` telemetry (`TC2`, spec `#4360` / `#4366`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TargetPoolSummary {
+    pub(crate) runs: usize,
+    pub(crate) hits: usize,
+    pub(crate) seed_hits: usize,
+    pub(crate) misses: usize,
+    pub(crate) evicted: usize,
+    pub(crate) degraded_single: usize,
+    pub(crate) total_mtimes_restored: u64,
+}
+
+impl TargetPoolSummary {
+    /// Warm hit rate (`hit` + `seed-hit`) in tenths of a percent (`600` = `60.0%`).
+    pub(crate) fn hit_rate_tenths_pct(&self) -> u64 {
+        let Ok(runs) = u64::try_from(self.runs) else {
+            return 0;
+        };
+        if runs == 0 {
+            return 0;
+        }
+        let warm = u64::try_from(self.hits + self.seed_hits).unwrap_or(u64::MAX);
+        warm.saturating_mul(1_000).saturating_add(runs / 2) / runs
+    }
+}
+
 /// Aggregated gate timing distributions across all recorded invocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateTimingSummary {
@@ -506,6 +558,7 @@ pub(crate) struct GateTimingSummary {
     pub(crate) compat_check: SplitDistribution,
     pub(crate) by_gate: BTreeMap<String, SplitDistribution>,
     pub(crate) by_step: BTreeMap<String, SplitDistribution>,
+    pub(crate) target_pool: TargetPoolSummary,
 }
 
 /// Reads every non-blank JSONL timing record from `path`.
@@ -574,6 +627,7 @@ pub(crate) fn summarize(records: &[GateTimingRecord]) -> GateTimingSummary {
 
     let mut by_gate_samples: BTreeMap<String, Vec<(u64, bool)>> = BTreeMap::new();
     let mut by_step_samples: BTreeMap<String, Vec<(u64, bool)>> = BTreeMap::new();
+    let mut target_pool = TargetPoolSummary::default();
     for record in records {
         let passed = record.outcome == GateOutcome::Pass;
         by_gate_samples
@@ -585,6 +639,19 @@ pub(crate) fn summarize(records: &[GateTimingRecord]) -> GateTimingSummary {
                 .entry(step.name.clone())
                 .or_default()
                 .push((step.duration_seconds, step.exit_status == 0));
+        }
+        if let Some(pool) = &record.target_pool {
+            target_pool.runs += 1;
+            target_pool.total_mtimes_restored = target_pool
+                .total_mtimes_restored
+                .saturating_add(pool.mtimes_restored);
+            match pool.outcome {
+                TargetPoolOutcome::Hit => target_pool.hits += 1,
+                TargetPoolOutcome::SeedHit => target_pool.seed_hits += 1,
+                TargetPoolOutcome::Miss => target_pool.misses += 1,
+                TargetPoolOutcome::Evicted => target_pool.evicted += 1,
+                TargetPoolOutcome::DegradedSingle => target_pool.degraded_single += 1,
+            }
         }
     }
 
@@ -603,6 +670,7 @@ pub(crate) fn summarize(records: &[GateTimingRecord]) -> GateTimingSummary {
             .into_iter()
             .map(|(step, samples)| (step, SplitDistribution::from_samples(&samples)))
             .collect(),
+        target_pool,
     }
 }
 
@@ -636,6 +704,22 @@ pub(crate) fn format_summary(
     }
     for (step, split) in &summary.by_step {
         emit(&mut lines, &format!("step/{step}"), split);
+    }
+    if summary.target_pool.runs > 0 {
+        let tp = &summary.target_pool;
+        let pct = tp.hit_rate_tenths_pct();
+        lines.push(format!(
+            "gate-timing target-pool: {} runs, hit-rate {}.{}% (hit {}, seed-hit {}, miss {}, evicted {}, degraded-single {}, mtimes-restored {})",
+            tp.runs,
+            pct / 10,
+            pct % 10,
+            tp.hits,
+            tp.seed_hits,
+            tp.misses,
+            tp.evicted,
+            tp.degraded_single,
+            tp.total_mtimes_restored,
+        ));
     }
     lines
 }
@@ -688,6 +772,7 @@ mod tests {
             lead_in: Vec::new(),
             tail: Vec::new(),
             cargo_builds: Vec::new(),
+            target_pool: None,
         }
     }
 
@@ -852,5 +937,71 @@ mod tests {
             Some(3_145_728)
         );
         assert_eq!(records[0].steps[1].cgroup, None);
+    }
+
+    #[test]
+    fn reads_legacy_and_target_pool_v2_records_and_summarizes_hit_rate_and_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("gate-timings.jsonl");
+        std::fs::write(
+            &active,
+            concat!(
+                // Legacy v2 without target_pool field
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:00:00Z","pr":10,"head":"aaa","gate":"quick","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":10,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":20,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[]}"#,
+                "\n",
+                // v2 with target_pool: null (e.g. pre-filter rejection)
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:05:00Z","pr":11,"head":"bbb","gate":"pre-filter","mode":"standard","outcome":"fail","exit_status":1,"pre_filter_seconds":2,"lock_wait_seconds":0,"compile_seconds":0,"link_seconds":0,"compat_check_seconds":0,"request_to_verdict_seconds":2,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":null}"#,
+                "\n",
+                // hit
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:10:00Z","pr":12,"head":"ccc","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":10,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":30,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-12","outcome":"hit","mtimes_restored":140,"slots_active":2,"free_gb_before":188}}"#,
+                "\n",
+                // seed-hit
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:15:00Z","pr":13,"head":"ddd","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":15,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":40,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-13","outcome":"seed-hit","mtimes_restored":85,"slots_active":2,"free_gb_before":185}}"#,
+                "\n",
+                // miss
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:20:00Z","pr":14,"head":"eee","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":40,"link_seconds":10,"compat_check_seconds":0,"request_to_verdict_seconds":80,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-14","outcome":"miss","mtimes_restored":0,"slots_active":2,"free_gb_before":180}}"#,
+                "\n",
+                // evicted
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:25:00Z","pr":15,"head":"fff","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":45,"link_seconds":10,"compat_check_seconds":0,"request_to_verdict_seconds":85,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-15","outcome":"evicted","mtimes_restored":0,"slots_active":2,"free_gb_before":175}}"#,
+                "\n",
+                // degraded-single
+                r#"{"schema_version":2,"recorded_at":"2026-12-02T01:30:00Z","pr":16,"head":"ggg","gate":"t2","mode":"standard","outcome":"fail","exit_status":1,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":50,"link_seconds":10,"compat_check_seconds":0,"request_to_verdict_seconds":90,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-16","outcome":"degraded-single","mtimes_restored":0,"slots_active":1,"free_gb_before":110}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let records = read_records(&active).unwrap();
+        assert_eq!(records.len(), 7);
+        assert_eq!(records[0].target_pool, None);
+        assert_eq!(records[1].target_pool, None);
+        assert_eq!(
+            records[2].target_pool,
+            Some(TargetPoolTelemetry {
+                slot_key: "pr-12".to_owned(),
+                outcome: TargetPoolOutcome::Hit,
+                mtimes_restored: 140,
+                slots_active: 2,
+                free_gb_before: 188,
+            })
+        );
+
+        let summary = summarize(&records);
+        assert_eq!(summary.target_pool.runs, 5);
+        assert_eq!(summary.target_pool.hits, 1);
+        assert_eq!(summary.target_pool.seed_hits, 1);
+        assert_eq!(summary.target_pool.misses, 1);
+        assert_eq!(summary.target_pool.evicted, 1);
+        assert_eq!(summary.target_pool.degraded_single, 1);
+        assert_eq!(summary.target_pool.total_mtimes_restored, 225);
+
+        let lines = format_summary(&summary, |secs| format!("{secs} s"));
+        assert!(
+            lines.iter().any(|line| {
+                line == "gate-timing target-pool: 5 runs, hit-rate 40.0% (hit 1, seed-hit 1, miss 1, evicted 1, degraded-single 1, mtimes-restored 225)"
+            }),
+            "missing target-pool summary line:\n{}",
+            lines.join("\n")
+        );
     }
 }

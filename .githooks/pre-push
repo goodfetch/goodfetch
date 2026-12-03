@@ -186,9 +186,12 @@ copies_paths=(':(glob)crates/**/*.rs' ':(glob)goodfetch-bench/**/*.rs'
   ':(exclude,glob)goodfetch-bench/**/benches/**' ':(exclude,glob)goodfetch-bench/**/fixtures/**'
   ci/copies.sh ci/copies.json)
 cdp_protocol_paths=(crates/goodfetch-cdp/ crates/goodfetch-page/)
+vitest_tiers_paths=(vitest.config.ts ':(glob)**/vitest.config.*' ':(glob)**/*.test.ts'
+  ':(glob)**/*.test.tsx' xtask/src/test_tiers.rs xtask/src/runners/listing.rs)
 drift=0
 copies=0
 cdp_protocol=0
+vitest_tiers=0
 while read -r oid spec_base; do
   [[ -n $oid ]] || continue
   just floor-guard origin/main "$oid" </dev/null || static=1
@@ -196,16 +199,19 @@ while read -r oid spec_base; do
   reaches_drift=0
   reaches_copies=0
   reaches_cdp_protocol=0
+  reaches_vitest_tiers=0
   diff_range="origin/main...$oid"
   [[ $spec_base != origin/main ]] && diff_range="$spec_base..$oid"
   git diff --quiet "$diff_range" -- "${drift_paths[@]}" || reaches_drift=1
   git diff --quiet "$diff_range" -- "${copies_paths[@]}" || reaches_copies=1
   git diff --quiet "$diff_range" -- "${cdp_protocol_paths[@]}" || reaches_cdp_protocol=1
+  git diff --quiet "$diff_range" -- "${vitest_tiers_paths[@]}" || reaches_vitest_tiers=1
   if [[ $oid == "$head" ]]; then
     modules=1
     drift=$((drift | reaches_drift))
     copies=$((copies | reaches_copies))
     cdp_protocol=$((cdp_protocol | reaches_cdp_protocol))
+    vitest_tiers=$((vitest_tiers | reaches_vitest_tiers))
   elif ((reaches_drift || reaches_copies)); then
     echo "pre-push: $oid reaches what the drift steps, xtask's tests or the copy check read, but they read the checkout, whose head it is not: run them in its own worktree (\`just lint-drift\`, \`cargo run --bin xtask -- containment\`, \`just test quick xtask\` and \`ci/copies.sh\`)."
   fi
@@ -238,8 +244,18 @@ if ((modules)); then
   cargo run --quiet --bin xtask -- wording </dev/null || static=1
   cargo run --quiet --bin xtask -- register check </dev/null || static=1
   cargo run --quiet --bin xtask -- no-retry </dev/null || static=1
+  cargo run --quiet --bin xtask -- test-tiers --rust-only </dev/null || static=1
   if ((cdp_protocol)); then
     cargo run --quiet --bin xtask -- chromium protocol check </dev/null || static=1
+  fi
+fi
+if ((vitest_tiers)); then
+  echo "pre-push: the change reaches Vitest test-tier configuration or tests, so full \`xtask test-tiers\` runs."
+  if ! node_install; then
+    echo "pre-push: pnpm's locked install failed (above), so full \`xtask test-tiers\` did not run."
+    static=1
+  else
+    cargo run --quiet --bin xtask -- test-tiers </dev/null || static=1
   fi
 fi
 if ((drift)); then

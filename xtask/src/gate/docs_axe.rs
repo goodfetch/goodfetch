@@ -423,7 +423,7 @@ fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
     Ok(())
 }
 
-fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
+pub(super) fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
     digest.update(b"audit-input\0playwright-core/browsers.json\0");
     let mut candidates = Vec::new();
     let pnpm_dir = root.join("node_modules/.pnpm");

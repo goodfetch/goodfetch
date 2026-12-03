@@ -641,3 +641,33 @@ fn timings_flag_parses_mixed_v1_and_v2_and_archived_legacy_records() {
         outcome.stdout
     );
 }
+
+/// Target-pool telemetry (`TC2`, `#4366`): `xtask budgets --timings` parses both
+/// legacy records without `target_pool` and new schema v2 records carrying
+/// `target_pool`, summarizing hit/seed-hit/miss/evicted/degraded-single counts.
+#[test]
+fn timings_flag_summarizes_target_pool_hit_rate_and_degraded_counts_alongside_legacy_records() {
+    let workspace = Workspace::from_fixture("empty");
+    let jsonl = concat!(
+        r#"{"schema_version":2,"recorded_at":"2026-12-01T05:00:00Z","pr":301,"head":"aaa","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":20,"link_seconds":10,"compat_check_seconds":0,"request_to_verdict_seconds":40,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[]}"#,
+        "\n",
+        r#"{"schema_version":2,"recorded_at":"2026-12-02T05:00:00Z","pr":302,"head":"bbb","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":10,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":25,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-302","outcome":"hit","mtimes_restored":120,"slots_active":2,"free_gb_before":188}}"#,
+        "\n",
+        r#"{"schema_version":2,"recorded_at":"2026-12-02T05:10:00Z","pr":303,"head":"ccc","gate":"t2","mode":"standard","outcome":"pass","exit_status":0,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":15,"link_seconds":5,"compat_check_seconds":0,"request_to_verdict_seconds":30,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-303","outcome":"seed-hit","mtimes_restored":80,"slots_active":2,"free_gb_before":186}}"#,
+        "\n",
+        r#"{"schema_version":2,"recorded_at":"2026-12-02T05:20:00Z","pr":304,"head":"ddd","gate":"t2","mode":"standard","outcome":"fail","exit_status":1,"pre_filter_seconds":1,"lock_wait_seconds":0,"compile_seconds":40,"link_seconds":10,"compat_check_seconds":0,"request_to_verdict_seconds":70,"steps":[],"substeps":[],"phases":[],"lead_in":[],"tail":[],"cargo_builds":[],"target_pool":{"slot_key":"pr-304","outcome":"degraded-single","mtimes_restored":0,"slots_active":1,"free_gb_before":110}}"#,
+        "\n",
+    );
+    workspace.write("timings.jsonl", jsonl.as_bytes());
+
+    let outcome = workspace.xtask(&["budgets", "--timings", "timings.jsonl"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains(
+            "gate-timing target-pool: 3 runs, hit-rate 66.7% (hit 1, seed-hit 1, miss 0, evicted 0, degraded-single 1, mtimes-restored 200)"
+        ),
+        "expected target-pool summary line in:\n{}",
+        outcome.stdout
+    );
+}

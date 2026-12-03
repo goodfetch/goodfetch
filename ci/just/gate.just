@@ -111,7 +111,8 @@ preflight:
 # <number> --full`, ADR 0135's note of 2026-11-26) or `--quick` for the
 # `T1` quick-gate override (`just pre-merge quick`, skipping `t2-suite`,
 # `stress`, and `smoke-journeys`; mutually exclusive with `--full` and
-# `--observe-t2`). It prints `N/10 merges since last green T3`
+# `--observe-t2`). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
+# to force fresh execution bypassing Level 1/Level 2 resume caches. It prints `N/10 merges since last green T3`
 # via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run). It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
@@ -266,12 +267,16 @@ _quick-record by head base form status:
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 
 # Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
-# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
-# disk or a held `quiet share` lock, and resets `N/10 merges since last green
-# T3` on green. `--mode quiet-window` (default) covers all suites plus
-# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
-# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
-# suites and 32-target fuzzing.
+# / #4213, D1; spec #4371 / #4377, MR6): runs with `fail-fast = false`, fails
+# closed under 65 GB free disk or a held `quiet share` lock, resumes
+# deterministic phases via Level 1/2 sub-block cache & journal and stochastic/
+# metrology phases via same-commit-only `PhaseCheckpoint` (pass `--no-resume` or
+# `GOODFETCH_GATE_NO_RESUME=1` to bypass all resume), restores
+# `target/t3-junit/` for `junit-scan`/`triage-from-junit`, and resets
+# `N/10 merges since last green T3` on green. `--mode quiet-window` (default)
+# covers all suites plus `counts --deep`, `xtask perf`, and isolated
+# `Daemon soak`; `--mode disjoint-cores` reserves 16 cores / 64 GiB RAM via
+# `cgroup v2` for functional suites and 32-target fuzzing.
 t3-run *args:
     ci/t3-run.sh {{ args }}
 

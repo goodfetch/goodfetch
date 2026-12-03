@@ -33,10 +33,6 @@ use crate::tree;
 /// The one list of terms (ADR 0097).
 pub(crate) const LIST: &str = "wording.toml";
 
-/// Folders of `docs/` that publish nothing: the decisions, the agents'
-/// configuration and the sections of `TESTING.md`.
-const UNPUBLISHED: [&str; 3] = ["docs/adr/", "docs/agents/", "docs/testing/"];
-
 /// The generated contract files whose texts are published (ADR 0038).
 const CONTRACTS: [&str; 2] = [tree::CATALOG, tree::BUNDLE];
 
@@ -251,7 +247,10 @@ enum Kind {
 
 /// What a file holds for the check, or `None` when it publishes nothing.
 fn kind(file: &str) -> Option<Kind> {
-    if UNPUBLISHED.iter().any(|folder| file.starts_with(folder)) {
+    if tree::UNPUBLISHED_DOCS_FOLDERS
+        .iter()
+        .any(|folder| file.starts_with(folder))
+    {
         return None;
     }
     let name = file.rsplit('/').next().unwrap_or(file);

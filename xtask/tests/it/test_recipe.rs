@@ -1384,3 +1384,515 @@ fn justfile_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
         "loom must reject 0 grants and fall back to 4/4:\n{loom_default}"
     );
 }
+
+const FETCH_ASSET_SCRIPTS: [&str; 20] = [
+    "ci/lightpanda-fetch.sh",
+    "ci/chrome-for-testing-fetch.sh",
+    "ci/claude-code-fetch.sh",
+    "ci/local-models-fetch.sh",
+    "ci/toxiproxy-fetch.sh",
+    "ci/lychee-fetch.sh",
+    "ci/alpine/fetch.sh",
+    "ci/integrations/fetch.sh",
+    "ci/source-build/fetch.sh",
+    "ci/valkey/fetch.sh",
+    "ci/object-storage/fetch.sh",
+    "ci/rustfs/fetch.sh",
+    "ci/fake-gcs/fetch.sh",
+    "ci/azurite/fetch.sh",
+    "ci/postgres/fetch.sh",
+    "ci/mariadb/fetch.sh",
+    "ci/sftp/fetch.sh",
+    "ci/ftp/fetch.sh",
+    "ci/registry/fetch.sh",
+    "ci/pypiserver/fetch.sh",
+];
+
+const FETCH_ASSET_PINS: [&str; 20] = [
+    "crates/foxhound/goodfetch-fetch-tier/src/light_browser/pins.json",
+    "crates/goodfetch-collie/src/pins.json",
+    "test-support/claude-code/pins.toml",
+    "test-support/local-models/pins.toml",
+    "test-support/toxiproxy/pins.toml",
+    "test-support/lychee/pins.toml",
+    "ci/alpine/image.toml",
+    "ci/integrations/images.toml",
+    "ci/source-build/Containerfile",
+    "ci/valkey/image.toml",
+    "ci/object-storage/images.toml",
+    "ci/rustfs/image.toml",
+    "ci/fake-gcs/image.toml",
+    "ci/azurite/image.toml",
+    "ci/postgres/image.toml",
+    "ci/mariadb/image.toml",
+    "ci/sftp/image.toml",
+    "ci/ftp/image.toml",
+    "ci/registry/image.toml",
+    "ci/pypiserver/image.toml",
+];
+
+fn setup_fetch_assets_fixture() -> tempfile::TempDir {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
+    let fixture = tempfile::tempdir().expect("creating fetch-assets fixture dir");
+    let root = fixture.path();
+
+    for rel in ["ci/fetch-assets.sh", "ci/container.sh"] {
+        let src = std::fs::read_to_string(repo_root.join(rel)).expect("reading ci script");
+        write_executable(&root.join(rel), &src);
+    }
+    for script in FETCH_ASSET_SCRIPTS {
+        let body = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"{script}\" >> \"${{TEST_RUN_LOG}}\"\nif [[ \"${{TEST_FAIL_SCRIPT:-}}\" == \"{script}\" ]]; then\n  echo \"boom from {script}\" >&2\n  exit 42\nfi\n"
+        );
+        write_executable(&root.join(script), &body);
+    }
+    for pin in FETCH_ASSET_PINS {
+        let path = root.join(pin);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("pin = \"{pin}\"\n")).unwrap();
+    }
+    fixture
+}
+
+#[test]
+fn fetch_assets_stamps_skips_on_hit_invalidates_on_change_and_skips_stamp_on_failure() {
+    let fixture = setup_fetch_assets_fixture();
+    let root = fixture.path();
+    let fetch_assets_dst = root.join("ci/fetch-assets.sh");
+    let stamp_dir = root.join("stamps");
+    let stamp_file = stamp_dir.join("fetch-assets.stamp");
+    let run_log = root.join("runs.log");
+
+    let run_fetch = |extra_env: &[(&str, &str)]| {
+        std::fs::write(&run_log, "").unwrap();
+        let mut cmd = std::process::Command::new(&fetch_assets_dst);
+        cmd.current_dir(root)
+            .env("GOODFETCH_FETCH_STAMP_DIR", &stamp_dir)
+            .env("GOODFETCH_FETCH_JOBS", "4")
+            .env("TEST_RUN_LOG", &run_log)
+            .env_remove("GOODFETCH_FETCH_FORCE")
+            .env_remove("GOODFETCH_FETCH_LOCAL_MODELS")
+            .env_remove("TEST_FAIL_SCRIPT");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("running ci/fetch-assets.sh")
+    };
+    let read_runs = || -> Vec<String> {
+        std::fs::read_to_string(&run_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // 1. Cold run executes all 20 scripts and writes the stamp.
+    let cold = run_fetch(&[]);
+    assert!(
+        cold.status.success(),
+        "cold run failed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(read_runs().len(), 20);
+    assert!(stamp_file.is_file());
+
+    // 2. Second run hits the stamp and executes zero scripts.
+    let hit = run_fetch(&[]);
+    assert!(hit.status.success());
+    assert_eq!(read_runs(), Vec::<String>::new());
+
+    // 3. GOODFETCH_FETCH_FORCE=1 bypasses the stamp.
+    let forced = run_fetch(&[("GOODFETCH_FETCH_FORCE", "1")]);
+    assert!(forced.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 4. Editing a pin file invalidates the stamp.
+    std::fs::write(root.join("ci/valkey/image.toml"), "pin = \"updated\"\n").unwrap();
+    let pin_miss = run_fetch(&[]);
+    assert!(pin_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 5. Editing a fetch script invalidates the stamp.
+    let lychee_path = root.join("ci/lychee-fetch.sh");
+    let mut lychee_text = std::fs::read_to_string(&lychee_path).unwrap();
+    lychee_text.push_str("# bumped\n");
+    write_executable(&lychee_path, &lychee_text);
+    let script_miss = run_fetch(&[]);
+    assert!(script_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 6. Changing a GOODFETCH_FETCH_* env var invalidates the stamp.
+    let env_miss = run_fetch(&[("GOODFETCH_FETCH_LOCAL_MODELS", "yes")]);
+    assert!(env_miss.status.success());
+    assert_eq!(read_runs().len(), 20);
+
+    // 7. Failure propagates cleanly and does NOT write the stamp.
+    std::fs::remove_file(&stamp_file).unwrap();
+    let failed = run_fetch(&[("TEST_FAIL_SCRIPT", "ci/postgres/fetch.sh")]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("ci/postgres/fetch.sh")
+            && stderr.contains("boom from ci/postgres/fetch.sh"),
+        "failure stderr must surface failing script and its log:\n{stderr}"
+    );
+    assert!(!stamp_file.exists());
+}
+
+#[test]
+fn resume_filter_wrappers_combine_existing_filters_in_a_single_e_flag() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe-nextest");
+    let argv_log = dir.path().join("argv.log");
+    write_executable(
+        &probe,
+        &format!(
+            "#!/bin/sh\n: >\"{log}\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >>\"{log}\"; done\n",
+            log = argv_log.display()
+        ),
+    );
+    let resume_file = dir.path().join("resume.filter");
+    std::fs::write(
+        &resume_file,
+        "binary_id(=crate-a::unit) & test(=flaky_a)\nbinary_id(=crate-a::unit) & test(=flaky_b)\n",
+    )
+    .unwrap();
+
+    // 1. ci/quick-nextest.sh combines GOODFETCH_QUICK_PACKAGES + existing -E + resume filter in one -E.
+    let quick_out = std::process::Command::new(repository.join("ci/quick-nextest.sh"))
+        .args(["run", "-E", "test(/unit/)", "--profile", "quick"])
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &probe)
+        .env("GOODFETCH_QUICK_PACKAGES", "crate-a crate-b")
+        .env("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE", &resume_file)
+        .output()
+        .unwrap();
+    assert!(
+        quick_out.status.success(),
+        "quick-nextest.sh failed: {}",
+        String::from_utf8_lossy(&quick_out.stderr)
+    );
+    let quick_args: Vec<String> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let e_indices: Vec<usize> = quick_args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a == "-E" || a == "--filterset").then_some(i))
+        .collect();
+    assert_eq!(
+        e_indices.len(),
+        1,
+        "quick-nextest.sh must emit exactly one -E flag (never OR two -E flags): {quick_args:?}"
+    );
+    let expr = &quick_args[e_indices[0] + 1];
+    assert!(
+        expr.contains("package(=crate-a)")
+            && expr.contains("test(/unit/)")
+            && expr.contains("test(=flaky_a)")
+            && expr.contains(" & "),
+        "quick-nextest.sh must intersect package, existing -E, and resume filter with &: {expr}"
+    );
+
+    // 2. ci/insta-nextest-wrapper.sh combines --filterset=... + resume filter in one -E.
+    let insta_out = std::process::Command::new(repository.join("ci/insta-nextest-wrapper.sh"))
+        .args(["run", "--filterset=test(/unit/)", "--profile", "ci"])
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &probe)
+        .env("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE", &resume_file)
+        .output()
+        .unwrap();
+    assert!(
+        insta_out.status.success(),
+        "insta-nextest-wrapper.sh failed: {}",
+        String::from_utf8_lossy(&insta_out.stderr)
+    );
+    let insta_args: Vec<String> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let insta_e_indices: Vec<usize> = insta_args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            (a == "-E" || a == "--filterset" || a.starts_with("--filterset=")).then_some(i)
+        })
+        .collect();
+    assert_eq!(
+        insta_e_indices.len(),
+        1,
+        "insta-nextest-wrapper.sh must emit exactly one -E flag: {insta_args:?}"
+    );
+    let insta_expr = &insta_args[insta_e_indices[0] + 1];
+    assert!(
+        insta_expr.contains("test(/unit/)")
+            && insta_expr.contains("test(=flaky_a)")
+            && insta_expr.contains(" & "),
+        "insta-nextest-wrapper.sh must intersect existing filterset and resume filter with &: {insta_expr}"
+    );
+}
+
+#[test]
+fn prebuilt_nextest_metadata_and_unreferenced_snapshots_normalize_resume_paths() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let workspace = create_fixture_workspace(&repository);
+    let stand_in = workspace.path().join("stand-in");
+    let _logs = write_standin_tools(&stand_in);
+
+    // 1. Prebuilt-metadata path (#282 seam): single -E combining pkg_filter & resume filter.
+    let meta_dir = workspace.path().join("target/prebuilt-meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let bin_meta = meta_dir.join("binaries-metadata.json");
+    let cargo_meta = meta_dir.join("cargo-metadata.json");
+    std::fs::write(&bin_meta, "{}\n").unwrap();
+    std::fs::write(&cargo_meta, "{}\n").unwrap();
+    let nextest_probe = stand_in.join("probe-real-nextest");
+    let nextest_argv_log = workspace.path().join("target/prebuilt-nextest.argv");
+    write_executable(
+        &nextest_probe,
+        &format!(
+            "#!/bin/sh\n: >\"{log}\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >>\"{log}\"; done\n",
+            log = nextest_argv_log.display()
+        ),
+    );
+    let resume_nextest = workspace.path().join("target/resume-nextest.filter");
+    std::fs::write(
+        &resume_nextest,
+        "binary_id(=goodfetch-collie::unit) & test(=flaky)\n",
+    )
+    .unwrap();
+
+    let mut prebuilt_cmd = workspace.just(&stand_in);
+    prebuilt_cmd
+        .args(["test", "t2", "goodfetch-collie"])
+        .env("GOODFETCH_TEST_SKIP_DOCTESTS", "1")
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &nextest_probe)
+        .env(
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+            &bin_meta,
+        )
+        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", &cargo_meta)
+        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2")
+        .env("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE", &resume_nextest);
+    let prebuilt_out = prebuilt_cmd.output().unwrap();
+    assert!(
+        prebuilt_out.status.success(),
+        "prebuilt metadata path failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&prebuilt_out.stdout),
+        String::from_utf8_lossy(&prebuilt_out.stderr)
+    );
+    let prebuilt_args: Vec<String> = std::fs::read_to_string(&nextest_argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let prebuilt_e: Vec<usize> = prebuilt_args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a == "-E" || a == "--filterset").then_some(i))
+        .collect();
+    assert_eq!(
+        prebuilt_e.len(),
+        1,
+        "prebuilt-metadata path must emit exactly one -E flag: {prebuilt_args:?}"
+    );
+    let prebuilt_expr = &prebuilt_args[prebuilt_e[0] + 1];
+    assert!(
+        prebuilt_expr.contains("package(=goodfetch-collie)")
+            && prebuilt_expr.contains("test(=flaky)")
+            && prebuilt_expr.contains(" & "),
+        "prebuilt-metadata -E must intersect pkg_filter and resume filter with &: {prebuilt_expr}"
+    );
+}
+
+#[test]
+fn unreferenced_snapshots_strips_pwd_prefix_to_match_repo_relative_refs() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let workspace = create_fixture_workspace(&repository);
+    let stand_in = workspace.path().join("stand-in");
+    let _logs = write_standin_tools(&stand_in);
+    let meta_dir = workspace.path().join("target/prebuilt-meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let cargo_meta = meta_dir.join("cargo-metadata.json");
+    let snap_dir = workspace.path().join("crates/goodfetch-collie/snapshots");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("abs.snap"), "---\n---\nok\n").unwrap();
+    std::fs::write(snap_dir.join("rel.snap"), "---\n---\nok\n").unwrap();
+    let refs_dir = workspace.path().join("target/test-refs");
+    std::fs::create_dir_all(&refs_dir).unwrap();
+    let ws_canon = workspace.path().canonicalize().unwrap();
+    std::fs::write(
+        refs_dir.join("chunk.txt"),
+        format!(
+            "{}/crates/goodfetch-collie/snapshots/abs.snap\ncrates/goodfetch-collie/snapshots/rel.snap\n",
+            ws_canon.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &cargo_meta,
+        format!(
+            r#"{{"packages":[{{"name":"goodfetch-collie","manifest_path":"{}/crates/goodfetch-collie/Cargo.toml"}}]}}"#,
+            ws_canon.display()
+        ),
+    )
+    .unwrap();
+    let mut unref_cmd = workspace.just(&stand_in);
+    unref_cmd
+        .args([
+            "_test-unreferenced-snapshots",
+            "",
+            refs_dir.to_str().unwrap(),
+            "goodfetch-collie",
+        ])
+        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", &cargo_meta);
+    let unref_out = unref_cmd.output().unwrap();
+    assert!(
+        unref_out.status.success(),
+        "_test-unreferenced-snapshots must normalize $PWD/ prefixes:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&unref_out.stdout),
+        String::from_utf8_lossy(&unref_out.stderr)
+    );
+}
+
+fn write_resume_arg_file(target: &Path, name: &str, contents: &str) -> std::path::PathBuf {
+    let path = target.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn non_rust_and_rustdoc_resume_args_files_wire_through_test_recipe() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let workspace = create_fixture_workspace(&repository);
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let target = workspace.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let vitest_args = write_resume_arg_file(
+        &target,
+        "vitest.resume",
+        "sdks/typescript/collie/src/foo.test.ts:12\n",
+    );
+    let playwright_args = write_resume_arg_file(&target, "pw.resume", "--grep\n^(?:smoke)$\n");
+    let pytest_args = write_resume_arg_file(
+        &target,
+        "pytest.resume",
+        "sdks/python/collie/tests/test_unit.py::test_flaky\n",
+    );
+    let rustdoc_args = write_resume_arg_file(
+        &target,
+        "rustdoc.resume",
+        "--exact\nsrc/lib.rs - ok (line 1)\n",
+    );
+
+    let vitest_run = test_recipe_with(
+        "t2",
+        &["--vitest-only", "sdks/typescript/collie"],
+        &[
+            (
+                "GOODFETCH_GATE_RUNTIME_VITEST_ARGS_FILE",
+                vitest_args.to_str().unwrap(),
+            ),
+            ("GOODFETCH_GATE_RUNTIME_VITEST_OMIT_QUARANTINE", "1"),
+        ],
+    );
+    assert_eq!(vitest_run.code, Some(0), "{}", vitest_run.output);
+    assert!(
+        vitest_run
+            .pnpm_calls
+            .iter()
+            .any(|c| c.contains("sdks/typescript/collie/src/foo.test.ts:12")),
+        "expected vitest resume args in pnpm calls: {:?}",
+        vitest_run.pnpm_calls
+    );
+
+    let playwright_run = test_recipe_with(
+        "t2",
+        &["--playwright-only", "sdks/typescript/collie"],
+        &[(
+            "GOODFETCH_GATE_RUNTIME_PLAYWRIGHT_ARGS_FILE",
+            playwright_args.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(playwright_run.code, Some(0), "{}", playwright_run.output);
+    let pw_ok = playwright_run.pnpm_calls.iter().any(|c| {
+        c.contains("playwright test")
+            && c.contains("--grep ^(?:smoke)$")
+            && c.contains("sdks/typescript/collie")
+    });
+    assert!(
+        pw_ok,
+        "expected playwright resume args + package target: {:?}",
+        playwright_run.pnpm_calls
+    );
+
+    let pytest_run = test_recipe_with(
+        "t2",
+        &["--pytest-only", "sdks/python/collie"],
+        &[(
+            "GOODFETCH_GATE_RUNTIME_PYTEST_ARGS_FILE",
+            pytest_args.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(pytest_run.code, Some(0), "{}", pytest_run.output);
+    assert!(
+        pytest_run
+            .uv_calls
+            .iter()
+            .any(|c| c.contains("test_unit.py::test_flaky")),
+        "expected pytest resume args in uv calls: {:?}",
+        pytest_run.uv_calls
+    );
+
+    assert_rustdoc_resume_args_wire(&workspace, &stand_in, &rustdoc_args);
+}
+
+fn assert_rustdoc_resume_args_wire(workspace: &Workspace, stand_in: &Path, rustdoc_args: &Path) {
+    let doc_cargo_log = workspace.path().join("target/doc-cargo.log");
+    write_executable(
+        &stand_in.join("cargo"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{log}\"\nif [ \"$1\" = \"metadata\" ]; then\n  echo '{{\"packages\":[{{\"name\":\"goodfetch-collie\",\"targets\":[{{\"kind\":[\"lib\"],\"name\":\"goodfetch_collie\"}}]}}]}}'\nfi\nexit 0\n",
+            log = doc_cargo_log.display()
+        ),
+    );
+    let mut doc_cmd = workspace.just(stand_in);
+    doc_cmd.args(["_test-doctests", "goodfetch-collie"]).env(
+        "GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE",
+        rustdoc_args.to_str().unwrap(),
+    );
+    let doc_out = doc_cmd.output().unwrap();
+    assert!(
+        doc_out.status.success(),
+        "_test-doctests resume failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_calls = std::fs::read_to_string(&doc_cargo_log).unwrap_or_default();
+    assert!(
+        doc_calls.contains("-- --exact src/lib.rs - ok (line 1)"),
+        "expected rustdoc resume args forwarded after --: {doc_calls}"
+    );
+}

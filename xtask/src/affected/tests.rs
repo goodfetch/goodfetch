@@ -23,7 +23,10 @@ fn library(name: &str, folder: &str, dependencies: &[&str]) -> Crate {
         dependencies: names(dependencies),
         built_from: names(dependencies),
         benches: BTreeSet::new(),
+        examples: BTreeSet::new(),
         executable: false,
+        proc_macro: false,
+        build_scripts: BTreeSet::new(),
         runs: BTreeSet::new(),
         reads: BTreeSet::new(),
     }
@@ -1929,9 +1932,38 @@ fn zero_step_narrowed_dev_just_routes_to_quick_unless_read_by_a_test() {
     assert_eq!(value(&dev_only, "gate"), "quick", "{dev_only}");
     assert_eq!(value(&dev_only, "jobs"), "[]", "{dev_only}");
 
-    let dev_and_doc = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
-    assert_eq!(value(&dev_and_doc, "gate"), "quick", "{dev_and_doc}");
-    assert_eq!(value(&dev_and_doc, "jobs"), "[\"docs\"]", "{dev_and_doc}");
+    let dev_and_adr = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
+    assert_eq!(value(&dev_and_adr, "gate"), "quick", "{dev_and_adr}");
+    assert_eq!(
+        value(&dev_and_adr, "jobs"),
+        "[]",
+        "unpublished ADR must not select Job::Docs:\n{dev_and_adr}"
+    );
+
+    let dev_and_published_doc = select_paths(&["ci/just/dev.just", "docs/collie/index.md"]);
+    assert_eq!(
+        value(&dev_and_published_doc, "gate"),
+        "quick",
+        "{dev_and_published_doc}"
+    );
+    assert_eq!(
+        value(&dev_and_published_doc, "jobs"),
+        "[\"docs\"]",
+        "published docs page must select Job::Docs:\n{dev_and_published_doc}"
+    );
+
+    for unpublished in [
+        "docs/testing/merging.md",
+        "docs/adr/0135-local-gate.md",
+        "docs/agents/issue-tracker.md",
+    ] {
+        let sel = select_paths(&[unpublished]);
+        assert_eq!(
+            value(&sel, "jobs"),
+            "[]",
+            "unpublished internal doc `{unpublished}` must not select Job::Docs:\n{sel}"
+        );
+    }
 
     let formal = select_paths(&["ci/just/formal.just"]);
     assert_eq!(value(&formal, "gate"), "full", "{formal}");

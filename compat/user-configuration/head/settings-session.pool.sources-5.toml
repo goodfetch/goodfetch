@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[settings.session.pool]
+sources = [{ browser = "chrome", chromium_profile = "Default", domains = ["example.com"], executable = "/opt/google/chrome/chrome", kind = "installed_browser", path = "chrome-work-profile" }]

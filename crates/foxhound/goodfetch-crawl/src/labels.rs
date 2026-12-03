@@ -20,11 +20,13 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::FixedSettingChanged;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::{HttpFrom, LabelSettings};
+use goodfetch_fetch_tier::{HttpFrom, LabelSettings, PooledSourceOrigin};
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use goodfetch_protocol::foxhound::fetch::FETCH_HTTP_FROM;
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     SESSION_SOURCE, SETTING_LOCKED, SettingLimit, SettingLockedDetails, SettingsLayer,
 };
@@ -42,6 +44,8 @@ pub(crate) struct Declared {
     /// The Run's `session.source`, its value and the layer that set it,
     /// when the Run's pool opens its Sessions from one.
     run_login: Option<SettingLimit>,
+    /// Who supplied the Run's `session.pool.sources`, when non-empty.
+    run_pool_sources_origin: Option<PooledSourceOrigin>,
 }
 
 impl Declared {
@@ -55,21 +59,31 @@ impl Declared {
         fragments: Fragments,
         settings: &Resolved,
     ) -> Result<Self, CallError> {
+        let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
         Ok(Self {
             settings: LabelSettings::of(labels)?,
-            pools: LabelPools::of(labels)?,
+            pools: LabelPools::of(labels)?.with_run_sources(run_sources),
             fragments,
             run_login: run_login(settings),
+            run_pool_sources_origin,
         })
     }
 
     /// No Label, under the Run's `settings`: what a resumed crawl whose
     /// Labels no longer read takes, its requests on the Run's pool.
     pub(crate) fn none(settings: &Resolved) -> Self {
+        let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
         Self {
+            pools: LabelPools::default().with_run_sources(run_sources),
             run_login: run_login(settings),
+            run_pool_sources_origin,
             ..Self::default()
         }
+    }
+
+    /// Who supplied the Run's `session.pool.sources`, when non-empty.
+    pub(crate) fn run_pool_sources_origin(&self) -> Option<PooledSourceOrigin> {
+        self.run_pool_sources_origin
     }
 
     /// The setting that gives the Sessions of a request of `label` a login,
@@ -79,6 +93,27 @@ impl Declared {
             PoolKey::Run => self.run_login.as_ref(),
             pool @ PoolKey::Label(_) => self.pools.login(&pool),
         }
+    }
+
+    /// Whether the pool `key` holds a login (from `session.source`,
+    /// `session.pool.sources`, or a Label's `login` step).
+    pub(crate) fn pool_holds_login(&self, key: &PoolKey) -> bool {
+        match key {
+            PoolKey::Run => self.run_login.is_some(),
+            PoolKey::Label(_) => self.pools.login(key).is_some(),
+        }
+    }
+
+    /// Pools whose browser Sessions are exempt from rotation, retirement, and
+    /// proxy-tier escalation (ADR 0056: a Profile directory used in place or a
+    /// Borrowed browser).
+    pub(crate) fn exempt_pools(&self, settings: &Resolved) -> std::collections::BTreeSet<PoolKey> {
+        let run_source = settings.effective(&SESSION_SOURCE).and_then(|effective| {
+            serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
+                .ok()
+                .flatten()
+        });
+        self.pools.exempt_pools(run_source.as_ref())
     }
 
     /// Where the HTTP of a request of `label` leaves from where the engine
@@ -124,9 +159,25 @@ impl Declared {
     }
 }
 
-/// The Run's `session.source` under `settings`, when it gives the Run's
-/// pool a login.
+/// The Run's `session.pool.sources` or `session.source` under `settings`, when
+/// it gives the Run's pool a login.
 fn run_login(settings: &Resolved) -> Option<SettingLimit> {
+    if let Some(effective) = settings
+        .effective(&SESSION_POOL_SOURCES)
+        .filter(|effective| {
+            effective
+                .value
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    {
+        return Some(SettingLimit {
+            key: SESSION_POOL_SOURCES.name.to_owned(),
+            value: effective.value.clone(),
+            layer: effective.layer,
+            origin: effective.origin,
+        });
+    }
     settings
         .effective(&SESSION_SOURCE)
         .filter(|effective| !effective.value.is_null())
@@ -136,6 +187,23 @@ fn run_login(settings: &Resolved) -> Option<SettingLimit> {
             layer: effective.layer,
             origin: effective.origin,
         })
+}
+
+/// The Run's resolved `session.pool.sources` list and who supplied it, empty
+/// when unset or `null`.
+fn run_pool_sources(settings: &Resolved) -> (Vec<SessionSource>, Option<PooledSourceOrigin>) {
+    let Some(effective) = settings.effective(&SESSION_POOL_SOURCES) else {
+        return (Vec::new(), None);
+    };
+    let sources = serde_json::from_value::<Option<Vec<SessionSource>>>(effective.value.clone())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let origin = (!sources.is_empty()).then_some(PooledSourceOrigin {
+        layer: effective.layer,
+        for_model: effective.for_model,
+    });
+    (sources, origin)
 }
 
 /// `setting_locked` for `fetch.http_from: transport`, set by `by`, on a

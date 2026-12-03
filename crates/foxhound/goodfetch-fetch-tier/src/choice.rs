@@ -38,6 +38,7 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_TIERS, FetchTier, HTTP_FROM_VALUES, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
@@ -281,8 +282,11 @@ impl LabelSettings {
                 .insert(name.to_owned(), placeholders);
         } else if self.apply_revisit_key(name, &key, value)? {
             // Handled by `apply_revisit_key`.
-        } else if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
-            // The Session pool reads a Label's own Session source.
+        } else if key == SESSION_SOURCE.name
+            || key.starts_with(SESSION_SOURCE_KEYS)
+            || key == SESSION_POOL_SOURCES.name
+        {
+            // The Session pool reads a Label's own Session source and pool sources.
         } else if key == FETCH_TIER.name {
             *tier = tier_of(name, key, value)?;
         } else {

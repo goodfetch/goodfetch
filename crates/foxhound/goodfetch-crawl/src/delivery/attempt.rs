@@ -129,7 +129,7 @@ use goodfetch_protocol::foxhound::settings::{
     POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
 };
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
+use goodfetch_protocol::page::{LOGGED_OUT, NAVIGATION_FAILED, PageId, PageResponse};
 use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -311,6 +311,18 @@ pub(super) type Handling = (Arc<HandOver>, Option<Arc<CodeFree>>, Arc<Hooks>);
 /// The tier an attempt's request takes and what it is fetched with: the
 /// Run's HTTP tier, the room its hedges take beside it, and the browser's
 /// pages through the Run's `tiers`.
+/// Pool-session traits carried from [`DrawnSession`](crate::run_state::DrawnSession)
+/// into an attempt's tiering.
+#[derive(Clone, Copy, Default)]
+struct SessionFlags {
+    /// Whether the attempt's pool Session is exempt from rotation and
+    /// retirement (ADR 0056).
+    exempt: bool,
+    /// Whether the attempt's pool Session holds a login (from `session.source`,
+    /// `session.pool.sources`, or a Label's `login` step).
+    holds_login: bool,
+}
+
 pub(super) struct Tiering {
     tiers: FetchTiers,
     http: Option<HttpTier>,
@@ -325,6 +337,8 @@ pub(super) struct Tiering {
     second_copies: SecondCopies,
     /// The client the attempt's Session sends from.
     sends_from: SendsFrom,
+    /// Pool-session traits (`exempt`, `holds_login`).
+    session_flags: SessionFlags,
     /// The Session a sample's `http` run, or a race's first request, is
     /// sent from when its Label sends its HTTP from the transport
     /// (`fetch.http_from`, #2421): drawn beside the attempt's, sharing
@@ -389,6 +403,7 @@ impl Tiering {
             page_check,
             second_copies: second_copies.clone(),
             sends_from: SendsFrom::Browser,
+            session_flags: SessionFlags::default(),
             transport: None,
             site_files: None,
             escalating: None,
@@ -443,6 +458,16 @@ impl Tiering {
     ) -> Self {
         self.sends_from = sends_from;
         self.transport = transport;
+        self
+    }
+
+    /// Sets whether the attempt's pool Session is exempt from rotation and
+    /// whether its pool holds a login.
+    pub(super) fn session_flags(mut self, exempt: bool, holds_login: bool) -> Self {
+        self.session_flags = SessionFlags {
+            exempt,
+            holds_login,
+        };
         self
     }
 
@@ -813,6 +838,8 @@ pub(super) async fn attempt(
         in_browser: &in_browser,
         http: tiering.http.as_ref(),
         sends_from: tiering.sends_from,
+        exempt: tiering.session_flags.exempt,
+        holds_login: tiering.session_flags.holds_login,
         lease: &lease,
         hand_over: &hand_over,
         attempt_pages: &attempt_pages,
@@ -1104,6 +1131,11 @@ struct On<'a> {
     http: Option<&'a HttpTier>,
     /// The client the Session sends its HTTP from.
     sends_from: SendsFrom,
+    /// Whether the Session's pool is exempt from rotation and retirement
+    /// (ADR 0056).
+    exempt: bool,
+    /// Whether the Session's pool holds a login.
+    holds_login: bool,
     lease: &'a WorkItemLease,
     /// What the attempt hands over with its Run's pages, built once as it
     /// was leased: each of its runs on a tier takes it whole.
@@ -1577,6 +1609,8 @@ impl On<'_> {
             ));
         };
         // An attempt escalates once, so nothing was set before.
+        let exempt = drawn.exempt;
+        let holds_login = drawn.holds_login;
         let (session, in_browser) = self
             .escalated_to
             .get_or_init(|| (drawn.session, drawn.in_browser));
@@ -1584,6 +1618,8 @@ impl On<'_> {
             session,
             in_browser,
             sends_from: SendsFrom::Browser,
+            exempt,
+            holds_login,
             ..*self
         }
         .browser(&tiering.tiers, choice, how, tiering.blocking_off)
@@ -1633,6 +1669,7 @@ impl On<'_> {
                 in_browser: &sample.in_browser,
                 http: Some(http),
                 sends_from: SendsFrom::Transport,
+                exempt: false,
                 ..*self
             },
             http,
@@ -2399,6 +2436,13 @@ impl On<'_> {
                 )
                 .await;
                 record_block(&run.browser.trace, leased, self.session, &cause).await;
+                if self.exempt && !matches!(how, Chosen::Sample(_)) && cause.retires_session() {
+                    return Some(Ok(escalated_unhandled(
+                        BLOCKED,
+                        "A retiring block on an exempt pool Session moved to the browser for a Human pause.",
+                        BLOCKED,
+                    )));
+                }
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -2431,8 +2475,66 @@ impl On<'_> {
                 .reclassify_request_as_cache_hit()
                 .await;
         }
-        match judged(&run.browser.identity, tiering, page_id).await {
-            Some(Judged::Passed) | None => None,
+        self.judge_unhandled(tiering, page_id, facts, how).await
+    }
+
+    /// Judges a served non-browser page against its Page check (and, on a
+    /// resumed Session's first page with `revalidate: true`, escalates a login
+    /// page or built-in login redirect to the browser recovery ladder; #2393).
+    async fn judge_unhandled(
+        &self,
+        tiering: &Tiering,
+        page_id: &PageId,
+        facts: &PageFacts,
+        how: Chosen,
+    ) -> Option<Result<HttpRun, Answer>> {
+        let tiers = &tiering.tiers;
+        let page_check = tiering
+            .page_check
+            .clone()
+            .or_else(|| run_page_check(&self.run.browser.identity));
+        match judged_with(tiering, page_id, page_check.as_ref()).await {
+            Some(Judged::Passed) | None => {
+                // On the first page after a resume (`revalidate: true`), if no
+                // `session.page_check` is declared (and it is not explicitly
+                // `off`) and the Session holds a login, check ADR 0006's
+                // built-in login redirect detector and escalate to the browser
+                // recovery ladder. When `revalidate` is `false`, skip this
+                // check completely (#2393).
+                if self.session.revalidate
+                    && !matches!(how, Chosen::Sample(_))
+                    && page_check.is_none()
+                    && self.holds_login
+                    && (facts.response.as_ref().is_some_and(|response| {
+                        goodfetch_fetch_tier::is_login_redirect(
+                            &self.leased.crawl_request.url,
+                            &response.url,
+                        )
+                    }) || tiers.has_login_password_input(page_id).await)
+                {
+                    tiers.close(page_id);
+                    let message = "The resumed Session reached a login page on a tier short of the browser and escalates to the recovery ladder.";
+                    return Some(Ok(escalated_unhandled(
+                        LOGGED_OUT.name,
+                        message,
+                        PAGE_CHECK_CALL,
+                    )));
+                }
+                None
+            }
+            Some(Judged::Failed(error))
+                if self.session.revalidate
+                    && !matches!(how, Chosen::Sample(_))
+                    && error.code() == LOGGED_OUT.name =>
+            {
+                tiers.close(page_id);
+                let message = "The resumed Session reached a login page on a tier short of the browser and escalates to the recovery ladder.";
+                Some(Ok(escalated_unhandled(
+                    LOGGED_OUT.name,
+                    message,
+                    PAGE_CHECK_CALL,
+                )))
+            }
             Some(Judged::Failed(error)) => {
                 tiers.close(page_id);
                 Some(Err(failed(&error)))
@@ -3469,7 +3571,17 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
 /// request's Label, else the Run's (ADR 0093).
 async fn judged(run: &RunIdentity, tiering: &Tiering, page_id: &PageId) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
-    match &check {
+    judged_with(tiering, page_id, check.as_ref()).await
+}
+
+/// How the served page `page_id` fares against the already-resolved Page check
+/// `check` of its request's Label, else the Run's (ADR 0093).
+async fn judged_with(
+    tiering: &Tiering,
+    page_id: &PageId,
+    check: Option<&PageCheck>,
+) -> Option<Judged> {
+    match check {
         Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
         _ => Some(Judged::Passed),
     }
@@ -3737,6 +3849,7 @@ pub(super) fn effect(answer: &Answer) -> Effect {
         Answer::Failed(failure) => match failure.why() {
             Why::Blocked(cause) => Effect::Blocked(cause.clone()),
             Why::PageCheckFailed { .. } => Effect::PageCheckFailed,
+            Why::LoggedOut => Effect::LoggedOut,
             _ => Effect::Neutral,
         },
         Answer::Handled(CrawlRequestHandled {

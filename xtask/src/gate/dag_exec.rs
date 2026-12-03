@@ -1965,6 +1965,7 @@ impl ProcessStepExecutor {
         &self,
         step_name: &str,
         rust_crates: &[String],
+        partial_crate_binaries: &BTreeMap<String, Vec<String>>,
         paths: &ChunkedPaths<'_>,
     ) -> Option<Vec<(String, L2Plan)>> {
         let suite = subblock_suite_for(step_name, self.form, self.layer_enum());
@@ -1973,6 +1974,7 @@ impl ProcessStepExecutor {
         let session = guard.as_ref()?;
         let crates_with_journal: BTreeSet<&str> = rust_crates
             .iter()
+            .filter(|krate| !partial_crate_binaries.contains_key(krate.as_str()))
             .filter(|krate| {
                 let spec = session.spec_for(
                     step_name,
@@ -2071,7 +2073,12 @@ impl ProcessStepExecutor {
         state: &mut ChunkedSuiteState,
         l1_state: &mut SuiteL1State,
     ) -> Result<(Vec<String>, BTreeSet<String>), FatalGateError> {
-        let Some(plans) = self.plan_l2_nextest_crates(step_name, rust_crates, paths) else {
+        let Some(plans) = self.plan_l2_nextest_crates(
+            step_name,
+            rust_crates,
+            &l1_state.partial_crate_binaries,
+            paths,
+        ) else {
             return Ok((rust_crates.to_vec(), BTreeSet::new()));
         };
         let mut fresh_crates = Vec::new();

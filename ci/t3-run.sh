@@ -237,7 +237,7 @@ run_just() {
 source "$here/output-value.sh"
 
 # Build workspace test binaries and export nextest metadata once at startup
-# (matching `xtask/src/gate/dag_exec.rs`), so `xtask::it::test_tiers`,
+# (matching `xtask/src/gate/dag_exec.rs`), so `xtask::it_heavy_fixtures::test_tiers`,
 # `docker-sinks`, `daemon-soak`, `xtask journeys listings`, and `just stress`
 # reuse prebuilt metadata without recompiling.
 run_just _test-nextest-prepare t3 "$t3_meta_dir"
@@ -566,6 +566,9 @@ run_nextest_t3() {
   local allow_no_tests=false
   if [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); then
     allow_no_tests=true
+  fi
+  if { [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); } || [[ -n $exclude_expr ]]; then
+    nextest_t3_reused=true
   fi
 
   local status=0

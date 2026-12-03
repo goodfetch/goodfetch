@@ -533,23 +533,6 @@ pub(crate) fn nextest_binary_id(krate: &str, binary: &str) -> String {
     }
 }
 
-/// Splits a nextest `<testsuite name="...">` (or `binary_id`) into canonical
-/// `(krate, binary)` matching `SubblockKind::{Nextest, T3Nextest}`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "canonical inverse of nextest_binary_id shared with Wave 4b callers"
-    )
-)]
-pub(crate) fn nextest_crate_and_binary_of_suite(suite: &str) -> Result<(&str, &str)> {
-    let binary_id = nextest_binary_id_of_suite(suite)?;
-    Ok(match binary_id.split_once("::") {
-        Some((krate, binary)) => (krate, binary),
-        None => (binary_id, NEXTEST_LIB_BINARY),
-    })
-}
-
 #[derive(Default)]
 struct CrateSplitAcc {
     /// Raw byte ranges `[start..end]` in the input XML for each `<testsuite>`
@@ -1314,9 +1297,9 @@ mod tests {
 
     use super::{
         AttemptJunit, Ending, MergedFailToPass, NEXTEST_LIB_BINARY, declared_tests, file_runtime,
-        merge_attempt_junits, nextest_binary_id, nextest_binary_id_of_suite,
-        nextest_crate_and_binary_of_suite, pytest_node_id, split_nextest_by_binary,
-        split_nextest_by_crate, strip_nextest_stress_suffix, test_case_outcomes, test_cases,
+        merge_attempt_junits, nextest_binary_id, nextest_binary_id_of_suite, pytest_node_id,
+        split_nextest_by_binary, split_nextest_by_crate, strip_nextest_stress_suffix,
+        test_case_outcomes, test_cases,
     };
 
     #[rstest]
@@ -1774,10 +1757,8 @@ mod tests {
             ("xtask::it_gate@stress-7", "xtask", "it_gate"),
         ];
         for (suite, expected_crate, expected_bin) in cases {
-            let (krate, bin) = nextest_crate_and_binary_of_suite(suite).unwrap();
-            assert_eq!((krate, bin), (expected_crate, expected_bin));
             assert_eq!(
-                nextest_binary_id(krate, bin),
+                nextest_binary_id(expected_crate, expected_bin),
                 nextest_binary_id_of_suite(suite).unwrap()
             );
         }

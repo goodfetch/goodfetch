@@ -74,7 +74,7 @@ if [[ "$mode" == install ]]; then
     mkdir -p "$(dirname "$pnpm_cli_dir")"
     pnpm_cli_tmp="${pnpm_cli_dir}.tmp.$$"
     rm -rf "$pnpm_cli_tmp"
-    npm install --prefix "$pnpm_cli_tmp" --silent "pnpm@$pnpm_version"
+    npm install --global --prefix "$pnpm_cli_tmp" --silent "pnpm@$pnpm_version"
     rm -rf "$pnpm_cli_dir"
     mv "$pnpm_cli_tmp" "$pnpm_cli_dir"
   fi

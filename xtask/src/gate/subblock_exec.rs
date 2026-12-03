@@ -1377,10 +1377,9 @@ impl SubblockSession {
         Ok(true)
     }
 
-    /// Splits a nextest chunk's JUnit XML by crate (or by binary for
-    /// multi-integration-binary crates outside `quick`) and records each
-    /// target's attempt into `JournalStore` (safe on PASS, FAIL, and `SIGTERM`
-    /// partial runs).
+    /// Splits a nextest chunk's JUnit XML by crate and records each crate's
+    /// attempt into `JournalStore` (safe on PASS, FAIL, and `SIGTERM` partial
+    /// runs).
     #[expect(
         clippy::too_many_arguments,
         reason = "splitting and journaling a nextest chunk takes step coordinates, crate list, JUnit/side paths, exit/interrupt state, and clock"
@@ -1407,25 +1406,8 @@ impl SubblockSession {
         if xml_text.trim().is_empty() {
             return Ok(0);
         }
-        let crate_splits: Vec<(&String, Option<Vec<String>>)> = chunk_crates
-            .iter()
-            .map(|krate| (krate, self.split_binaries_for_crate(step, suite, krate)))
-            .collect();
-        let split_by_crate = if crate_splits.iter().any(|(_, bins)| bins.is_none()) {
-            let Ok(split) = junit::split_nextest_by_crate(&xml_text) else {
-                return Ok(0);
-            };
-            split
-        } else {
-            BTreeMap::new()
-        };
-        let split_by_binary = if crate_splits.iter().any(|(_, bins)| bins.is_some()) {
-            let Ok(split) = junit::split_nextest_by_binary(&xml_text) else {
-                return Ok(0);
-            };
-            split
-        } else {
-            BTreeMap::new()
+        let Ok(split_by_crate) = junit::split_nextest_by_crate(&xml_text) else {
+            return Ok(0);
         };
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
         let records_by_crate = test_records_dir
@@ -1434,34 +1416,24 @@ impl SubblockSession {
             .unwrap_or_default();
 
         let mut recorded = 0_usize;
-        for (krate, maybe_binaries) in crate_splits {
-            let targets: Vec<Option<String>> = match maybe_binaries {
-                Some(bins) => bins.into_iter().map(Some).collect(),
-                None => vec![None],
+        for krate in chunk_crates {
+            let Some(crate_xml) = split_by_crate.get(krate) else {
+                continue;
             };
-            for binary in targets {
-                let target_xml = match &binary {
-                    Some(bin) => split_by_binary.get(&junit::nextest_binary_id(krate, bin)),
-                    None => split_by_crate.get(krate),
-                };
-                let Some(crate_xml) = target_xml else {
-                    continue;
-                };
-                if self.record_one_nextest_journal_target(
-                    step,
-                    suite,
-                    nextest_profile,
-                    krate,
-                    binary,
-                    crate_xml,
-                    exit_status,
-                    interrupted,
-                    refs_text.as_deref(),
-                    &records_by_crate,
-                    now,
-                )? {
-                    recorded += 1;
-                }
+            if self.record_one_nextest_journal_target(
+                step,
+                suite,
+                nextest_profile,
+                krate,
+                None,
+                crate_xml,
+                exit_status,
+                interrupted,
+                refs_text.as_deref(),
+                &records_by_crate,
+                now,
+            )? {
+                recorded += 1;
             }
         }
         Ok(recorded)

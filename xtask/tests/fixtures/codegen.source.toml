@@ -12,9 +12,9 @@ generator = "xtask codegen"
 generators = ["json-schema-to-typescript 16.0.0", "datamodel-code-generator 0.86.0", "ruff 0.17.1"]
 date = "2026-10-20"
 command = """
-cargo build -p xtask && (cd xtask/tests/it/fixtures/codegen && \
-  CARGO_TARGET_DIR="$PWD/../../../../../target/fixture-codegen" \
-  ../../../../../target/debug/xtask codegen \
-    --json2ts "$PWD/../../../../../node_modules/.bin/json2ts" \
-    --datamodel-codegen "$PWD/../../../../../.venv/bin/datamodel-codegen")
+cargo build -p xtask && (cd xtask/tests/fixtures/codegen && \
+  CARGO_TARGET_DIR="$PWD/../../../../target/fixture-codegen" \
+  ../../../../target/debug/xtask codegen \
+    --json2ts "$PWD/../../../../node_modules/.bin/json2ts" \
+    --datamodel-codegen "$PWD/../../../../.venv/bin/datamodel-codegen")
 """

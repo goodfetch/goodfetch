@@ -138,7 +138,7 @@ fn workspace_whose_tolerances_are_all_in_the_shared_config_passes() {
 
 #[rstest]
 // This check's own cases break the rule on purpose.
-#[case::in_the_checks_own_cases("xtask/tests/it/fixtures/screenshots-cases/loose.spec.ts")]
+#[case::in_the_checks_own_cases("xtask/tests/fixtures/screenshots-cases/loose.spec.ts")]
 // Outside a visual test, `threshold` in a variable is a common word's.
 #[case::threshold_in_a_variable_outside_a_visual_test("website/src/observer.ts")]
 #[case::in_frozen_research("rnd/lab/loose.spec.ts")]

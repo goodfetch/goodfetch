@@ -9,7 +9,7 @@
 generator = "xtask compat write"
 date = "2026-10-18"
 command = """
-cargo build -p xtask && (cd xtask/tests/it/fixtures/compat && \
-  CARGO_TARGET_DIR="$PWD/../../../../../target/fixture-compat" \
-  ../../../../../target/debug/xtask compat write)
+cargo build -p xtask && (cd xtask/tests/fixtures/compat && \
+  CARGO_TARGET_DIR="$PWD/../../../../target/fixture-compat" \
+  ../../../../target/debug/xtask compat write)
 """

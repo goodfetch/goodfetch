@@ -86,6 +86,7 @@ mod runs;
 mod shadow;
 mod shards;
 mod steps;
+pub(crate) mod subblock_cache;
 pub(crate) mod subblock_key;
 pub(crate) mod t3;
 mod target_pool;
@@ -299,6 +300,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: target_pool::Command,
     },
+    /// Evicts expired or over-quota Level 1 sub-block cache artifacts and
+    /// compacts the signed `subblocks.tsv` ledger (`#4373`).
+    CacheGc(subblock_cache::GcArguments),
 }
 
 /// Subcommands of `xtask gate docs-axe`.
@@ -657,6 +661,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::T3 { command } => return t3::run(command, environment),
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
         Command::TargetPool { command } => return target_pool::run(command, environment),
+        Command::CacheGc(arguments) => return subblock_cache::run_gc(&arguments, environment),
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -310,8 +310,8 @@ impl ProvingGround {
     }
 
     /// What a test reads of it, and what `goodfetch-test-env` describes.
-    pub fn description(&self) -> &ProvingGroundDescription {
-        &self.description
+    pub fn description(&self) -> ProvingGroundDescription {
+        self.description.clone()
     }
 
     /// User-configuration lines that route this Proving ground's hosts to its

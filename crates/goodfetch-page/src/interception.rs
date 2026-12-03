@@ -144,7 +144,7 @@ use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{OnWorker, PageDriver, ServiceWorkers};
+use crate::cdp::driver::{AttachedTarget, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
     CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
 };
@@ -1885,6 +1885,9 @@ impl Interception {
         blocking: steps::Blocking,
     ) -> Result<(), CallError> {
         session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
+        session
+            .pending
+            .record_worker_browser(driver.worker_browser());
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
@@ -2095,7 +2098,7 @@ impl Interception {
         let value = session.worker_value.clone();
         let (session, egress, run) = (Arc::downgrade(session), page.egress_handle(), run.clone());
         Arc::new(
-            move |driver: PageDriver, gone: CancellationToken, browser: RunIdentity| {
+            move |attached: AttachedTarget, gone: CancellationToken, browser: RunIdentity| {
                 let (shared, session, egress, run, value) = (
                     Arc::clone(&shared),
                     Weak::clone(&session),
@@ -2109,6 +2112,10 @@ impl Interception {
                     let Some(session) = session.upgrade().filter(|s| !s.routes.is_closed()) else {
                         return false;
                     };
+                    let Some(driver) = session.pending.worker_driver(attached) else {
+                        return false;
+                    };
+                    browser.spawn(driver.reading(None));
                     let log = Arc::new(RequestLog::new(&run.lists.trace));
                     let driver = driver
                         .with_egress(egress)

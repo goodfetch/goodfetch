@@ -432,7 +432,7 @@ pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<C
             &[All],
             &[],
             ReadOnly,
-            "ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push",
+            r#"{ git ls-files -z "*.sh" ":!rnd/" ":!vendor/"; printf "%s\0" ci/compiler-cache/sccache ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache .githooks/pre-commit .githooks/pre-push; } | { files=(); while IFS= read -r -d "" f; do if [[ -f $f ]]; then files+=("$f"); fi; done; (( ${#files[@]} == 0 )) || ci/tool.sh shellcheck shellcheck "${files[@]}"; }"#,
         ),
         shell(
             "cargo-deny",

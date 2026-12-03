@@ -44,7 +44,7 @@ impl On<'_> {
                 // #565): a refused address ends it `skipped` with
                 // `domain_policy`, never retried and never backing its
                 // domain off.
-                if let Err(refused) = address_check(&run.browser.identity, http, leased).await {
+                if let Err(refused) = address_check(run.identity(), http, leased).await {
                     return refused;
                 }
                 let hand_over = self.hand_over;
@@ -80,7 +80,7 @@ impl On<'_> {
                         }
                     };
                 }
-                let limits = Limits::of_run(run.browser.identity.settings());
+                let limits = Limits::of_run(run.identity().settings());
                 let fetched = http.sitemap(&url, hand_over).await;
                 hand_over.fetch_admission.give_back();
                 match fetched {
@@ -118,7 +118,7 @@ impl On<'_> {
         tokio::select! {
             biased;
             answer = async {
-                if let Err(refused) = address_check(&run.browser.identity, http, leased).await {
+                if let Err(refused) = address_check(run.identity(), http, leased).await {
                     return refused;
                 }
                 let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {
@@ -127,7 +127,7 @@ impl On<'_> {
                 if let Err(refused) = self.site_preferences_judged(Request::Sitemap, &url).await {
                     return refused;
                 }
-                let limits = Limits::of_run(run.browser.identity.settings());
+                let limits = Limits::of_run(run.identity().settings());
                 let conditional = leased.revisit_row.as_ref().and_then(|row| {
                     (row.etag.is_some() || row.last_modified.is_some()).then(|| {
                         ConditionalRevisit {

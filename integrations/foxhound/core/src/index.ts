@@ -20,6 +20,10 @@ import {
   type WebhookHeaders,
 } from "@goodfetch/collie-client";
 import { KEPT_OFF_OPERATIONS } from "@goodfetch/collie-client/mcp-tools";
+import {
+  checkStandardWebhookSignature,
+  type StandardWebhookFailureReason,
+} from "@goodfetch/collie-client/runtime";
 
 export const INTEGRATION_PRODUCT = "foxhound" as const;
 export const INTEGRATION_FORM = "catalog" as const;
@@ -669,92 +673,62 @@ export function parseRecordsAvailablePayload(body: unknown): RecordsAvailablePay
   };
 }
 
-function readWebhookHeader(headers: WebhookHeaders, name: string): string | undefined {
-  if (headers instanceof Headers) {
-    return headers.get(name) ?? undefined;
-  }
-  const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() !== lower || value === undefined) {
-      continue;
-    }
-    const first = typeof value === "string" ? value : value[0];
-    if (first !== undefined) {
-      return first;
-    }
-  }
-  return undefined;
-}
-
-const BASE64_CANONICAL = /^[A-Za-z0-9+/]*={0,2}$/;
-const UNSIGNED_INTEGER = /^[0-9]+$/;
-
-function decodeCanonicalBase64(input: string): Uint8Array<ArrayBuffer> | undefined {
-  if (input.length % 4 !== 0 || !BASE64_CANONICAL.test(input)) {
-    return undefined;
-  }
-  let binary: string;
-  try {
-    binary = atob(input);
-  } catch {
-    return undefined;
-  }
-  if (btoa(binary) !== input) {
-    return undefined;
-  }
-  const buffer = new ArrayBuffer(binary.length);
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function concatBytes(head: Uint8Array, tail: Uint8Array): Uint8Array<ArrayBuffer> {
-  const joined = new Uint8Array(new ArrayBuffer(head.length + tail.length));
-  joined.set(head);
-  joined.set(tail, head.length);
-  return joined;
-}
-
-type ParsedWebhookKey =
-  | { readonly version: "v1"; readonly key: CryptoKey }
-  | { readonly version: "v2a"; readonly key: CryptoKey };
-
-async function importWebhookKey(secret: string): Promise<ParsedWebhookKey | undefined> {
-  if (secret.startsWith("whsec_")) {
-    const bytes = decodeCanonicalBase64(secret.slice("whsec_".length));
-    if (bytes === undefined || bytes.length === 0) {
-      return undefined;
-    }
-    try {
-      const key = await crypto.subtle.importKey(
-        "raw",
-        bytes,
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["verify"],
-      );
-      return { version: "v1", key };
-    } catch {
-      return undefined;
+function webhookFailureError(reason: StandardWebhookFailureReason): IntegrationToolError {
+  switch (reason) {
+    case "missing_secret":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Configure the thin webhook Sink's `whsec_` signing secret or `whpk_` public key on the trigger.",
+        message: "no webhook signing secret was provided",
+      });
+    case "invalid_endpoint":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Pass a non-empty endpoint ID without `.` when verifying `whpk_` `v2a` signatures.",
+        message: "invalid webhook endpoint ID",
+      });
+    case "missing_header":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Ensure the thin webhook delivery carries `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers.",
+        message: "missing Standard Webhooks signature headers",
+      });
+    case "invalid_timestamp":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Check that `webhook-timestamp` is a Unix timestamp in whole seconds.",
+        message: "invalid `webhook-timestamp` header",
+      });
+    case "timestamp_out_of_range":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Verify clock skew between the Foxhound Daemon and the workflow host.",
+        message: "webhook timestamp is outside the allowed tolerance",
+      });
+    case "invalid_secret":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Configure a non-empty `whsec_` signing secret or 32-byte `whpk_` public key in canonical Base64.",
+        message: "no valid webhook signing key was provided",
+      });
+    case "signature_mismatch":
+      return new IntegrationToolError({
+        code: "webhook_invalid",
+        group: "program",
+        fix: "Verify that the trigger's signing secret matches the thin webhook Sink's `webhook.signing_secret`.",
+        message: "webhook signature did not match any trusted secret",
+      });
+    default: {
+      const exhaustive: never = reason;
+      return exhaustive;
     }
   }
-  if (secret.startsWith("whpk_")) {
-    const bytes = decodeCanonicalBase64(secret.slice("whpk_".length));
-    if (bytes === undefined || bytes.length !== 32) {
-      return undefined;
-    }
-    try {
-      const key = await crypto.subtle.importKey("raw", bytes, { name: "Ed25519" }, false, [
-        "verify",
-      ]);
-      return { version: "v2a", key };
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
 }
 
 /** Verifies a Standard Webhooks signed `records.available` thin-webhook Sink
@@ -766,77 +740,23 @@ export async function verifyRecordsAvailableDelivery(
   secret: string | readonly string[],
   options: VerifyWebhookOptions = {},
 ): Promise<RecordsAvailablePayload> {
-  const secrets = (typeof secret === "string" ? [secret] : secret).filter(
-    (s) => typeof s === "string" && s.trim().length > 0,
-  );
-  if (secrets.length === 0) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Configure the thin webhook Sink's `whsec_` signing secret or `whpk_` public key on the trigger.",
-      message: "no webhook signing secret was provided",
-    });
+  const check = await checkStandardWebhookSignature({
+    rawBody: body,
+    headers,
+    secret,
+    endpoint: options.endpoint,
+    nowSeconds: options.at === undefined ? undefined : Math.floor(options.at.getTime() / 1000),
+    toleranceSeconds:
+      options.tolerance === undefined ? undefined : Math.floor(options.tolerance / 1000),
+  });
+  if (!check.ok) {
+    throw webhookFailureError(check.reason);
   }
-  const endpoint = options.endpoint;
-  if (endpoint !== undefined && (endpoint.length === 0 || endpoint.includes("."))) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Pass a non-empty endpoint ID without `.` when verifying `whpk_` `v2a` signatures.",
-      message: "invalid webhook endpoint ID",
-    });
-  }
-  const id = readWebhookHeader(headers, "webhook-id");
-  const timestamp = readWebhookHeader(headers, "webhook-timestamp");
-  const signature = readWebhookHeader(headers, "webhook-signature");
-  if (
-    id === undefined ||
-    id.length === 0 ||
-    id.includes(".") ||
-    timestamp === undefined ||
-    signature === undefined
-  ) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Ensure the thin webhook delivery carries `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers.",
-      message: "missing Standard Webhooks signature headers",
-    });
-  }
-  if (!UNSIGNED_INTEGER.test(timestamp)) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Check that `webhook-timestamp` is a Unix timestamp in whole seconds.",
-      message: "invalid `webhook-timestamp` header",
-    });
-  }
-  const parsedTs = Number(timestamp);
-  if (!Number.isSafeInteger(parsedTs)) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Check that `webhook-timestamp` is a Unix timestamp in whole seconds.",
-      message: "invalid `webhook-timestamp` header",
-    });
-  }
-  const nowSeconds = Math.floor((options.at ?? new Date()).getTime() / 1000);
-  const toleranceSeconds = Math.floor((options.tolerance ?? 5 * 60 * 1000) / 1000);
-  if (Math.abs(nowSeconds - parsedTs) > toleranceSeconds) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Verify clock skew between the Foxhound Daemon and the workflow host.",
-      message: "webhook timestamp is outside the allowed tolerance",
-    });
-  }
+
   let rawBody: string;
-  let bodyBytes: Uint8Array;
   if (typeof body === "string") {
     rawBody = body;
-    bodyBytes = new TextEncoder().encode(body);
   } else {
-    bodyBytes = body;
     try {
       rawBody = new TextDecoder("utf-8", { fatal: true }).decode(body);
     } catch {
@@ -847,78 +767,6 @@ export async function verifyRecordsAvailableDelivery(
         message: "webhook delivery body is not valid UTF-8",
       });
     }
-  }
-
-  const encoder = new TextEncoder();
-  const signedBytes = concatBytes(encoder.encode(`${id}.${timestamp}.`), bodyBytes);
-  const v2aDigest =
-    endpoint === undefined
-      ? undefined
-      : new Uint8Array(
-          await crypto.subtle.digest(
-            "SHA-256",
-            concatBytes(encoder.encode(`${endpoint}.`), signedBytes),
-          ),
-        );
-
-  const keys: ParsedWebhookKey[] = [];
-  for (const current of secrets) {
-    const imported = await importWebhookKey(current);
-    if (imported !== undefined) {
-      keys.push(imported);
-    }
-  }
-  if (keys.length === 0) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Configure a non-empty `whsec_` signing secret or 32-byte `whpk_` public key in canonical Base64.",
-      message: "no valid webhook signing key was provided",
-    });
-  }
-
-  const candidates = signature.trim().split(/\s+/);
-  let verified = false;
-  for (const candidate of candidates) {
-    const comma = candidate.indexOf(",");
-    if (comma === -1) {
-      continue;
-    }
-    const version = candidate.slice(0, comma);
-    const sigBytes = decodeCanonicalBase64(candidate.slice(comma + 1));
-    if (sigBytes === undefined) {
-      continue;
-    }
-    for (const key of keys) {
-      if (key.version !== version) {
-        continue;
-      }
-      try {
-        const matched =
-          key.version === "v1"
-            ? await crypto.subtle.verify("HMAC", key.key, sigBytes, signedBytes)
-            : v2aDigest !== undefined &&
-              sigBytes.length === 64 &&
-              (await crypto.subtle.verify("Ed25519", key.key, sigBytes, v2aDigest));
-        if (matched) {
-          verified = true;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-    if (verified) {
-      break;
-    }
-  }
-  if (!verified) {
-    throw new IntegrationToolError({
-      code: "webhook_invalid",
-      group: "program",
-      fix: "Verify that the trigger's signing secret matches the thin webhook Sink's `webhook.signing_secret`.",
-      message: "webhook signature did not match any trusted secret",
-    });
   }
 
   let parsedBody: unknown;

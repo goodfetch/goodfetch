@@ -371,9 +371,7 @@ fn canonical_test_id(test: &str) -> String {
     let Some((binary, name)) = test.split_once(' ') else {
         return test.to_owned();
     };
-    let clean_binary = binary
-        .split_once("@stress-")
-        .map_or(binary, |(base, _)| base);
+    let clean_binary = crate::junit::strip_nextest_stress_suffix(binary);
     format!("{clean_binary} {name}")
 }
 

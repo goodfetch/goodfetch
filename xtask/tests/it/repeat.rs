@@ -419,3 +419,37 @@ fn nextest_fails_when_one_run_of_a_repeated_test_fails() {
     );
     assert!(!status.success(), "nextest exited with {status}");
 }
+
+/// `--until-red` (used by `just stress`) emits native `--fail-fast` and
+/// `--stress-count=<count>` instead of `--stress-count=1` so nextest runs
+/// iterations in one invocation (ADR 0064 amendment, `#4368`).
+#[test]
+fn until_red_uses_native_nextest_stress_count_with_fail_fast() {
+    let workspace = Workspace::from_fixture("quarantine");
+
+    let outcome = workspace.xtask(&[
+        "repeat",
+        "--count",
+        "10",
+        "--until-red",
+        "--test",
+        "nextest=sample tests::steady",
+    ]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let commands = runner_commands(&outcome.stdout);
+    let nextest = &commands["nextest"];
+    assert_eq!(nextest.len(), 1, "{nextest:?}");
+    assert!(
+        nextest[0].iter().any(|arg| arg == "--fail-fast"),
+        "expected --fail-fast in {nextest:?}"
+    );
+    assert!(
+        nextest[0].iter().any(|arg| arg == "--stress-count=10"),
+        "expected --stress-count=10 in {nextest:?}"
+    );
+    assert!(
+        !nextest[0].iter().any(|arg| arg == "--no-fail-fast"),
+        "unexpected --no-fail-fast in {nextest:?}"
+    );
+}

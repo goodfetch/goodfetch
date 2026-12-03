@@ -400,9 +400,9 @@ pub fn close_beyond_stdio() -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            3_u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
+            3 as libc::c_ulong,
+            libc::c_ulong::from(u32::MAX),
+            libc::c_ulong::from(libc::CLOSE_RANGE_CLOEXEC),
         )
     };
     if result == 0 {

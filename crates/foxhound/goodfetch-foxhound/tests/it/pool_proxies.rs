@@ -42,7 +42,7 @@ const PASSWORD_VARIABLE: &str = "PROVING_GROUND_PROXY_PASSWORD";
 /// datacenter kind too, with the proxies' credentials.
 #[cfg(unix)]
 fn list_configuration(proving_ground: &ProvingGround) -> String {
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",
@@ -432,7 +432,7 @@ fn a_hop_the_proxy_answered_or_failed_on_the_http_tier_ends_with_its_error(
             "site_preferences": { "respect_robots_txt": false },
         }),
     );
-    let address = &proving_ground.description().fixtures.proxies[proxy];
+    let address = proving_ground.description().fixtures.proxies[proxy].clone();
     run["proxy"] = json!({ "server": format!("{scheme}://{address}") });
     let seed = page_seed(&proving_ground);
     let mut handled = Vec::new();
@@ -541,7 +541,7 @@ fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() 
 fn a_403_escalates_within_escalation_proxy_kinds_and_survives_resume() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",
@@ -673,7 +673,7 @@ fn exits_to(proving_ground: &ProvingGround, marker: &str) -> Vec<String> {
 fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budget_is_spent() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     env.user_configuration(&format!(
         "[settings.proxy.providers.oxylabs]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nendpoint = \"http://{}\"\n",
         fixtures.proxy_credentials.username,
@@ -831,7 +831,7 @@ fn run_trial_case(
 fn periodic_trial_steps_down_on_success_stays_up_on_block_and_null_runs_no_trial() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",
@@ -926,7 +926,7 @@ fn list_engine(
     kinds: &[&str],
     price: Option<&str>,
 ) -> Attached {
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let servers = kinds
         .iter()
         .map(|kind| {
@@ -1191,7 +1191,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
 fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit_reached() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",
@@ -1342,7 +1342,7 @@ fn mid_attempt_escalation_response(handle: &Value, esc_calls: &mut Vec<(String, 
 fn mid_attempt_transport_to_browser_escalation_re_admits_on_ip_block() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",
@@ -1537,7 +1537,7 @@ fn transport_refusal_resample_release_preserves_crawl_retry_max() {
 fn typed_transport_and_proxy_failures_never_trigger_escalation() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let server = |name: &str, kind: &str| {
         format!(
             "{{ server = \"http://{}\", kind = \"{kind}\" }}",

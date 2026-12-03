@@ -534,4 +534,48 @@ mod tests {
         assert!(!summary.contains("regression::breaks_on_new_tree"));
         assert!(!summary.contains("stable::always_green"));
     }
+
+    #[test]
+    fn local_scan_groups_nextest_stress_iterations_into_canonical_flaky_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_a = "1111111111111111111111111111111111111111";
+
+        ingest_fixture(
+            dir.path(),
+            &store,
+            "nextest-stress.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it@stress-0" tests="1" failures="0">
+    <testcase classname="goodfetch-engine::it" name="flaky::races_sometimes" time="0.1"/>
+  </testsuite>
+  <testsuite name="goodfetch-engine::it@stress-1" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="flaky::races_sometimes" time="0.2">
+      <failure message="timed out">race lost</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#,
+            LocalGateStatus::Fail,
+            commit_a,
+            tree_a,
+            "42",
+        );
+
+        let report = scan_local(&store, None).unwrap();
+        assert_eq!(
+            report.flaky.len(),
+            1,
+            "expected @stress-0 pass + @stress-1 fail to produce 1 flaky pair"
+        );
+        let candidate = &report.flaky[0];
+        assert_eq!(candidate.runner, "nextest");
+        assert_eq!(
+            candidate.test_id,
+            "goodfetch-engine::it flaky::races_sometimes"
+        );
+        assert_eq!(candidate.passes, 1);
+        assert_eq!(candidate.failures, 1);
+    }
 }

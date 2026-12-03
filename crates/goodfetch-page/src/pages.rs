@@ -122,7 +122,6 @@ use crate::interception::{
 use crate::page_events::{PageEvents, Requested};
 use crate::page_functions::{self, Injection, Matches};
 use crate::page_navigation::{self, Destination};
-use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
     BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
@@ -338,8 +337,7 @@ pub fn contribution_with(
     let contribution = input::with_input_handlers(contribution, &pages);
     let contribution = with_event_handlers(contribution, &pages);
     let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
-    let contribution =
-        with_dialog_handlers(contribution, (&pages.dialogs, pages.sessions.page_owners()));
+    let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
     let contribution = with_function_handlers(contribution, &pages);
     let contribution = waits::with_wait_handlers(contribution, &pages);
     let contribution = pause::with_pause_handlers(contribution, &pages);
@@ -482,8 +480,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: AddInitScriptParams, context: CallContext| {
                 let pending = registering
                     .sessions
-                    .page_owners()
-                    .get(&params.page_id)
+                    .page_owner(&params.page_id)
                     .map(|owner| owner.init_scripts().begin());
                 let pages = registering.clone();
                 async move { pages.add_init_script(params, pending, &context).await }
@@ -538,8 +535,11 @@ const MAX_REDIRECTS_PARAMETER: &str = "max_redirects";
 /// of `page.wait_for_request_finished`, armed when its call arrives, and
 /// of `response.body`.
 fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let owners = pages.sessions.page_owners();
-    let (listening, waiting, reading) = (owners.clone(), owners.clone(), owners.clone());
+    let (listening, waiting, reading) = (
+        pages.sessions.clone(),
+        pages.sessions.clone(),
+        pages.sessions.clone(),
+    );
     let (finishing, reading_pages) = (pages.clone(), pages.clone());
     contribution
         .with_handler(
@@ -553,10 +553,10 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                             | goodfetch_protocol::page::events::PageEventName::RequestFinished
                     );
                     let owner = needs_fetch
-                        .then(|| listening.get(&params.page_id))
+                        .then(|| listening.page_owner(&params.page_id))
                         .flatten();
                     let listened = listening
-                        .events(&params.page_id)
+                        .page_events(&params.page_id)
                         .map(|events| events.listen(params.event, for_model));
                     async move {
                         let listened = listened?;
@@ -574,8 +574,8 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
                 let for_model = context.surface().acts_for_model();
-                let owner = waiting.get(&params.page_id);
-                let armed = waiting.events(&params.page_id).and_then(|events| {
+                let owner = waiting.page_owner(&params.page_id);
+                let armed = waiting.page_events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
                     Ok(events.wait_for_request_finished(
@@ -601,7 +601,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         .with_handler(Handler::new(
             &RESPONSE_BODY,
             move |params: ResponseBodyParams, context: CallContext| {
-                let read = reading.events(&params.page_id).and_then(|events| {
+                let read = reading.page_events(&params.page_id).and_then(|events| {
                     let deadline = events.wait_deadline(params.timeout)?;
                     Ok((events, deadline))
                 });
@@ -829,12 +829,12 @@ fn with_route_handlers(
     contribution: Contribution,
     (interception, sessions): (&Interception, &Sessions),
 ) -> Contribution {
-    let (owners, sessions) = (sessions.page_owners().clone(), sessions.clone());
+    let (route_sessions, sessions) = (sessions.clone(), sessions.clone());
     let contribution = contribution
         .with_handler(Handler::new(
             &PAGE_ROUTE,
             move |params: PageRouteParams, context: CallContext| {
-                let owner = owners.get(&params.page_id);
+                let owner = route_sessions.page_owner(&params.page_id);
                 let armed = owner.as_ref().map_or_else(
                     || Err(sessions::page_closed(&params.page_id)),
                     |owner| {
@@ -842,7 +842,7 @@ fn with_route_handlers(
                             Scope::Page(owner.interception()),
                             &params.url,
                             context.client(),
-                            context.id(),
+                            &context.id(),
                         )
                     },
                 );
@@ -866,7 +866,7 @@ fn with_route_handlers(
                             Scope::Session(session),
                             &params.url,
                             context.client(),
-                            context.id(),
+                            &context.id(),
                         )
                     },
                 );
@@ -958,16 +958,16 @@ fn with_route_answer_handlers(
 /// delivered when its call arrives.
 fn with_dialog_handlers(
     contribution: Contribution,
-    (dialogs, owners): (&Dialogs, &PageOwners),
+    (dialogs, sessions): (&Dialogs, &Sessions),
 ) -> Contribution {
-    let (arming, accepting, dismissing) = (owners.clone(), dialogs.clone(), dialogs.clone());
+    let (arming, accepting, dismissing) = (sessions.clone(), dialogs.clone(), dialogs.clone());
     contribution
         .with_handler(Handler::new(
             &PAGE_ON_DIALOG,
             move |params: PageOnDialogParams, context: CallContext| {
                 let armed = arming
-                    .dialogs(&params.page_id)
-                    .and_then(|dialogs| dialogs.arm(context.client(), context.id()));
+                    .page_dialogs(&params.page_id)
+                    .and_then(|dialogs| dialogs.arm(context.client(), &context.id()));
                 async move { armed?.ended().await }
             },
         ))
@@ -1922,7 +1922,7 @@ impl Pages {
     /// The events of the open page `page_id`, which its owner holds, or
     /// `closed`.
     fn events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
-        self.sessions.page_owners().events(page_id)
+        self.sessions.page_events(page_id)
     }
 
     /// Navigates the page `page_id` to `destination` for the call
@@ -2535,11 +2535,11 @@ impl Pages {
         limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
         context: Option<&CallContext>,
     ) -> Result<(OpenPage, Duration), CallError> {
-        if let Some(settling) = self.sessions.page_owners().settling(page_id) {
+        if let Some(settling) = self.sessions.page_settling(page_id) {
             settling.await;
         }
         let mut spent = Duration::ZERO;
-        if let Some(arming) = self.sessions.page_owners().arming(page_id) {
+        if let Some(arming) = self.sessions.page_arming(page_id) {
             let page = self.sessions.page(page_id).await?;
             let started = page.clock.now();
             match limit(&page)? {
@@ -2747,8 +2747,7 @@ impl Pages {
     fn consent_wall(&self, page_id: &PageId) -> Result<(), CallError> {
         let walled = self
             .sessions
-            .page_owners()
-            .get(page_id)
+            .page_owner(page_id)
             .and_then(|owner| blocked::consent_wall(owner.consent_walls(), owner.events()));
         walled.map_or(Ok(()), Err)
     }

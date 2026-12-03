@@ -53,6 +53,19 @@ impl Emulated {
             ..self.clone()
         }
     }
+
+    /// The `Network.setUserAgentOverride` command a worker showing these values
+    /// takes, if a user agent override is set.
+    pub(super) fn worker_user_agent_command(&self) -> Option<network::SetUserAgentOverrideParams> {
+        self.user_agent
+            .as_ref()
+            .map(|agent| network::SetUserAgentOverrideParams {
+                user_agent: agent.user_agent.clone(),
+                accept_language: agent.accept_language.as_deref().map(languages),
+                platform: Some(agent.platform.clone()),
+                user_agent_metadata: agent.client_hints.as_ref().map(metadata),
+            })
+    }
 }
 
 /// A user agent a page shows, with what goes with it.
@@ -224,42 +237,6 @@ impl PageDriver {
                 .await
                 .map(drop),
         }
-    }
-
-    /// Has the worker this driver drives show those of `values` a worker reads,
-    /// its user agent, time zone and core count, from now on, within a deadline
-    /// of opening a page.
-    ///
-    /// # Errors
-    ///
-    /// The code of opening a page when the browser refuses.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future may leave some of the values set.
-    pub(crate) async fn emulate_worker_opening(&self, values: &Emulated) -> Result<(), CallError> {
-        if let Some(agent) = &values.user_agent {
-            self.opening_command(&network::SetUserAgentOverrideParams {
-                user_agent: agent.user_agent.clone(),
-                accept_language: agent.accept_language.as_deref().map(languages),
-                platform: Some(agent.platform.clone()),
-                user_agent_metadata: agent.client_hints.as_ref().map(metadata),
-            })
-            .await?;
-        }
-        if let Some(zone) = &values.time_zone {
-            self.opening_command(&emulation::SetTimezoneOverrideParams {
-                timezone_id: zone.clone(),
-            })
-            .await?;
-        }
-        if let Some(cores) = values.core_count {
-            self.opening_command(&emulation::SetHardwareConcurrencyOverrideParams {
-                hardware_concurrency: i64::from(cores),
-            })
-            .await?;
-        }
-        Ok(())
     }
 }
 

@@ -52,7 +52,7 @@ impl On<'_> {
         // Release any held HTTP governor admission before awaiting Politeness
         // so every task obeys the global lock order (Politeness -> WorkKind::Http).
         let released = self.hand_over.fetch_admission.give_back();
-        let (clock, leased, lease) = (self.run.browser.identity.clock(), self.leased, self.lease);
+        let (clock, leased, lease) = (self.run.identity().clock(), self.leased, self.lease);
         let (id, key) = (&leased.waiting.id, &leased.waiting.key);
         let mut waiting: Option<PermitWait> = None;
         loop {
@@ -106,7 +106,7 @@ impl On<'_> {
         let permit = tokio::select! {
             biased;
             _ = self.lease.ended() => return Some(Answer::LeaseEnded),
-            permit = self.run.browser.governor.share().admit(WorkKind::Http) => permit,
+            permit = self.run.governor().share().admit(WorkKind::Http) => permit,
         };
         self.hand_over.fetch_admission.replace(permit);
         None

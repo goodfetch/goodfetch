@@ -31,6 +31,7 @@ use goodfetch_protocol::events::EventsSubscribeParams;
 use goodfetch_protocol::group::{ErasureTarget, LeadEpoch, MemberRoute, PlacementRequest};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::LiveViewScreen;
+use goodfetch_protocol::needs_you::{NeedsYouList, NeedsYouListParams};
 use goodfetch_protocol::notifications::NotificationEvent;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
@@ -55,7 +56,7 @@ use crate::known_certificates::KnownCertificates;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::metrics::Metrics;
-use crate::needs_you::NeedsYou;
+use crate::needs_you::{NeedsYou, NeedsYouError};
 use crate::plugin_provenance::AttestationTrustRoot;
 use crate::plugin_shim::PluginShim;
 use crate::response_cache::{Bounds, ResponseCache, ResponseSource};
@@ -718,12 +719,8 @@ impl Stores {
 /// and every future holding a Run carries its size.
 #[derive(Clone)]
 pub struct EngineContext {
-    home: Home,
     clock: Clock,
-    settings: Settings,
-    audit: Arc<AuditLog>,
     stores: Arc<Stores>,
-    needs_you: NeedsYou,
     sandbox_probe: SandboxProbe,
     refusals: Refusals,
     held: Arc<Held>,
@@ -745,6 +742,10 @@ struct HeldPeerLink {
 /// future that holds a context small (clippy's `large_futures`): its host,
 /// and the owner of its Daemon group's peer link while it is in a group.
 struct Held {
+    home: Home,
+    settings: Settings,
+    audit: Arc<AuditLog>,
+    needs_you: NeedsYou,
     person: String,
     zone: String,
     lang: Option<String>,
@@ -784,7 +785,7 @@ impl std::fmt::Debug for EngineContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EngineContext")
-            .field("home", &self.home)
+            .field("home", &self.held.home)
             .finish_non_exhaustive()
     }
 }
@@ -835,14 +836,14 @@ impl EngineContext {
         let engine_owner = stores.owner.state_owner();
         Self {
             stores: Arc::new(stores),
-            home,
             clock,
-            settings,
-            audit,
-            needs_you,
             sandbox_probe,
             refusals,
             held: Arc::new(Held {
+                home,
+                settings,
+                audit,
+                needs_you,
                 person,
                 zone,
                 lang,
@@ -916,7 +917,7 @@ impl EngineContext {
 
     /// The Goodfetch home the engine runs in.
     pub fn home(&self) -> &Home {
-        &self.home
+        &self.held.home
     }
 
     /// The engine's clock, which a call's wait reads.
@@ -931,7 +932,7 @@ impl EngineContext {
 
     /// The engine's settings, which each Run resolves its own under.
     pub fn settings(&self) -> &Settings {
-        &self.settings
+        &self.held.settings
     }
 
     /// The engine's Secret-provider driver slot, for resolving machine-level
@@ -959,7 +960,7 @@ impl EngineContext {
     /// The user's Audit log, to which the engine records its security
     /// events.
     pub fn audit(&self) -> &AuditLog {
-        &self.audit
+        &self.held.audit
     }
 
     /// The user's known-certificates store (ADR 0042).
@@ -1121,9 +1122,17 @@ impl EngineContext {
         &self.stores.owner
     }
 
-    /// The engine's "Needs you" (spec #592).
-    pub(crate) fn needs_you(&self) -> &NeedsYou {
-        &self.needs_you
+    /// Reads a page of "Needs you" items (spec #592).
+    pub(crate) async fn list_needs_you(
+        &self,
+        params: NeedsYouListParams,
+    ) -> Result<NeedsYouList, NeedsYouError> {
+        self.held.needs_you.list(params).await
+    }
+
+    /// Dismisses a "Needs you" item when its source allows it (spec #592).
+    pub(crate) async fn dismiss_needs_you(&self, item: String) -> Result<bool, NeedsYouError> {
+        self.held.needs_you.dismiss(item).await
     }
 
     /// The engine's sandbox probe, whose answer each browser launch reads.
@@ -1306,7 +1315,7 @@ impl EngineContext {
         let has_peer = peer.is_some();
         *self.held.group_peer.lock() = peer;
         self.held.in_group.store(
-            has_peer || self.settings.group_member().is_some(),
+            has_peer || self.held.settings.group_member().is_some(),
             Ordering::Release,
         );
     }
@@ -1315,8 +1324,8 @@ impl EngineContext {
     /// whether this engine belongs to a Daemon group (ADR 0055).
     pub(crate) fn set_group_member(&self, member: Option<String>) {
         let has_member = member.is_some();
-        self.settings.set_group_member(member.clone());
-        self.audit.set_group_member(member);
+        self.held.settings.set_group_member(member.clone());
+        self.held.audit.set_group_member(member);
         self.held.in_group.store(
             has_member || self.held.group_peer.lock().is_some(),
             Ordering::Release,

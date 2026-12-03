@@ -221,13 +221,27 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
 /// served, scored or retired, and the domain keys moved.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Changes {
-    pub(crate) sessions: BTreeMap<(PoolKey, u64), StoredSession>,
-    pub(crate) tiers: BTreeMap<String, StoredTier>,
+    sessions: BTreeMap<(PoolKey, u64), StoredSession>,
+    tiers: BTreeMap<String, StoredTier>,
     /// The address blocks newly blocked, by domain key.
-    pub(crate) blocked: BTreeSet<(String, String)>,
+    blocked: BTreeSet<(String, String)>,
 }
 
 impl Changes {
+    /// Assembles a batch of pending pool changes from its session, tier, and
+    /// blocked-address deltas.
+    pub(crate) fn from_parts(
+        sessions: BTreeMap<(PoolKey, u64), StoredSession>,
+        tiers: BTreeMap<String, StoredTier>,
+        blocked: BTreeSet<(String, String)>,
+    ) -> Self {
+        Self {
+            sessions,
+            tiers,
+            blocked,
+        }
+    }
+
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.tiers.is_empty() && self.blocked.is_empty()

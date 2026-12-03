@@ -10,24 +10,59 @@ not expect, `hello` included, and on a step left unused. Collie's
 
 from __future__ import annotations
 
+import base64
+import inspect
+import json
 import signal
 import sys
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
+from anyio.abc import ByteStream
 from collie_tracer import start_and_finish
 from connection_library import finish_one_run
 from goodfetch_collie import AsyncCollie, Collie
+from goodfetch_collie.testing import (
+    async_connect_over as collie_async_connect_over,
+)
+from goodfetch_collie.testing import (
+    connect_over as collie_connect_over,
+)
+from goodfetch_collie_client._sdk_handlers import (
+    declared_handlers,
+    serve_async_handlers,
+    serve_sync_handlers,
+)
 from goodfetch_collie_client.connection import EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
     NotInProductError,
     UnavailableError,
 )
-from goodfetch_collie_client.generated.models import Product, StartedAs
+from goodfetch_collie_client.generated.models import (
+    ExtractContentParams,
+    ExtractContentResult,
+    Product,
+    StartedAs,
+)
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.run import AsyncRun, Run
-from goodfetch_foxhound import AsyncFoxhound, Foxhound
+from goodfetch_foxhound import (
+    AsyncFoxhound,
+    BackendRequest,
+    BackendResponse,
+    Foxhound,
+    SinkDelivery,
+)
+from goodfetch_foxhound._handler_server import (
+    declared_foxhound_handlers,
+    merge_declared_handlers,
+    merge_served_handlers,
+    serve_async_foxhound_handlers,
+    serve_sync_foxhound_handlers,
+)
 from goodfetch_foxhound.generated.errors import ClientGoneError
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import (
@@ -40,7 +75,10 @@ from goodfetch_test_support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
+
+    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+    from goodfetch_collie_client.secrets import SecretRequest
 
 # The signals a program's own handler may hold, which a Connection leaves be.
 HANDLED_SIGNALS = [
@@ -352,3 +390,436 @@ async def test_foxhounds_engine_path_variable_moves_no_collie_program(
         "Install goodfetch-collie's platform wheel for this system, which holds "
         "its engine, or set GOODFETCH_COLLIE_ENGINE_PATH to Collie's executable.",
     )
+
+
+@pytest.mark.covers("story:11-1003")
+@pytest.mark.parametrize(
+    ("collie_fn", "foxhound_fn"),
+    [
+        pytest.param(AsyncCollie.connect, AsyncFoxhound.connect, id="async-connect"),
+        pytest.param(Collie.connect, Foxhound.connect, id="sync-connect"),
+        pytest.param(
+            collie_async_connect_over, async_connect_over, id="async-connect-over"
+        ),
+        pytest.param(collie_connect_over, connect_over, id="sync-connect-over"),
+    ],
+)
+def test_connect_accepts_every_collie_connect_parameter(
+    collie_fn: Callable[..., object], foxhound_fn: Callable[..., object]
+) -> None:
+    """Foxhound `connect` and `connect_over` accept Collie's options."""
+    collie_params = set(inspect.signature(collie_fn).parameters)
+    foxhound_params = set(inspect.signature(foxhound_fn).parameters)
+    assert collie_params <= foxhound_params
+    assert "resolve_secret" in foxhound_params
+    assert "sdk_handlers" in foxhound_params
+
+
+@pytest.mark.covers("story:11-1008")
+def test_merge_handlers_combines_collie_sdk_handlers_with_foxhound_handlers() -> None:
+    """Collie Plugin-kind handlers merge cleanly with Foxhound's `fetch`/`sink`."""
+
+    async def _async_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(status=200, headers={}, body=req.url.encode("utf-8"))
+
+    async def _async_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    async def _async_extract(params: ExtractContentParams) -> ExtractContentResult:
+        del params
+        return ExtractContentResult(markdown="ok", metadata={}, text="ok")
+
+    def _sync_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(status=200, headers={}, body=req.url.encode("utf-8"))
+
+    def _sync_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    def _sync_extract(params: ExtractContentParams) -> ExtractContentResult:
+        del params
+        return ExtractContentResult(markdown="ok", metadata={}, text="ok")
+
+    declared = merge_declared_handlers(
+        declared_handlers({"extractors": {"custom-extract": _async_extract}}),
+        declared_foxhound_handlers(
+            {"custom-fetch": _async_fetch}, {"custom-sink": _async_sink}
+        ),
+    )
+    assert declared == {
+        "extract": ["custom-extract"],
+        "fetch": ["custom-fetch"],
+        "sink": ["custom-sink"],
+    }
+
+    async_served = merge_served_handlers(
+        serve_async_handlers({"extractors": {"custom-extract": _async_extract}}),
+        serve_async_foxhound_handlers(
+            {"custom-fetch": _async_fetch}, {"custom-sink": _async_sink}
+        ),
+    )
+    assert async_served is not None
+    assert set(async_served) == {
+        "extract.content",
+        "fetch.request",
+        "sink.probe",
+        "sink.deliver",
+        "sink.finish",
+    }
+
+    sync_served = merge_served_handlers(
+        serve_sync_handlers({"extractors": {"custom-extract": _sync_extract}}),
+        serve_sync_foxhound_handlers(
+            {"custom-fetch": _sync_fetch}, {"custom-sink": _sync_sink}
+        ),
+    )
+    assert sync_served is not None
+    assert set(sync_served) == {
+        "extract.content",
+        "fetch.request",
+        "sink.probe",
+        "sink.deliver",
+        "sink.finish",
+    }
+
+
+class _MemoryByteStream(ByteStream):
+    """Bidirectional in-memory byte stream for Foxhound handler runtime tests."""
+
+    def __init__(
+        self,
+        incoming: MemoryObjectReceiveStream[bytes],
+        outgoing: MemoryObjectSendStream[bytes],
+    ) -> None:
+        self._incoming = incoming
+        self._outgoing = outgoing
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._incoming.receive()
+
+    async def send(self, item: bytes) -> None:
+        await self._outgoing.send(item)
+
+    async def send_eof(self) -> None:
+        await self._outgoing.aclose()
+
+    async def aclose(self) -> None:
+        await self._incoming.aclose()
+        await self._outgoing.aclose()
+
+
+class _FoxhoundScriptedPeer:
+    """In-memory Foxhound engine peer reading/writing NDJSON JSON-RPC lines."""
+
+    def __init__(self) -> None:
+        c2e_send, c2e_recv = anyio.create_memory_object_stream[bytes](64)
+        e2c_send, e2c_recv = anyio.create_memory_object_stream[bytes](64)
+        self.client_stream = _MemoryByteStream(e2c_recv, c2e_send)
+        self._from_client = c2e_recv
+        self._to_client = e2c_send
+        self._buf = b""
+
+    async def send_from_engine(self, payload: dict[str, Any]) -> None:
+        line = (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode()
+        await self._to_client.send(line)
+
+    async def next_from_client(self) -> dict[str, Any]:
+        while b"\n" not in self._buf:
+            chunk = await self._from_client.receive()
+            self._buf += chunk
+        raw, self._buf = self._buf.split(b"\n", 1)
+        result: dict[str, Any] = json.loads(raw.decode())
+        return result
+
+    async def close_engine(self) -> None:
+        await self._to_client.aclose()
+
+
+def _foxhound_hello_result() -> dict[str, Any]:
+    return {
+        "protocol_version": "0.1",
+        "product": "foxhound",
+        "product_version": "0.0.0",
+        "engine_instance": "scripted-foxhound-py-1",
+        "timeouts": [],
+    }
+
+
+@pytest.mark.covers("story:11-1008")
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
+    """`async_connect_over` declares and dispatches Foxhound and Collie handlers."""
+    peer = _FoxhoundScriptedPeer()
+
+    async def _async_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(
+            status=200,
+            headers={"x-from": "async-fetch"},
+            body=f"fetched:{req.method}:{req.url}".encode(),
+        )
+
+    async def _async_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    async def _async_extract(params: ExtractContentParams) -> ExtractContentResult:
+        return ExtractContentResult(
+            title="Async",
+            text=f"async-text:{params.html}",
+            markdown=f"# {params.html}",
+            metadata={"url": params.url},
+        )
+
+    async def _async_secret(request: SecretRequest) -> str:
+        return f"async-secret:{request.name}:{request.run_id}:{request.domain}"
+
+    async def engine_driver() -> None:
+        hello = await peer.next_from_client()
+        assert hello["method"] == "hello"
+        assert hello["params"]["handlers"] == {
+            "extract": ["custom-extract"],
+            "fetch": ["custom-fetch"],
+            "sink": ["custom-sink"],
+        }
+        await peer.send_from_engine(
+            {"id": hello["id"], "result": _foxhound_hello_result()}
+        )
+
+        req = await peer.next_from_client()
+        assert req["method"] == "config.explain"
+
+        await peer.send_from_engine(
+            {
+                "id": 501,
+                "method": "extract.content",
+                "params": {
+                    "url": "https://example.test/page",
+                    "html": "<p>hello</p>",
+                    "handler": "custom-extract",
+                },
+            }
+        )
+        extract_reply = await peer.next_from_client()
+        assert extract_reply["id"] == 501
+        assert extract_reply["result"] == {
+            "title": "Async",
+            "text": "async-text:<p>hello</p>",
+            "markdown": "# <p>hello</p>",
+            "metadata": {"url": "https://example.test/page"},
+        }
+
+        await peer.send_from_engine(
+            {
+                "id": 502,
+                "method": "fetch.request",
+                "params": {
+                    "url": "https://example.test/data",
+                    "method": "GET",
+                    "handler": "custom-fetch",
+                },
+            }
+        )
+        fetch_reply = await peer.next_from_client()
+        assert fetch_reply["id"] == 502
+        assert fetch_reply["result"] == {
+            "status": 200,
+            "headers": [{"name": "x-from", "value": "async-fetch"}],
+            "body": base64.b64encode(b"fetched:GET:https://example.test/data").decode(
+                "ascii"
+            ),
+        }
+
+        await peer.send_from_engine(
+            {
+                "id": 503,
+                "method": "secrets.resolve",
+                "params": {
+                    "name": "api_key",
+                    "run_id": "r_async_1",
+                    "domain": "example.test",
+                },
+            }
+        )
+        secret_reply = await peer.next_from_client()
+        assert secret_reply["id"] == 503
+        assert secret_reply["result"] == {
+            "value": "async-secret:api_key:r_async_1:example.test"
+        }
+
+        await peer.send_from_engine(
+            {"id": req["id"], "result": {"settings": [], "other_product": []}}
+        )
+        await peer.close_engine()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(engine_driver)
+        async with async_connect_over(
+            peer.client_stream,
+            fetch_backends={"custom-fetch": _async_fetch},
+            sinks={"custom-sink": _async_sink},
+            extractors={"custom-extract": _async_extract},
+            resolve_secret=_async_secret,
+        ) as foxhound:
+            await foxhound.explain_settings()
+
+
+@pytest.mark.covers("story:11-1008")
+def test_sync_connect_over_declares_and_dispatches_handlers() -> None:
+    """`connect_over` declares and dispatches sync Foxhound and Collie handlers."""
+    seen_replies: dict[int, dict[str, Any]] = {}
+    hello_handlers: dict[str, list[str]] = {}
+
+    class _SyncFoxhoundStream(ByteStream):
+        """Queue-backed stream for driving sync Foxhound from a scripted engine."""
+
+        def __init__(self) -> None:
+            self._to_client: list[bytes] = []
+            self._to_client_cond = threading.Condition()
+            self._closed = False
+            self._engine_buf = b""
+            self._explain_id: object = None
+
+        def _push_engine(self, payload: dict[str, Any]) -> None:
+            raw = (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode()
+            with self._to_client_cond:
+                self._to_client.append(raw)
+                self._to_client_cond.notify_all()
+
+        def _close_engine(self) -> None:
+            with self._to_client_cond:
+                self._closed = True
+                self._to_client_cond.notify_all()
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            del max_bytes
+
+            def pop() -> bytes | None:
+                with self._to_client_cond:
+                    while not self._to_client and not self._closed:
+                        self._to_client_cond.wait(timeout=0.05)
+                    if self._to_client:
+                        return self._to_client.pop(0)
+                    return None
+
+            chunk = await anyio.to_thread.run_sync(pop)
+            if chunk is None:
+                raise anyio.EndOfStream
+            return chunk
+
+        async def send(self, item: bytes) -> None:
+            self._engine_buf += item
+            while b"\n" in self._engine_buf:
+                raw, self._engine_buf = self._engine_buf.split(b"\n", 1)
+                msg: dict[str, Any] = json.loads(raw.decode())
+                self._on_client_message(msg)
+
+        def _on_client_message(self, msg: dict[str, Any]) -> None:
+            if msg.get("method") == "hello":
+                hello_handlers.update(msg["params"]["handlers"])
+                self._push_engine({"id": msg["id"], "result": _foxhound_hello_result()})
+            elif msg.get("method") == "config.explain":
+                self._explain_id = msg["id"]
+                self._push_engine(
+                    {
+                        "id": 601,
+                        "method": "extract.content",
+                        "params": {
+                            "url": "https://example.test/sync",
+                            "html": "<p>sync</p>",
+                            "handler": "custom-extract",
+                        },
+                    }
+                )
+            elif msg.get("id") == 601:
+                seen_replies[601] = msg["result"]
+                self._push_engine(
+                    {
+                        "id": 602,
+                        "method": "fetch.request",
+                        "params": {
+                            "url": "https://example.test/sync-data",
+                            "method": "POST",
+                            "handler": "custom-fetch",
+                        },
+                    }
+                )
+            elif msg.get("id") == 602:
+                seen_replies[602] = msg["result"]
+                self._push_engine(
+                    {
+                        "id": 603,
+                        "method": "secrets.resolve",
+                        "params": {
+                            "name": "sync_token",
+                            "run_id": "r_sync_1",
+                            "domain": "example.test",
+                        },
+                    }
+                )
+            elif msg.get("id") == 603:
+                seen_replies[603] = msg["result"]
+                self._push_engine(
+                    {
+                        "id": self._explain_id,
+                        "result": {"settings": [], "other_product": []},
+                    }
+                )
+
+        async def send_eof(self) -> None:
+            self._close_engine()
+
+        async def aclose(self) -> None:
+            self._close_engine()
+
+    def _sync_fetch(req: BackendRequest) -> BackendResponse:
+        return BackendResponse(
+            status=201,
+            headers={"x-from": "sync-fetch"},
+            body=f"sync-fetched:{req.method}:{req.url}".encode(),
+        )
+
+    def _sync_sink(delivery: SinkDelivery) -> None:
+        del delivery
+
+    def _sync_extract(params: ExtractContentParams) -> ExtractContentResult:
+        return ExtractContentResult(
+            title="Sync",
+            text=f"sync-text:{params.html}",
+            markdown=f"# {params.html}",
+            metadata={"url": params.url},
+        )
+
+    def _sync_secret(request: SecretRequest) -> str:
+        return f"sync-secret:{request.name}:{request.run_id}:{request.domain}"
+
+    stream = _SyncFoxhoundStream()
+    with connect_over(
+        stream,
+        fetch_backends={"custom-fetch": _sync_fetch},
+        sinks={"custom-sink": _sync_sink},
+        extractors={"custom-extract": _sync_extract},
+        resolve_secret=_sync_secret,
+    ) as foxhound:
+        foxhound.explain_settings()
+
+    assert hello_handlers == {
+        "extract": ["custom-extract"],
+        "fetch": ["custom-fetch"],
+        "sink": ["custom-sink"],
+    }
+    assert seen_replies[601] == {
+        "title": "Sync",
+        "text": "sync-text:<p>sync</p>",
+        "markdown": "# <p>sync</p>",
+        "metadata": {"url": "https://example.test/sync"},
+    }
+    assert seen_replies[602] == {
+        "status": 201,
+        "headers": [{"name": "x-from", "value": "sync-fetch"}],
+        "body": base64.b64encode(
+            b"sync-fetched:POST:https://example.test/sync-data"
+        ).decode("ascii"),
+    }
+    assert seen_replies[603] == {
+        "value": "sync-secret:sync_token:r_sync_1:example.test"
+    }

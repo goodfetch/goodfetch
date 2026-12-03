@@ -414,10 +414,13 @@ modes = { sdk-rust = ["daemon"] }
 #   dependent-fields `quotes/1` form without a sleep and passes the oracle,
 #   checks immediate `target_not_unique` (with matches in the SDK's spelling)
 #   and instant `isVisible`/`isHidden`/`count`/`all` on `actionability/34`,
-#   and checks `target_unsupported` (`action`, `accepts`, `found`) and
+#   checks `target_unsupported` (`action`, `accepts`, `found`) and
 #   `selector_invalid` (`text=`, `:has-text()` naming the locator method) on
-#   `actionability/35`. Attached through Collie's executable in TypeScript and
-#   Python (three ways), linked in Rust.
+#   `actionability/35`, checks a waiting `click()` hitting `timeout.action`
+#   raises `target_not_unique` with `limit`, `elapsed > 0` and SDK-spelled
+#   matches on `actionability/9`, and checks `force` clicking through a cover
+#   marks Provenance `unguarded: true` on `actionability/8`. Attached through
+#   Collie's executable in TypeScript and Python (three ways), linked in Rust.
 # - Scripted engine (`locators-constructors-combinators-and-errors`): sends
 #   every semantic constructor, combinator (`filter`, `and`, `or`, `first`,
 #   `last`, `nth`), `fill(secret(...))`, instant `count`/`all`/`isVisible`,

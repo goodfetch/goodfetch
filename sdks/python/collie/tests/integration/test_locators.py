@@ -138,8 +138,8 @@ async def test_locators_scripted_attached(
         assert not_unique.typed_details.elapsed == 0
         assert not_unique.limit is None
         assert [(m.element, m.locator) for m in not_unique.typed_details.matches] == [
-            ('<li id="first">First</li>', "page.locator('#items li').nth(0)"),
-            ('<li id="second">Second</li>', "page.locator('#items li').nth(1)"),
+            ('<li id="first">First</li>', 'page.locator("#items li").nth(0)'),
+            ('<li id="second">Second</li>', 'page.locator("#items li").nth(1)'),
         ]
     with client_case.check("target_unsupported surfaces action, accepts and found"):
         assert isinstance(unsupported, TargetUnsupportedError), unsupported

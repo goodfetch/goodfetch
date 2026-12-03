@@ -247,6 +247,12 @@ impl From<&Locator> for LocatorQuery {
     }
 }
 
+impl From<Locator> for LocatorQuery {
+    fn from(locator: Locator) -> Self {
+        locator.id().query()
+    }
+}
+
 impl Page {
     fn by(&self, by: LocatorBy) -> Locator {
         Locator {

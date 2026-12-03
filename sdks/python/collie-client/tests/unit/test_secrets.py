@@ -10,7 +10,17 @@ import anyio
 import pytest
 from goodfetch_collie_client._framing import Request
 from goodfetch_collie_client._rpc import ServedRequest
-from goodfetch_collie_client.generated.errors import SecretUnavailableError
+from goodfetch_collie_client.connection import (
+    _wire as connection_wire,  # pyright: ignore[reportPrivateUsage]
+)
+from goodfetch_collie_client.generated.errors import (
+    PageValueInvalidError,
+    SecretUnavailableError,
+)
+from goodfetch_collie_client.generated.models import EvaluateParams, PageId
+from goodfetch_collie_client.run import (
+    _wire as run_wire,  # pyright: ignore[reportPrivateUsage]
+)
 from goodfetch_collie_client.secrets import (
     SECRETS_RESOLVE,
     AsyncSecretResolver,
@@ -148,3 +158,29 @@ def test_secret_builds_frozen_placeholder() -> None:
     assert isinstance(placeholder, SecretPlaceholder)
     assert placeholder.name == "shop_password"
     assert placeholder == SecretPlaceholder(name="shop_password")
+    with pytest.raises(AttributeError):
+        placeholder.name = "other"  # type: ignore[misc]
+
+
+def test_secret_placeholder_refuses_json_and_wire_serialization() -> None:
+    """`SecretPlaceholder` cannot be serialized by `json.dumps` or SDK wire dump."""
+    placeholder = secret("shop_password")
+    with pytest.raises(TypeError):
+        json.dumps(placeholder)
+
+    for wire_fn in (connection_wire, run_wire):
+        for arg in (
+            placeholder,
+            {"pw": placeholder},
+            [placeholder],
+        ):
+            params = EvaluateParams(
+                page_id=PageId("p1"),
+                function="x => x",
+                arg=cast("object", arg),
+            )
+            with pytest.raises(PageValueInvalidError) as caught:
+                wire_fn(params)
+            assert caught.value.code == "page_value_invalid"
+            assert caught.value.typed_details is not None
+            assert caught.value.typed_details.kind == "object"

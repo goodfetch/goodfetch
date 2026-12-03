@@ -1730,6 +1730,15 @@ form = "type"
 
 [[member]]
 package = "goodfetch_collie_client.secrets"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, bound in `secrets.placeholders` (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
 receiver = "(module)"
 member = "secret"
 entry = "none"

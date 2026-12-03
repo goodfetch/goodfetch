@@ -184,7 +184,7 @@ struct Imports {
     /// `Response`.
     response: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
-    secrets: bool,
+    secrets: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
 }
 
@@ -479,7 +479,7 @@ fn signature(
     let mut secrets = Vec::new();
     for name in &parameters.positional {
         if let Some(secret_field) = secret_params.get(name) {
-            imports.secrets = true;
+            imports.secrets.insert("SecretPlaceholder");
             declared.push(format!("{name}: str | SecretPlaceholder"));
             entries.push(format!(
                 "{name}=\"\" if isinstance({name}, SecretPlaceholder) else {name}"
@@ -913,27 +913,7 @@ fn classes(
             text.push_str(&member(layer, held, &handle.id, mode, imports)?);
         }
     }
-    let base = match handle.namespace {
-        "page" => {
-            let base = if mode.prefix == ASYNC.prefix {
-                "AsyncPageLocators"
-            } else {
-                "PageLocators"
-            };
-            imports.locator_bases.insert(base);
-            base
-        }
-        "locator" => {
-            let base = if mode.prefix == ASYNC.prefix {
-                "AsyncLocatorMethods"
-            } else {
-                "LocatorMethods"
-            };
-            imports.locator_bases.insert(base);
-            base
-        }
-        _ => mode.base,
-    };
+    let base = locator_base(handle.namespace, mode, imports);
     let own_constructor = holders::constructor(handle, &host, mode, imports);
     let _ = write!(
         text,
@@ -973,24 +953,7 @@ fn classes(
         text.push('\n');
         text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
     }
-    if handle.namespace == "page" {
-        let locator_class = format!("{}Locator", mode.prefix);
-        let _ = write!(
-            text,
-            "\n    def _page_id(self) -> models.PageId:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n"
-        );
-    } else if handle.namespace == "locator" {
-        let locator_class = format!("{}Locator", mode.prefix);
-        let Mode {
-            asynchronous,
-            awaits,
-            ..
-        } = mode;
-        let _ = write!(
-            text,
-            "\n    def _locator_id(self) -> models.Locator:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n\n    {asynchronous}def _count_matches(self) -> int:\n        return {awaits}self.count()\n"
-        );
-    }
+    text.push_str(&locator_hooks(handle.namespace, mode));
     if handle.closes() {
         let Mode {
             asynchronous,
@@ -1006,6 +969,55 @@ fn classes(
         );
     }
     Ok(text)
+}
+
+/// The base class for a handle, importing the locator mixin for `page` and `locator`.
+fn locator_base(namespace: &str, mode: Mode, imports: &mut Imports) -> &'static str {
+    match namespace {
+        "page" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncPageLocators"
+            } else {
+                "PageLocators"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        "locator" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncLocatorMethods"
+            } else {
+                "LocatorMethods"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        _ => mode.base,
+    }
+}
+
+/// Private hooks linking generated `page` and `locator` handles to their hand-written mixins.
+fn locator_hooks(namespace: &str, mode: Mode) -> String {
+    let mut text = String::new();
+    if namespace == "page" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let _ = write!(
+            text,
+            "\n    def _page_id(self) -> models.PageId:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n"
+        );
+    } else if namespace == "locator" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let Mode {
+            asynchronous,
+            awaits,
+            ..
+        } = mode;
+        let _ = write!(
+            text,
+            "\n    def _locator_id(self) -> models.Locator:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n\n    {asynchronous}def _count_matches(self) -> int:\n        return {awaits}self.count()\n"
+        );
+    }
+    text
 }
 
 /// The handles module: each handle's async classes, then their sync twins.
@@ -1059,8 +1071,9 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
             classes.join(", ")
         );
     }
-    if imports.secrets {
-        let _ = writeln!(text, "from {SECRETS_MODULE} import SecretPlaceholder");
+    if !imports.secrets.is_empty() {
+        let classes = imports.secrets.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {SECRETS_MODULE} import {}", classes.join(", "));
     }
     if !imports.locator_bases.is_empty() {
         let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();

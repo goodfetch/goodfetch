@@ -65,10 +65,10 @@ pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
     Effect, EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
     HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator,
-    LocatorFilterOptions, LocatorRegex, Money, MoneyError, Page, Query, RawCall, Response,
-    RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError,
-    SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput, TextMatch,
-    TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
+    LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page, Query, RawCall,
+    Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
+    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
+    TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
     verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;

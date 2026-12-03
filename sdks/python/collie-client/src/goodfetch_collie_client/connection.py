@@ -94,7 +94,11 @@ from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE, ResumedEvents
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
 from goodfetch_collie_client.run import AsyncRun, explain_params
 from goodfetch_collie_client.run_view import AsyncRunView
-from goodfetch_collie_client.secrets import SECRETS_RESOLVE, serve_secret_resolver
+from goodfetch_collie_client.secrets import (
+    SECRETS_RESOLVE,
+    reject_secret_placeholder,
+    serve_secret_resolver,
+)
 from goodfetch_collie_client.settings import settings_on_wire
 
 if TYPE_CHECKING:
@@ -1649,7 +1653,11 @@ def _run_moved_advertise_url(error: GoodfetchError) -> str | None:
 def _wire(params: BaseModel) -> dict[str, object]:
     """`params` as the wire spells them, a field left unset left out."""
     return params.model_dump(
-        mode="json", by_alias=True, exclude_unset=True, warnings=False
+        mode="json",
+        by_alias=True,
+        exclude_unset=True,
+        warnings=False,
+        fallback=reject_secret_placeholder,
     )
 
 

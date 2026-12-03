@@ -5,7 +5,7 @@
 // reply, since a thrown error may hold a Secret value.
 import type { Served } from "./client-connection.ts";
 import { isRecord } from "./framing.ts";
-import { SecretUnavailableError } from "./generated/errors.ts";
+import { PageValueInvalidError, SecretUnavailableError } from "./generated/errors.ts";
 
 /** The handler request the engine sends for a `caller:<name>` Secret reference. */
 export const SECRETS_RESOLVE = "secrets.resolve";
@@ -28,6 +28,22 @@ export class SecretPlaceholder {
 
   private constructor(name: string) {
     this.name = name;
+  }
+
+  /** Refuses JSON serialization so a placeholder cannot cross into page functions or arbitrary JSON (ADR 0092). */
+  toJSON(): never {
+    throw new PageValueInvalidError(
+      `SecretPlaceholder "${this.name}" cannot be serialized as JSON; pass it only to actions that accept a secret`,
+      {
+        details: {
+          direction: "argument",
+          path: "$",
+          kind: "object",
+          constructor: "SecretPlaceholder",
+          fix: "Pass `secret(...)` only to `locator.fill`, `locator.pressSequentially`, or another secret-accepting position (ADR 0092).",
+        },
+      },
+    );
   }
 }
 

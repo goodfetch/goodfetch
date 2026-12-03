@@ -174,6 +174,22 @@ def test_async_and_sync_semantic_constructors_and_regex_flags() -> None:
         "selector": "",
         "by": {"kind": "test_id", "test_id": "submit-btn"},
     }
+    assert _dump(page.get_by_text(re.compile("save # button", re.VERBOSE))) == {
+        "page_id": "page-1",
+        "selector": "",
+        "by": {
+            "kind": "text",
+            "text": {"pattern": "save # button", "flags": "x"},
+        },
+    }
+    assert _dump(page.get_by_text(re.compile(r"\w+", re.ASCII))) == {
+        "page_id": "page-1",
+        "selector": "",
+        "by": {
+            "kind": "text",
+            "text": {"pattern": r"\w+", "flags": "a"},
+        },
+    }
 
 
 def test_sync_combinators_chain_without_mutating_base() -> None:

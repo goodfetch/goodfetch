@@ -73,12 +73,12 @@ pub use goodfetch_collie_client::{
     AiWorkResult, Answer, AriaRole, BoxError, Call, Checkpoint, CheckpointSaved, Connection,
     CreatedSchedule, DeclareEffect, Effect, EffectResult, Ended, Error, ErrorCode, ErrorDetails,
     EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities, KeyValueStore,
-    KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorRegex, Money, MoneyError,
-    Page, PartialOutput, Query, RawCall, RecordingSaved, Response, RoleOptions, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest,
-    Session, Start, StoredBytes, TextInput, TextMatch, TextOptions, TraceSaved, UsageKind,
-    VerifyWebhookOptions, events, logging, plugins, schemars, secret, settings, verify_webhook,
-    verify_webhook_with,
+    KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
+    MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, RoleOptions, Run,
+    RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder,
+    SecretRequest, Session, Start, StoredBytes, TextInput, TextMatch, TextOptions, TraceSaved,
+    UsageKind, VerifyWebhookOptions, events, logging, plugins, schemars, secret, settings,
+    verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

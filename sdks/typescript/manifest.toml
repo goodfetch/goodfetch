@@ -4049,6 +4049,16 @@ form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "toJSON"
+entry = "none"
+reason = "Refuses JSON serialization of a Secret placeholder with `page_value_invalid` (ADR 0092)."
+only = "JavaScript's `JSON.stringify` invokes `toJSON()` on objects before serializing; Rust refuses `serde::Serialize` at compile time and Python refuses serialization via Pydantic's fallback hook."
+words = ["to", "json"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
 receiver = "(module)"
 member = "secret"
 entry = "none"

@@ -52,8 +52,8 @@ async fn exercise_locators(endpoint: DaemonEndpoint) -> ScriptedLocatorsOutcome 
         LocatorFilterOptions::default()
             .has_text("Save")
             .has_not_text(TextMatch::regex_with_flags("draft", "i"))
-            .has(&page.get_by_test_id("icon"))
-            .has_not(&page.locator(".spinner"))
+            .has(page.get_by_test_id("icon"))
+            .has_not(page.locator(".spinner"))
             .visible(true),
     )
     .and(&page.get_by_title("Save changes", TextOptions::default()))

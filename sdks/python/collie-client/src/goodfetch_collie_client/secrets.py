@@ -12,11 +12,14 @@ from __future__ import annotations
 import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, NoReturn, TypeAlias, cast
 
 import anyio.to_thread
 
-from goodfetch_collie_client.generated.errors import SecretUnavailableError
+from goodfetch_collie_client.generated.errors import (
+    PageValueInvalidError,
+    SecretUnavailableError,
+)
 from goodfetch_collie_client.listeners import spawner
 
 if TYPE_CHECKING:
@@ -34,7 +37,6 @@ SECRETS_RESOLVE = "secrets.resolve"
 """The handler request the engine sends for a `caller:<name>` Secret reference."""
 
 
-@dataclass(frozen=True)
 class SecretPlaceholder:
     """A Secret placeholder name passed to `fill` and `press_sequentially`.
 
@@ -42,8 +44,65 @@ class SecretPlaceholder:
     exposing its value to program code. Construct with `secret(name)`.
     """
 
-    name: str
-    """The placeholder's name, bound in `secrets.placeholders`."""
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        """Creates a placeholder for `name`, bound in `secrets.placeholders`."""
+        object.__setattr__(self, "_name", name)
+
+    @property
+    def name(self) -> str:
+        """The placeholder's name, bound in `secrets.placeholders`."""
+        return cast("str", object.__getattribute__(self, "_name"))
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        """Refuses mutation of a frozen placeholder."""
+        msg = f"cannot assign to field {name!r}"
+        raise AttributeError(msg)
+
+    def __delattr__(self, name: str) -> NoReturn:
+        """Refuses attribute deletion on a frozen placeholder."""
+        msg = f"cannot delete field {name!r}"
+        raise AttributeError(msg)
+
+    def __repr__(self) -> str:
+        """Returns the placeholder's name without any Secret value."""
+        return f"SecretPlaceholder(name={self.name!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Compares placeholders by name."""
+        if not isinstance(other, SecretPlaceholder):
+            return NotImplemented
+        return self.name == other.name
+
+    def __hash__(self) -> int:
+        """Hashes by type and placeholder name."""
+        return hash((SecretPlaceholder, self.name))
+
+
+def reject_secret_placeholder(value: object) -> NoReturn:
+    """Pydantic fallback refusing `SecretPlaceholder` outside secret positions.
+
+    ADR 0092.
+    """
+    if isinstance(value, SecretPlaceholder):
+        raise PageValueInvalidError(
+            f'SecretPlaceholder "{value.name}" cannot be serialized as JSON; '
+            "pass it only to actions that accept a secret",
+            details={
+                "direction": "argument",
+                "path": "$",
+                "kind": "object",
+                "constructor": "SecretPlaceholder",
+                "fix": (
+                    "Pass `secret(...)` only to `locator.fill`, "
+                    "`locator.press_sequentially`, or another secret-accepting "
+                    "position (ADR 0092)."
+                ),
+            },
+        )
+    msg = f"Unable to serialize unknown type: {type(value)!r}"
+    raise TypeError(msg)
 
 
 def secret(name: str) -> SecretPlaceholder:

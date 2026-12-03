@@ -41,6 +41,12 @@ def _text_match(value: TextMatch) -> models.LocatorText:
         flags += "m"
     if value.flags & re.DOTALL:
         flags += "s"
+    if value.flags & re.ASCII:
+        flags += "a"
+    if value.flags & re.LOCALE:
+        flags += "L"
+    if value.flags & re.VERBOSE:
+        flags += "x"
     regex = (
         models.LocatorRegex(pattern=value.pattern, flags=flags)
         if flags

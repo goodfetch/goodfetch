@@ -30,8 +30,8 @@
 //! are never followed, and a `stress-base` folder, the stress run's base
 //! build (`just stress`), is never entered, nor is a folder `--leave` names:
 //! a profile that a run reads less often than the sweep's window gets a
-//! sweep of its own, with the profile's folder as its target (the backstop's
-//! worktree, `ci/gate-backstop.sh`).
+//! sweep of its own, with the profile's folder as its target (such as the
+//! `gate-backstop` worktree).
 //!
 //! `--free-gb` sweeps by free space instead, for the slots' build folders on
 //! a shared host: while the file system of a target has less than that many

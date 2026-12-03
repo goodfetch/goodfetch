@@ -130,7 +130,7 @@ fn a_launched_browser_calls_no_vendor_host_through_navigation_and_idle_time() {
     let _ = engine.finish();
     let hosts = relayed_hosts(&proving_ground.observations().unwrap());
 
-    let served = &proving_ground.description().resolve;
+    let served = proving_ground.description().resolve;
     let outside: Vec<&String> = hosts
         .iter()
         .filter(|host| !served.contains_key(*host) && !host.ends_with(".invalid"))

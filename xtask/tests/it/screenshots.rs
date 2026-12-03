@@ -1,117 +1,15 @@
-//! Reference screenshots (ADR 0073): `screenshots fetch` applies only a run of
-//! the `update-screenshots` workflow made in the pinned image on the branch's
-//! head, `screenshots orphans` refuses a reference no visual test read, and
-//! `screenshots check` refuses a comparison tolerance set outside the shared
-//! visual config and a Reference screenshot over 512 KiB.
+//! Reference screenshots (ADR 0073): `screenshots orphans` refuses a reference
+//! no visual test read, and `screenshots check` refuses a comparison tolerance
+//! set outside the shared visual config and a Reference screenshot over 512 KiB.
 
 use rstest::rstest;
 
-use crate::workspace::{Outcome, Workspace, finding};
-
-/// The fixture workspace's pinned digest, in `ci/visual/image.toml`.
-const PINNED: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-
-const OTHER_DIGEST: &str =
-    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-
-const OTHER_COMMIT: &str = "3333333333333333333333333333333333333333";
+use crate::workspace::{Workspace, finding};
 
 const VITEST_REFERENCE: &str =
     "website/src/button/__screenshots__/button.visual.test.tsx/primary-chromium.png";
 
 const PLAYWRIGHT_REFERENCE: &str = "website/tests/home.visual.spec.ts-snapshots/home-visual.png";
-
-/// Writes a downloaded `update-screenshots` artifact at `run/` and fetches it.
-fn fetch(workspace: &Workspace, digest: &str, commit: &str, files: &[(&str, &[u8])]) -> Outcome {
-    workspace.write(
-        "run/provenance.json",
-        format!(r#"{{ "digest": "{digest}", "commit": "{commit}", "run": 4242 }}"#).as_bytes(),
-    );
-    for (path, contents) in files {
-        workspace.write(&format!("run/screenshots/{path}"), contents);
-    }
-    workspace.xtask(&["screenshots", "fetch", "run"])
-}
-
-#[test]
-fn run_in_the_pinned_image_on_the_head_applies_its_screenshots() {
-    let workspace = Workspace::from_fixture("screenshots");
-    workspace.write(VITEST_REFERENCE, b"old");
-    let head = workspace.commit_all();
-
-    let outcome = fetch(
-        &workspace,
-        PINNED,
-        &head,
-        &[(VITEST_REFERENCE, b"new"), (PLAYWRIGHT_REFERENCE, b"added")],
-    );
-
-    assert_eq!(outcome.findings(), vec![]);
-    assert_eq!(outcome.code, 0);
-    assert_eq!(workspace.read(VITEST_REFERENCE), Some(b"new".to_vec()));
-    assert_eq!(
-        workspace.read(PLAYWRIGHT_REFERENCE),
-        Some(b"added".to_vec())
-    );
-}
-
-#[test]
-fn run_that_changed_no_screenshot_applies_nothing() {
-    let workspace = Workspace::from_fixture("screenshots");
-    workspace.write(VITEST_REFERENCE, b"old");
-    let head = workspace.commit_all();
-
-    let outcome = fetch(&workspace, PINNED, &head, &[]);
-
-    assert_eq!(outcome.findings(), vec![]);
-    assert_eq!(outcome.code, 0);
-    assert_eq!(workspace.read(VITEST_REFERENCE), Some(b"old".to_vec()));
-}
-
-#[test]
-fn run_in_another_image_is_refused_and_applies_nothing() {
-    let workspace = Workspace::from_fixture("screenshots");
-    let head = workspace.commit_all();
-
-    let outcome = fetch(
-        &workspace,
-        OTHER_DIGEST,
-        &head,
-        &[(VITEST_REFERENCE, b"new")],
-    );
-
-    assert_eq!(
-        outcome.findings(),
-        vec![finding("image-not-pinned", OTHER_DIGEST)]
-    );
-    assert_eq!(outcome.code, 1);
-    assert_eq!(workspace.read(VITEST_REFERENCE), None);
-}
-
-#[rstest]
-#[case::workflow(".github/workflows/pull-request.yml")]
-#[case::source_file("website/src/button/button.tsx")]
-#[case::image_outside_a_reference_folder("website/src/button/icon.png")]
-#[case::snapshot_beside_a_test("website/src/button/__snapshots__/button.test.ts.snap")]
-fn run_carrying_a_file_that_is_not_a_reference_screenshot_is_refused(#[case] path: &str) {
-    let workspace = Workspace::from_fixture("screenshots");
-    let head = workspace.commit_all();
-
-    let outcome = fetch(
-        &workspace,
-        PINNED,
-        &head,
-        &[(VITEST_REFERENCE, b"new"), (path, b"planted")],
-    );
-
-    assert_eq!(
-        outcome.findings(),
-        vec![finding("not-a-reference-screenshot", path)]
-    );
-    assert_eq!(outcome.code, 1);
-    assert_eq!(workspace.read(VITEST_REFERENCE), None);
-    assert_eq!(workspace.read(path), None);
-}
 
 #[test]
 fn reference_no_visual_test_read_is_an_orphan() {
@@ -163,26 +61,6 @@ fn orphan_check_without_a_recorded_visual_run_is_an_error_never_a_pass() {
     let outcome = workspace.xtask(&["screenshots", "orphans"]);
 
     assert_eq!(outcome.code, 2);
-}
-
-#[test]
-fn run_on_a_commit_that_is_not_the_head_is_refused_and_applies_nothing() {
-    let workspace = Workspace::from_fixture("screenshots");
-    workspace.commit_all();
-
-    let outcome = fetch(
-        &workspace,
-        PINNED,
-        OTHER_COMMIT,
-        &[(VITEST_REFERENCE, b"new")],
-    );
-
-    assert_eq!(
-        outcome.findings(),
-        vec![finding("commit-not-head", OTHER_COMMIT)]
-    );
-    assert_eq!(outcome.code, 1);
-    assert_eq!(workspace.read(VITEST_REFERENCE), None);
 }
 
 /// ADR 0073's limit for one Reference screenshot, 512 KiB.

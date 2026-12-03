@@ -419,7 +419,7 @@ fn page_request_sends_the_sessions_cookie_through_its_proxy() {
     .unwrap();
     let env = TestEnv::new();
     let proving_ground = proving_ground(&env);
-    let open_proxy = &proving_ground.description().fixtures.proxies["open"];
+    let open_proxy = proving_ground.description().fixtures.proxies["open"].clone();
     let storage = proving_ground.url("scope.test", "/storage?mark=page-request");
     let about = proving_ground.url("scope.test", "/about?by=page-request");
     let status = real_time_runtime().block_on(async {

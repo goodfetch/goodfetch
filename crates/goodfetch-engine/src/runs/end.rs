@@ -6,12 +6,26 @@
 //! safe point first waits for its declared Effects through its send window
 //! (ADR 0106).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
 use goodfetch_protocol::run::RunId;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use super::{Command, End, Ending, RunSendWindow};
+use super::Ending;
+use super::send_window::RunSendWindow;
+
+/// Sends a live Run's ending to the registry's loop without coupling
+/// [`RunEnd`] to the registry's command channel.
+pub(super) trait EndSender: Send + Sync {
+    /// Delivers `ending` for `run_id` to the registry's loop.
+    fn send_end<'a>(
+        &'a self,
+        run_id: RunId,
+        ending: Ending,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
 
 /// Which phase of a safe-point stop a live Run has reached (#3537).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -32,7 +46,7 @@ pub(crate) enum StopPhase {
 #[derive(Clone)]
 pub struct RunEnd {
     run_id: RunId,
-    commands: mpsc::Sender<Command>,
+    sender: Arc<dyn EndSender>,
     /// Whether `run.finish` let it finish, which only the registry sets.
     finish: watch::Receiver<bool>,
     /// Whether its end is decided, which only the registry sets, in the
@@ -55,18 +69,18 @@ impl std::fmt::Debug for RunEnd {
 }
 
 impl RunEnd {
-    /// The end of the Run `run_id`, sent to the registry through
-    /// `commands`, let finish once `finish` says so, whose stop waits for
-    /// the declared Effects of `send_window`.
+    /// The end of the Run `run_id`, sent to the registry through `sender`,
+    /// let finish once `finish` says so, whose stop waits for the declared
+    /// Effects of `send_window`.
     pub(super) fn new(
         run_id: RunId,
-        commands: mpsc::Sender<Command>,
+        sender: Arc<dyn EndSender>,
         finish: watch::Receiver<bool>,
         send_window: RunSendWindow,
     ) -> Self {
         Self {
             run_id,
-            commands,
+            sender,
             finish,
             decided: Arc::default(),
             send_window,
@@ -123,19 +137,11 @@ impl RunEnd {
     /// Dropping the future during the Effects' wait leaves the Run live;
     /// dropping it after the end was sent still ends the Run.
     pub async fn end(&self, ending: Ending) {
-        let end = match ending {
-            Ending::Finished(reasons) => End::Finished(reasons),
-            Ending::Failed(error) => End::Failed(error),
-            Ending::Stopped(reason) => {
-                let _ = self.phase.send(StopPhase::SettlingEffects);
-                self.send_window.settle(None).await;
-                let _ = self.phase.send(StopPhase::Closing);
-                End::Stopped(reason)
-            }
-        };
-        let _ = self
-            .commands
-            .send(Command::End(self.run_id.clone(), end))
-            .await;
+        if matches!(ending, Ending::Stopped(_)) {
+            let _ = self.phase.send(StopPhase::SettlingEffects);
+            self.send_window.settle(None).await;
+            let _ = self.phase.send(StopPhase::Closing);
+        }
+        self.sender.send_end(self.run_id.clone(), ending).await;
     }
 }

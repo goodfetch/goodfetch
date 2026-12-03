@@ -108,7 +108,7 @@ fn a_cancelled_page_request_closes_the_page_it_opened() {
 fn a_page_request_through_a_proxy_refusing_it_raises_proxy_auth_failed() {
     let gate = RecordingGate::new();
     let settings = |proving_ground: &ProvingGround| {
-        let proxy = &proving_ground.description().fixtures.proxies["datacenter"];
+        let proxy = proving_ground.description().fixtures.proxies["datacenter"].clone();
         let mut settings = Map::new();
         settings.insert(
             "proxy".to_owned(),

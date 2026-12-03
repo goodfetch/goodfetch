@@ -389,7 +389,7 @@ fn a_session_with_an_upstream_proxy_is_chained_through_it_and_the_address_check_
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let port = target(&proving_ground).port();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     let mut proxy = json!({ "server": format!("{scheme}://{}", fixtures.proxies[name]) });
     if credentials {
         proxy["username"] = json!(fixtures.proxy_credentials.username);

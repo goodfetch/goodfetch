@@ -536,8 +536,8 @@ impl BrowserHostLink {
     }
 
     /// When this link is a `Personal` Browser host currently `Offline`, waits
-    /// for `HostBack` bounded by `offline_wait_bound` and `cancel`.
-    async fn wait_if_offline(&self, cancel: &CancellationToken) -> Result<(), CallError> {
+    /// for `HostBack` bounded by `offline_wait_bound` and `context`.
+    async fn wait_if_offline(&self, context: &CallContext) -> Result<(), CallError> {
         if self.tracker.kind() != HostKind::Personal {
             return Ok(());
         }
@@ -546,7 +546,7 @@ impl BrowserHostLink {
         }
         let outcome = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = context.cancelled() => {
                 return Err(CallError::new(
                     &CALL_CANCELLED,
                     "call cancelled while waiting for personal Browser host to reconnect",
@@ -678,16 +678,13 @@ impl BrowserHostLink {
     /// Admits a new remote page through the Browser host's [`HostGovernor`]
     /// once it has reported its first sample, throttling under pressure rather
     /// than failing (ADR 0040; issue 754).
-    async fn admit_new_page(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Permit>, CallError> {
+    async fn admit_new_page(&self, context: &CallContext) -> Result<Option<Permit>, CallError> {
         if !self.governor_reported.load(Ordering::Acquire) {
             return Ok(None);
         }
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(CallError::new(
+            () = context.cancelled() => Err(CallError::new(
                 &CALL_CANCELLED,
                 "cancelled while waiting for Browser host governor page admission",
                 &CallCancelledDetails {
@@ -827,7 +824,6 @@ impl BrowserHostLink {
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
         let stream = context.stream();
         let local_call_id = context.id();
-        let cancel = context.cancellation();
         let mut cancel_sent = false;
 
         let answer = async {
@@ -835,7 +831,7 @@ impl BrowserHostLink {
                 tokio::select! {
                     biased;
                     reply = &mut reply_rx => break reply,
-                    () = cancel.cancelled(), if !cancel_sent => {
+                    () = context.cancelled(), if !cancel_sent => {
                         cancel_sent = true;
                         if let Some(outgoing) = self.current_outgoing() {
                             let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
@@ -843,7 +839,7 @@ impl BrowserHostLink {
                         }
                     }
                     Some(batch) = stream_rx.recv() => {
-                        self.forward_event_batch(batch, remote, local_call_id, stream).await;
+                        self.forward_event_batch(batch, remote, &local_call_id, stream).await;
                     }
                     granted = stream.spend(256) => {
                         let count = u32::try_from(granted).unwrap_or(u32::MAX);
@@ -866,7 +862,7 @@ impl BrowserHostLink {
 
         self.streams.lock().await.remove(&id);
         while let Ok(batch) = stream_rx.try_recv() {
-            self.forward_event_batch(batch, remote, local_call_id, stream)
+            self.forward_event_batch(batch, remote, &local_call_id, stream)
                 .await;
         }
 
@@ -1467,7 +1463,7 @@ impl RemoteSessions {
                 || operation.name == SESSION_ROUTE.name
                 || operation.name == PAGE_ON_DIALOG.name
             {
-                Some((context.id().clone(), context.client().clone()))
+                Some((context.id(), context.client().clone()))
             } else {
                 None
             };
@@ -1479,9 +1475,9 @@ impl RemoteSessions {
                 let remote = Arc::clone(&remote);
                 let context = context.clone();
                 return Some(Box::pin(async move {
-                    link.wait_if_offline(context.cancellation()).await?;
+                    link.wait_if_offline(&context).await?;
                     let permit = if operation.name == SESSION_NEW_PAGE.name {
-                        link.admit_new_page(context.cancellation()).await?
+                        link.admit_new_page(&context).await?
                     } else {
                         None
                     };
@@ -1627,7 +1623,7 @@ impl RemoteSessions {
         .duration();
         let first = tokio::select! {
             biased;
-            () = context.cancellation().cancelled() => {
+            () = context.cancelled() => {
                 return Err(unreachable_error(
                     "cancelled while waiting for personal Browser host (`browser-host --connect`) to connect",
                 ));
@@ -1690,7 +1686,7 @@ impl RemoteSessions {
         let result = if is_streaming {
             link.await_streaming(enqueued, &context, &self).await?
         } else {
-            link.await_call(enqueued, context.cancellation().clone(), true)
+            link.await_call(enqueued, context.child_cancellation(), true)
                 .await?
         };
 
@@ -2100,9 +2096,9 @@ pub(crate) async fn maybe_open_remote(
         remote.connect_for_run(&run, &config, context).await?
     };
 
-    link.wait_if_offline(context.cancellation()).await?;
+    link.wait_if_offline(context).await?;
     let permit = if operation.name == RUN_NEW_PAGE.name {
-        link.admit_new_page(context.cancellation()).await?
+        link.admit_new_page(context).await?
     } else {
         None
     };
@@ -2110,7 +2106,7 @@ pub(crate) async fn maybe_open_remote(
     let params_value = serde_json::to_value(params)
         .map_err(|error| CallError::protocol(ProtocolFailure::InternalError, error.to_string()))?;
     let result = link
-        .call(operation.name, params_value, context.cancellation().clone())
+        .call(operation.name, params_value, context.child_cancellation())
         .await?;
     if let Some(pid) = result.get("page_id").and_then(Value::as_str) {
         link.store_page_permit(PageId(pid.to_owned()), permit);

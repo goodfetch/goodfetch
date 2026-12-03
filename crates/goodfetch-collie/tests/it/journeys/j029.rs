@@ -93,7 +93,7 @@ fn cli() {
         "Name an Oxylabs account in the user configuration: its proxy user, the Secret reference of its password, and the Proving ground's forward proxy as its endpoint",
         |run| {
             let proving_ground = run.proving_ground().expect("J-029 has a Proving ground");
-            let fixtures = &proving_ground.description().fixtures;
+            let fixtures = proving_ground.description().fixtures;
             let configuration = format!(
                 "daemon.address = \"{ANY_PORT}\"\n\n[settings.proxy.providers.oxylabs]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nendpoint = \"http://{}\"\n",
                 fixtures.proxy_credentials.username, fixtures.proxies["residential"],

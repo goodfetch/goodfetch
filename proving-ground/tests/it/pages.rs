@@ -99,3 +99,15 @@ fn a_task_the_family_does_not_have_has_no_host() {
 
     assert_eq!(answer.status, 404, "{}", answer.body);
 }
+
+#[test]
+fn product_page_declares_inline_empty_favicon() {
+    let proving_ground = ProvingGround::start(158);
+
+    let html = page(&proving_ground, "/products/P-0001");
+
+    assert!(
+        html.contains("<link rel=\"icon\" href=\"data:,\">"),
+        "product page should declare an inline empty favicon to prevent /favicon.ico 404 races:\n{html}"
+    );
+}

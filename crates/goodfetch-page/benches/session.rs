@@ -781,6 +781,11 @@ impl Requests {
         }
     }
 
+    /// Records that the service worker target was closed before running.
+    fn mark_service_worker_closed(&mut self) {
+        self.service_worker_closed = true;
+    }
+
     /// Pauses the one-time relay authentication probe request without counting
     /// it as a page request or pause.
     fn pause_auth_probe(&mut self, url: &str) -> Vec<Value> {
@@ -2367,7 +2372,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
             if method == "Target.closeTarget"
                 && command["params"]["targetId"].as_str() == Some(SERVICE_WORKER_TARGET)
             {
-                requests.service_worker_closed = true;
+                requests.mark_service_worker_closed();
                 counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
             }
             if method == "Network.getResponseBody" {

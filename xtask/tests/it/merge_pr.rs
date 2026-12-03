@@ -196,6 +196,15 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            if [ -r /proc/self/status ]; then grep '^SigIgn:' /proc/self/status >\"{signals}\"; fi\n\
            echo $$ >\"{reached}\"\n\
            while [ -f \"{hold}\" ]; do sleep 0.02; done\n\
+           if [ -f \"{orphan_fd8}\" ]; then\n\
+             if perl -e 'open(my $fh, \">>&=\", 8) or exit 1; exit 0' 2>/dev/null; then\n\
+               echo \"open\" >\"{fd8_state}\"\n\
+             else\n\
+               echo \"closed\" >\"{fd8_state}\"\n\
+             fi\n\
+             sleep 30 </dev/null >/dev/null 2>&1 &\n\
+             echo $! >\"{orphan_pid}\"\n\
+           fi\n\
            echo 'the steps ran'\n\
            if [ -f \"{lengthy}\" ]; then sleep 1; fi\n\
            if [ -f \"{timing_events}\" ] && [ -n \"${{GOODFETCH_GATE_TIMING_FILE:-}}\" ]; then\n\
@@ -240,6 +249,9 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         verdict_fails = folder.join("verdict-fails").display(),
         verdict_origins = folder.join("verdict-origins").display(),
         prefilter_fails = folder.join("prefilter-fails").display(),
+        orphan_fd8 = folder.join("orphan-fd8").display(),
+        orphan_pid = folder.join("orphan-pid").display(),
+        fd8_state = folder.join("fd8-state").display(),
     )
 }
 
@@ -309,10 +321,6 @@ fn merge_command(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &st
     command
         .arg(NUMBER)
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
-        .env(
-            "GOODFETCH_GATE_BACKSTOP_LOG",
-            workspace.path().join("no-backstop"),
-        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .envs(variables.iter().copied());
@@ -1469,105 +1477,6 @@ fn a_gate_goes_first_once_the_backstop_says_it_waits_for_it() {
     assert!(runs(&backstop.id().to_string()));
     backstop.kill().unwrap();
     backstop.wait().unwrap();
-}
-
-/// The text of every log in `folders`, each under its path.
-fn logs_of(folders: &[PathBuf]) -> String {
-    use std::fmt::Write as _;
-    let logs = folders
-        .iter()
-        .filter_map(|folder| std::fs::read_dir(folder).ok())
-        .flat_map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "log"));
-    let mut text = String::new();
-    for path in logs {
-        let log = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = writeln!(text, "== {}\n{log}", path.display());
-    }
-    text
-}
-
-/// A gate and the backstop started at the same moment never run their suites
-/// together, whichever takes its lock first, and neither waits for the other
-/// for ever: each has its own lock before it reads the other's, so at least
-/// one sees the other, and a backstop that sees the gate lets it go first.
-/// Both real scripts run here, with one or the other started first, each
-/// `just pre-merge` taking a second, and each lock naming when its holder
-/// started, as the scripts write it.
-#[rstest]
-#[case::the_backstop_first(true)]
-#[case::the_gate_first(false)]
-fn a_gate_and_the_backstop_started_together_never_run_their_suites_together(
-    #[case] backstop_first: bool,
-) {
-    let workspace = crate::gate_backstop::backstop_repository();
-    // Ignored, as the repository's `.gitignore` ignores it, so each
-    // worktree is a clean checkout again at its next run.
-    workspace.write(".git/info/exclude", b"/target/\n");
-    workspace.git(&["merge", "--quiet", "--no-edit", "main"]);
-    workspace.write("change.txt", b"a change\n");
-    commit_all(&workspace, "A change");
-    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
-    let stand_in = stand_ins(&workspace, &head);
-    std::fs::write(stand_in.join("lengthy"), "").unwrap();
-    workspace.write(
-        "runner-temp/goodfetch-os-services/env",
-        b"DBUS_SESSION_BUS_ADDRESS=unix:path=/stand-in/bus\n",
-    );
-    let backstop = || {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/gate-backstop.sh");
-        let mut command = workspace.command(script);
-        command
-            .arg("origin/main")
-            .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
-            .env("RUNNER_TEMP", workspace.path().join("runner-temp"))
-            .env("GOODFETCH_GATE_BACKSTOP_LOG", workspace.path().join("logs"))
-            .env("GOODFETCH_GATE_BACKSTOP_MIN_FREE_GB", "0")
-            .env("GOODFETCH_LAZYFS", stand_in.join("just"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command.spawn().unwrap()
-    };
-    let gate = || {
-        merge_command(
-            &workspace,
-            &stand_in,
-            &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-    };
-
-    let (mut first, mut second) = if backstop_first {
-        (backstop(), gate())
-    } else {
-        (gate(), backstop())
-    };
-    let statuses = [first.wait().unwrap(), second.wait().unwrap()];
-
-    assert!(
-        statuses.iter().all(std::process::ExitStatus::success),
-        "{statuses:?}\n{}",
-        logs_of(&[
-            workspace.path().join("logs"),
-            workspace.path().join(".git/goodfetch-gate-logs")
-        ])
-    );
-    let mut suites: Vec<String> = calls(&stand_in)
-        .into_iter()
-        .filter(|call| call.starts_with("just pre-merge "))
-        .collect();
-    suites.sort();
-    assert_eq!(suites, ["just pre-merge all", "just pre-merge quick"]);
-    let together = std::fs::read_to_string(stand_in.join("together")).unwrap_or_default();
-    assert_eq!(together, "", "a suite ran while the other ran");
 }
 
 /// A gate behind a backstop can wait for hours, and its pull request may be
@@ -3282,5 +3191,67 @@ fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
                 && c.contains("--allow-observe-t2-waived")),
         "--observe-t2 must pass --allow-observe-t2-waived explicitly to _gate-verify: {:?}",
         observed.calls
+    );
+}
+/// `#4370` (AS3): `ci/merge-pr.sh` closes FD 8 on its spawned gate subshell so
+/// a detached descendant that outlives the gate never holds the shared
+/// `quiet share` lock (`unknown holder` lockout).
+#[test]
+fn merge_pr_closes_quiet_share_lock_fd_8_for_spawned_children() {
+    struct KillPid(Option<String>);
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.as_deref() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+        }
+    }
+
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_arg = lock_path.display().to_string();
+    std::fs::write(stand_in.join("branch"), "change").unwrap();
+    std::fs::write(stand_in.join("gate"), "full").unwrap();
+    std::fs::write(stand_in.join("orphan-fd8"), "1").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg),
+        ],
+    );
+    let orphan_pid: Option<String> = std::fs::read_to_string(stand_in.join("orphan-pid"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _cleanup = KillPid(orphan_pid.clone());
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        orphan_pid.is_some(),
+        "stand-in pre-merge must have spawned the detached sleeper"
+    );
+    let fd8_state = std::fs::read_to_string(stand_in.join("fd8-state"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        fd8_state, "closed",
+        "gate subshell child inherited FD 8 from ci/merge-pr.sh"
+    );
+    let probe = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "quiet-share lock remained held after ci/merge-pr.sh exited (orphaned child leaked FD 8)"
     );
 }

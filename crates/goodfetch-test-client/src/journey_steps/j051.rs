@@ -34,8 +34,7 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
     let policy_path = layout.operator_policy();
     let proving_ground = run
         .proving_ground_description()
-        .expect("J-051 has a Proving ground")
-        .clone();
+        .expect("J-051 has a Proving ground");
     let scripted_bin = std::fs::read(
         tools()
             .expect("invariant: test tools manifest loads")

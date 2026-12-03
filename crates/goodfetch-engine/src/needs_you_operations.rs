@@ -60,8 +60,7 @@ fn failed(error: &NeedsYouError) -> CallError {
 async fn list(params: NeedsYouListParams, context: CallContext) -> Result<NeedsYouList, CallError> {
     context
         .engine()
-        .needs_you()
-        .list(params)
+        .list_needs_you(params)
         .await
         .map_err(|error| failed(&error))
 }
@@ -72,8 +71,7 @@ async fn dismiss(
 ) -> Result<NeedsYouDismissed, CallError> {
     let dismissed = context
         .engine()
-        .needs_you()
-        .dismiss(params.item)
+        .dismiss_needs_you(params.item)
         .await
         .map_err(|error| failed(&error))?;
     Ok(NeedsYouDismissed { dismissed })

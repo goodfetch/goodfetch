@@ -418,7 +418,7 @@ impl Sessions {
             run.identity.metrics(),
         );
         unkept.disarm();
-        self.page_owners().kept(page.clone(), owner.clone());
+        self.keep_page_owner(page.clone(), owner.clone());
         let test_id_attribute =
             super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
         let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
@@ -450,7 +450,7 @@ impl Sessions {
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
-            self.page_owners().close(std::slice::from_ref(&page));
+            self.close_page_owners(std::slice::from_ref(&page));
             return Err(self.closed_session(&session));
         }
         if !self.index.kept(&page, (&session, &open)) {
@@ -621,8 +621,8 @@ impl Sessions {
         Ok(held.routed)
     }
 
-    /// Takes in `driver`'s popup (or library-created tab on a Lent page when
-    /// `announce_popup` is false), which the page whose target is `opener`
+    /// Takes in `attached`, a popup (or library-created tab on a Lent page when
+    /// `announce_popup` is false) which the page whose target is `opener`
     /// opened in the Session `session`, as a page of the Session, and
     /// announces it on its opener when `announce_popup` is true: whether it
     /// did. A popup of a page the engine no longer holds, or of a Session
@@ -630,7 +630,7 @@ impl Sessions {
     pub(super) async fn popup(
         &self,
         session: &SessionId,
-        driver: PageDriver,
+        attached: crate::cdp::driver::AttachedTarget,
         opener: &TargetId,
         announce_popup: bool,
     ) -> bool {
@@ -641,12 +641,12 @@ impl Sessions {
         else {
             return false;
         };
-        let Ok(opener_events) = self.page_owners().events(&opener_id) else {
+        let driver = opener.driver.attach_popup(attached);
+        let Ok(opener_events) = self.page_events(&opener_id) else {
             return false;
         };
         let discovery = self
-            .page_owners()
-            .get(&opener_id)
+            .page_owner(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
         let opener_value = PageValue::clone(&opener.driver.value());
@@ -690,7 +690,7 @@ impl Sessions {
             Ok(popup) => {
                 if let Some(discovery) = discovery {
                     discovery.popup_opened(popup.clone());
-                    if let Some(popup_owner) = self.page_owners().get(&popup) {
+                    if let Some(popup_owner) = self.page_owner(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
                         if let Err(error) = popup_owner.interception().ensure_fetch().await {
                             tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
@@ -846,7 +846,7 @@ impl Sessions {
         // other page call immediately raise `closed` while `Target.closeTarget`
         // runs in the background.
         if effect != PageEffect::Quit
-            && let Some(owner) = self.page_owners().get(page_id)
+            && let Some(owner) = self.page_owner(page_id)
         {
             owner.events().publish_end(
                 PageEventName::Close,
@@ -854,7 +854,7 @@ impl Sessions {
             );
         }
         let _ = self.index.remove_page(page_id);
-        self.page_owners().close(std::slice::from_ref(page_id));
+        self.close_page_owners(std::slice::from_ref(page_id));
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
         let page_id_owned = page_id.clone();
@@ -951,7 +951,7 @@ impl Sessions {
         if !self.index.renamed(page_id, next.clone(), renamed) {
             return Err(page_closed(page_id));
         }
-        self.page_owners().renamed(page_id, next.clone(), owner);
+        self.rename_page_owner(page_id, next.clone(), owner);
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.

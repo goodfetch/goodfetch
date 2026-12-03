@@ -584,9 +584,10 @@ fn run(
         let started = run_id.borrow().clone()?;
         Some(next_call(&RUN_STOP, json!({ "run_id": started })))
     };
-    let mut params = call.params().clone();
-    resolve_recording_path(&mut params);
-    let params = Value::Object(params);
+    let mut params = call.params_value();
+    if let Some(object) = params.as_object_mut() {
+        resolve_recording_path(object);
+    }
     let mut added = flags.added.iter().cloned();
     let command_call = CommandCall {
         method: call.operation().name,

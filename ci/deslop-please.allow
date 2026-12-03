@@ -1,33 +1,7 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-field-leak goodfetch_collie::executable::catalog_commands::Call::params
 field-leak goodfetch_collie::linked::ProductConnection::connection
 field-leak goodfetch_collie_client::host::Host::id
-field-leak goodfetch_crawl::crawl_run::CrawlRun::browser
-field-leak goodfetch_crawl::crawl_run::CrawlRun::end
-field-leak goodfetch_crawl::labels::Declared::fragments
-field-leak goodfetch_crawl::labels::Declared::pools
-field-leak goodfetch_crawl::labels::Declared::settings
-field-leak goodfetch_crawl::run_state::RunState::pool
-field-leak goodfetch_crawl::run_state::RunState::stored
-field-leak goodfetch_engine::composition::CallContext::id
-field-leak goodfetch_engine::composition::CallContext::token
-field-leak goodfetch_engine::engine::Engine::driver_slot
-field-leak goodfetch_engine::engine_context::EngineContext::audit
-field-leak goodfetch_engine::engine_context::EngineContext::home
-field-leak goodfetch_engine::engine_context::EngineContext::needs_you
-field-leak goodfetch_engine::engine_context::EngineContext::settings
-field-leak goodfetch_engine::events::Events::instance
-field-leak goodfetch_engine::live_view::driver::Frame::page
-field-leak goodfetch_engine::live_view::driver::Watches::open
-field-leak goodfetch_engine::runs::Runs::gates
-field-leak goodfetch_engine::runs::Runs::metrics
-field-leak goodfetch_foxhound::crawl::context::Attempt::connection
-field-leak goodfetch_foxhound::crawl::context::Attempt::declared
-field-leak goodfetch_foxhound::crawl::context::Attempt::page
-field-leak goodfetch_foxhound::crawl::context::Attempt::params
-field-leak goodfetch_foxhound::crawl::context::Attempt::run
-field-leak goodfetch_foxhound::crawl::context::CrawlContext::attempt
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::alpn
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::alps
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::certificate_compression
@@ -38,10 +12,6 @@ field-leak goodfetch_page::egress_relay::client_hello::ClientHello::groups
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::key_shares
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::signature_algorithms
 field-leak goodfetch_page::egress_relay::client_hello::ClientHello::versions
-field-leak goodfetch_page::sessions::Sessions::page_owners
-field-leak goodfetch_session_pool::pool::SessionPool::changes
-field-leak goodfetch_test_support::observation::ObservationLog::records
-field-leak goodfetch_test_support::proving_ground::ProvingGround::description
 field-leak xtask::codegen::layer::Layer::definitions
 field-leak xtask::codegen::layer::Layer::error_codes
 field-leak xtask::codegen::layer::Layer::error_groups
@@ -69,7 +39,6 @@ module-cycle goodfetch_cdp::generated::dom,goodfetch_cdp::generated::emulation,g
 module-cycle goodfetch_collie_client::generated::events,goodfetch_collie_client::generated::handles
 shallow-module goodfetch_collie_client::generated
 shallow-module goodfetch_collie_client::run
-shallow-module goodfetch_crawl::run_state::stored
 shallow-module goodfetch_engine::admission
 shallow-module goodfetch_engine::call_error
 shallow-module goodfetch_engine::composition
@@ -79,6 +48,3 @@ shallow-module goodfetch_engine::tasks
 shallow-module goodfetch_engine::tls
 shallow-module goodfetch_engine::trace
 shallow-module goodfetch_engine::transport
-shallow-module goodfetch_foxhound::crawl::context
-tangle goodfetch_engine::runs::CleanUpRules,goodfetch_engine::runs::Closing,goodfetch_engine::runs::Command,goodfetch_engine::runs::Live,goodfetch_engine::runs::LiveRun,goodfetch_engine::runs::Recording,goodfetch_engine::runs::Registry,goodfetch_engine::runs::Resumed,goodfetch_engine::runs::RunParts,goodfetch_engine::runs::Runs,goodfetch_engine::runs::RunsSetup,goodfetch_engine::runs::Shared,goodfetch_engine::runs::Started,goodfetch_engine::runs::clean_up::CleanUpVersions,goodfetch_engine::runs::end::RunEnd,goodfetch_engine::runs::exceptions_used,goodfetch_engine::runs::kept_settings,goodfetch_engine::runs::opening::Decisions,goodfetch_engine::runs::opening::Opening,goodfetch_engine::runs::parts,goodfetch_engine::runs::periodic_checkpoints,goodfetch_engine::runs::report_storage_failed,goodfetch_engine::runs::stop_at_safe_point,goodfetch_engine::runs::trace_changes,goodfetch_engine::runs::warn_over_charged,goodfetch_engine::runs::watch_safe_points
-tangle goodfetch_page::cdp::driver::Browser,goodfetch_page::cdp::driver::BrowserState,goodfetch_page::cdp::driver::PageDriver,goodfetch_page::cdp::driver::popups::OnPopup,goodfetch_page::cdp::driver::popups::PopupHandler,goodfetch_page::cdp::driver::popups::Popups,goodfetch_page::cdp::driver::prepare,goodfetch_page::cdp::driver::service_workers::OnWorker,goodfetch_page::cdp::driver::service_workers::ServiceWorkerChoices,goodfetch_page::cdp::driver::service_workers::ServiceWorkers

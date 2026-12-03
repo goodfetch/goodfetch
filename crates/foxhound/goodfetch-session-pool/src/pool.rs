@@ -272,7 +272,12 @@ pub struct SessionPool {
     retiring: BTreeMap<SessionId, (Option<u64>, bool)>,
     /// The retired Sessions no attempt holds, not yet taken.
     closable: Vec<SessionId>,
-    changes: Changes,
+    /// Sessions opened, served, scored, or retired since the last write.
+    changed_sessions: BTreeMap<(PoolKey, u64), StoredSession>,
+    /// Domain tier and escalation changes since the last write.
+    changed_tiers: BTreeMap<String, StoredTier>,
+    /// Local-address blocks newly blocked since the last write, by domain key.
+    changed_blocked: BTreeSet<(String, String)>,
     /// How its Sessions take local addresses, if they do.
     local: Option<LocalAddressing>,
     /// The rotation's next position.
@@ -327,7 +332,9 @@ impl SessionPool {
             serving: BTreeMap::new(),
             retiring: BTreeMap::new(),
             closable: Vec::new(),
-            changes: Changes::default(),
+            changed_sessions: BTreeMap::new(),
+            changed_tiers: BTreeMap::new(),
+            changed_blocked: BTreeSet::new(),
             local: None,
             next_ordinal: stored.next_ordinal,
             blocked: stored.blocked,
@@ -698,7 +705,7 @@ impl SessionPool {
             if stored.proxy_tier != next.tier || stored.state != next.state {
                 stored.proxy_tier = next.tier;
                 stored.state = next.state;
-                self.changes.tiers.insert(domain_key.to_owned(), *stored);
+                self.changed_tiers.insert(domain_key.to_owned(), *stored);
             }
         } else if next.tier != self.ladder.base_tier() || next.state != State::Base {
             let stored = StoredTier {
@@ -707,7 +714,7 @@ impl SessionPool {
                 state: next.state,
             };
             self.tiers.insert(domain_key.to_owned(), stored);
-            self.changes.tiers.insert(domain_key.to_owned(), stored);
+            self.changed_tiers.insert(domain_key.to_owned(), stored);
         }
     }
 
@@ -729,8 +736,7 @@ impl SessionPool {
             proxy_tier: open.stored.proxy_tier,
             revalidate,
         };
-        self.changes
-            .sessions
+        self.changed_sessions
             .insert((pool.clone(), position), open.stored.clone());
         *self.serving.entry(serving.id.clone()).or_default() += 1;
         serving
@@ -798,8 +804,7 @@ impl SessionPool {
                 if let Some(open) = self.open_mut(&pool, position) {
                     open.stored.error_score = (open.stored.error_score - 0.5).max(0.0);
                     let stored = open.stored.clone();
-                    self.changes
-                        .sessions
+                    self.changed_sessions
                         .insert((pool.clone(), position), stored);
                 }
                 None
@@ -885,7 +890,11 @@ impl SessionPool {
 
     /// What changed since the last call, for the run-state writer.
     pub fn changes(&mut self) -> Changes {
-        std::mem::take(&mut self.changes)
+        Changes::from_parts(
+            std::mem::take(&mut self.changed_sessions),
+            std::mem::take(&mut self.changed_tiers),
+            std::mem::take(&mut self.changed_blocked),
+        )
     }
 
     fn open_mut(&mut self, pool: &PoolKey, position: u64) -> Option<&mut Open> {
@@ -926,8 +935,7 @@ impl SessionPool {
         )]
         let maximum = settings.max_error_score as f64;
         let reached = stored.error_score >= maximum;
-        self.changes
-            .sessions
+        self.changed_sessions
             .insert((pool.clone(), position), stored);
         reached
     }
@@ -945,7 +953,7 @@ impl SessionPool {
             });
         if !stored.browser {
             stored.browser = true;
-            self.changes.tiers.insert(domain_key.to_owned(), *stored);
+            self.changed_tiers.insert(domain_key.to_owned(), *stored);
         }
     }
 
@@ -1081,7 +1089,7 @@ impl SessionPool {
                 .or_default()
                 .insert(block.clone())
             {
-                self.changes.blocked.insert((domain_key.to_owned(), block));
+                self.changed_blocked.insert((domain_key.to_owned(), block));
             }
         }
     }
@@ -1106,8 +1114,7 @@ impl SessionPool {
         };
         open.stored.retired_because = Some(retirement.as_str());
         let address_ordinal = open.stored.address_ordinal;
-        self.changes
-            .sessions
+        self.changed_sessions
             .insert((pool.clone(), position), open.stored);
         let session = id(pool, position);
         if self.serving.contains_key(&session) {

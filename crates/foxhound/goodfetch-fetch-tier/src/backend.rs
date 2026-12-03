@@ -16,6 +16,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::framing::Received;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::LeaseCheck;
+use goodfetch_engine::plugin_gate::is_engine_owned_header;
 use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
 use goodfetch_engine::plugin_index::PluginIndexStore;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunKindPlugin, StartError};
@@ -871,34 +872,14 @@ impl Transport for FetchBackendTransport {
     }
 }
 
-/// Connection, framing, and `proxy-*` headers the engine owns itself on
-/// `net.fetch` (matching `goodfetch_engine::plugin_gate::ENGINE_HEADERS` and
-/// its `proxy-` prefix check): stripped before passing `hop.headers` into a
-/// Fetch backend's `fetch.request` call so a backend forwarding headers back
-/// to `net.fetch` is not refused with `plugin_call_back_refused` (ADR 0033;
-/// issue 2536).
-const ENGINE_FRAMING_HEADERS: [&str; 8] = [
-    "connection",
-    "content-length",
-    "host",
-    "keep-alive",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-
+/// Strips connection, framing, and `proxy-*` headers the engine owns itself on
+/// `net.fetch` before passing `hop.headers` into a Fetch backend's
+/// `fetch.request` call so a backend forwarding headers back to `net.fetch` is
+/// not refused with `plugin_call_back_refused` (ADR 0033; issue 2536).
 fn forwarded_headers(headers: &crate::headers::Headers) -> Vec<NetFetchHeader> {
     headers
         .iter()
-        .filter(|(name, _)| {
-            !ENGINE_FRAMING_HEADERS
-                .iter()
-                .any(|header| name.eq_ignore_ascii_case(header))
-                && !name
-                    .get(..6)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("proxy-"))
-        })
+        .filter(|(name, _)| !is_engine_owned_header(name))
         .map(|(name, value)| NetFetchHeader {
             name: name.to_owned(),
             value: value.to_owned(),
@@ -1954,6 +1935,7 @@ mod tests {
         headers.push("Trailer", "expires");
         headers.push("Upgrade", "h2c");
         headers.push("Proxy-Connection", "keep-alive");
+        headers.push("PROXY-Custom", "ignored");
         headers.push("Content-Type", "application/json");
         headers.push("X-Custom", "value");
 
@@ -1965,6 +1947,11 @@ mod tests {
         assert_eq!(
             pairs,
             vec![("content-type", "application/json"), ("x-custom", "value")]
+        );
+        assert!(
+            forwarded
+                .iter()
+                .all(|h| !goodfetch_engine::plugin_gate::is_engine_owned_header(&h.name))
         );
     }
 }

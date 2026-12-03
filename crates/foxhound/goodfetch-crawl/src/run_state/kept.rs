@@ -42,6 +42,14 @@ pub(super) enum Known {
     Pending(Box<Leased>, u64),
 }
 
+/// Smallest `known` map capacity that triggers shrinking once occupancy falls
+/// below a quarter, so an oversized batch does not pin its table.
+const KNOWN_SHRINK_CAPACITY: usize = 1024;
+
+/// Minimum capacity retained when shrinking `known`, avoiding thrashing on
+/// routine per-batch writes.
+const KNOWN_SHRINK_FLOOR: usize = 256;
+
 /// The work items whose latest change the run file's readers may not see
 /// yet, each as [`Known`] says, and every pending one whole while they fit
 /// within the Run's memory budget. A change answered once `committed`
@@ -50,6 +58,9 @@ pub(super) enum Known {
 pub(super) struct Kept {
     known: HashMap<String, Known>,
     whole: Option<Whole>,
+    /// Highest acknowledged commit count observed so far: any non-in-flight
+    /// change answered before it is already visible to readers.
+    seen_commits: u64,
 }
 
 impl Kept {
@@ -59,22 +70,27 @@ impl Kept {
         Self {
             known: HashMap::new(),
             whole,
+            seen_commits: 0,
         }
     }
 
     /// Forgets each change a read that starts once `committed` commits
     /// were acknowledged sees: a claim stays until its attempt settles.
     pub(super) fn seen(&mut self, committed: u64) {
+        self.seen_commits = self.seen_commits.max(committed);
+        let seen = self.seen_commits;
         self.known.retain(|_, known| match known {
             Known::InFlight => true,
-            Known::Gone(answered) | Known::Pending(_, answered) => *answered >= committed,
+            Known::Gone(answered) | Known::Pending(_, answered) => *answered >= seen,
         });
+        self.shrink_known();
     }
 
     /// Forgets every change but the claims: the open batch is in the file.
     pub(super) fn sealed(&mut self) {
         self.known
             .retain(|_, known| matches!(known, Known::InFlight));
+        self.shrink_known();
     }
 
     /// Whether a read may still find `id` pending though it is not.
@@ -117,10 +133,11 @@ impl Kept {
     /// Keeps `id` gone once `committed` commits were acknowledged, unless
     /// its attempt is in flight, whose settling says how it ended.
     pub(super) fn gone(&mut self, id: String, committed: u64) {
+        self.advance_seen(committed);
         if let Some(whole) = &mut self.whole {
             whole.remove(&id);
         }
-        if !matches!(self.known.get(&id), Some(Known::InFlight)) {
+        if committed >= self.seen_commits && !matches!(self.known.get(&id), Some(Known::InFlight)) {
             self.known.insert(id, Known::Gone(committed));
         }
     }
@@ -137,15 +154,21 @@ impl Kept {
         committed: u64,
         beside: impl FnOnce() -> u64,
     ) {
+        self.advance_seen(committed);
         let id = leased.crawl_request.id.clone();
-        let known = match leased.after(again) {
-            Some(next) => {
-                self.keep_whole(|whole| whole.insert(&next, beside()));
-                Known::Pending(Box::new(next), committed)
-            }
-            None => Known::Gone(committed),
-        };
-        self.known.insert(id, known);
+        let next = leased.after(again);
+        if let Some(next) = &next {
+            self.keep_whole(|whole| whole.insert(next, beside()));
+        }
+        if committed >= self.seen_commits {
+            let known = match next {
+                Some(next) => Known::Pending(Box::new(next), committed),
+                None => Known::Gone(committed),
+            };
+            self.known.insert(id, known);
+        } else {
+            self.known.remove(&id);
+        }
     }
 
     /// Keeps `leased` pending, as its next lease takes it, in a write
@@ -159,12 +182,15 @@ impl Kept {
         committed: u64,
         beside: impl FnOnce() -> u64,
     ) -> Waiting {
+        self.advance_seen(committed);
         self.keep_whole(|whole| whole.insert(&leased, beside()));
         let waiting = leased.waiting.clone();
-        self.known.insert(
-            waiting.id.clone(),
-            Known::Pending(Box::new(leased), committed),
-        );
+        if committed >= self.seen_commits {
+            self.known.insert(
+                waiting.id.clone(),
+                Known::Pending(Box::new(leased), committed),
+            );
+        }
         waiting
     }
 
@@ -206,8 +232,29 @@ impl Kept {
             Known::Pending(leased, _) => leased.waiting.key != domain_key,
             Known::InFlight | Known::Gone(_) => true,
         });
+        self.shrink_known();
         if let Some(whole) = &mut self.whole {
             whole.remove_domain(domain_key);
+        }
+    }
+
+    /// Advances the highest observed commit count when `committed` moves it
+    /// forward, pruning changes earlier commits already made visible to
+    /// readers once per commit.
+    fn advance_seen(&mut self, committed: u64) {
+        if committed > self.seen_commits {
+            self.seen(committed);
+        }
+    }
+
+    /// Reclaims excess hash-table capacity after pruning when occupancy falls
+    /// below a quarter of an oversized `known` map.
+    fn shrink_known(&mut self) {
+        if self.known.capacity() > KNOWN_SHRINK_CAPACITY
+            && self.known.len() < self.known.capacity() / 4
+        {
+            self.known
+                .shrink_to(self.known.len().max(KNOWN_SHRINK_FLOOR));
         }
     }
 

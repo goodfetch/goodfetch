@@ -12,7 +12,7 @@ use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use rstest::rstest;
 use rusqlite::Connection;
 
-use super::{Kept, Whole};
+use super::{Kept, Leasing, Whole};
 use crate::work_items::{self, Again, Leased};
 
 // The unit tests' count of the live heap, around the system's allocator,
@@ -139,5 +139,137 @@ fn a_work_item_made_pending_past_the_budget_beside_the_frontiers_visits_spills(
     assert!(
         kept.whole(|| 0).is_none(),
         "the pending work items stayed in memory past the budget beside the Frontier's visits"
+    );
+}
+
+/// Work items added in batches across advancing commits without an
+/// intervening read drop the earlier commits' kept changes on their own:
+/// once the whole pending set spills past the budget, the heap held stays
+/// within the budget while the latest open commit's items stay pending.
+#[test]
+fn pending_work_items_added_across_advancing_commits_hold_bounded_heap_after_spilling() {
+    const COMMITS: u64 = 64;
+    const BATCH: u64 = 128;
+
+    let mut kept = kept(BUDGET);
+    let before = heap::live().unwrap();
+
+    for commit in 1..=COMMITS {
+        let base = (commit - 1) * BATCH;
+        for offset in 0..BATCH {
+            kept.added(leased(base + offset, 1), commit, || 0);
+        }
+    }
+
+    let held = heap::live().unwrap().saturating_sub(before);
+    let pending = kept.pending(None).count();
+
+    assert!(
+        kept.whole(|| 0).is_none(),
+        "the pending work items did not spill past the budget"
+    );
+    assert!(
+        held <= BUDGET,
+        "kept held {held} bytes of the heap across {COMMITS} commits at a budget of {BUDGET}"
+    );
+    assert_eq!(
+        pending,
+        usize::try_from(BATCH).unwrap(),
+        "only the latest commit's work items should stay pending in known"
+    );
+}
+
+/// An oversized batch in one commit shrinks its kept table once the next
+/// commit is observed, so its heap does not stay pinned after spilling.
+#[test]
+fn an_oversized_commit_batch_releases_its_heap_once_commits_advance() {
+    const OVERSIZED: u64 = 2_048;
+
+    let mut kept = kept(BUDGET);
+    let before = heap::live().unwrap();
+
+    for n in 0..OVERSIZED {
+        kept.added(leased(n, 1), 1, || 0);
+    }
+    let peak = heap::live().unwrap().saturating_sub(before);
+
+    kept.seen(2);
+    let after = heap::live().unwrap().saturating_sub(before);
+
+    assert!(
+        peak > BUDGET,
+        "expected oversized commit batch ({peak} B) to exceed budget {BUDGET}"
+    );
+    assert!(
+        after * 8 < peak,
+        "kept still held {after} bytes after advancing past an oversized batch of {peak} bytes"
+    );
+}
+
+/// Changes answered at an earlier commit than the latest observed one never
+/// linger in `known`, while an in-flight claim still clears on settle and
+/// `Whole` still reflects the retry or removal.
+#[rstest]
+#[case::retried(Again::Retried, true)]
+#[case::ended(Again::Not, false)]
+fn stale_commit_settle_clears_in_flight_and_updates_whole(
+    #[case] again: Again,
+    #[case] kept_in_whole: bool,
+) {
+    let mut kept = kept(BUDGET);
+    let item = leased(0, 1);
+    let id = item.crawl_request.id.clone();
+
+    kept.added(item.clone(), 1, || 0);
+    kept.claimed(id.clone());
+    assert!(kept.holds(&id));
+
+    // Advance commits past the attempt's own commit while it is in flight.
+    kept.seen(5);
+    assert!(kept.holds(&id), "in-flight claim must survive seen()");
+
+    // Outcome answered at an older commit must clear InFlight without
+    // leaving a stale Pending/Gone overlay entry behind.
+    kept.settled(item, again, 3, || 0);
+
+    assert!(
+        !kept.holds(&id),
+        "settled must clear InFlight even on stale commit"
+    );
+    assert_eq!(kept.held(), 0);
+    assert_eq!(kept.pending(None).count(), 0);
+    assert!(matches!(kept.leasing(&id), Leasing::Unknown));
+    let in_whole = kept
+        .whole(|| 0)
+        .is_some_and(|whole| whole.pending(10).iter().any(|pending| pending == &id));
+    assert_eq!(in_whole, kept_in_whole);
+}
+
+/// A stale `gone` still removes the item from `Whole` without re-inserting a
+/// `Gone` overlay entry, and a stale `added` does not re-insert into `known`.
+#[test]
+fn stale_commit_gone_and_added_update_whole_without_polluting_known() {
+    let mut kept = kept(BUDGET);
+    let first = leased(0, 1);
+    let first_id = first.crawl_request.id.clone();
+    kept.added(first, 1, || 0);
+    kept.seen(5);
+
+    kept.gone(first_id.clone(), 2);
+    assert!(!kept.holds(&first_id));
+    assert!(
+        kept.whole(|| 0)
+            .is_some_and(|whole| whole.pending(10).is_empty()),
+        "stale gone must still remove the item from Whole"
+    );
+
+    let second = leased(1, 1);
+    let second_id = second.crawl_request.id.clone();
+    kept.added(second, 3, || 0);
+    assert_eq!(kept.pending(None).count(), 0);
+    assert!(
+        kept.whole(|| 0)
+            .is_some_and(|whole| whole.pending(10) == vec![second_id]),
+        "stale added must still insert into Whole"
     );
 }

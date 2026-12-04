@@ -1271,7 +1271,7 @@ fn replied(asked: &Value, failed: bool) -> Value {
     }
 }
 
-struct Subject {
+struct SubjectState {
     /// The page's owner, as a call that reached it before the page closed
     /// holds it.
     owner: PageOwner,
@@ -1302,8 +1302,6 @@ struct Subject {
     /// The test's own listener of the page's requests, which syncs a step
     /// with the page's events.
     sync: Listening,
-    /// The connection's driver, the reader's task and the engine.
-    background: Pin<Box<dyn Future<Output = ()>>>,
     parts: Vec<Taken>,
     listeners: Vec<Listener>,
     waits: Vec<Wait>,
@@ -1331,15 +1329,54 @@ struct Subject {
     sent: usize,
     session: TaskOwner,
     live: LiveRun,
+}
+
+struct Subject {
+    /// Live handles dropped before draining [`Self::background`] on teardown.
+    state: Option<SubjectState>,
+    /// The connection's driver, the reader's task and the engine.
+    background: Option<Pin<Box<dyn Future<Output = ()>>>>,
     _env: TestEnv,
     runtime: Runtime,
 }
 
+impl std::ops::Deref for Subject {
+    type Target = SubjectState;
+
+    fn deref(&self) -> &Self::Target {
+        self.state
+            .as_ref()
+            .expect("invariant: SubjectState lives until drop")
+    }
+}
+
+impl std::ops::DerefMut for Subject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop")
+    }
+}
+
 impl Drop for Subject {
     fn drop(&mut self) {
-        // A registered init script removes itself on a task of its own.
-        let _entered = self.runtime.enter();
-        self.scripts.clear();
+        if let Some(mut state) = self.state.take() {
+            // A registered init script removes itself on a task of its own.
+            let _entered = self.runtime.enter();
+            state.scripts.clear();
+            state.owners.close(&[state.page_id.clone()]);
+            state.session.cancel();
+            drop(state);
+        }
+        // Drive the connection driver, page reader, and in-process engine to
+        // completion once all handles are dropped so the engine's `RunIndex`
+        // closes `run-index.sqlite` between proptest cases (avoiding EMFILE
+        // under `ulimit -n = 1024`).
+        if let Some(background) = self.background.take()
+            && !std::thread::panicking()
+        {
+            self.runtime.block_on(background);
+        }
     }
 }
 
@@ -1350,12 +1387,21 @@ impl Subject {
     fn step(&mut self, messages: Vec<Value>) {
         let Self {
             runtime,
-            connection,
-            played,
-            driver,
+            state,
             background,
             ..
         } = self;
+        let SubjectState {
+            connection,
+            played,
+            driver,
+            ..
+        } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
+        let background = background
+            .as_mut()
+            .expect("invariant: background lives until drop");
         runtime.block_on(async {
             let command = driver.page_reader.after_events(connection.send_raw(
                 "Browser.getVersion",
@@ -1398,10 +1444,16 @@ impl Subject {
     fn command(&mut self) -> Value {
         let Self {
             runtime,
-            played,
+            state,
             background,
             ..
         } = self;
+        let SubjectState { played, .. } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
+        let background = background
+            .as_mut()
+            .expect("invariant: background lives until drop");
         Self::until(runtime, background, played.command())
     }
 
@@ -1421,15 +1473,24 @@ impl Subject {
         );
         let Self {
             runtime,
-            played,
+            state,
             background,
+            ..
+        } = self;
+        let SubjectState {
+            played,
             live,
             handlers,
             dialogs,
             answers,
             page_id,
             ..
-        } = self;
+        } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
+        let background = background
+            .as_mut()
+            .expect("invariant: background lives until drop");
         let asked_of = |asked: &Value| {
             let call = asked["params"]["id"].as_i64();
             handlers
@@ -1497,7 +1558,8 @@ impl Subject {
     /// whose call waits answers it, and one whose call was dropped is
     /// removed.
     fn script(&mut self, index: Index) {
-        let (scripted, command) = self.commands.remove(index.index(self.commands.len()));
+        let at = index.index(self.commands.len());
+        let (scripted, command) = self.commands.remove(at);
         let Scripted::Add(n) = scripted else {
             self.step(vec![replay::answer(&command, json!({}))]);
             return;
@@ -1508,10 +1570,16 @@ impl Subject {
         )]);
         let Self {
             runtime,
+            state,
             background,
-            scripts,
             ..
         } = self;
+        let SubjectState { scripts, .. } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
+        let background = background
+            .as_mut()
+            .expect("invariant: background lives until drop");
         match scripts.iter_mut().find(|script| script.n == n) {
             Some(script) => {
                 let adding = script
@@ -1714,7 +1782,8 @@ impl Subject {
     /// Drops the init script's call `index` picks: a registered script is
     /// removed.
     fn drop_script(&mut self, index: Index) {
-        let script = self.scripts.remove(index.index(self.scripts.len()));
+        let at = index.index(self.scripts.len());
+        let script = self.scripts.remove(at);
         let (n, registered) = (script.n, script.registered.is_some());
         {
             let _entered = self.runtime.enter();
@@ -1757,7 +1826,8 @@ impl Subject {
                 }
             }
             OrderStep::EndGesture(index) => {
-                self.gestures.remove(index.index(self.gestures.len()));
+                let at = index.index(self.gestures.len());
+                self.gestures.remove(at);
             }
             OrderStep::AskPointer => {
                 let pointer = self.pointer.clone();
@@ -1765,7 +1835,8 @@ impl Subject {
                     .push(Asking::of(async move { pointer.lent().await }));
             }
             OrderStep::LeavePointer(index) => {
-                self.pointers.remove(index.index(self.pointers.len()));
+                let at = index.index(self.pointers.len());
+                self.pointers.remove(at);
             }
             OrderStep::Read => {
                 let owner = (!self.closed).then(|| self.owner.clone());
@@ -1812,7 +1883,8 @@ impl Subject {
                 }
             }
             OrderStep::GiveUp(index) => {
-                let given_up = self.navigations.remove(index.index(self.navigations.len()));
+                let at = index.index(self.navigations.len());
+                let given_up = self.navigations.remove(at);
                 // The browser never answers it: only its owner ends its work.
                 self.given_up.extend(given_up.arrive);
             }
@@ -1824,14 +1896,16 @@ impl Subject {
     /// letting the page's owner run between, until the order's last change
     /// reached them.
     fn settle(&mut self) {
-        let Self {
-            runtime,
+        let Self { runtime, state, .. } = self;
+        let SubjectState {
             gestures,
             pointers,
             reads,
             navigations,
             ..
-        } = self;
+        } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
         runtime.block_on(async {
             for _ in 0..SETTLED {
                 gestures.iter_mut().for_each(Asking::take);
@@ -1873,11 +1947,16 @@ impl Subject {
     fn heard(&mut self, count: usize) {
         let Self {
             runtime,
-            sync,
+            state,
             background,
-            page_id,
             ..
         } = self;
+        let SubjectState { sync, page_id, .. } = state
+            .as_mut()
+            .expect("invariant: SubjectState lives until drop");
+        let background = background
+            .as_mut()
+            .expect("invariant: background lives until drop");
         runtime.block_on(async {
             for _ in 0..count {
                 tokio::select! {
@@ -1936,43 +2015,45 @@ impl StateMachineTest for Subject {
             (sync, owner)
         });
         Self {
-            owner,
-            pointer,
-            gestures: Vec::new(),
-            pointers: Vec::new(),
-            reads: Vec::new(),
-            navigations: Vec::new(),
-            given_up: Vec::new(),
-            working: Arc::new(()),
-            owner_work,
-            work,
-            connection,
-            played,
-            driver,
-            owners,
-            page_id: page_id(),
-            releases: 0,
-            sync,
-            background: Box::pin(async move {
-                let _ = tokio::join!(cdp.run(), reading, engine);
+            state: Some(SubjectState {
+                owner,
+                pointer,
+                gestures: Vec::new(),
+                pointers: Vec::new(),
+                reads: Vec::new(),
+                navigations: Vec::new(),
+                given_up: Vec::new(),
+                working: Arc::new(()),
+                owner_work,
+                work,
+                connection,
+                played,
+                driver,
+                owners,
+                page_id: page_id(),
+                releases: 0,
+                sync,
+                parts: Vec::new(),
+                listeners: Vec::new(),
+                waits: Vec::new(),
+                dialogs,
+                handlers: Vec::new(),
+                armed: 0,
+                answers: Vec::new(),
+                took: Vec::new(),
+                scripts: Vec::new(),
+                commands: Vec::new(),
+                added: 0,
+                closed: false,
+                fell_behind: false,
+                flood_visits: 0,
+                sent: 0,
+                session,
+                live,
             }),
-            parts: Vec::new(),
-            listeners: Vec::new(),
-            waits: Vec::new(),
-            dialogs,
-            handlers: Vec::new(),
-            armed: 0,
-            answers: Vec::new(),
-            took: Vec::new(),
-            scripts: Vec::new(),
-            commands: Vec::new(),
-            added: 0,
-            closed: false,
-            fell_behind: false,
-            flood_visits: 0,
-            sent: 0,
-            session,
-            live,
+            background: Some(Box::pin(async move {
+                let _ = tokio::join!(cdp.run(), reading, engine);
+            })),
             _env: env,
             runtime,
         }
@@ -1989,7 +2070,8 @@ impl StateMachineTest for Subject {
                 });
             }
             Transition::Leave(index) => {
-                subject.parts.remove(index.index(subject.parts.len()));
+                let at = index.index(subject.parts.len());
+                subject.parts.remove(at);
             }
             Transition::Send(on, count) => {
                 let first = subject.sent;
@@ -2011,14 +2093,14 @@ impl StateMachineTest for Subject {
             }
             Transition::Listen => subject.listen(),
             Transition::Unlisten(index) => {
-                subject
-                    .listeners
-                    .remove(index.index(subject.listeners.len()));
+                let at = index.index(subject.listeners.len());
+                subject.listeners.remove(at);
             }
             Transition::Wait => subject.wait(),
             Transition::Arm(reply) => subject.arm(reply),
             Transition::Disarm(index) => {
-                subject.handlers.remove(index.index(subject.handlers.len()));
+                let at = index.index(subject.handlers.len());
+                subject.handlers.remove(at);
             }
             Transition::Dialog(before_unload) => subject.dialog(before_unload),
             Transition::TakeFailure => subject.take_failure(),

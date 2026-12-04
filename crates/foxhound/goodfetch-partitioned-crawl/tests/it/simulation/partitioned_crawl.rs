@@ -56,11 +56,18 @@ use serde_json::{Value, json};
 use super::harness::{HandlePlan, SimCluster, per_major_runs, start_member_host, unary_member_rpc};
 
 const SCENARIO: &str = "partitioned_crawl";
-const GENERATOR_VERSION: u32 = 1;
+const GENERATOR_VERSION: u32 = 2;
 const PART_0: &str = "part-0";
 const PART_1: &str = "part-1";
 const PART_2: &str = "part-2";
 const CRAWL_ID: &str = "sim-pc-1";
+/// Post-`crawl.start` fault window bounds (milliseconds after `crawl.start`
+/// completes): every Partition's second handled request enqueues its 18
+/// cross-domain links around `+200..+310ms` regardless of turmoil's seeded
+/// startup network latency, landing squarely inside `100..=450ms`.
+const FAULT_WINDOW_START_MS: u64 = 100;
+const FAULT_WINDOW_END_MS: u64 = 450;
+const POST_FAULT_HEAL_MARGIN_MS: u64 = 50;
 
 const DOMAINS: [&str; 9] = [
     "alpha.test",
@@ -160,20 +167,9 @@ fn run_partitioned_crawl(
     let temp = TestEnv::in_memory();
     let root = temp.folder().to_path_buf();
 
-    // Heal every pair after the fault window so bounded at-least-once
-    // forwarding drains cleanly while all three Partitions are still live.
-    let heal_at = Duration::from_millis(850);
-    for (a, b) in [(PART_0, PART_1), (PART_0, PART_2), (PART_1, PART_2)] {
-        injections.push(Injection {
-            at: heal_at,
-            host: a.to_owned(),
-            fault: Fault::Heal { peer: b.to_owned() },
-        });
-    }
-
     // Each Partition discovers and enqueues its full batch of 18 cross-domain
-    // URLs on its second handled request (well inside the 450..900ms fault
-    // window, long after `crawl.start` completes).
+    // URLs on its second handled request (around +200..+310ms after
+    // `crawl.start` completes, squarely inside the post-start fault window).
     let seen_counts: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let seen_counts_cb = Arc::clone(&seen_counts);
     let cluster = SimCluster::new(
@@ -202,9 +198,8 @@ fn run_partitioned_crawl(
             };
             // Pace the first two handled requests at 130ms each so the second
             // request's 18 cross-domain URLs always enqueue squarely inside
-            // the 450..750ms partition window regardless of turmoil's seeded
-            // network latency during `crawl.start`, while later requests stay
-            // fast at 60ms.
+            // the post-`crawl.start` 100..450ms partition window, while later
+            // requests stay fast at 60ms.
             let delay = if count <= 2 {
                 Duration::from_millis(130)
             } else {
@@ -223,6 +218,7 @@ fn run_partitioned_crawl(
 
     let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let all_ready = Arc::new(tokio::sync::Notify::new());
+    let crawl_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stopped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let all_stopped = Arc::new(tokio::sync::Notify::new());
@@ -264,6 +260,7 @@ fn run_partitioned_crawl(
     }
 
     let driver_log = Rc::clone(&log);
+    let crawl_started_driver = Arc::clone(&crawl_started);
     sim.client("driver", move |host: Host| {
         let driver_log = Rc::clone(&driver_log);
         let ready_count = Arc::clone(&ready_count);
@@ -298,6 +295,7 @@ fn run_partitioned_crawl(
             let started = unary_member_rpc(host.owner(), PART_0, "crawl.start", start_params)
                 .await
                 .map_err(|e| format!("crawl.start failed: {e}"))?;
+            crawl_started_driver.store(true, std::sync::atomic::Ordering::SeqCst);
             let part_count = started["partitions"].as_array().map_or(0, Vec::len);
             let at = host
                 .clock()
@@ -359,8 +357,42 @@ fn run_partitioned_crawl(
         }
     });
 
-    sim.run_injecting(injections)
-        .map_err(|error| error.to_string())?;
+    // Advance deterministically until `crawl.start` has registered, prepared,
+    // and started all three Partitions, then anchor all injected faults and
+    // the post-window heal relative to `started_at`. This prevents seeded
+    // turmoil startup latency from pushing `crawl.start` into the partition
+    // window or pushing cross-domain forwarding past the heal.
+    let mut finished_early = false;
+    while !crawl_started.load(std::sync::atomic::Ordering::SeqCst) {
+        match sim.step() {
+            Ok(true) => {
+                finished_early = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if !finished_early {
+        let started_at = sim.elapsed();
+        let mut max_offset = Duration::from_millis(FAULT_WINDOW_END_MS);
+        for injection in &mut injections {
+            max_offset = max_offset.max(injection.at);
+            injection.at += started_at;
+        }
+        // Heal every pair after the fault window so bounded at-least-once
+        // forwarding drains cleanly while all three Partitions are still live.
+        let heal_at = started_at + max_offset + Duration::from_millis(POST_FAULT_HEAL_MARGIN_MS);
+        for (a, b) in [(PART_0, PART_1), (PART_0, PART_2), (PART_1, PART_2)] {
+            injections.push(Injection {
+                at: heal_at,
+                host: a.to_owned(),
+                fault: Fault::Heal { peer: b.to_owned() },
+            });
+        }
+        sim.run_injecting(injections)
+            .map_err(|error| error.to_string())?;
+    }
     drop(sim);
 
     // Inspect the REAL SQLite `run.sqlite` files written by all three Partitions.
@@ -476,7 +508,7 @@ impl ReferenceStateMachine for PartitionedCrawlFaults {
     type Transition = FaultPlanStep;
 
     fn init_state() -> BoxedStrategy<u64> {
-        Just(450).boxed()
+        Just(FAULT_WINDOW_START_MS).boxed()
     }
 
     fn transitions(now: &u64) -> BoxedStrategy<FaultPlanStep> {
@@ -488,7 +520,7 @@ impl ReferenceStateMachine for PartitionedCrawlFaults {
             prop::bool::ANY,
         )
             .prop_map(move |(after, (host, peer), partition)| FaultPlanStep {
-                at: (now + after).min(800),
+                at: (now + after).min(FAULT_WINDOW_END_MS),
                 host: host.to_owned(),
                 action: if partition {
                     FaultPlanAction::Partition {
@@ -554,14 +586,14 @@ fn partitioned_crawl_simulation_is_deterministic_and_recovers_after_partition() 
     let sample = || {
         vec![
             Injection {
-                at: Duration::from_millis(450),
+                at: Duration::from_millis(FAULT_WINDOW_START_MS),
                 host: PART_0.to_owned(),
                 fault: Fault::Partition {
                     peer: PART_1.to_owned(),
                 },
             },
             Injection {
-                at: Duration::from_millis(750),
+                at: Duration::from_millis(FAULT_WINDOW_END_MS),
                 host: PART_0.to_owned(),
                 fault: Fault::Heal {
                     peer: PART_1.to_owned(),
@@ -579,6 +611,51 @@ fn partitioned_crawl_simulation_is_deterministic_and_recovers_after_partition() 
         assert!(
             retries >= 1,
             "partitioned peer link must trigger production at-least-once retry"
+        );
+        Replay::new(&log, &[])
+    });
+    assert_eq!(checked, Ok(()));
+}
+
+/// Regression for T3 Run #3 seeds `3993473728557490` and `3993473728557496`,
+/// whose seeded turmoil startup latency exceeded a fixed 450ms partition mark
+/// and previously cut `part-0 <-> part-2` mid-`crawl.start`. Anchoring the
+/// fault window to `crawl.start` completion ensures startup finishes cleanly
+/// and `part-0 <-> part-2` partitions exercise real at-least-once forwarding
+/// retries before healing.
+///
+/// Covers: story:3-116, story:3-117
+#[test]
+fn partitioned_crawl_recovers_on_high_latency_startup_seeds() {
+    let env = TestEnv::new();
+    let partition_part2 = || {
+        vec![
+            Injection {
+                at: Duration::from_millis(FAULT_WINDOW_START_MS),
+                host: PART_0.to_owned(),
+                fault: Fault::Partition {
+                    peer: PART_2.to_owned(),
+                },
+            },
+            Injection {
+                at: Duration::from_millis(FAULT_WINDOW_END_MS),
+                host: PART_0.to_owned(),
+                fault: Fault::Heal {
+                    peer: PART_2.to_owned(),
+                },
+            },
+        ]
+    };
+    let checked = check_determinism([3_993_473_728_557_490, 3_993_473_728_557_496], |seed| {
+        let (log, forwarded, retries) =
+            run_partitioned_crawl(seed, env.start_time(), partition_part2()).unwrap();
+        assert!(
+            forwarded >= 1,
+            "must forward remote-domain links over transport peer link on seed {seed}"
+        );
+        assert!(
+            retries >= 1,
+            "partitioned part-0 <-> part-2 link must trigger production at-least-once retry on seed {seed}"
         );
         Replay::new(&log, &[])
     });

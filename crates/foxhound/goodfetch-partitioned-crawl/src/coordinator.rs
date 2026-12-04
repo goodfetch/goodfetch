@@ -2703,6 +2703,39 @@ fn collect_initial_seed_domains(
     initial_domains
 }
 
+type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Polls a bounded batch of futures concurrently in slot order without bare
+/// `tokio::spawn`, returning their outputs in the original order.
+async fn join_all_bounded<T>(futures: Vec<BoxedFuture<T>>) -> Vec<T> {
+    let mut pending: Vec<Option<BoxedFuture<T>>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(res) => {
+                        *slot_res = Some(res);
+                        *slot_fut = None;
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|res| res.expect("invariant: every joined future completed"))
+        .collect()
+}
+
 async fn register_partitioned_record(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
@@ -2718,18 +2751,25 @@ async fn register_partitioned_record(
     let _ = peer
         .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
         .await?;
-    for slot in &record.map.slots {
-        if slot.member != peer.member_name() {
-            let _ = peer
-                .call_member_extension(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    PEER_REGISTER.to_owned(),
-                    record_json.clone(),
-                )
-                .await;
-        }
-    }
+    let local_member = peer.member_name();
+    let pending: Vec<BoxedFuture<()>> = record
+        .map
+        .slots
+        .iter()
+        .filter(|slot| slot.member != local_member)
+        .map(|slot| {
+            let peer = Arc::clone(peer);
+            let member = slot.member.clone();
+            let peer_address = slot.peer_address.clone();
+            let payload = record_json.clone();
+            Box::pin(async move {
+                let _ = peer
+                    .call_member_extension(member, peer_address, PEER_REGISTER.to_owned(), payload)
+                    .await;
+            }) as BoxedFuture<()>
+        })
+        .collect();
+    let _ = join_all_bounded(pending).await;
     Ok(())
 }
 
@@ -2770,33 +2810,49 @@ async fn launch_partitions(
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let code_free = params.extraction.is_some() || params.declaration.is_some();
-    // Phase 1: prepare every Partition member before starting any Partition so
-    // an early-starting Partition cannot exhaust a tight `partitioned_crawl`
-    // Limit while another member is still being prepared.
-    for slot in &map.slots {
-        let initial_seeds = seeds_by_partition
-            .remove(&slot.partition)
-            .unwrap_or_default();
-        let prepared = PreparedPartition {
-            crawl_id: crawl_id.clone(),
-            partition: slot.partition,
-            run_id: slot.run_id.clone(),
-            map: map.clone(),
-            initial_seeds,
-            initial_held_domains: Vec::new(),
-        };
-        peer.call_member_extension(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            PEER_PREPARE_MEMBER.to_owned(),
-            serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes"),
-        )
-        .await?;
+    // Phase 1: prepare every Partition member concurrently before starting any
+    // Partition so an early-starting Partition cannot exhaust a tight
+    // `partitioned_crawl` Limit while another member is still being prepared.
+    let prepare_pending: Vec<BoxedFuture<Result<(), CallError>>> = map
+        .slots
+        .iter()
+        .map(|slot| {
+            let initial_seeds = seeds_by_partition
+                .remove(&slot.partition)
+                .unwrap_or_default();
+            let prepared = PreparedPartition {
+                crawl_id: crawl_id.clone(),
+                partition: slot.partition,
+                run_id: slot.run_id.clone(),
+                map: map.clone(),
+                initial_seeds,
+                initial_held_domains: Vec::new(),
+            };
+            let payload =
+                serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
+            let peer = Arc::clone(peer);
+            let member = slot.member.clone();
+            let peer_address = slot.peer_address.clone();
+            Box::pin(async move {
+                let _ = peer
+                    .call_member_extension(
+                        member,
+                        peer_address,
+                        PEER_PREPARE_MEMBER.to_owned(),
+                        payload,
+                    )
+                    .await?;
+                Ok(())
+            }) as BoxedFuture<Result<(), CallError>>
+        })
+        .collect();
+    for result in join_all_bounded(prepare_pending).await {
+        result?;
     }
 
     // Phase 2: start all prepared Partitions concurrently without bare
     // `tokio::spawn` so every Partition enters `open_crawl_run` together.
-    let mut pending: Vec<_> = map
+    let pending: Vec<BoxedFuture<Result<StartedPartition, CallError>>> = map
         .slots
         .iter()
         .map(|slot| {
@@ -2818,7 +2874,7 @@ async fn launch_partitions(
                 run_id: slot.run_id.clone(),
                 member: slot.member.clone(),
             };
-            Some(Box::pin(async move {
+            Box::pin(async move {
                 let _ = peer
                     .call_member_rpc(
                         member,
@@ -2828,31 +2884,10 @@ async fn launch_partitions(
                     )
                     .await?;
                 Ok::<StartedPartition, CallError>(started)
-            }))
+            }) as BoxedFuture<Result<StartedPartition, CallError>>
         })
         .collect();
-    let mut results: Vec<Option<Result<StartedPartition, CallError>>> =
-        (0..pending.len()).map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut all_done = true;
-        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
-            if let Some(fut) = slot_fut.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    std::task::Poll::Ready(res) => {
-                        *slot_res = Some(res);
-                        *slot_fut = None;
-                    }
-                    std::task::Poll::Pending => all_done = false,
-                }
-            }
-        }
-        if all_done {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
+    let results = join_all_bounded(pending).await;
 
     collect_launched_partitions(peer, &map.slots, results).await
 }
@@ -2860,13 +2895,13 @@ async fn launch_partitions(
 async fn collect_launched_partitions(
     peer: &Arc<dyn GroupPeer>,
     slots: &[PartitionSlot],
-    results: Vec<Option<Result<StartedPartition, CallError>>>,
+    results: Vec<Result<StartedPartition, CallError>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let mut started_partitions = Vec::with_capacity(slots.len());
     let mut succeeded_slots = Vec::with_capacity(slots.len());
     let mut first_error = None;
     for (res, slot) in results.into_iter().zip(slots) {
-        match res.expect("invariant: every partition launch completed") {
+        match res {
             Ok(started) => {
                 succeeded_slots.push(slot);
                 started_partitions.push(started);

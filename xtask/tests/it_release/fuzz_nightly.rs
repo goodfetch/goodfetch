@@ -126,8 +126,8 @@ const SHRUNK: &str = "shrunk-input-9c2e";
 const SHRUNK_IN_BASE64: &str = "c2hydW5rLWlucHV0LTljMmU=";
 
 /// Stand-ins for `cargo` and `gh` that append each call to `calls` as
-/// `<program> <arguments>|<token>|<HOME>|<folder>|<RUSTFLAGS>` (for `cargo`;
-/// `gh` records the first four fields), `<token>` being `token` when
+/// `<program> <arguments>|<token>|<HOME>|<folder>|<RUSTFLAGS>|<TMPDIR>` (for
+/// `cargo`; `gh` records the first four fields), `<token>` being `token` when
 /// `GITHUB_TOKEN` or `GH_TOKEN` is set and `none` otherwise.
 ///
 /// `cargo +<toolchain> fuzz run` grows its first corpus by two inputs; for a
@@ -201,7 +201,7 @@ case $command in
     ;;
   cmin)
     if [ -f "{cmin_holding}" ] && grep -qxF "$target" "{cmin_holding}"; then
-      trap 'exit 143' TERM
+      trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{cmin_stopped}-$target"; exit 143' TERM
       echo $$ >"{cmin_held}-$target"
       while [ -f "{cmin_hold}" ]; do sleep 0.02; done
     fi
@@ -217,6 +217,7 @@ esac
         cmin_holding = folder.join("cmin-holding").display(),
         cmin_held = folder.join("cmin-held").display(),
         cmin_hold = folder.join("cmin-hold").display(),
+        cmin_stopped = folder.join("cmin-stopped").display(),
         stopped = folder.join("stopped").display(),
         crashing = folder.join("crashing").display(),
         lock = lock.display(),
@@ -329,6 +330,8 @@ fn job(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &str)]) -> Co
         .env("GIT_AUTHOR_EMAIL", "gate@example.invalid")
         .env("GIT_COMMITTER_NAME", "Gate host")
         .env("GIT_COMMITTER_EMAIL", "gate@example.invalid")
+        .env_remove("CARGO_HOME")
+        .env_remove("RUSTUP_HOME")
         .envs(variables.iter().copied());
     command
 }
@@ -1513,6 +1516,16 @@ fn replay_mode_runs_with_runs_zero_skips_cmin_and_push_and_fails_on_crash() {
         "{}",
         crash_night.results
     );
+    let private_body = std::fs::read_to_string(stand_in.join("body-1")).unwrap();
+    assert!(
+        !private_body.contains("in this repository at `crashes/a/two/"),
+        "replay mode must not claim the input is in this repository at crashes/a/two/:\n{private_body}"
+    );
+    assert!(
+        private_body.contains("The input is kept on the gate host at `")
+            && private_body.contains("(not pushed: local (replay mode))"),
+        "replay mode private issue should explain the input was not pushed:\n{private_body}"
+    );
 }
 
 /// `GOODFETCH_FUZZ_MODE=quick` defaults to 600s per target when
@@ -1612,13 +1625,83 @@ fn deep_mode_runs_cmin_in_parallel_with_isolated_temp_dirs() {
         .collect();
     for tmp in &tmpdirs {
         assert!(
-            tmp.contains("/tmp/cmin-pool-"),
-            "expected isolated per-target TMPDIR under $night/tmp/, got: {tmp}"
+            tmp.contains("/tmp/cmin/pool/"),
+            "expected isolated per-target TMPDIR under $night/tmp/cmin/, got: {tmp}"
         );
     }
     tmpdirs.sort();
     tmpdirs.dedup();
     assert_eq!(tmpdirs.len(), 5, "each target must get a unique TMPDIR");
+}
+
+/// Parallel `cmin` PGID tracking: `SIGTERM` stops every in-flight `cmin`
+/// worker process group cleanly before releasing the job lock and never
+/// dispatches remaining queued `cmin` targets.
+#[test]
+fn sigterm_stops_all_in_flight_cmin_pgids_cleanly() {
+    let workspace = fuzz_repository_with_targets(&["t1", "t2", "t3", "t4", "t5"]);
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("cmin-hold"), "").unwrap();
+    std::fs::write(stand_in.join("cmin-holding"), "t1\nt2\n").unwrap();
+
+    let mut running = Started::spawn(
+        job(
+            &workspace,
+            &stand_in,
+            &[
+                ("GOODFETCH_FUZZ_MODE", "deep"),
+                ("GOODFETCH_FUZZ_CORES", "2"),
+            ],
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null()),
+    );
+
+    let held_t1 = stand_in.join("cmin-held-t1");
+    let held_t2 = stand_in.join("cmin-held-t2");
+    until("both cmin pool workers in flight", || {
+        std::fs::read_to_string(&held_t1).is_ok_and(|p| p.ends_with('\n'))
+            && std::fs::read_to_string(&held_t2).is_ok_and(|p| p.ends_with('\n'))
+    });
+    let pid_t1 = std::fs::read_to_string(&held_t1).unwrap().trim().to_owned();
+    let pid_t2 = std::fs::read_to_string(&held_t2).unwrap().trim().to_owned();
+    let job_pid = std::fs::read_to_string(job_lock(&workspace).join("pid")).unwrap();
+
+    let sent = Command::new("kill")
+        .args(["-TERM", job_pid.trim()])
+        .status()
+        .unwrap();
+    let code = running.wait().code();
+    std::fs::remove_file(stand_in.join("cmin-hold")).unwrap();
+
+    assert!(sent.success());
+    assert_eq!(code, Some(143));
+    assert_eq!(
+        std::fs::read_to_string(stand_in.join("cmin-stopped-t1")).ok(),
+        Some("locked\n".to_owned())
+    );
+    assert_eq!(
+        std::fs::read_to_string(stand_in.join("cmin-stopped-t2")).ok(),
+        Some("locked\n".to_owned())
+    );
+    assert!(!runs(&pid_t1));
+    assert!(!runs(&pid_t2));
+    assert!(!job_lock(&workspace).exists());
+    let night = night_ended(&workspace, &stand_in, code);
+    assert!(
+        night.results.ends_with(" fuzz=stopped\n"),
+        "{}",
+        night.results
+    );
+    let toolchain = pinned_toolchain();
+    let cmin_ran: Vec<&str> = night.calls_of(&format!("cargo +{toolchain} fuzz cmin "));
+    assert!(
+        !cmin_ran
+            .iter()
+            .any(|call| [" t3 ", " t4 ", " t5 "].iter().any(|t| call.contains(t))),
+        "queued cmin targets should not have dispatched after SIGTERM: {cmin_ran:?}"
+    );
 }
 
 /// When both a target crash AND a crate build failure occur in the same run,
@@ -1720,5 +1803,92 @@ exec "$@"
             .contains(" fuzz=fail (cargo registry not readable by goodfetch-fuzz)"),
         "{}",
         fail_night.results
+    );
+}
+
+/// Pre-build cargo registry readability check fails closed naming the offending
+/// path when an entry remains unreadable after the caller-owned chmod pass, and
+/// follows a symlinked `$CARGO_HOME/registry/src` via `find -H`.
+#[test]
+fn pre_build_cargo_registry_readability_check_fails_on_unreadable_entry_and_follows_symlink() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    write_executable(&stand_in.join("setfacl"), "#!/bin/sh\nexit 0\n");
+    write_isolated_sudo(&stand_in);
+
+    // Case 3: an entry remains unreadable after the caller-owned chmod pass
+    // (simulated with a no-op `chmod` stand-in) -> fails closed naming the
+    // offending path and never invokes `cargo`.
+    let cargo_home = workspace.path().join("home/.cargo");
+    let cargo_home_str = cargo_home.display().to_string();
+    let crate_dir = cargo_home.join("registry/src/index/fnv-1.0.7");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    let lib_rs = crate_dir.join("lib.rs");
+    std::fs::write(&lib_rs, "// fnv\n").unwrap();
+    std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_executable(&stand_in.join("chmod"), "#!/bin/sh\nexit 0\n");
+
+    let unreadable_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("CARGO_HOME", &cargo_home_str),
+        ],
+    )
+    .output()
+    .unwrap();
+    let unreadable_night = night_ended(&workspace, &stand_in, unreadable_out.status.code());
+    assert_eq!(unreadable_night.code, Some(1), "{}", unreadable_night.log);
+    assert!(
+        unreadable_night.calls_of("cargo ").is_empty(),
+        "must not start cargo builds when a registry entry remains unreadable: {:?}",
+        unreadable_night.calls
+    );
+    let expected_unreadable = format!(
+        " fuzz=fail (cargo registry not readable by goodfetch-fuzz: {})",
+        lib_rs.display()
+    );
+    assert!(
+        unreadable_night.results.contains(&expected_unreadable),
+        "expected {expected_unreadable:?} in:\n{}",
+        unreadable_night.results
+    );
+
+    // Case 4: symlinked `$CARGO_HOME/registry/src` is traversed via `find -H`
+    // and its 0600 files are fixed before build.
+    std::fs::remove_file(stand_in.join("chmod")).unwrap();
+    let real_src = workspace.path().join("real-registry-src/index/fnv-1.0.7");
+    std::fs::create_dir_all(&real_src).unwrap();
+    let sym_lib = real_src.join("lib.rs");
+    std::fs::write(&sym_lib, "// symlinked fnv\n").unwrap();
+    std::fs::set_permissions(&sym_lib, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_cargo_home = workspace.path().join("home/.cargo-symlinked");
+    std::fs::create_dir_all(sym_cargo_home.join("registry")).unwrap();
+    std::os::unix::fs::symlink(
+        workspace.path().join("real-registry-src"),
+        sym_cargo_home.join("registry/src"),
+    )
+    .unwrap();
+    let sym_cargo_home_str = sym_cargo_home.display().to_string();
+    let sym_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("CARGO_HOME", &sym_cargo_home_str),
+        ],
+    )
+    .output()
+    .unwrap();
+    let sym_night = night_ended(&workspace, &stand_in, sym_out.status.code());
+    assert_eq!(sym_night.code, Some(0), "{}", sym_night.log);
+    let sym_fixed_mode = std::fs::metadata(&sym_lib).unwrap().permissions().mode();
+    assert_ne!(
+        sym_fixed_mode & 0o004,
+        0,
+        "expected symlinked registry/src lib.rs to become world-readable, mode={sym_fixed_mode:o}"
     );
 }

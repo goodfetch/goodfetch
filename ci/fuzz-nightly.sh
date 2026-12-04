@@ -9,13 +9,17 @@
 # `cargo fuzz run`, on the toolchain and cargo-fuzz of
 # ci/sanitizer-toolchain.toml, at the lowest CPU and disk priority, on
 # GOODFETCH_FUZZ_CORES cores (4) for GOODFETCH_FUZZ_SECONDS seconds (3600) in
-# all: targets run in a dynamic work-stealing pool (with mild oversubscription
-# into one round when `count <= cores + max(2, cores / 8)`), and each runs for
+# all, controlled by GOODFETCH_FUZZ_MODE (`replay|quick|deep`, default `deep`):
+# targets run in a dynamic work-stealing pool (with mild oversubscription into
+# one round when `count <= cores + max(2, cores / 8)`). In `replay` mode each
+# target runs with `-runs=0`, skips `cmin`, and keeps corpora local; in `quick`
+# mode each target defaults to 600s when GOODFETCH_FUZZ_TARGET_SECONDS is unset,
+# skips `cmin`, and pushes corpora; in `deep` mode each target runs for
 # GOODFETCH_FUZZ_TARGET_SECONDS if set or the night's budget divided by the
-# un-oversubscribed round count. Each target's
-# corpus is kept between nights on the volume, in `<log>/corpus/<crate>/
-# <target>/`, listed first so a run grows it and never the committed seeds,
-# and is pruned with `cargo fuzz cmin` after the run. The build and the runs
+# un-oversubscribed round count, and prunes corpora in parallel with `cargo fuzz
+# cmin` after the run. Each target's corpus is kept between nights on the
+# volume, in `<log>/corpus/<crate>/<target>/`, listed first so a run grows it
+# and never the committed seeds. The build and the runs
 # get no token and no `.env`: only the variables `untrusted` keeps. They run
 # as the system user GOODFETCH_FUZZ_USER (goodfetch-fuzz, which
 # ci/fuzz-user.sh sets up; empty runs them as the job's user), which cannot
@@ -42,10 +46,11 @@
 # Nothing here changes a gate's verdict.
 #
 # Each night appends one line to `<log>/results.txt`, `<UTC day> <commit>
-# fuzz=<pass|crash (…)|fail (…)|stopped|skipped (…)>`, followed, for a night
-# that ran, by `targets=<n> seconds=<each target's share> grew=<targets whose
-# corpus grew>/<n> corpora=<pushed|local (…)>`; a night that ends on its
-# setup reads `fail`. Its log is `<log>/<day>.log`, each target's output in
+# fuzz=<pass|crash (…)|fail (…)|crash (…) fail (…)|stopped|skipped (…)>`,
+# followed, for a night that ran, by `targets=<n> seconds=<each target's share>
+# grew=<targets whose corpus grew>/<n> corpora=<pushed|local (…)>`; a night that
+# ends on its setup reads `fail`. Its log is `<log>/<day>.log`, each target's
+# output in
 # `<log>/<day>/`, with `<log>` GOODFETCH_FUZZ_LOG or ~/fuzz-nightly. It fails
 # unless the night passed. A night is the scripts of the commit it fuzzes,
 # whichever script started it: nothing fast-forwards the checkout cron starts
@@ -154,22 +159,32 @@ check_fuzz_credentials() {
 # entries owned by the caller; fails closed with an actionable message if any
 # entry or parent directory remains unreadable by `fuzz_user`.
 check_cargo_registry_readability() {
-  local registry_src="$cargo_home/registry/src" me unreadable
+  local registry_src="$cargo_home/registry/src" find_root me find_out find_rc=0 unreadable
   [[ -n $fuzz_user && -d $registry_src ]] || return 0
+  case $registry_src in
+    -*) find_root="./$registry_src" ;;
+    *) find_root=$registry_src ;;
+  esac
   me=$(id -un)
-  find "$registry_src" -user "$me" \
+  find -H "$find_root" -user "$me" \
     \( \( -type f ! -perm -o+r \) -o \( -type d ! -perm -o+rx \) \) \
-    -exec chmod o+rX {} + 2>/dev/null || true
-  unreadable=$(find "$registry_src" \
+    -exec chmod o+rX -- {} + 2>/dev/null || true
+  find_out=$(find -H "$find_root" \
     \( \( -type f ! -perm -o+r \) -o \( -type d ! -perm -o+rx \) \) \
-    -print -quit 2>/dev/null || true)
+    -print) || find_rc=$?
+  unreadable=${find_out%%$'\n'*}
   if [[ -n $unreadable ]]; then
     echo "== cargo registry path is not readable by $fuzz_user: $unreadable (fix with: chmod -R a+rX \"$registry_src\")"
     result "fail (cargo registry not readable by $fuzz_user: $unreadable)"
     return 1
   fi
-  if ! untrusted test -r "$registry_src"; then
-    echo "== $fuzz_user cannot read $registry_src (ensure parent directories are traversable and run: chmod -R a+rX \"$registry_src\")"
+  if ((find_rc != 0)); then
+    echo "== failed to inspect cargo registry readability under $registry_src (exit $find_rc; fix with: chmod -R a+rX \"$registry_src\")"
+    result "fail (cargo registry not readable by $fuzz_user: $registry_src)"
+    return 1
+  fi
+  if ! untrusted test -r "$registry_src" || ! untrusted test -x "$registry_src"; then
+    echo "== $fuzz_user cannot read or traverse $registry_src (ensure parent directories are traversable and run: chmod -R a+rX \"$registry_src\")"
     result "fail (cargo registry not readable by $fuzz_user)"
     return 1
   fi
@@ -476,7 +491,7 @@ run_target() {
 # Prunes target `$1`'s corpus with `cargo fuzz cmin` using an isolated temp dir.
 cmin_target() {
   local i=$1 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
-  local cmin_tmp="$night/tmp/cmin-${key//\//-}" status=0
+  local cmin_tmp="$night/tmp/cmin/$key" status=0
   mkdir -p "$cmin_tmp"
   (cd "$(dirname "$crate")" && untrusted_tmpdir="$cmin_tmp" untrusted cargo "+$toolchain" fuzz cmin \
     --fuzz-dir fuzz --target-dir "$shared_target_dir" "$name" "$logs/corpus/$key") \
@@ -697,7 +712,11 @@ for entry in ${kept[@]+"${kept[@]}"}; do
         echo '```'
         echo
       fi
-      echo "The input is in this repository at \`crashes/$key/$(basename "$input")\`. Replay it from \`$(dirname "$crate")\`:"
+      if [[ $corpora == pushed ]]; then
+        echo "The input is in this repository at \`crashes/$key/$(basename "$input")\`. Replay it from \`$(dirname "$crate")\`:"
+      else
+        echo "The input is kept on the gate host at \`$input\` (not pushed: $corpora). Replay it from \`$(dirname "$crate")\`:"
+      fi
       echo
       echo "    cargo +$toolchain fuzz run --fuzz-dir fuzz $name <input>"
       echo

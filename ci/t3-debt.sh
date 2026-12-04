@@ -23,6 +23,7 @@ git_ref=""
 threshold=10
 mode="quiet-window"
 fuzz_mode=""
+fuzz_mode_set=false
 commit=""
 explicit_xtask=""
 
@@ -38,13 +39,13 @@ while [[ $# -gt 0 ]]; do
     --ref) git_ref=${2:?--ref requires a git ref}; shift 2 ;;
     --threshold) threshold=${2:?--threshold requires a number}; shift 2 ;;
     --mode) mode=${2:?--mode requires a mode}; shift 2 ;;
-    --fuzz-mode) fuzz_mode=${2:?--fuzz-mode requires a mode}; shift 2 ;;
-    --fuzz-mode=*) fuzz_mode=${1#--fuzz-mode=}; shift ;;
+    --fuzz-mode) fuzz_mode=${2:?--fuzz-mode requires a mode}; fuzz_mode_set=true; shift 2 ;;
+    --fuzz-mode=*) fuzz_mode=${1#--fuzz-mode=}; fuzz_mode_set=true; shift ;;
     *) echo "error: unknown option for ci/t3-debt.sh: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ -n $fuzz_mode ]]; then
+if $fuzz_mode_set; then
   case "$fuzz_mode" in
     off | replay | quick | deep) ;;
     *)

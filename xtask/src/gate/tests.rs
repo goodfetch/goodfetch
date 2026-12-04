@@ -4546,6 +4546,122 @@ fn t3_run_cli_validates_fuzz_and_perf_flags() {
 
 #[cfg(unix)]
 #[test]
+fn t3_debt_shell_fallback_rejects_empty_and_invalid_fuzz_mode() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let sha = "1111111111111111111111111111111111111111";
+
+    for bad in [
+        &["status", "--fuzz-mode="][..],
+        &["record-green", sha, "--fuzz-mode="][..],
+        &["status", "--fuzz-mode=bogus"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {bad:?} should exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let state_path = records.join("t3-state.json");
+
+    let run = |args: &[&str]| {
+        Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap()
+    };
+
+    // Two merges advance both T3 and fuzz debt counters.
+    assert!(run(&["record-merge"]).status.success());
+    let second_stdout = String::from_utf8_lossy(&run(&["record-merge"]).stdout).into_owned();
+    assert!(
+        second_stdout.contains("2/10 merges since last green T3")
+            && second_stdout.contains("fuzz: 2 merges since last green fuzz, tier=none"),
+        "unexpected record-merge output: {second_stdout}"
+    );
+
+    // `off` and `replay` reset T3 merge debt while preserving fuzz debt.
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    for (sha, mode, fuzz_args) in [
+        (sha1, "quiet-window", &["--fuzz-mode", "off"][..]),
+        (sha2, "disjoint-cores", &["--fuzz-mode=replay"][..]),
+    ] {
+        let mut args = vec!["record-green", sha, "--mode", mode];
+        args.extend_from_slice(fuzz_args);
+        assert!(run(&args).status.success());
+        let state = super::t3::load_state(&state_path).unwrap();
+        assert_eq!(state.last_green_commit.as_deref(), Some(sha));
+        assert_eq!(state.merges_since_last_green, 0);
+        assert_eq!(state.merges_since_last_green_fuzz, 2);
+        assert_eq!(state.last_green_fuzz_commit, None);
+        assert_eq!(state.last_green_fuzz_tier, None);
+    }
+
+    // `quick` and `deep` reset fuzz debt and record their respective tiers.
+    let sha3 = "3333333333333333333333333333333333333333";
+    let sha4 = "4444444444444444444444444444444444444444";
+    for (sha, fuzz_args, expected_tier) in [
+        (
+            sha3,
+            &["--fuzz-mode", "quick"][..],
+            super::t3::FuzzTier::Quick,
+        ),
+        (sha4, &["--fuzz-mode=deep"][..], super::t3::FuzzTier::Deep),
+    ] {
+        assert!(run(&["record-merge"]).status.success());
+        let mut args = vec!["record-green", sha, "--mode", "quiet-window"];
+        args.extend_from_slice(fuzz_args);
+        assert!(run(&args).status.success());
+        let state = super::t3::load_state(&state_path).unwrap();
+        assert_eq!(state.last_green_fuzz_commit.as_deref(), Some(sha));
+        assert_eq!(state.last_green_fuzz_tier, Some(expected_tier));
+        assert_eq!(state.merges_since_last_green, 0);
+        assert_eq!(state.merges_since_last_green_fuzz, 0);
+    }
+
+    let status_stdout = String::from_utf8_lossy(&run(&["status"]).stdout).into_owned();
+    assert!(
+        status_stdout.contains("0/10 merges since last green T3")
+            && status_stdout.contains("fuzz: 0 merges since last green fuzz, tier=deep"),
+        "unexpected status output: {status_stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     use std::path::Path;
     use std::process::Command;

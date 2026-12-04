@@ -63,8 +63,9 @@ if $t3_mode; then
   export CARGO_BUILD_JOBS="$reduced_cpus"
   export GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS="$reduced_cpus"
   export GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS="$reduced_cpus"
   export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"
-  if [[ -d target/docs-site ]]; then
+  if [[ -f target/docs-site/build/sitemap.xml ]]; then
     export GOODFETCH_DOCS_SITE_PREBUILT=1
   fi
 

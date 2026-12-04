@@ -188,7 +188,7 @@ gate_acquire_quiet_share_lock "t3-run:$mode" "$common"
 interrupted=false
 active_phase=""
 trap 'interrupted=true' INT TERM
-trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base"; fi; gate_release_quiet_share_lock' EXIT
+trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi; gate_release_quiet_share_lock' EXIT
 
 commit=$(git rev-parse --verify HEAD)
 last_green=$("$here/t3-debt.sh" last-green --records "$records" || true)
@@ -333,10 +333,12 @@ verdict=0
 nextest_t3_reused=false
 ts_python_reused=false
 phase_was_reused=false
+phase_was_skipped=false
 timing_phases=()
 timing_durations=()
 timing_codes=()
 timing_reused=()
+timing_skipped=()
 
 # Per-phase command timeout budgets in seconds (`H13`), overridable globally
 # via `GOODFETCH_T3_PHASE_TIMEOUT_S` or per phase via `GOODFETCH_T3_TIMEOUT_<PHASE>_S`.
@@ -385,13 +387,14 @@ t3_run_cmd() {
 }
 
 append_phase_timing() {
-  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6
+  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6 skipped=${7:-false}
   timing_phases+=("$phase")
   timing_durations+=("$duration_s")
   timing_codes+=("$exit_code")
   timing_reused+=("$reused")
-  printf '{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s}\n' \
-    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" \
+  timing_skipped+=("$skipped")
+  printf '{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s,"skipped":%s}\n' \
+    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" "$skipped" \
     >>"$t3_timings_file"
 }
 
@@ -407,7 +410,11 @@ print_phase_summary_table() {
     total_s=$((total_s + timing_durations[i]))
     status_label="${timing_codes[$i]}"
     reused_label="no"
-    [[ ${timing_reused[$i]} == true ]] && reused_label="yes"
+    if [[ ${timing_skipped[$i]} == true ]]; then
+      status_label="skipped"
+    elif [[ ${timing_reused[$i]} == true ]]; then
+      reused_label="yes"
+    fi
     printf '%-22s %9ss %8s %8s\n' "${timing_phases[$i]}" "${timing_durations[$i]}" "$status_label" "$reused_label"
   done
   printf '%-22s %10s %8s %8s\n' "----------------------" "----------" "--------" "--------"
@@ -1054,6 +1061,7 @@ run_daemon_soak() {
 
 run_fuzz_32() {
   if [[ $fuzz_mode == off ]]; then
+    phase_was_skipped=true
     echo "PARTIAL T3: fuzz-32 skipped (--fuzz=off / --skip-fuzz)"
     return 0
   fi
@@ -1119,7 +1127,7 @@ run_heavy_stress() {
   t3_run_cmd "$(phase_timeout_seconds "heavy-stress")" env \
     GOODFETCH_STRESS_TIER=t3 \
     "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" stress "$base" || status=$?
-  rm -rf "$xtask_target_root/stress-base"
+  rm -rf "$xtask_target_root/stress-base" || true
   snapshot_phase_junit "heavy-stress"
   record_t3_phase "heavy-stress" "$status" "$dest" "" "$base"
   return "$status"
@@ -1176,6 +1184,7 @@ run_phase() {
   started=$(date -u +%s)
   start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   phase_was_reused=false
+  phase_was_skipped=false
   echo "=== T3 phase $name: started at $start_utc ==="
 
   if is_checkpoint_phase "$name"; then
@@ -1191,7 +1200,7 @@ run_phase() {
     if [[ $ck_hit == true ]]; then
       end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       elapsed=$(($(date -u +%s) - started))
-      append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true
+      append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false
       echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
       return 0
     fi
@@ -1222,7 +1231,7 @@ run_phase() {
 
   end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   elapsed=$(($(date -u +%s) - started))
-  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" "$phase_was_reused"
+  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" "$phase_was_reused" "$phase_was_skipped"
   echo "=== T3 phase $name: ended after ${elapsed}s with exit status $status ==="
   if ((status != 0)); then
     failed_phases+=("$name:$status")
@@ -1252,7 +1261,7 @@ if ((verdict == 0)); then
   elif [[ $fuzz_mode == replay ]]; then
     scope_notes+=("fuzz-32 replay-only (--fuzz=replay; fuzz debt not reset)")
   fi
-  if [[ $perf_mode == quick ]]; then
+  if [[ $mode == quiet-window && $perf_mode == quick ]]; then
     scope_notes+=("perf quick (--perf=quick)")
   fi
   "$here/t3-debt.sh" record-green "$commit" \

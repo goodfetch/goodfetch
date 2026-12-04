@@ -35,6 +35,11 @@ struct GenericRule {
 impl Generic {
     /// The generic set of a version's `engines`, each list's: its hiding
     /// selectors for [`GENERIC_PROBE`].
+    ///
+    /// Never inlined: `just counts --deep` reads `F1.generic_set_instructions`
+    /// as Callgrind's count of instructions beneath this function, which a copy
+    /// inlined into its caller under `--profile bench` would escape.
+    #[inline(never)]
     pub(crate) fn of(engines: [(List, &Engine); 3]) -> Self {
         Self::of_optional(engines.map(|(list, engine)| (list, Some(engine))))
     }

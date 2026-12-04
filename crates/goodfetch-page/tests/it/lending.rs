@@ -36,7 +36,6 @@
 )]
 
 use std::path::Path;
-use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
@@ -47,7 +46,7 @@ use goodfetch_engine::transport::{
 };
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
+use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs, TestEnv};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -227,6 +226,7 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
 /// Covers: operation:cdp_endpoint.close
 #[test]
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
+    let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
@@ -465,29 +465,14 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             assert!(dl_resp.get("result").is_some());
 
             // Browser.close ends the attach without sending Browser.close to the browser.
+            // Teardown (Runtime.disable, Target.closeTarget, listener revoke, and Session
+            // Lent -> Open) completes before the Browser.close reply returns.
             let (close_resp, _) =
                 ws_send_and_recv(&mut ws, 121, "Browser.close", None, json!({})).await;
             assert!(close_resp.get("result").is_some());
             drop(ws);
 
-            // Wait briefly for cleanup to finish Runtime.disable + Target.closeTarget + Session Open.
-            for _ in 0..200 {
-                let log = fake.received();
-                let disabled = log.iter().any(|cmd| {
-                    cmd.method == "Runtime.disable"
-                        && cmd.session_id.as_deref() == Some(client_sid.as_str())
-                });
-                let closed = log.iter().any(|cmd| {
-                    cmd.method == "Target.closeTarget"
-                        && cmd.params["targetId"] == json!(created_tid)
-                });
-                if disabled && closed {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-
-            // Reconnect with the revoked token must fail.
+            // Reconnect with the revoked token must fail immediately.
             assert!(
                 ws_connect(&url, Some(&auth_header), None).await.is_err(),
                 "revoked token must not reconnect"
@@ -713,4 +698,86 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
         assert!(ended.is_ok(), "engine2 ended with error: {ended:?}");
     });
     fake2.shutdown();
+}
+
+/// Covers: story:5-104
+/// Covers: operation:page.lend
+/// Covers: operation:cdp_endpoint.close
+#[test]
+fn re_lend_immediately_after_websocket_close_succeeds() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth_header = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth_header), None)
+                .await
+                .expect("authenticated lending connection succeeds");
+            ws.close(None).await.unwrap();
+            let close_frame = ws.next().await;
+            assert!(
+                matches!(close_frame, Some(Ok(Message::Close(_)))),
+                "server must reply with a clean RFC 6455 Close frame: {close_frame:?}"
+            );
+            let eof = ws.next().await;
+            assert!(
+                eof.is_none(),
+                "WebSocket stream must end cleanly after Close frame: {eof:?}"
+            );
+            drop(ws);
+
+            // Session reservation must already be released when the server finishes
+            // closing the lending WebSocket.
+            assert!(
+                ws_connect(&url, Some(&auth_header), None).await.is_err(),
+                "revoked token must not reconnect after WebSocket close"
+            );
+            let lent_again = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(
+                lent_again.get("result").is_some(),
+                "immediate re-lend after WebSocket close must succeed: {lent_again}"
+            );
+            let ep2 = lent_again["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let closed_ep2 = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep2 }))
+                .await;
+            assert!(closed_ep2.get("result").is_some());
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
 }

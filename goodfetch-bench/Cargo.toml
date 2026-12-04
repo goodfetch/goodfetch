@@ -49,6 +49,7 @@ rusqlite.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
@@ -73,6 +74,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+proptest.workspace = true
 rstest.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

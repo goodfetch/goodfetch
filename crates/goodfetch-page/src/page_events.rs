@@ -690,12 +690,23 @@ fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>>
     }
     let (answer, answered) = oneshot::channel();
     let ending = ArmingEnds(Arc::clone(shared));
+    let stopping = shared.run.identity.owner().child_token();
     shared.spawn(async move {
-        let shared = &ending.0;
-        let enabled = shared.cdp.follow_console_opening().await;
-        if enabled.is_ok() {
-            enable_runtime_on_frames(shared).await;
-        }
+        let enabled = tokio::select! {
+            biased;
+            () = stopping.cancelled() => {
+                drop(ending);
+                return;
+            }
+            enabled = async {
+                let shared = &ending.0;
+                let enabled = shared.cdp.follow_console_opening().await;
+                if enabled.is_ok() {
+                    enable_runtime_on_frames(shared).await;
+                }
+                enabled
+            } => enabled,
+        };
         drop(ending);
         let _ = answer.send(enabled);
     });
@@ -2284,16 +2295,20 @@ fn answer_waiters(
     let declared = declared_length(&response.headers);
     let shared = Arc::clone(shared);
     let identity = shared.run.identity.clone();
+    let stopping = identity.owner().child_token();
     identity.spawn(async move {
         let request_id = request.request_id.clone();
-        let kept = read_body(
-            &shared,
-            &request_id,
-            &request.url,
-            (received, declared),
-            staged,
-        )
-        .await;
+        let kept = tokio::select! {
+            biased;
+            () = stopping.cancelled() => return,
+            kept = read_body(
+                &shared,
+                &request_id,
+                &request.url,
+                (received, declared),
+                staged,
+            ) => kept,
+        };
         let gone = matches!(kept, Err(Unread::Gone));
         match kept {
             Ok(handle) => {

@@ -250,8 +250,12 @@ fn closed(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resu
 /// and the call's own `source: null` opens a fresh Session.
 fn source(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
     let run_id = "conformance-sessions-source";
-    let saved =
-        json!({ "kind": "running_browser", "browser": "chrome", "domains": ["example.com"] });
+    let saved = json!({
+        "kind": "cdp_url",
+        "url": "http://127.0.0.1:9222",
+        "headers": { "authorization": "env:EXAMPLE" },
+        "domains": ["example.com"],
+    });
     start_run(
         connection,
         site,
@@ -280,7 +284,7 @@ fn source(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resu
         ),
         [&inherited, &default].iter().all(|answer| {
             code_of(answer) == &json!(CAPABILITY_UNAVAILABLE.name)
-                && answer["error"]["data"]["kind"] == json!("running_browser")
+                && answer["error"]["data"]["kind"] == json!("cdp_url")
                 && answer["error"]["data"]["layer"] == json!("run")
         }),
     );

@@ -517,3 +517,40 @@ fn guard_act_preserves_last_step_when_later_slice_hangs() {
         error.message()
     );
 }
+
+/// When slice 1 records `receives_events` and slice 2 consumes the remaining
+/// budget returning `attached`, the zero-budget isolated-world probe timeout
+/// must report `target_attached`, not the stale `target_receives_events`.
+#[test]
+fn guard_act_reports_latest_attached_step_when_budget_expires_before_isolated_probe() {
+    let runtime = goodfetch_test_support::runtime();
+    let run = runtime.block_on(run_act_scripted(
+        Duration::from_millis(1_000),
+        vec![
+            ScriptedCheck::Reply {
+                delay: Duration::from_millis(200),
+                value: json!({
+                    "state": "waiting",
+                    "step": "receives_events",
+                    "observed": "<div id=\"danger\"></div> would receive the event",
+                }),
+            },
+            ScriptedCheck::Reply {
+                delay: Duration::from_millis(800),
+                value: json!({
+                    "state": "waiting",
+                    "step": "attached",
+                    "observed": "matched no element",
+                }),
+            },
+        ],
+    ));
+    let error = run.outcome.expect_err("expected deadline_exceeded");
+    assert_eq!(error.code(), "deadline_exceeded");
+    let details = error.details().expect("deadline details");
+    assert_eq!(
+        details.get("waited_for"),
+        Some(&json!("target_attached")),
+        "expected target_attached, got: {details:?}"
+    );
+}

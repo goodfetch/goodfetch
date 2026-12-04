@@ -496,7 +496,7 @@ status = "active"
 [[story]]
 id = 62
 title = "As a developer, I want a page the rules cannot classify, such as a possible soft block, passed to the Decision provider, which may abstain, never declares a success and never decides `payment_required`, which rules alone detect, so that unusual blocks are caught without trusting a model (ADRs 0013, 0021, 0045)."
-milestone = "M1 Core"
+milestone = "M4 Everything else"
 journey = false
 not_journey = "part"
 status = "active"
@@ -718,7 +718,7 @@ status = "active"
 [[story]]
 id = 91
 title = "As a developer, I want my own Proxy provider registered on `connect()` (`proxyProviders`) to become `proxy.provider`'s value with the origin `registered`, so that a pool I register is never left unused while the run leaves from my own address (ADR 0104)."
-milestone = "M1 Core"
+milestone = "M2 Client surfaces"
 journey = false
 not_journey = "part"
 status = "active"

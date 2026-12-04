@@ -95,19 +95,7 @@ impl On<'_> {
         } else {
             None
         };
-        if let (Some(reading), Some(crawl_delays)) = (&reading, &of_run.crawl_delays)
-            && preferences.respects_robots_txt()
-            && let Err(error) = crawl_delays
-                .read(
-                    key,
-                    reading.location().as_str(),
-                    reading.shared_copy(),
-                    preferences.crawl_delay_asked(reading),
-                )
-                .await
-        {
-            tracing::warn!(%error, run_id = %run.identity().id(), "a host's Crawl-delay was not recorded for its domain");
-        }
+        of_run.record_crawl_delay(key, reading.as_ref()).await;
         let allowed = preferences
             .judged(request, url, reading.as_ref(), |location| {
                 self.hand_over.site_file(location)

@@ -367,12 +367,21 @@ fn log_in(
     Ok(())
 }
 
-/// Whether `went`, the answer to a visit of the account page, is the lost
-/// login the built-in detector judges the login page it sends to (ADR
-/// 0006).
+/// Whether `went`, the answer to a visit of the account page on a fresh
+/// Session (no login held yet), shows that the account page sent it to
+/// `/login` without any cookie from an earlier Run: per ADR 0006's
+/// 2026-11-10 decision (#2447, `52e13f804c`), a fresh Session answers the
+/// redirected `/login` document directly instead of raising `logged_out`,
+/// while an engine that still raises `logged_out` naming `/login` also
+/// proves no cookie reached `/account`.
 fn sent_to_log_in(went: &Value) -> bool {
-    went["error"]["data"]["code"] == json!(LOGGED_OUT.name)
+    let redirected_response = went["result"]["response"]["status"] == json!(200)
+        && went["result"]["response"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/login"));
+    let raised_logged_out = went["error"]["data"]["code"] == json!(LOGGED_OUT.name)
         && went["error"]["data"]["url"]
             .as_str()
-            .is_some_and(|url| url.ends_with("/login"))
+            .is_some_and(|url| url.ends_with("/login"));
+    redirected_response || raised_logged_out
 }

@@ -32,9 +32,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
-use super::docs_axe::CONTENT_KEY_PREFIX;
 use super::host::FingerprintInput;
 use super::plan::{EarnedPasses, GateRun, Layer, Outcome, Status};
+
+/// Prefix used when serializing a content key into the optional 7th field of
+/// `<head>.tsv` records for `Step::DocsSiteAxe`.
+const CONTENT_KEY_PREFIX: &str = "content:";
 pub(crate) use crate::gate_key::{Key, signed_line};
 use crate::output;
 
@@ -44,6 +47,9 @@ const WAIVED: &str = "waived";
 const NOT_RUN: &str = "not-run";
 const CLOSED_KEY: &str = "closed";
 const CLOSED_VALUE: &str = "complete";
+/// Prefix for the HMAC-signed 7th TSV field recording the signed ancestor
+/// commit backing a scoped `cross-compile` or `lint` pass (`SC1`, #4364).
+pub(crate) const SCOPED_PREFIX: &str = "scoped:";
 
 /// Identity of one local gate ledger slot (`E3`, #4322): keyed by `(head,
 /// host_tag)` (`<head>--<host_tag>.{tsv,plan,earned}`) for newly written
@@ -169,12 +175,15 @@ fn parse_payload_line(
             };
             let by = Layer::from_name(by)
                 .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?;
-            let (earned_on, content_key) = match extra.first().copied() {
+            let (earned_on, content_key, scoped_from) = match extra.first().copied() {
                 Some(field) if let Some(key) = field.strip_prefix(CONTENT_KEY_PREFIX) => {
-                    (None, Some(key.to_owned()))
+                    (None, Some(key.to_owned()), None)
                 }
-                Some(commit) => (Some(commit.to_owned()), None),
-                None => (None, None),
+                Some(field) if let Some(ancestor) = field.strip_prefix(SCOPED_PREFIX) => {
+                    (None, None, Some(ancestor.to_owned()))
+                }
+                Some(commit) => (Some(commit.to_owned()), None, None),
+                None => (None, None, None),
             };
             units.insert(
                 (*unit).to_owned(),
@@ -188,6 +197,7 @@ fn parse_payload_line(
                     by,
                     earned_on,
                     content_key,
+                    scoped_from,
                 },
             );
         }
@@ -325,6 +335,8 @@ pub(crate) fn line_keyed(id: &RecordKey, unit: &str, outcome: &Outcome, key: &Ke
         let _ = write!(text, "\t{earned_on}");
     } else if let Some(content_key) = &outcome.content_key {
         let _ = write!(text, "\t{CONTENT_KEY_PREFIX}{content_key}");
+    } else if let Some(ancestor) = &outcome.scoped_from {
+        let _ = write!(text, "\t{SCOPED_PREFIX}{ancestor}");
     }
     signed_line(&id.signing_context(), &text, key)
 }

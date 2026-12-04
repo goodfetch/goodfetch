@@ -724,3 +724,124 @@ fn single_machine_still_defaults_to_encrypted_local_file_key() {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     });
 }
+
+async fn start_attached_with_key(
+    env: &TestEnv,
+    sealed_slot: Arc<Mutex<Option<Sealed>>>,
+    kek: Option<&str>,
+) -> (Client, tokio::task::JoinHandle<()>) {
+    let engine = build_engine(sealed_slot, Arc::new(Mutex::new(Vec::new())));
+    let (net, dialer) = transport::in_memory();
+    let mut deps = dependencies_for(env, None);
+    if let Some(kek) = kek {
+        deps.environment
+            .insert(OsString::from("GF_TEST_CP_KEY"), OsString::from(kek));
+    }
+    let task = tokio::spawn(async move {
+        let _ = engine.run_attached(Network::InMemory(net), deps).await;
+    });
+    let mut client = Client::new(dialer.connect().await.unwrap());
+    client.hello().await;
+    if kek.is_some() {
+        let wrote = client
+            .call(
+                "config.user_write",
+                json!({
+                    "changes": [{ "key": "run_state.key_reference", "value": "env:GF_TEST_CP_KEY" }]
+                }),
+            )
+            .await;
+        assert!(wrote.get("result").is_some(), "config.user_write: {wrote}");
+    }
+    (client, task)
+}
+
+/// A sealed Run checkpointed on one home resumes on another home only when
+/// the same key-encryption key is supplied via `run_state.key_reference`;
+/// without the key, `run.resume` is refused with `secret_unavailable`.
+///
+/// Covers: story:4-66
+#[test]
+fn checkpoint_resumes_on_another_home_only_with_run_state_key_reference() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (first, second) = (TestEnv::new(), TestEnv::new());
+    let checkpoint = first.folder().join("moved.sqlite");
+    let copied = second.folder().join("moved.sqlite");
+
+    runtime.block_on(async {
+        let sealed_slot = Arc::new(Mutex::new(None));
+
+        // 1. Seal a value on `first`, checkpoint it, and finish the Run.
+        let (mut client1, task1) =
+            start_attached_with_key(&first, Arc::clone(&sealed_slot), Some(VAULT_KEK)).await;
+        let started = client1
+            .call("run.start", json!({ "run_id": "sealed" }))
+            .await;
+        assert!(started.get("result").is_some(), "run.start: {started}");
+        let sealed = client1
+            .call(
+                "test.seal",
+                json!({ "run_id": "sealed", "value": "moved-between-homes" }),
+            )
+            .await;
+        assert!(sealed.get("result").is_some(), "test.seal: {sealed}");
+        let cp = client1
+            .call(
+                "run.checkpoint",
+                json!({ "run_id": "sealed", "location": checkpoint.display().to_string() }),
+            )
+            .await;
+        assert!(cp.get("result").is_some(), "run.checkpoint: {cp}");
+        let _ = client1
+            .call("run.finish", json!({ "run_id": "sealed" }))
+            .await;
+        drop(client1);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task1).await;
+
+        std::fs::copy(&checkpoint, &copied).unwrap();
+
+        // 2. Without the key on `second`, resuming the sealed Checkpoint fails with `secret_unavailable`.
+        let (mut client2, task2) =
+            start_attached_with_key(&second, Arc::clone(&sealed_slot), None).await;
+        let refused = client2
+            .call(
+                "run.resume",
+                json!({ "run_id": "sealed", "checkpoint": copied.display().to_string() }),
+            )
+            .await;
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            json!("secret_unavailable"),
+            "expected secret_unavailable without key: {refused}"
+        );
+        drop(client2);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task2).await;
+
+        // 3. With the same key via `run_state.key_reference`, resuming succeeds and opens the value.
+        let (mut client3, task3) =
+            start_attached_with_key(&second, sealed_slot, Some(VAULT_KEK)).await;
+        let resumed = client3
+            .call(
+                "run.resume",
+                json!({ "run_id": "sealed", "checkpoint": copied.display().to_string() }),
+            )
+            .await;
+        assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+        let opened = client3
+            .call("test.open", json!({ "run_id": "sealed" }))
+            .await;
+        assert_eq!(
+            opened["result"]["value"],
+            json!("moved-between-homes"),
+            "sealed value must open after cross-home resume: {opened}"
+        );
+        let _ = client3
+            .call("run.finish", json!({ "run_id": "sealed" }))
+            .await;
+        drop(client3);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task3).await;
+    });
+}

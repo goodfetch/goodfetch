@@ -47,6 +47,14 @@ class Outcome:
     """pytest's own output, shown when an assertion on the run fails."""
 
 
+_OUTER_ARTIFACT_VARIABLES = (
+    "GOODFETCH_TEST_RESULT_DOCUMENTS",
+    "GOODFETCH_TEST_CASE_LOGS",
+    "GOODFETCH_TEST_RECORDS",
+)
+"""Outer test-run output directories that a nested sample pytest must not inherit."""
+
+
 @dataclass(frozen=True)
 class SampleRun:
     """Runs pytest on sample test files in the test's folder."""
@@ -60,6 +68,7 @@ class SampleRun:
         tools: Mapping[str, str] | None = None,
         args: Sequence[str] = (),
         env: Mapping[str, str] | None = None,
+        base_env: Mapping[str, str] | None = None,
         interpreter: Sequence[str] = (),
     ) -> Outcome:
         """Writes `tests` as a test module and runs pytest on it.
@@ -70,13 +79,17 @@ class SampleRun:
                 manifest's unless given.
             args: More pytest arguments.
             env: More environment variables, over this run's own.
+            base_env: Outer environment to inherit before stripping outer-run
+                artifact directories; `os.environ` unless given.
             interpreter: Options for the Python interpreter, before `-m pytest`.
         """
         project = self.test_env.folder / "project"
         (project / "tests").mkdir(parents=True)
         (project / "pyproject.toml").write_text(CONFIGURATION, "utf-8")
         (project / "tests" / "test_sample.py").write_text(tests, "utf-8")
-        environ = dict(os.environ)
+        environ = dict(os.environ if base_env is None else base_env)
+        for variable in _OUTER_ARTIFACT_VARIABLES:
+            environ.pop(variable, None)
         if tools is not None:
             manifest = self.test_env.folder / "test-tools.json"
             manifest.write_text(json.dumps(tools), "utf-8")

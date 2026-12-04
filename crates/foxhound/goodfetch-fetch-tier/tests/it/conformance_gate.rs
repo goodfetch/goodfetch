@@ -206,7 +206,7 @@ fn follows_no_redirect_itself(#[case] stack: Stack) {
     assert_eq!(requests_to(&proving_ground, "fetch-edge.test").len(), 1);
 }
 
-/// Covers: story:5-128, story:5-122
+/// Covers: story:5-128, story:5-122, setting:timeout.first_byte
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]

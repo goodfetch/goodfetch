@@ -11,7 +11,7 @@
 //   forward proxy while `proxy.bypass` skips it; `session.httpCredentials`
 //   answers HTTP 401 Basic auth for its `domains` only; empty `domains` fails
 //   engine validation; zero password canaries appear in errors, logs or files.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   Collie,
@@ -255,6 +255,17 @@ describe(
       "routes through forward proxy, skips bypass host, answers Basic auth for listed domains only, and leaks zero password canaries",
       { tags: [...COVERS_TAGS] },
       async ({ env, provingGround }) => {
+        const home = env.GOODFETCH_HOME;
+        if (home === undefined) {
+          throw new Error("GOODFETCH_HOME must be set");
+        }
+        // ADR 0092: `session.http_credentials` answers only HTTPS challenges; trust
+        // the Proving ground's CA for `statuses.test`.
+        appendFileSync(
+          join(home, "0.0", "configuration.toml"),
+          `\ntls.trusted_cas."statuses.test" = [${JSON.stringify(provingGround.ca)}]\n`,
+        );
+
         const proxyAddr = provingGround.fixtures.proxies.residential;
         if (proxyAddr === undefined) {
           throw new Error("Proving ground residential proxy missing");
@@ -262,18 +273,13 @@ describe(
         const proxyUser = provingGround.fixtures.proxy_credentials.username;
         const proxyPass = provingGround.fixtures.proxy_credentials.password;
 
+        const provingGroundPort = provingGround.address.slice(
+          provingGround.address.lastIndexOf(":") + 1,
+        );
         const proxiedUrl = provingGroundUrl(provingGround, "catalog.test", "/");
         const bypassedUrl = provingGroundUrl(provingGround, "scope.test", "/storage?mark=ts1322");
-        const authListedUrl = provingGroundUrl(
-          provingGround,
-          "statuses.test",
-          "/errors/401?case=listed",
-        );
-        const authUnlistedUrl = provingGroundUrl(
-          provingGround,
-          "statuses.test",
-          "/errors/401?case=unlisted",
-        );
+        const authListedUrl = `https://statuses.test:${provingGroundPort}/errors/401?case=listed`;
+        const authUnlistedUrl = `https://statuses.test:${provingGroundPort}/errors/401?case=unlisted`;
 
         const { logger, warned, errored } = recordingLogger();
         const collieEnv = {
@@ -383,7 +389,7 @@ describe(
 
         const hasBasicAuth = (target: string): boolean =>
           observations.requests
-            .filter((req) => req.host === "statuses.test" && req.target === target)
+            .filter((req) => req.host.split(":")[0] === "statuses.test" && req.target === target)
             .some((req) =>
               req.headers.some(
                 ([name, value]) =>
@@ -398,13 +404,10 @@ describe(
           expect(rendered).not.toContain(secret);
         }
         const leakedFiles: string[] = [];
-        const home = env.GOODFETCH_HOME;
-        if (home !== undefined) {
-          for (const file of collectFilesSkippingBrowsers(home)) {
-            const text = readFileSync(file).toString("latin1");
-            if (text.includes(proxyPass) || text.includes(BASIC_PASS_CANARY)) {
-              leakedFiles.push(file);
-            }
+        for (const file of collectFilesSkippingBrowsers(home)) {
+          const text = readFileSync(file).toString("latin1");
+          if (text.includes(proxyPass) || text.includes(BASIC_PASS_CANARY)) {
+            leakedFiles.push(file);
           }
         }
         expect(leakedFiles).toEqual([]);

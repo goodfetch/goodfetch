@@ -328,8 +328,30 @@ fn load_expected_inventory(
     let mut expected: ExpectedMap = BTreeMap::new();
     let mut listed_owners: OwnerMap = BTreeMap::new();
     let mut listing_faults = false;
-    for runner in requested_runners {
-        let bytes = match load_listing_bytes(*runner, arguments, environment, selection) {
+    let cache = (!has_explicit_listings(arguments))
+        .then(|| listing::probe_cache(root))
+        .flatten();
+    let raw_listings: Vec<(Runner, Result<Option<Vec<u8>>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = requested_runners
+            .iter()
+            .copied()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || {
+                    (
+                        runner,
+                        load_listing_bytes(runner, arguments, environment, selection, cache),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: listing worker thread panicked"))
+            .collect()
+    });
+    for (runner, loaded) in raw_listings {
+        let bytes = match loaded {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 output::error(&format!(
@@ -350,9 +372,9 @@ fn load_expected_inventory(
                 continue;
             }
         };
-        match parse_expected_listing(*runner, root, &bytes) {
+        match parse_expected_listing(runner, root, &bytes) {
             Ok(listed) => accumulate_expected_filtered(
-                *runner,
+                runner,
                 &listed,
                 workspace_members,
                 &quarantined,
@@ -621,7 +643,7 @@ fn read_quarantined_ids(root: &Path) -> Result<BTreeSet<(Runner, String)>> {
         .collect())
 }
 
-fn read_nextest_service_skips(root: &Path) -> Vec<String> {
+pub(super) fn read_nextest_service_skips(root: &Path) -> Vec<String> {
     let path = root.join("target/skipped.txt");
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -668,8 +690,10 @@ fn member_for_location(
 ) -> String {
     match location {
         Location::Target { package, .. } => package.clone(),
-        Location::File(Some(path)) => member_for_file(runner, path, members),
-        Location::File(None) => UNOWNED.to_owned(),
+        Location::File {
+            path: Some(path), ..
+        } => member_for_file(runner, path, members),
+        Location::File { path: None, .. } => UNOWNED.to_owned(),
     }
 }
 
@@ -749,6 +773,14 @@ fn member_for_junit_case(
     }
 }
 
+fn t2_skips_playwright(step: &str) -> bool {
+    step == "t2-suite"
+        && std::env::var("GOODFETCH_T2_SKIP_PLAYWRIGHT")
+            .ok()
+            .as_deref()
+            == Some("1")
+}
+
 fn planned_units_for_members(
     step: &str,
     raw_members: &[String],
@@ -758,7 +790,9 @@ fn planned_units_for_members(
     expected: &ExpectedMap,
     observed: &BTreeMap<UnitKey, ObservedUnit>,
 ) -> BTreeSet<UnitKey> {
-    let allow_playwright = step != "quick" && active_runners.contains(&Runner::Playwright);
+    let allow_playwright = step != "quick"
+        && !t2_skips_playwright(step)
+        && active_runners.contains(&Runner::Playwright);
     let kinds: BTreeMap<String, Kind> = members.map(|ws| ws.all().collect()).unwrap_or_default();
     let mut units = BTreeSet::new();
     for raw in raw_members {
@@ -947,7 +981,7 @@ fn determine_runners(
             }
         }
     }
-    if step == "quick" {
+    if step == "quick" || t2_skips_playwright(step) {
         runners.remove(&Runner::Playwright);
     }
     runners
@@ -958,6 +992,7 @@ fn load_listing_bytes(
     arguments: &Arguments,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Option<Vec<u8>>> {
     let explicit = match runner {
         Runner::Nextest => arguments.nextest_listing.as_ref(),
@@ -986,7 +1021,7 @@ fn load_listing_bytes(
         }
         return Ok(None);
     }
-    live_listing_bytes(runner, &arguments.step, environment, selection).map(Some)
+    live_listing_bytes(runner, &arguments.step, environment, selection, cache).map(Some)
 }
 
 fn test_suite_for_step(step: &str) -> &'static str {
@@ -997,34 +1032,84 @@ fn test_suite_for_step(step: &str) -> &'static str {
     }
 }
 
+/// Returns extra runner CLI args and environment variables for `t2-suite`
+/// executable test listing so `inventory` and `subblock_exec` (L2 resume) stay
+/// in lockstep with `ci/just/test.just`.
+pub(super) fn t2_listing_exclusions(
+    runner: Runner,
+    vitest_t2_tags_filter: Option<&str>,
+    skip_pytest_attached: bool,
+    skip_mcp: bool,
+) -> (Vec<String>, Vec<(&'static str, &'static str)>) {
+    let mut extra_args = Vec::new();
+    let mut extra_env = Vec::new();
+    match runner {
+        Runner::Vitest => {
+            extra_env.push(("GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS", "1"));
+            if skip_mcp {
+                extra_env.push(("GOODFETCH_T2_SKIP_MCP_CONFORMANCE", "1"));
+            }
+            if let Some(filter) = vitest_t2_tags_filter
+                && !filter.trim().is_empty()
+            {
+                extra_args.push(format!("--tags-filter={}", filter.trim()));
+            }
+        }
+        Runner::Pytest => {
+            extra_args.push("--ignore-glob=*/tests/journeys/*".to_owned());
+            extra_args.push("--ignore-glob=**/test_*_docs_samples.py".to_owned());
+            if skip_pytest_attached {
+                extra_args.push("--ignore-glob=**/test_*_attached.py".to_owned());
+            }
+            if skip_mcp {
+                extra_args.push("--ignore-glob=conformance/mcp/*".to_owned());
+            }
+        }
+        Runner::Nextest | Runner::Playwright => {}
+    }
+    (extra_args, extra_env)
+}
+
 fn live_listing_bytes(
     runner: Runner,
     step: &str,
     environment: &Environment,
     selection: &BTreeMap<Runner, Vec<String>>,
+    cache: Option<&listing::ListingCache>,
 ) -> Result<Vec<u8>> {
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
     let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
     let mut extra_args: Vec<String> = selection.get(&runner).cloned().unwrap_or_default();
-    if runner == Runner::Vitest
-        && step == "t2-suite"
-        && extra_args.is_empty()
-        && let Ok(filter) = std::env::var("GOODFETCH_VITEST_T2_TAGS_FILTER")
-        && !filter.trim().is_empty()
-    {
-        extra_args.push(format!("--tags-filter={}", filter.trim()));
+    let mut extra_env: Vec<(&'static str, &'static str)> = Vec::new();
+    if step == "t2-suite" && extra_args.is_empty() {
+        let skip_mcp = std::env::var("GOODFETCH_T2_SKIP_MCP_CONFORMANCE")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let skip_pytest_attached = std::env::var("GOODFETCH_T2_SKIP_PYTEST_ATTACHED")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let tags_filter = std::env::var("GOODFETCH_VITEST_T2_TAGS_FILTER").ok();
+        let (t2_args, t2_env) = t2_listing_exclusions(
+            runner,
+            tags_filter.as_deref(),
+            skip_pytest_attached,
+            skip_mcp,
+        );
+        extra_args.extend(t2_args);
+        extra_env.extend(t2_env);
     }
     let prebuilt_override = std::env::var("GOODFETCH_DOCS_SITE_PREBUILT").ok();
-    let extra_env = if runner == Runner::Playwright {
-        playwright_listing_extra_env(
+    if runner == Runner::Playwright {
+        extra_env.extend(playwright_listing_extra_env(
             environment.root.as_path(),
             step,
             prebuilt_override.as_deref(),
-        )
-    } else {
-        Vec::new()
-    };
-    listing::output_with_options(
+        ));
+    }
+    listing::output_with_cache(
+        cache,
         runner,
         environment.root.as_path(),
         &environment.cargo,

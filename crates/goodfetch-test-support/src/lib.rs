@@ -325,8 +325,8 @@ pub use tmpfs::{
 pub use tools::{Product, Tool, Tools, ToolsError, tools};
 pub use toxiproxy::{TOXIPROXY_DEADLINE, Toxiproxy, ToxiproxyError, toxiproxy_copy};
 pub use trace::{
-    CapturedLog, capturing, exercise_layer, logged, subscriber, subscriber_unless_own,
-    subscriber_writing_to,
+    CapturedLog, capturing, capturing_with_exercise, exercise_layer, logged, subscriber,
+    subscriber_unless_own, subscriber_writing_to,
 };
 pub use transition_tables::refused_matches;
 pub use unicode::{UnicodeField, UnicodeRecord, unicode_record};

@@ -5,10 +5,12 @@
 //! registry, whose recorded transcripts hold one per line (ADR 0066).
 
 use std::borrow::Cow;
+use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::catalog::ErrorGroup;
 
@@ -69,7 +71,11 @@ pub struct Request {
     /// The operation, or `hello`.
     pub method: String,
     /// Its params, a JSON object.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_option_plain_value"
+    )]
     pub params: Option<Value>,
 }
 
@@ -150,7 +156,11 @@ pub struct Notification {
     /// What it says.
     pub method: String,
     /// Its params, a JSON object.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_option_plain_value"
+    )]
     pub params: Option<Value>,
 }
 
@@ -163,6 +173,7 @@ pub struct Response {
     /// The call's id.
     pub id: RequestId,
     /// What the call answered.
+    #[serde(deserialize_with = "deserialize_plain_value")]
     pub result: Value,
 }
 
@@ -200,7 +211,7 @@ pub struct ErrorData {
     /// Whether the same call may succeed when made again.
     pub retryable: bool,
     /// The code's details, such as `fix`.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_plain_map")]
     pub details: Map<String, Value>,
 }
 
@@ -287,6 +298,200 @@ impl ProtocolFailure {
             | Self::MessageTooDeep
             | Self::InternalError => ErrorGroup::Internal,
         }
+    }
+}
+
+/// Deserializes an arbitrary JSON value without `serde_json`'s `raw_value`
+/// sentinel key (`$serde_json::private::RawValue`) hijack, so untrusted JSON
+/// objects carrying that key round-trip verbatim instead of being reinterpreted
+/// as raw JSON or failing to parse when sorted first.
+pub(crate) fn deserialize_plain_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
+    deserializer.deserialize_any(PlainValueVisitor)
+}
+
+/// Optional counterpart of [`deserialize_plain_value`], treating `null` as
+/// `None` to match `Option<Value>`.
+pub(crate) fn deserialize_option_plain_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    struct OptionPlainValueVisitor;
+
+    impl<'de> Visitor<'de> for OptionPlainValueVisitor {
+        type Value = Option<Value>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional JSON value")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserialize_plain_value(deserializer).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionPlainValueVisitor)
+}
+
+/// Optional-sequence counterpart of [`deserialize_plain_value`], treating
+/// `null` as `None` to match `Option<Vec<Value>>`.
+pub(crate) fn deserialize_option_plain_values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Value>>, D::Error> {
+    struct OptionPlainValuesVisitor;
+
+    impl<'de> Visitor<'de> for OptionPlainValuesVisitor {
+        type Value = Option<Vec<Value>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional array of JSON values")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_seq(PlainSeqVisitor).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionPlainValuesVisitor)
+}
+
+/// Map counterpart of [`deserialize_plain_value`] for flattened object fields.
+fn deserialize_plain_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    deserializer.deserialize_map(PlainMapVisitor)
+}
+
+struct PlainSeqVisitor;
+
+impl<'de> Visitor<'de> for PlainSeqVisitor {
+    type Value = Vec<Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(PlainValueSeed)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+struct PlainMapVisitor;
+
+impl<'de> Visitor<'de> for PlainMapVisitor {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(PlainValueSeed)?;
+            entries.insert(key, value);
+        }
+        Ok(entries)
+    }
+}
+
+struct PlainValueSeed;
+
+impl<'de> DeserializeSeed<'de> for PlainValueSeed {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserialize_plain_value(deserializer)
+    }
+}
+
+struct PlainValueVisitor;
+
+impl<'de> Visitor<'de> for PlainValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Value, E> {
+        let deserializer = serde::de::value::I128Deserializer::new(value);
+        Number::deserialize(deserializer).map(Value::Number)
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Value, E> {
+        let deserializer = serde::de::value::U128Deserializer::new(value);
+        Number::deserialize(deserializer).map(Value::Number)
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserialize_plain_value(deserializer)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Value, A::Error> {
+        PlainSeqVisitor.visit_seq(seq).map(Value::Array)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Value, A::Error> {
+        PlainMapVisitor.visit_map(map).map(Value::Object)
     }
 }
 

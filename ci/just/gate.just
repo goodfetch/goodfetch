@@ -105,10 +105,14 @@ preflight:
 # `gate=docs`), `just pre-merge quick` (`T1`) when no test reads the change
 # (`gate=quick`), and `just pre-merge t2` (`T2` no-new-red ratchet mode, D2;
 # pass `--observe-t2` during the initial 3-5 merge observation window) when
-# a test reads the change (`gate=full`). Only the owner asks for the full
-# gate, `just pre-merge all`, which starts with `just quick all`'s lint and
-# runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
-# (ADR 0135's note of 2026-11-26). It prints `N/10 merges since last green T3`
+# a test reads the change (`gate=full`). Only the owner passes `--full` for
+# the full gate (`just pre-merge all`, which starts with `just quick all`'s
+# lint and runs the Quick suite's tests in its Pre-merge suite: `just merge
+# <number> --full`, ADR 0135's note of 2026-11-26) or `--quick` for the
+# `T1` quick-gate override (`just pre-merge quick`, skipping `t2-suite`,
+# `stress`, and `smoke-journeys`; mutually exclusive with `--full` and
+# `--observe-t2`). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
+# to force fresh execution bypassing Level 1/Level 2 resume caches. It prints `N/10 merges since last green T3`
 # via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run). It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
@@ -140,7 +144,7 @@ _gate-run *args:
     if [[ -x "$xtask_bin" ]]; then
       exec "$xtask_bin" gate run "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate run "$@"
+    exec {{ _xtask }} gate run "$@"
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
@@ -230,7 +234,7 @@ _gate-docs-axe *args:
     if [[ -n "$xtask_bin" ]]; then
       exec "$xtask_bin" gate docs-axe "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate docs-axe "$@"
+    exec {{ _xtask }} gate docs-axe "$@"
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in
@@ -258,17 +262,21 @@ _quick-record by head base form status:
     set -euo pipefail
     variables=$(ci/gate-variables.sh)
     zizmor_token="${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}"
-    cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
+    {{ _xtask }} gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 
 # Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
-# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
-# disk or a held `quiet share` lock, and resets `N/10 merges since last green
-# T3` on green. `--mode quiet-window` (default) covers all suites plus
-# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
-# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
-# suites and 32-target fuzzing.
+# / #4213, D1; spec #4371 / #4377, MR6): runs with `fail-fast = false`, fails
+# closed under 65 GB free disk or a held `quiet share` lock, resumes
+# deterministic phases via Level 1/2 sub-block cache & journal and stochastic/
+# metrology phases via same-commit-only `PhaseCheckpoint` (pass `--no-resume` or
+# `GOODFETCH_GATE_NO_RESUME=1` to bypass all resume), restores
+# `target/t3-junit/` for `junit-scan`/`triage-from-junit`, and resets
+# `N/10 merges since last green T3` on green. `--mode quiet-window` (default)
+# covers all suites plus `counts --deep`, `xtask perf`, and isolated
+# `Daemon soak`; `--mode disjoint-cores` reserves 16 cores / 64 GiB RAM via
+# `cgroup v2` for functional suites and 32-target fuzzing.
 t3-run *args:
     ci/t3-run.sh {{ args }}
 
@@ -290,7 +298,7 @@ test-health run ref="origin/main":
 # counted earned passes, on whichever tree. The full run's record is in the
 # gate's records (ci/gate-records.sh), which the backstop names its own.
 _gate-compare full runs since="":
-    cargo run --quiet --locked --bin xtask -- gate compare --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate compare --records "$(ci/gate-records.sh)" \
       --runs "{{ runs }}" --full {{ full }} {{ if since == "" { "" } else { "--since " + since } }}
 
 # The duplicate-run check (ADR 0135's amendment of 2026-11-22): fails, naming
@@ -300,7 +308,7 @@ _gate-compare full runs since="":
 # downloaded, adds their runs, so a unit the gate ran after a
 # hosted job had run it green is found too (spec #3373).
 duplicate-runs hosted="":
-    cargo run --quiet --locked --bin xtask -- gate duplicates --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate duplicates --records "$(ci/gate-records.sh)" \
       {{ if hosted == "" { "" } else { "--hosted-records " + quote(hosted) } }}
 
 # Starts and checks the real OS services the tests use (ci/os-services.sh),

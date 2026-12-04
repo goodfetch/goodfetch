@@ -22,6 +22,7 @@ use bytes::Bytes;
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
+use goodfetch_clean_up_rules::matching::ResourceKind;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{ClientRequestError, Sent};
@@ -886,7 +887,10 @@ impl PageContext {
         held: &mut Held,
         watchers: &mut Vec<(Arc<Route>, String, Sent<RouteHandled>)>,
     ) -> Routed {
-        let (route_id, mut slot) = self.answers.open();
+        let (route_id, mut slot) = self.answers.open(
+            self.state.closed.clone(),
+            self.run.identity().owner().child_token(),
+        );
         let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
         let request = held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref());
         let Ok(mut sent) = route
@@ -941,72 +945,12 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(overrides), Stage::Unanswered) => {
-                held.apply(overrides);
-                if self.replays_url(held.url()) {
-                    return self.fetch_from_recording(held, stage).await;
-                }
-                let (response, responded) = oneshot::channel();
-                let network_id = held.paused.network_id().cloned();
-                lock(&self.responses).insert(
-                    id.clone(),
-                    Fetching {
-                        network_id,
-                        response,
-                    },
-                );
-                if let Err(refused) = self.send_on(held, true).await {
-                    lock(&self.responses).remove(&id);
-                    return (Err(refused), Some(Routed::Ended));
-                }
-                // Its response pauses, or its waiter goes with the request
-                // or the target; the Run's end stops the wait too.
-                let paused = tokio::select! {
-                    paused = responded => paused.ok(),
-                    () = self.run.identity().owner().cancelled() => None,
-                };
-                lock(&self.responses).remove(&id);
-                if let Some(paused) = paused {
-                    let carried = lock(&self.carried)
-                        .remove(paused.id())
-                        .and_then(|page| page.upgrade());
-                    self.record_answered(&paused, held.navigation, carried.as_deref())
-                        .await;
-                    // The gate judges a main-frame document before the
-                    // route gets it.
-                    let status = paused.status();
-                    // A document the gate judges is read whole, as the
-                    // gate reads it, and goes on as it came; one whose
-                    // gate reads no body is read as the route reads it.
-                    let judged = held.navigation
-                        && self
-                            .driver
-                            .value()
-                            .gate()
-                            .is_some_and(|gate| gate.reads_document_body())
-                        && !cdp_response::redirects(status);
-                    let read = if judged {
-                        Some(self.read_paused_body(paused.id()).await)
-                    } else {
-                        None
-                    };
-                    let judged_slice = read.as_ref().map(ReadBody::as_slice);
-                    if held.navigation
-                        && let DocumentJudgment::Refused(refused) = self
-                            .refused_document(&paused, status, None, judged_slice)
-                            .await
-                    {
-                        return (Err(refused), Some(Routed::Ended));
-                    }
-                    let (reply, taken) = self.fetched(&paused, read).await;
-                    *stage = Stage::Fetched(taken);
-                    (reply, None)
-                } else {
-                    lock(&self.sent_at).remove(&id);
-                    lock(&self.carried).remove(&id);
-                    (Err(gone(held.url())), Some(Routed::Ended))
-                }
+                self.act_fetch(held, stage, overrides).await
             }
             (Answer::Fulfill(fulfillment), _) => {
+                if held.navigation {
+                    *lock(&self.document) = Arc::from(held.url());
+                }
                 self.note_routed_document_date(held, &fulfillment).await;
                 self.fulfill(&id, fulfillment).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
@@ -1021,6 +965,96 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
+        }
+    }
+
+    async fn act_fetch(
+        &self,
+        held: &mut Held,
+        stage: &mut Stage,
+        overrides: Overrides,
+    ) -> (Result<Reply, CallError>, Option<Routed>) {
+        let id = held.paused.id().clone();
+        held.apply(overrides);
+        if self.state.closed.is_cancelled() {
+            return (Err(gone(held.url())), Some(Routed::Ended));
+        }
+        if self.replays_url(held.url()) {
+            return self.fetch_from_recording(held, stage).await;
+        }
+        let (response, responded) = oneshot::channel();
+        let network_id = held.paused.network_id().cloned();
+        lock(&self.responses).insert(
+            id.clone(),
+            Fetching {
+                network_id,
+                response,
+            },
+        );
+        if self.state.closed.is_cancelled() {
+            lock(&self.responses).remove(&id);
+            return (Err(gone(held.url())), Some(Routed::Ended));
+        }
+        if let Err(refused) = self.send_on(held, true).await {
+            lock(&self.responses).remove(&id);
+            return (Err(refused), Some(Routed::Ended));
+        }
+        // Its response pauses, or its waiter goes with the request,
+        // page close or the target; the Run's end stops the wait too.
+        let paused = tokio::select! {
+            biased;
+            () = self.state.closed.cancelled() => None,
+            () = self.run.identity().owner().cancelled() => None,
+            paused = responded => paused.ok(),
+        };
+        lock(&self.responses).remove(&id);
+        if let Some(paused) = paused {
+            if !paused.responded() {
+                // The browser aborted or failed the request before any
+                // HTTP response arrived (e.g. page closed mid-fetch).
+                self.continue_response(paused.id()).await;
+                lock(&self.sent_at).remove(&id);
+                lock(&self.carried).remove(&id);
+                return (Err(gone(held.url())), Some(Routed::Ended));
+            }
+            let carried = lock(&self.carried)
+                .remove(paused.id())
+                .and_then(|page| page.upgrade());
+            self.record_answered(&paused, held.navigation, carried.as_deref())
+                .await;
+            // The gate judges a main-frame document before the
+            // route gets it.
+            let status = paused.status();
+            // A document the gate judges is read whole, as the
+            // gate reads it, and goes on as it came; one whose
+            // gate reads no body is read as the route reads it.
+            let judged = held.navigation
+                && self
+                    .driver
+                    .value()
+                    .gate()
+                    .is_some_and(|gate| gate.reads_document_body())
+                && !cdp_response::redirects(status);
+            let read = if judged {
+                Some(self.read_paused_body(paused.id()).await)
+            } else {
+                None
+            };
+            let judged_slice = read.as_ref().map(ReadBody::as_slice);
+            if held.navigation
+                && let DocumentJudgment::Refused(refused) = self
+                    .refused_document(&paused, status, None, judged_slice)
+                    .await
+            {
+                return (Err(refused), Some(Routed::Ended));
+            }
+            let (reply, taken) = self.fetched(&paused, read).await;
+            *stage = Stage::Fetched(taken);
+            (reply, None)
+        } else {
+            lock(&self.sent_at).remove(&id);
+            lock(&self.carried).remove(&id);
+            (Err(gone(held.url())), Some(Routed::Ended))
         }
     }
 
@@ -1245,9 +1279,74 @@ impl PageContext {
         }
     }
 
+    /// Suppresses Chromium's implicit same-origin main-frame `GET /favicon.ico`
+    /// probe on headless non-stealth pool pages after running Step 3 egress
+    /// checks, returning `Some(...)` when the request was handled (#2100).
+    async fn suppress_default_favicon(
+        &self,
+        held: &Held,
+        fetch: bool,
+    ) -> Option<Result<(), CallError>> {
+        if held.navigation
+            || fetch
+            || !self.state.suppress_favicon
+            || !self.sender.is_pages()
+            || held.paused.frame() != self.driver.main_frame().as_str()
+            || !held.method().eq_ignore_ascii_case("GET")
+            || held.paused.redirected()
+            || !is_default_favicon(
+                held.url(),
+                held.paused.kind(false),
+                &Arc::clone(&*lock(&self.document)),
+            )
+        {
+            return None;
+        }
+        // Step 3 (egress + domain policy + literal private-IP check) still
+        // runs before suppressing Chromium's implicit `/favicon.ico` probe,
+        // so disallowed or private-address probes still record
+        // `egress_refused` while allowed probes skip Step 4 filter lists
+        // and leave no refusal or Run trace entry (#2100).
+        if !self.replays_url(held.url()) {
+            let refusal = match (Gate::Session {
+                policy: &self.policy,
+                kind: self.egress_kind(held),
+            })
+            .judge(held.url())
+            {
+                Err(refused) => Some(refused),
+                Ok(judged) => {
+                    let literal = match judged.url().and_then(url::Url::host) {
+                        Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                        Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+                        _ => None,
+                    };
+                    literal.and_then(|ip| {
+                        let port = judged.port().unwrap_or(80);
+                        judged
+                            .addresses(&[std::net::SocketAddr::new(ip, port)])
+                            .err()
+                    })
+                }
+            };
+            if let Some(refused) = refusal {
+                self.leave_refusal(held, refused.failure());
+                self.fail(held.paused.id(), AbortReason::BlockedByClient)
+                    .await;
+                return Some(Err(refused.error()));
+            }
+        }
+        self.fail(held.paused.id(), AbortReason::BlockedByClient)
+            .await;
+        Some(Ok(()))
+    }
+
     async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
         if !held.navigation && self.state.blocked_by_hook(held.url()) {
             return Err(self.blocked(held).await);
+        }
+        if let Some(handled) = self.suppress_default_favicon(held, fetch).await {
+            return handled;
         }
         let id = held.paused.id();
         let mut document = None;
@@ -1923,6 +2022,7 @@ impl PageContext {
     /// Clears pending response, timing, and in-flight tracking once the target
     /// has closed and no more interception events will arrive.
     fn clear_on_close(&self) {
+        self.state.closed.cancel();
         lock(&self.responses).clear();
         lock(&self.storing).clear();
         lock(&self.sent_at).clear();
@@ -2845,6 +2945,13 @@ impl PageContext {
             return;
         }
         let headers = paused.response_headers();
+        // Streaming responses such as Server-Sent Events never finish on their
+        // own; calling `Fetch.getResponseBody` at Response stage would block
+        // `Fetch.continueResponse` forever, starving `page.wait_for_response`
+        // and letting `response.body` enforce its own `timeout.wait` instead.
+        if is_event_stream(&headers) {
+            return;
+        }
         if paused_body::declared_within_limits(paused.url(), &headers, &self.response_limits)
             .is_err()
         {
@@ -3201,6 +3308,33 @@ fn charset_completeness(
     } else {
         CharsetCompleteness::Whole
     }
+}
+
+/// Whether a non-navigation subresource request is Chromium's implicit default
+/// `/favicon.ico` probe (`http`/`https`, path `/favicon.ico`, no query,
+/// `Other` or `Image` resource kind, same origin as the current main document;
+/// #2100).
+fn is_default_favicon(url: &str, kind: ResourceKind, document: &str) -> bool {
+    if !matches!(kind, ResourceKind::Other | ResourceKind::Image) || !url.ends_with("/favicon.ico")
+    {
+        return false;
+    }
+    url::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.path() == "/favicon.ico"
+            && parsed.query().is_none()
+            && url::Url::parse(document).is_ok_and(|doc| doc.origin() == parsed.origin())
+    })
+}
+
+/// Whether `headers` carries a `text/event-stream` media type (Server-Sent Events).
+fn is_event_stream(headers: &BTreeMap<String, String>) -> bool {
+    headers.get("content-type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
 }
 
 #[cfg(test)]

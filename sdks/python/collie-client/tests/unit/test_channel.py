@@ -16,6 +16,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 from anyio.abc import ByteStream
+from goodfetch_collie_client._interruption import Interruption
 from goodfetch_collie_client._rpc import Channel, ServedRequest, TransportEnd
 from goodfetch_collie_client.generated.errors import CallCancelledError
 
@@ -96,3 +97,212 @@ async def test_tells_sent_nothing_of_a_queued_call_failed_before_its_turn() -> N
     assert told == [0]
     assert engine.methods == ["run.list"]
     assert sorted(failed) == ["config.explain", "run.list"]
+
+
+class _CancelEngine(ByteStream):
+    """An engine that records `$/cancel` ids, can hold specific ones, and can reply."""
+
+    def __init__(self, *, hold_cancels: set[int] | None = None) -> None:
+        self.cancels: list[int] = []
+        """Each `$/cancel` id read, in order."""
+        self._held: dict[int, anyio.Event] = {
+            call_id: anyio.Event() for call_id in (hold_cancels or set())
+        }
+        self._releases: dict[int, anyio.Event] = {
+            call_id: anyio.Event() for call_id in (hold_cancels or set())
+        }
+        self._replies, self._to_client = anyio.create_memory_object_stream[bytes](
+            math.inf
+        )
+
+    async def wait_cancel_held(self, call_id: int) -> None:
+        await self._held[call_id].wait()
+
+    def release_cancel(self, call_id: int) -> None:
+        self._releases[call_id].set()
+
+    async def reply(self, call_id: int, result: object) -> None:
+        answer = {"jsonrpc": "2.0", "id": call_id, "result": result}
+        await self._replies.send(json.dumps(answer).encode() + b"\n")
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._to_client.receive()
+        except anyio.ClosedResourceError:
+            raise anyio.EndOfStream from None
+
+    async def send(self, item: bytes) -> None:
+        await anyio.lowlevel.checkpoint()
+        for line in item.decode().splitlines():
+            message = cast("Mapping[str, object]", json.loads(line))
+            if message.get("method") == "$/cancel":
+                params = cast("Mapping[str, object]", message["params"])
+                call_id = cast("int", params["id"])
+                if call_id in self._held and not self._held[call_id].is_set():
+                    self._held[call_id].set()
+                    await self._releases[call_id].wait()
+                self.cancels.append(call_id)
+
+    async def send_eof(self) -> None:
+        self._replies.close()
+
+    async def aclose(self) -> None:
+        self._replies.close()
+        self._to_client.close()
+
+
+async def _call_under(
+    channel: Channel,
+    method: str,
+    interruption: Interruption,
+    scope: anyio.CancelScope,
+) -> None:
+    interruption.govern()
+    with scope:
+        await channel.call(method, {})
+
+
+@pytest.mark.anyio
+async def test_concurrently_interrupted_and_cancelled_calls_send_each_cancel_once() -> (
+    None
+):
+    """A peer re-queuing while a `$/cancel` write is held sends no duplicate."""
+    engine = _CancelEngine(hold_cancels={0})
+    channel = Channel(engine, _Owner(), {})
+    first_interruption, second_interruption = Interruption(), Interruption()
+    first_scope, second_scope = anyio.CancelScope(), anyio.CancelScope()
+
+    try:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(
+                _call_under, channel, "first.call", first_interruption, first_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+            calls.start_soon(
+                _call_under, channel, "second.call", second_interruption, second_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+
+            first_interruption.interrupt()
+            second_interruption.interrupt()
+
+            first_scope.cancel()
+            await engine.wait_cancel_held(0)
+            second_scope.cancel()
+            await anyio.wait_all_tasks_blocked()
+
+            engine.release_cancel(0)
+
+        assert engine.cancels == [0, 1]
+    finally:
+        await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancel_all_omits_already_sent_requeued_owed_cancel() -> None:
+    """`cancel_all` does not re-emit a `$/cancel` whose write already started."""
+    engine = _CancelEngine(hold_cancels={0, 1})
+    channel = Channel(engine, _Owner(), {})
+    first_interruption, second_interruption = Interruption(), Interruption()
+    first_scope, second_scope = anyio.CancelScope(), anyio.CancelScope()
+    cancelled: list[int] = []
+
+    try:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(
+                _call_under, channel, "first.call", first_interruption, first_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+            calls.start_soon(
+                _call_under, channel, "second.call", second_interruption, second_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+
+            first_interruption.interrupt()
+            second_interruption.interrupt()
+
+            first_scope.cancel()
+            await engine.wait_cancel_held(0)
+            second_scope.cancel()
+            await anyio.wait_all_tasks_blocked()
+
+            engine.release_cancel(0)
+            await engine.wait_cancel_held(1)
+
+            cancelled = channel.cancel_all(CallCancelledError("the Connection closed"))
+            engine.release_cancel(1)
+
+        await channel.notify_cancelled(cancelled)
+        assert cancelled == []
+        assert engine.cancels == [0, 1]
+    finally:
+        await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancel_all_omits_already_answered_owed_cancel() -> None:
+    """`cancel_all` omits an owed cancel already answered before a write drained it."""
+    engine = _CancelEngine()
+    channel = Channel(engine, _Owner(), {})
+    interruption = Interruption()
+    answers: list[object] = []
+
+    async def answered_call() -> None:
+        interruption.govern()
+        answers.append(await channel.call("answered.call", {}))
+
+    try:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(answered_call)
+            await anyio.wait_all_tasks_blocked()
+            interruption.interrupt()
+            await engine.reply(0, "done")
+
+        cancelled = channel.cancel_all(CallCancelledError("the Connection closed"))
+        await channel.notify_cancelled(cancelled)
+        assert answers == ["done"]
+        assert cancelled == []
+        assert engine.cancels == []
+    finally:
+        await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancel_all_marks_claimed_owed_cancel_sent_against_concurrent_drain() -> (
+    None
+):
+    """A `$/cancel` claimed by `cancel_all` is not sent again by a draining peer."""
+    engine = _CancelEngine(hold_cancels={0})
+    channel = Channel(engine, _Owner(), {})
+    first_interruption, second_interruption = Interruption(), Interruption()
+    first_scope, second_scope = anyio.CancelScope(), anyio.CancelScope()
+    cancelled: list[int] = []
+
+    try:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(
+                _call_under, channel, "first.call", first_interruption, first_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+            calls.start_soon(
+                _call_under, channel, "second.call", second_interruption, second_scope
+            )
+            await anyio.wait_all_tasks_blocked()
+
+            first_interruption.interrupt()
+            second_interruption.interrupt()
+
+            first_scope.cancel()
+            await engine.wait_cancel_held(0)
+            second_scope.cancel()
+            await anyio.wait_all_tasks_blocked()
+
+            cancelled = channel.cancel_all(CallCancelledError("the Connection closed"))
+            engine.release_cancel(0)
+
+        await channel.notify_cancelled(cancelled)
+        assert cancelled == [1]
+        assert engine.cancels == [0, 1]
+    finally:
+        await engine.aclose()

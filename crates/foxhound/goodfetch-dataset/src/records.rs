@@ -188,6 +188,84 @@ pub fn commit(
     Ok(counted)
 }
 
+/// Warms `record_search`'s internal FTS5 merge statements on `connection` so
+/// the first real segment merge (at 16 flushes, SQLite's `crisismerge`)
+/// prepares no statements on a crawl's hot path (ADRs 0138 and 0140,
+/// `F2.prepares`).
+///
+/// Runs only when `record_search` exists and is empty: two single-token
+/// flushes and an `'optimize'` execute inside a rolled-back transaction (or
+/// savepoint when a transaction is already open), leaving zero rows, zero
+/// persisted pages, zero rowid drift, and zero committed transactions while
+/// SQLite's `Fts5Index` retains its cached `pDeleter` and `pIdxDeleter`
+/// statements for the lifetime of `connection`. A populated index (a resumed
+/// run) is skipped so startup stays O(1) instead of merging existing segments
+/// before rolling back; SQLite's FTS5 only calls `fts5DataRemoveSegment` when
+/// an entire level merge finishes, so a resumed connection prepares those two
+/// statements lazily at most once if a later merge completes.
+///
+/// # Errors
+///
+/// The run file's, when the index cannot be inspected or warmed.
+pub fn warm_search_index(connection: &Connection) -> rusqlite::Result<()> {
+    let has_index = connection
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'record_search_idx'",
+        )?
+        .exists([])?;
+    if !has_index {
+        return Ok(());
+    }
+    let populated = connection
+        .prepare_cached("SELECT 1 FROM record_search_idx LIMIT 1")?
+        .exists([])?;
+    if populated {
+        return Ok(());
+    }
+    let autocommit = connection.is_autocommit();
+    if autocommit {
+        connection.prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
+    } else {
+        connection
+            .prepare_cached("SAVEPOINT warm_record_search")?
+            .execute([])?;
+    }
+    let warmed = (|| -> rusqlite::Result<()> {
+        let mut insert = connection.prepare_cached(
+            "INSERT INTO record_search (dataset, number, text) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut flush = connection
+            .prepare_cached("INSERT INTO record_search (record_search) VALUES ('flush')")?;
+        insert.execute(("", 0_i64, "a"))?;
+        flush.execute([])?;
+        insert.execute(("", 0_i64, "b"))?;
+        flush.execute([])?;
+        connection
+            .prepare_cached("INSERT INTO record_search (record_search) VALUES ('optimize')")?
+            .execute([])?;
+        Ok(())
+    })();
+    let rolled_back = if connection.is_autocommit() {
+        Ok(())
+    } else if autocommit {
+        connection
+            .prepare_cached("ROLLBACK")
+            .and_then(|mut statement| statement.execute([]))
+            .map(drop)
+    } else {
+        connection
+            .prepare_cached("ROLLBACK TO warm_record_search")
+            .and_then(|mut statement| statement.execute([]))
+            .and_then(|_| {
+                connection
+                    .prepare_cached("RELEASE warm_record_search")
+                    .and_then(|mut statement| statement.execute([]))
+            })
+            .map(drop)
+    };
+    warmed.and(rolled_back)
+}
+
 /// Registers `sink` as a consumer of `dataset` with an initial acknowledgement
 /// of `0` if not already registered, so retention will never prune `dataset`'s
 /// Records before `sink` acknowledges them (ADR 0139).

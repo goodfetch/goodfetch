@@ -514,3 +514,41 @@ fn schedule_create_of_duplicate_id_at_max_count_answers_schedule_exists() {
 
     assert_create_refused(&env, DEFINITION, 3, "schedule_exists");
 }
+
+/// `schedule info <id>` reads the stored Schedule from the Daemon.
+///
+/// Covers: story:10-1, command:schedule.create, command:schedule.info
+#[test]
+fn schedule_info_reads_the_stored_schedule() {
+    let env = TestEnv::new();
+    short_idle(&env, 60_000);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+
+    checked(
+        &env,
+        &["schedule", "create", "--definition", DEFINITION],
+        &[],
+        "ScheduleCreated",
+    );
+    let (_, info) = checked(
+        &env,
+        &["schedule", "info", "nightly-prices"],
+        &[],
+        "ScheduleInfo",
+    );
+    assert_eq!(info["schedule_id"], json!("nightly-prices"));
+}
+
+/// A Schedule whose target sets `cache.mode` to `replay` is refused with
+/// `replay_not_allowed` (ADRs 0036 and 0046).
+///
+/// Covers: story:10-26, story:6-50, command:schedule.create, error:replay_not_allowed
+#[test]
+fn schedule_create_refuses_target_with_cache_mode_replay() {
+    let env = TestEnv::new();
+    short_idle(&env, 60_000);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let replay_definition = r#"{"id":"replay-prices","target":{"recipe":"shop-prices","settings":{"cache":{"mode":"replay"}}},"trigger":{"every":3600000},"time_zone":"Europe/Paris"}"#;
+
+    assert_create_refused(&env, replay_definition, 3, "replay_not_allowed");
+}

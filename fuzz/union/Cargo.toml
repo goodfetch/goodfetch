@@ -1,0 +1,25 @@
+# Feature-unification crate for the unified fuzz workspace (`fuzz/Cargo.toml`).
+# Every fuzz member depends on this crate so Cargo's resolver unifies
+# target-side dependency features identically across all 10 fuzz crates,
+# yielding a single `goodfetch-engine` compilation unit in the shared fuzz
+# target directory.
+#
+# Intentionally does NOT carry `cargo-fuzz = true`.
+[package]
+name = "goodfetch-fuzz-union"
+version = "0.0.0"
+edition = "2024"
+publish = false
+workspace = ".."
+
+[dependencies]
+goodfetch-cdp = { path = "../../crates/goodfetch-cdp" }
+goodfetch-dataset = { path = "../../crates/foxhound/goodfetch-dataset" }
+goodfetch-engine = { path = "../../crates/goodfetch-engine" }
+goodfetch-extractor = { path = "../../crates/goodfetch-extractor" }
+goodfetch-fetch-tier = { path = "../../crates/foxhound/goodfetch-fetch-tier" }
+goodfetch-frontier = { path = "../../crates/foxhound/goodfetch-frontier" }
+goodfetch-page = { path = "../../crates/goodfetch-page" }
+goodfetch-protocol = { path = "../../crates/goodfetch-protocol" }
+goodfetch-schedule = { path = "../../crates/goodfetch-schedule" }
+goodfetch-sink = { path = "../../crates/foxhound/goodfetch-sink" }

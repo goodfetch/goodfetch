@@ -3,6 +3,10 @@
 //! forwarding, Live view single-use token redirect and peer relay, headroom
 //! reporting, and `_meta` Trace context propagation (ADRs 0055, 0056, 0132,
 //! 0140 and 0149, issue 244).
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -674,7 +678,7 @@ async fn assert_events_redirect_and_forward(
 /// Live view token verified in the owner's memory) and forward/relay over the
 /// peer link when `advertise_url` is unset.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: story:3-109, story:3-110, setting:daemon.advertise_url
 #[test]
 fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
     goodfetch_test_support::runtime().block_on(async {

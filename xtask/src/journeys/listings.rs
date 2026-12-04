@@ -16,7 +16,6 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
@@ -35,11 +34,9 @@ pub(crate) fn file(runner: Runner) -> &'static str {
     }
 }
 
-/// The script that lists Vitest's tests with their tags, which `vitest list`
-/// leaves out; it runs from the workspace's folder.
-const VITEST_LISTING: &str = include_str!("vitest-listing.mjs");
-
-/// Writes the four listings of the workspace at `root` into `out`.
+/// Writes the four listings of the workspace at `root` into `out`, running
+/// cache misses across the four runners in parallel and reusing the immutable
+/// per-`HEAD` cache when `root` is a clean git worktree.
 pub(super) fn write(
     root: &Path,
     out: &Path,
@@ -47,27 +44,38 @@ pub(super) fn write(
     cargo_profile: Option<&str>,
 ) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    for runner in [Runner::Nextest, Runner::Playwright] {
-        let output = listing::output(runner, root, cargo, cargo_profile, None, None)?;
+    let cache = listing::probe_cache(root);
+    let results: Vec<(Runner, Result<Vec<u8>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = Runner::ALL
+            .into_iter()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || {
+                    let options = listing::ListingOptions {
+                        cargo_profile,
+                        ..listing::ListingOptions::default()
+                    };
+                    let bytes = match runner {
+                        Runner::Pytest => {
+                            listing::pytest_marker_listing_with_cache(cache, root, &options)
+                        }
+                        Runner::Nextest | Runner::Vitest | Runner::Playwright => {
+                            listing::output_with_cache(cache, runner, root, cargo, &options)
+                        }
+                    };
+                    (runner, bytes)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: listing worker thread panicked"))
+            .collect()
+    });
+    for (runner, bytes) in results {
         let path = out.join(file(runner));
-        std::fs::write(&path, output).with_context(|| format!("writing {}", path.display()))?;
+        std::fs::write(&path, bytes?).with_context(|| format!("writing {}", path.display()))?;
     }
-    let vitest = out.join(file(Runner::Vitest));
-    listing::run(
-        Command::new("node")
-            .args(["--input-type=module", "--eval", VITEST_LISTING])
-            .arg(&vitest)
-            .current_dir(root),
-        "the Vitest listing",
-        &[0],
-    )?;
-    let pytest = out.join(file(Runner::Pytest));
-    // No test collected writes the listing too.
-    listing::run(
-        listing::pytest_collection(root)?.arg(format!("--marker-listing={}", pytest.display())),
-        listing::PYTEST_COLLECTION,
-        &[0, 5],
-    )?;
     Ok(())
 }
 

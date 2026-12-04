@@ -2,8 +2,9 @@
 //! against the real `goodfetch-collie` binary (ADR 0071; issue 1415).
 //!
 //! Each surface snapshots its *connect and close* and *drive a page* scenarios:
-//! requests sent, answers and events received, and their UTF-8 byte lengths
-//! after the shared snapshot redactions (`snapshot-filters.json`, ADR 0062).
+//! requests sent and answers and events received, while asserting wire-byte
+//! ceilings on the UTF-8 payloads after the shared snapshot redactions
+//! (`snapshot-filters.json`, ADR 0062).
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests spawn Collie, run a local wire-counting tap and read daemon files"
@@ -117,10 +118,35 @@ fn record_jsonrpc_line(
     }
 }
 
+/// Summarized protocol counts for one scenario: exact frame-count snapshot text
+/// plus total sent/received UTF-8 byte lengths checked against upper ceilings
+/// (ADR 0071).
+struct FrameSummary {
+    text: String,
+    sent_bytes: usize,
+    received_bytes: usize,
+}
+
+impl FrameSummary {
+    fn assert_byte_ceilings(&self, label: &str, max_sent: usize, max_received: usize) {
+        assert!(
+            self.sent_bytes > 0 && self.sent_bytes <= max_sent,
+            "{label}: sent_bytes {} outside (0, {max_sent}]",
+            self.sent_bytes
+        );
+        assert!(
+            self.received_bytes > 0 && self.received_bytes <= max_received,
+            "{label}: received_bytes {} outside (0, {max_received}]",
+            self.received_bytes
+        );
+    }
+}
+
 /// Formats recorded [`WireFrame`]s into the canonical per-surface snapshot form:
-/// grouped by `(direction, kind, method)` in first-seen order, plus totals.
-fn format_frames(frames: &[WireFrame]) -> String {
-    let mut grouped: Vec<(String, usize, usize)> = Vec::new();
+/// grouped by `(direction, kind, method)` in first-seen order, plus exact frame
+/// totals, while returning wire byte totals separately for ceiling checks.
+fn summarize_frames(frames: &[WireFrame]) -> FrameSummary {
+    let mut grouped: Vec<(String, usize)> = Vec::new();
     let mut sent_requests = 0usize;
     let mut received_answers = 0usize;
     let mut received_events = 0usize;
@@ -146,24 +172,27 @@ fn format_frames(frames: &[WireFrame]) -> String {
         } else {
             format!("{} {} {}", frame.direction, frame.kind, frame.method)
         };
-        match grouped.iter_mut().find(|(seen, ..)| *seen == key) {
-            Some((_, count, total)) => {
+        match grouped.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, count)) => {
                 *count += 1;
-                *total += frame.bytes;
             }
-            None => grouped.push((key, 1, frame.bytes)),
+            None => grouped.push((key, 1)),
         }
     }
 
     let mut out = String::new();
-    for (key, count, bytes) in grouped {
-        let _ = writeln!(out, "{count} x {key}, {bytes} bytes");
+    for (key, count) in grouped {
+        let _ = writeln!(out, "{count} x {key}");
     }
     let _ = writeln!(
         out,
-        "totals: sent_requests={sent_requests} received_answers={received_answers} received_events={received_events} sent_bytes={sent_bytes} received_bytes={received_bytes}"
+        "totals: sent_requests={sent_requests} received_answers={received_answers} received_events={received_events}"
     );
-    out
+    FrameSummary {
+        text: out,
+        sent_bytes,
+        received_bytes,
+    }
 }
 
 /// Prepares a test environment with a Proving ground configured for
@@ -354,26 +383,32 @@ fn rust_sdk_protocol_counts_connect_and_close_and_drive_a_page() {
         tracker.close();
         tracker.wait().await;
 
-        let s1 = format_frames(&frames_1.lock().unwrap());
-        let s2 = format_frames(&frames_2.lock().unwrap());
+        let s1 = summarize_frames(&frames_1.lock().unwrap());
+        let s2 = summarize_frames(&frames_2.lock().unwrap());
         (s1, s2)
     });
 
+    connect_summary.assert_byte_ceilings("rust sdk connect and close", 512, 2_500);
+    drive_summary.assert_byte_ceilings("rust sdk drive a page", 1_200, 200_000);
+
     insta::assert_snapshot!(
         "rust_sdk_protocol_counts",
-        format!("connect and close\n{connect_summary}\ndrive a page\n{drive_summary}")
+        format!(
+            "connect and close\n{}\ndrive a page\n{}",
+            connect_summary.text, drive_summary.text
+        )
     );
 }
 
 /// Runs one CLI command against the real Daemon through a dedicated Unix-socket
-/// wire-counting tap and returns `(stdout, formatted_wire_counts)`.
+/// wire-counting tap and returns `(stdout, FrameSummary)`.
 #[cfg(unix)]
 async fn run_tapped_cli(
     env: &TestEnv,
     label: &str,
     args: &[&str],
     values: &SnapshotValues,
-) -> (String, String) {
+) -> (String, FrameSummary) {
     let tracker = TaskTracker::new();
     let (tap_home, frames) = start_unix_daemon_tap(env, label, &tracker, values.clone());
     let mut env_os = env.env_os();
@@ -396,7 +431,7 @@ async fn run_tapped_cli(
     );
     tracker.close();
     tracker.wait().await;
-    let summary = format_frames(&frames.lock().unwrap());
+    let summary = summarize_frames(&frames.lock().unwrap());
     (stdout, summary)
 }
 
@@ -485,8 +520,23 @@ fn cli_protocol_counts_connect_and_close_and_drive_a_page() {
         )
         .await;
 
+        explain.assert_byte_ceilings("cli config explain", 512, 2_500);
+        start.assert_byte_ceilings("cli run start", 512, 2_500);
+        session.assert_byte_ceilings("cli run new-session", 512, 2_500);
+        page.assert_byte_ceilings("cli session new-page", 512, 2_500);
+        goto.assert_byte_ceilings("cli page goto", 512, 2_500);
+        formats.assert_byte_ceilings("cli page formats", 512, 2_500);
+        finish.assert_byte_ceilings("cli run finish", 512, 200_000);
+
         format!(
-            "config explain\n{explain}\nrun start\n{start}\nrun new-session\n{session}\nsession new-page\n{page}\npage goto\n{goto}\npage formats (text)\n{formats}\nrun finish\n{finish}"
+            "config explain\n{}\nrun start\n{}\nrun new-session\n{}\nsession new-page\n{}\npage goto\n{}\npage formats (text)\n{}\nrun finish\n{}",
+            explain.text,
+            start.text,
+            session.text,
+            page.text,
+            goto.text,
+            formats.text,
+            finish.text
         )
     });
 
@@ -498,7 +548,7 @@ fn run_counted_mcp_session(
     url: &str,
     values: &SnapshotValues,
     drive_page: bool,
-) -> String {
+) -> FrameSummary {
     let mut frames = Vec::new();
     {
         let mut observe = |direction: &'static str, line: &str| {
@@ -520,7 +570,7 @@ fn run_counted_mcp_session(
         }
         session.finish();
     }
-    format_frames(&frames)
+    summarize_frames(&frames)
 }
 
 /// MCP `browser` profile protocol counts against the real `goodfetch-collie
@@ -544,8 +594,14 @@ fn mcp_browser_profile_protocol_counts() {
     let connect = run_counted_mcp_session(&env, &url, &values, false);
     let drive = run_counted_mcp_session(&env, &url, &values, true);
 
+    connect.assert_byte_ceilings("mcp connect and close", 512, 600_000);
+    drive.assert_byte_ceilings("mcp drive a page", 1_500, 420_000);
+
     insta::assert_snapshot!(
         "mcp_browser_profile_protocol_counts",
-        format!("connect and close\n{connect}\ndrive a page\n{drive}")
+        format!(
+            "connect and close\n{}\ndrive a page\n{}",
+            connect.text, drive.text
+        )
     );
 }

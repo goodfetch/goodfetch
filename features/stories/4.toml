@@ -803,7 +803,7 @@ product = "foxhound"
 [[story]]
 id = 101
 title = "As a Recipe user, I want a Plugin's or a Script Hook's rewrite held to its declared domains as well as the scope and the domain policy, so that a stranger's Hook cannot send my crawl elsewhere (ADRs 0033, 0104)."
-milestone = "M1 Core"
+milestone = "M4 Everything else"
 journey = false
 not_journey = "part"
 status = "active"

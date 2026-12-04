@@ -53,10 +53,6 @@ pub(crate) const THEMES: [&str; 2] = ["light", "dark"];
 /// Default built docs-site output directory relative to the workspace root.
 pub(crate) const DEFAULT_BUILD_DIR: &str = "target/docs-site/build";
 
-/// Prefix used when serializing a content key into the optional 7th field of
-/// `<head>.tsv` records for `Step::DocsSiteAxe`.
-pub(crate) const CONTENT_KEY_PREFIX: &str = "content:";
-
 /// Shared signed content-keyed ledger file inside the gate records directory.
 const LEDGER_FILE: &str = "docs-axe.tsv";
 
@@ -423,7 +419,7 @@ fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
     Ok(())
 }
 
-fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
+pub(super) fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
     digest.update(b"audit-input\0playwright-core/browsers.json\0");
     let mut candidates = Vec::new();
     let pnpm_dir = root.join("node_modules/.pnpm");

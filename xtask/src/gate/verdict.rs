@@ -3,6 +3,10 @@
 //! `evaluate_ratchet` (`D2`, spec `#4187` / `#4212`), which evaluates `T2` test
 //! JUnit outcomes against `ci/known-failures.toml` in no-new-red ratchet mode
 //! with an optional `--observe-t2` observation-window ramp.
+//!
+//! Size: one cohesive concern — post-run gate verdict verification (including
+//! signed ancestor provenance for reused/scoped outcomes) and `T2` ratchet
+//! evaluation.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -65,7 +69,19 @@ pub(super) fn verify(
         }
     };
     let mut origins = BTreeSet::new();
+    let mut resume_audit_entries = Vec::new();
     if let Some(record) = record.filter(|_| problems.is_empty()) {
+        match super::journal::read_resume_audit(records, key) {
+            Ok(entries) => {
+                resume_audit_entries = entries
+                    .into_iter()
+                    .filter(|entry| entry.head == head && entry.host == record.host)
+                    .collect();
+            }
+            Err(error) => {
+                problems.push(format!("{error:#}"));
+            }
+        }
         let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
         let unowned = evidence::unowned_tests(root, &members_read)?;
         let (members, _) = head_members(&members_read, &unowned);
@@ -116,6 +132,9 @@ pub(super) fn verify(
     for origin in origins {
         output::line(&format!("origin\t{origin}"));
     }
+    if let Some(note) = super::journal::format_resume_audit_commit_note(&resume_audit_entries) {
+        output::line(&format!("resume-audit\t{note}"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -156,8 +175,8 @@ fn verify_step_units(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, now),
-                        (name, &label, &key_name),
+                        (head, tree, form, now),
+                        (step, name, &label, &key_name),
                         outcome,
                         allow_waived,
                     );
@@ -169,7 +188,7 @@ fn verify_step_units(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, now),
+                        (head, tree, form, now),
                         (record_units, members),
                         (step, covering, member, &label),
                         Some(short(&not_run.origin)),
@@ -187,7 +206,7 @@ fn verify_step_units(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, now),
+                        (head, tree, form, now),
                         (record_units, members),
                         (step, covering, member, &label),
                         None,
@@ -208,7 +227,7 @@ fn verify_covered_unit(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree, now): (&str, &str, u64),
+    (head, tree, form, now): (&str, &str, Form, u64),
     (units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
     (step, covering, member, label): (Step, Step, Option<&str>, &str),
     self_not_run_origin: Option<&str>,
@@ -235,8 +254,8 @@ fn verify_covered_unit(
                     problems,
                     origins,
                     earlier,
-                    (head, tree, now),
-                    (name, &cov_label, &cov_key),
+                    (head, tree, form, now),
+                    (covering, name, &cov_label, &cov_key),
                     outcome,
                     false,
                 ),
@@ -257,8 +276,8 @@ fn verify_covered_unit(
             problems,
             origins,
             earlier,
-            (head, tree, now),
-            (name, label, &cov_key),
+            (head, tree, form, now),
+            (covering, name, label, &cov_key),
             outcome,
             false,
         ),
@@ -338,8 +357,8 @@ fn check_docs_axe_outcome(
             problems,
             origins,
             earlier,
-            (head, tree, now),
-            (name, label, checked_key),
+            (head, tree, form, now),
+            (Step::DocsSiteAxe, name, label, checked_key),
             outcome,
             false,
         );
@@ -438,13 +457,14 @@ fn check_docs_axe_content_key(
 }
 
 /// Checks a single recorded unit outcome against `head`, `tree`, and signed
-/// ancestor records.
+/// ancestor records (including backing signed ancestor provenance for scoped
+/// `cross-compile` and `lint` passes, `SC1`, #4364).
 fn check_outcome(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree, now): (&str, &str, u64),
-    (name, label, checked_key): (&str, &str, &str),
+    (head, tree, form, now): (&str, &str, Form, u64),
+    (step, name, label, checked_key): (Step, &str, &str, &str),
     outcome: &Outcome,
     allow_waived: bool,
 ) {
@@ -479,30 +499,98 @@ fn check_outcome(
                 ));
             }
         }
-        Status::Pass => {
-            if outcome.origin == head {
-                if outcome.tree != tree {
-                    problems.push(format!(
-                        "{name}{label} ran on the tree {}, not {head}'s",
-                        outcome.tree
-                    ));
-                }
-            } else if super::plan::past_max_age(now, outcome.at) {
-                problems.push(format!(
-                    "{name}{label} reuses a stale result from {} (older than a day)",
-                    short(&outcome.origin)
-                ));
-            } else {
-                match earlier.holds(head, checked_key, outcome) {
-                    Ok(()) => {
-                        origins.insert(outcome.origin.clone());
+        Status::Pass => check_pass_outcome(
+            problems,
+            origins,
+            earlier,
+            (head, tree, form, now),
+            (step, name, label, checked_key),
+            outcome,
+        ),
+    }
+}
+
+fn check_pass_outcome(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    earlier: &mut Earlier<'_>,
+    (head, tree, form, now): (&str, &str, Form, u64),
+    (step, name, label, checked_key): (Step, &str, &str, &str),
+    outcome: &Outcome,
+) {
+    if let Some(ancestor) = &outcome.scoped_from {
+        if !matches!(step, Step::CrossCompile | Step::Lint) {
+            problems.push(format!(
+                "{name}{label} carries scoped ancestor {ancestor} on a step that does not support scoping"
+            ));
+            return;
+        }
+        if !matches!(form, Form::Quick | Form::T2) {
+            problems.push(format!(
+                "{name}{label} carries a scoped pass backed by {}, which is forbidden in form {form:?} (only quick and T2 accept scoped passes)",
+                short(ancestor)
+            ));
+            return;
+        }
+        if super::plan::past_max_age(now, outcome.at) {
+            problems.push(format!(
+                "{name}{label} scoped pass backed by {} is expired (older than a day)",
+                short(ancestor)
+            ));
+            return;
+        }
+    }
+    if outcome.origin == head {
+        if outcome.tree != tree {
+            problems.push(format!(
+                "{name}{label} ran on the tree {}, not {head}'s",
+                outcome.tree
+            ));
+            return;
+        }
+        if let Some(ancestor) = &outcome.scoped_from {
+            let mut visited = BTreeSet::new();
+            if let Err(why) = earlier.verify_scoped_ancestor(
+                head,
+                checked_key,
+                ancestor,
+                now,
+                &mut visited,
+                origins,
+            ) {
+                problems.push(format!("{name}{label} scoped against {ancestor}: {why}"));
+            }
+        }
+    } else if super::plan::past_max_age(now, outcome.at) {
+        problems.push(format!(
+            "{name}{label} reuses a stale result from {} (older than a day)",
+            short(&outcome.origin)
+        ));
+    } else {
+        match earlier.holds(head, checked_key, outcome) {
+            Ok(()) => {
+                origins.insert(outcome.origin.clone());
+                if let Some(ancestor) = &outcome.scoped_from {
+                    let mut visited = BTreeSet::new();
+                    if let Err(why) = earlier.verify_scoped_ancestor(
+                        &outcome.origin,
+                        checked_key,
+                        ancestor,
+                        now,
+                        &mut visited,
+                        origins,
+                    ) {
+                        problems.push(format!(
+                            "{name}{label} reused scoped pass from {} backed by {ancestor}: {why}",
+                            short(&outcome.origin)
+                        ));
                     }
-                    Err(why) => problems.push(format!(
-                        "{name}{label} reuses the run on {}: {why}",
-                        outcome.origin
-                    )),
                 }
             }
+            Err(why) => problems.push(format!(
+                "{name}{label} reuses the run on {}: {why}",
+                outcome.origin
+            )),
         }
     }
 }
@@ -567,6 +655,116 @@ impl<'a> Earlier<'a> {
             return Err(format!(
                 "its record does not hold that green result of {unit}"
             ));
+        }
+        Ok(())
+    }
+
+    /// Validates the signed ancestor provenance chain backing a scoped
+    /// `cross-compile` or `lint` pass (`SC1`, spec `#4360` / `#4364`):
+    /// `ancestor` must be a distinct strict Git ancestor of `child_head` with
+    /// an HMAC-signed, closed, unexpired, same-host local record containing a
+    /// matching-tree `Status::Pass` for `unit` (recursively verifying any
+    /// chained `scoped_from` or carried `origin != ancestor` provenance).
+    fn verify_scoped_ancestor(
+        &mut self,
+        child_head: &str,
+        unit: &str,
+        ancestor: &str,
+        now: u64,
+        visited: &mut BTreeSet<String>,
+        origins: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if !super::plan::is_valid_commit_sha(ancestor) {
+            return Err(format!("{ancestor:?} is not a valid commit SHA"));
+        }
+        if ancestor == child_head {
+            return Err(format!("{ancestor} cannot back itself"));
+        }
+        if visited.len() >= 64 || !visited.insert(ancestor.to_owned()) {
+            return Err(format!(
+                "scoped ancestor chain cycles or exceeds depth limit at {ancestor}"
+            ));
+        }
+        let is_ancestor = git::succeeds(
+            self.root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                child_head,
+            ],
+        )
+        .unwrap_or(false);
+        if !is_ancestor {
+            return Err(format!("{ancestor} is not an ancestor of {child_head}"));
+        }
+        let (records, host, key) = (self.records, self.host, self.key);
+        let record_entry = self.read.entry(ancestor.to_owned()).or_insert_with(|| {
+            runs::read_for_host_or_legacy(records, ancestor, host, key)
+                .map_err(|error| format!("{error:#}"))
+        });
+        let (record_host, record_closed, hit_outcome) = {
+            let record = record_entry.as_ref().map_err(Clone::clone)?;
+            (
+                record.host.clone(),
+                record.closed,
+                record.units.get(unit).cloned(),
+            )
+        };
+        if record_host != self.host {
+            return Err(format!(
+                "the record of {} belongs to another host fingerprint",
+                short(ancestor)
+            ));
+        }
+        if !record_closed {
+            return Err(format!("the record of {} is unclosed", short(ancestor)));
+        }
+        let Some(hit) = hit_outcome else {
+            return Err(format!(
+                "the record of {} has no result for {unit}",
+                short(ancestor)
+            ));
+        };
+        if !hit.status.is_pass() {
+            return Err(format!(
+                "the record of {} recorded {} for {unit} (only pass may back a scoped run)",
+                short(ancestor),
+                hit.status.as_str()
+            ));
+        }
+        if hit.by == Layer::Hosted {
+            return Err(format!(
+                "the record of {} carried a hosted {unit} result (only same-host local passes may back a scoped run)",
+                short(ancestor)
+            ));
+        }
+        if super::plan::past_max_age(now, hit.at) {
+            return Err(format!(
+                "the green result of {unit} on {} is older than a day",
+                short(ancestor)
+            ));
+        }
+        let hit_tree = git::line(
+            self.root,
+            &["rev-parse", "--verify", &format!("{}^{{tree}}", hit.origin)],
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        if hit_tree != hit.tree {
+            return Err(format!(
+                "the tree of {} is {hit_tree}, not {}",
+                short(&hit.origin),
+                hit.tree
+            ));
+        }
+        origins.insert(ancestor.to_owned());
+        if hit.origin != ancestor {
+            self.holds(ancestor, unit, &hit)?;
+            origins.insert(hit.origin.clone());
+        }
+        if let Some(prev_ancestor) = &hit.scoped_from {
+            self.verify_scoped_ancestor(&hit.origin, unit, prev_ancestor, now, visited, origins)?;
         }
         Ok(())
     }
@@ -684,7 +882,7 @@ fn parse_junit_outcomes(
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("reading JUnit XML {}", file.display()))?;
         let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
-        for case in junit::test_cases(runner, &text)
+        for case in junit::test_case_outcomes(runner, &text)
             .with_context(|| format!("parsing JUnit XML {}", file.display()))?
         {
             match case.ending {

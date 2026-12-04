@@ -2939,79 +2939,102 @@ impl PageDriver {
                 opening,
             )
             .await?;
-        let navigated = browser
-            .send(
-                Some(&session),
-                &page::NavigateParams {
-                    url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
-                    referrer: None,
-                    transition_type: None,
-                    frame_id: None,
-                    referrer_policy: None,
-                },
-                opening,
-            )
-            .await?;
-        if let Some(error_text) = navigated.error_text {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("relay auth priming navigation failed: {error_text}"),
-            ));
-        }
         let deadline = browser.deadlines.navigation.duration();
-        let probe = async {
-            let mut auth_answered = false;
-            while let Some(event) = events.next().await {
-                if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
-                    browser
-                        .send(
-                            Some(&session),
-                            &fetch::ContinueRequestParams {
-                                request_id: paused.request_id,
-                                url: None,
-                                method: None,
-                                post_data: None,
-                                headers: None,
-                                intercept_response: None,
-                            },
-                            opening,
-                        )
-                        .await?;
-                } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
-                    browser
-                        .send(
-                            Some(&session),
-                            &fetch::ContinueWithAuthParams {
-                                request_id: required.request_id,
-                                auth_challenge_response: fetch::AuthChallengeResponse {
-                                    response:
-                                        fetch::AuthChallengeResponseResponse::ProvideCredentials,
-                                    username: Some(username.to_owned()),
-                                    password: Some(password.to_owned()),
-                                },
-                            },
-                            opening,
-                        )
-                        .await?;
-                    auth_answered = true;
-                } else if auth_answered
-                    && (event.read::<page::LoadEventFiredEvent>().is_some()
-                        || event.read::<page::FrameStoppedLoadingEvent>().is_some())
-                {
-                    return Ok(());
-                }
+        let navigate = async {
+            let navigated = browser
+                .send(
+                    Some(&session),
+                    &page::NavigateParams {
+                        url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
+                        referrer: None,
+                        transition_type: None,
+                        frame_id: None,
+                        referrer_policy: None,
+                    },
+                    opening,
+                )
+                .await?;
+            if let Some(error_text) = navigated.error_text {
+                return Err(CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("relay auth priming navigation failed: {error_text}"),
+                ));
             }
-            Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                "relay auth priming event stream ended before authentication completed",
-            ))
+            Ok(())
         };
-        tokio::time::timeout(deadline, probe).await.map_err(|_| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                "relay auth priming timed out waiting for authentication",
-            )
-        })?
+        let probe = Self::handle_relay_auth_probe_events(
+            browser,
+            &session,
+            &mut events,
+            username,
+            password,
+            opening,
+        );
+        let ((), ()) = tokio::time::timeout(deadline, async { tokio::try_join!(navigate, probe) })
+            .await
+            .map_err(|_| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    "relay auth priming timed out waiting for authentication",
+                )
+            })??;
+        Ok(())
+    }
+
+    /// Drives the `Fetch` pause/auth events of [`Self::run_relay_auth_probe`]
+    /// until credentials are provided and the probe navigation stops loading.
+    async fn handle_relay_auth_probe_events(
+        browser: &Browser,
+        session: &TargetSession,
+        events: &mut Subscription,
+        username: &str,
+        password: &str,
+        opening: &Call,
+    ) -> Result<(), CallError> {
+        let mut auth_answered = false;
+        while let Some(event) = events.next().await {
+            if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
+                browser
+                    .send(
+                        Some(session),
+                        &fetch::ContinueRequestParams {
+                            request_id: paused.request_id,
+                            url: None,
+                            method: None,
+                            post_data: None,
+                            headers: None,
+                            intercept_response: None,
+                        },
+                        opening,
+                    )
+                    .await?;
+            } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
+                browser
+                    .send(
+                        Some(session),
+                        &fetch::ContinueWithAuthParams {
+                            request_id: required.request_id,
+                            auth_challenge_response: fetch::AuthChallengeResponse {
+                                response: fetch::AuthChallengeResponseResponse::ProvideCredentials,
+                                username: Some(username.to_owned()),
+                                password: Some(password.to_owned()),
+                            },
+                        },
+                        opening,
+                    )
+                    .await?;
+                auth_answered = true;
+            } else if auth_answered
+                && (event.read::<page::LoadEventFiredEvent>().is_some()
+                    || event.read::<page::FrameStoppedLoadingEvent>().is_some())
+            {
+                return Ok(());
+            }
+        }
+        Err(CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            "relay auth priming event stream ended before authentication completed",
+        ))
     }
 
     /// The credentials the engine answers the browser's proxy's 407 with:

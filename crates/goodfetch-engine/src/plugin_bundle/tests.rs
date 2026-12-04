@@ -293,6 +293,22 @@ proptest! {
     }
 }
 
+/// An empty archive unpacks cleanly as an empty bundle without writing beside
+/// its folder, and its fuzz target accepts empty input under a writable
+/// temporary folder.
+///
+/// Covers: story:7-81
+#[test]
+fn an_empty_archive_unpacks_as_empty_bundle() {
+    let (_outer, into) = folders();
+
+    let result = unpack(b"".as_slice(), Compression::None, &into);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+    fuzz_plugin_bundle(b"");
+}
+
 goodfetch_test_support::fuzz_replay!(
     crate::plugin_bundle::fuzz_plugin_bundle,
     "fuzz/plugin_bundle"

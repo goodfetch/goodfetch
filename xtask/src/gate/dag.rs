@@ -20,14 +20,17 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::budget::derive_runner_grants;
+use super::budget::{derive_docs_browser_concurrency, derive_runner_grants};
+use super::plan::{StepScope, StepScopeKind, is_valid_commit_sha};
 use super::steps::{Kind, Stage, Step};
 
 /// Minimum allocated core budget required before Vitest and/or pytest are
 /// permitted to overlap with Playwright (`S4`, owner decision `P15`, spec
-/// `#4312` / `#4333`). Below this threshold the three non-Rust runners execute
-/// strictly serially at their full per-runner grants.
-pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 20;
+/// `#4312` / `#4333`; adjusted `20 -> 12` in Spec H-C / `H7-T2` so T2 still
+/// overlaps cleanly under co-tenant budgets of 12–19 cores). Below this
+/// threshold the three non-Rust runners execute strictly serially at their full
+/// per-runner grants.
+pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 12;
 
 /// Exclusive lock tokens guarding shared mutable workspaces or whole-host
 /// execution barriers.
@@ -280,6 +283,14 @@ pub(crate) fn step_demand(
             }
         }
         Kind::Step => {
+            if matches!(Step::from_name(name), Some(Step::DocsSiteAxe)) {
+                let grants = derive_runner_grants(total_cpu, total_memory_gib);
+                return ResourceDemand {
+                    cpu_tokens: grants.docs_axe_concurrency.max(2).min(total_cpu),
+                    memory_gib_tokens: (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                    exclusive: None,
+                };
+            }
             let heavy = matches!(
                 Step::from_name(name),
                 Some(
@@ -339,10 +350,19 @@ pub(crate) fn build_dag(
         let mut depends_on = Vec::new();
         match entry.kind {
             Kind::Step => {
-                if let Some(prev) = last_host_by_stage.get(&entry.stage) {
-                    depends_on.push(prev.clone());
+                if entry.name == Step::DocsSiteAxe.name() {
+                    if entries
+                        .iter()
+                        .any(|other| other.name == Step::DocsSiteBuild.name())
+                    {
+                        depends_on.push(Step::DocsSiteBuild.name().to_owned());
+                    }
+                } else {
+                    if let Some(prev) = last_host_by_stage.get(&entry.stage) {
+                        depends_on.push(prev.clone());
+                    }
+                    last_host_by_stage.insert(entry.stage, entry.name.clone());
                 }
-                last_host_by_stage.insert(entry.stage, entry.name.clone());
             }
             Kind::Beside => {}
             Kind::After => {
@@ -388,23 +408,36 @@ pub(crate) struct NonRustGrants {
 /// non-Rust DAG units:
 /// - Below [`NON_RUST_OVERLAP_MIN_CORES`], runners serialize and each receives
 ///   its full [`derive_runner_grants`] worker count.
-/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], Playwright keeps its full
-///   grant while Vitest and pytest cap at `min(full, budget_cores - pw)` so
-///   concurrent Playwright + sibling grants never exceed `budget_cores`.
+/// - At or above [`NON_RUST_OVERLAP_MIN_CORES`], all three runners are sized to
+///   fit concurrently inside `budget_cores` (`pw + vitest + pytest <= cores`,
+///   e.g. `pw=6, vitest=9, pytest=9` on a 24-core budget) so pytest starts
+///   immediately at `t=0` alongside sharded Playwright and Vitest (`#4382`).
 pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64) -> NonRustGrants {
     let cores = budget_cores.max(1);
     let mem = budget_memory_gib.max(1);
     let full = derive_runner_grants(cores, mem);
     let overlap = cores >= NON_RUST_OVERLAP_MIN_CORES;
-    let playwright_workers = full.playwright_workers;
-    let (vitest_workers, pytest_workers) = if overlap {
-        let sibling_headroom = cores.saturating_sub(playwright_workers).max(2);
-        (
-            full.vitest_workers.min(sibling_headroom),
-            full.pytest_workers.min(sibling_headroom),
-        )
+    let (
+        playwright_workers,
+        vitest_workers,
+        pytest_workers,
+        docs_page_concurrency,
+        docs_axe_concurrency,
+    ) = if overlap {
+        let pw = (cores / 4).clamp(2, full.playwright_workers);
+        let sibling_headroom = (cores.saturating_sub(pw) / 2).max(2);
+        let vt = full.vitest_workers.min(sibling_headroom);
+        let py = full.pytest_workers.min(sibling_headroom);
+        let (page_conc, axe_conc) = derive_docs_browser_concurrency(pw, mem);
+        (pw, vt, py, page_conc, axe_conc)
     } else {
-        (full.vitest_workers, full.pytest_workers)
+        (
+            full.playwright_workers,
+            full.vitest_workers,
+            full.pytest_workers,
+            full.docs_page_concurrency,
+            full.docs_axe_concurrency,
+        )
     };
     let playwright_memory_gib = u64::try_from(playwright_workers)
         .unwrap_or(16)
@@ -422,8 +455,8 @@ pub(crate) fn derive_non_rust_grants(budget_cores: usize, budget_memory_gib: u64
     NonRustGrants {
         overlap,
         playwright_workers,
-        docs_page_concurrency: full.docs_page_concurrency,
-        docs_axe_concurrency: full.docs_axe_concurrency,
+        docs_page_concurrency,
+        docs_axe_concurrency,
         vitest_workers,
         pytest_workers,
         playwright_memory_gib,
@@ -817,6 +850,7 @@ pub(crate) struct StepExecutionRequest {
     pub(crate) planned_head: String,
     pub(crate) perf_base: Option<String>,
     pub(crate) earned_file: Option<String>,
+    pub(crate) scope: Option<StepScope>,
 }
 
 /// Why a step halted remaining gate execution (`E2` dirty worktree vs `t2` circuit breaker).
@@ -1021,17 +1055,105 @@ fn resolve_part_members(
         members.extend(listed.split_whitespace().map(str::to_owned));
     } else {
         let unowned = plan.require("unowned").map_err(FatalGateError::from)?;
-        for member in listed.split_whitespace() {
-            if member == ":unowned" {
-                if unowned != "-" {
-                    members.extend(unowned.split_whitespace().map(str::to_owned));
-                }
-            } else {
-                members.push(member.to_owned());
-            }
-        }
+        members = expand_plan_members(listed, unowned);
     }
     Ok((StepAction::Part, members, None))
+}
+
+fn expand_plan_members(listed: &str, unowned: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    for member in listed.split_whitespace() {
+        if member == "-" {
+            continue;
+        }
+        if member == ":unowned" {
+            if unowned != "-" {
+                members.extend(unowned.split_whitespace().map(str::to_owned));
+            }
+        } else {
+            members.push(member.to_owned());
+        }
+    }
+    members
+}
+
+fn parse_plan_words(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .filter(|word| *word != "-")
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn parse_step_scope(step_name: &str, plan: &KeyValues) -> Option<StepScope> {
+    let ancestor = plan.optional(&format!("{step_name}.scope.ancestor"))?;
+    if !is_valid_commit_sha(ancestor) {
+        return None;
+    }
+    let ancestor_at: u64 = plan
+        .optional(&format!("{step_name}.scope.ancestor_at"))?
+        .parse()
+        .ok()?;
+    let kind = match step_name {
+        "cross-compile" => {
+            let packages: BTreeSet<String> =
+                parse_plan_words(plan.optional("cross-compile.scope.packages")?)
+                    .into_iter()
+                    .collect();
+            if packages.is_empty() {
+                return None;
+            }
+            let features = plan
+                .optional("cross-compile.scope.features")
+                .map(parse_plan_words)
+                .unwrap_or_default();
+            let skip_benches_examples =
+                plan.optional("cross-compile.scope.skip_benches_examples") == Some("true");
+            StepScopeKind::CrossCompile {
+                packages,
+                features,
+                skip_benches_examples,
+            }
+        }
+        "lint" => {
+            let clippy_mode = plan.optional("lint.scope.clippy_mode")?;
+            let clippy_crates = match clippy_mode {
+                "workspace" => None,
+                "skip" => Some(BTreeSet::new()),
+                "crates" => {
+                    let crates: BTreeSet<String> =
+                        parse_plan_words(plan.optional("lint.scope.clippy_crates")?)
+                            .into_iter()
+                            .collect();
+                    if crates.is_empty() {
+                        return None;
+                    }
+                    Some(crates)
+                }
+                _ => return None,
+            };
+            let clippy_features = plan
+                .optional("lint.scope.clippy_features")
+                .map(parse_plan_words)
+                .unwrap_or_default();
+            let skip_clippy_excluded =
+                plan.optional("lint.scope.skip_clippy_excluded") == Some("true");
+            let skip_codegen = plan.optional("lint.scope.skip_codegen") == Some("true");
+            let skip_compat = plan.optional("lint.scope.skip_compat") == Some("true");
+            StepScopeKind::Lint {
+                clippy_crates,
+                clippy_features,
+                skip_clippy_excluded,
+                skip_codegen,
+                skip_compat,
+            }
+        }
+        _ => return None,
+    };
+    Some(StepScope {
+        ancestor: ancestor.to_owned(),
+        ancestor_at,
+        kind,
+    })
 }
 
 struct SchedulerState<'a> {
@@ -1067,8 +1189,11 @@ impl<'a> SchedulerState<'a> {
         let all_plan_members = config
             .plan
             .as_ref()
-            .and_then(|plan| plan.optional("members"))
-            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .and_then(|plan| {
+                let raw = plan.optional("members")?;
+                let unowned = plan.optional("unowned").unwrap_or("-");
+                Some(expand_plan_members(raw, unowned))
+            })
             .unwrap_or_default();
         let name_to_idx = nodes
             .iter()
@@ -1206,12 +1331,25 @@ impl<'a> SchedulerState<'a> {
         Ok(())
     }
 
+    fn admission_priority(node: &DagNode) -> u8 {
+        match (node.kind, node.demand.exclusive) {
+            // Critical-path host steps (`docs-site-build`, `t2-suite`, `pre-merge`, etc.)
+            // admit ahead of `Kind::Beside` formal steps (`tlc`/`miri`/`loom`) so formal
+            // checks never starve `t2-suite` of CPU tokens (`#4379`).
+            (Kind::Step, Some(ExclusiveToken::SharedCargoTarget)) => 0,
+            (Kind::Step, _) => 1,
+            (Kind::Beside, _) => 2,
+            (Kind::After, _) => 3,
+        }
+    }
+
     fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<bool, FatalGateError> {
         let mut admitted_any = false;
-        for i in 0..self.nodes.len() {
-            if self.states[i] != NodeState::Pending || self.nodes[i].stage != stage {
-                continue;
-            }
+        let mut candidates: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.states[i] == NodeState::Pending && self.nodes[i].stage == stage)
+            .collect();
+        candidates.sort_by_key(|&i| Self::admission_priority(&self.nodes[i]));
+        for i in candidates {
             let deps_done = self.nodes[i].depends_on.iter().all(|dep| {
                 self.name_to_idx
                     .get(dep.as_str())
@@ -1424,6 +1562,14 @@ impl<'a> SchedulerState<'a> {
             StepAction::Run => plan.optional("members").map(str::to_owned),
             _ => None,
         });
+        let scope = if action == StepAction::Run {
+            self.config
+                .plan
+                .as_ref()
+                .and_then(|plan| parse_step_scope(&self.nodes[idx].name, plan))
+        } else {
+            None
+        };
         let request = StepExecutionRequest {
             node: self.nodes[idx].clone(),
             action,
@@ -1434,6 +1580,7 @@ impl<'a> SchedulerState<'a> {
             planned_head: self.config.plan_header.planned_head.clone(),
             perf_base: self.config.plan_header.perf_base.clone(),
             earned_file: self.config.plan_header.earned_file.clone(),
+            scope,
         };
         let exec = Arc::clone(self.executor);
         let tx = self.tx.clone();
@@ -1487,6 +1634,116 @@ impl<'a> SchedulerState<'a> {
             interrupted_signal,
         }
     }
+
+    fn run(mut self) -> Result<DagSummary, FatalGateError> {
+        let mut active_stage: Option<Stage> = None;
+
+        loop {
+            if let Some(sig) = self.executor.stop_signal() {
+                return Ok(self.finish_on_signal(sig));
+            }
+
+            if self.dirty_halted.is_some() {
+                if self.running_count > 0 {
+                    if let Err(fatal) = self.wait_one_completion() {
+                        self.abort_running();
+                        return Err(fatal);
+                    }
+                    continue;
+                }
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                break;
+            }
+
+            let next_stage = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.states[*i] != NodeState::Done)
+                .map(|(_, n)| n.stage)
+                .min();
+
+            let Some(stage) = next_stage else {
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                break;
+            };
+
+            if let Some(prev_stage) = active_stage
+                && stage != prev_stage
+            {
+                if self.running_count > 0 {
+                    if let Err(fatal) = self.wait_one_completion() {
+                        self.abort_running();
+                        return Err(fatal);
+                    }
+                    continue;
+                }
+                if let Err(fatal) = self.flush_deferred_beside() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+                if self.config.fail_fast && !self.red.is_empty() {
+                    self.halt_remaining_stages(prev_stage, stage);
+                    break;
+                }
+            }
+            active_stage = Some(stage);
+
+            let only_after_left = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| n.stage == stage && self.states[*i] != NodeState::Done)
+                .all(|(_, n)| n.kind == Kind::After);
+            if only_after_left
+                && self.running_count == 0
+                && !self.deferred_beside.is_empty()
+                && let Err(fatal) = self.flush_deferred_beside()
+            {
+                self.abort_running();
+                return Err(fatal);
+            }
+
+            let admitted_any = match self.admit_ready_in_stage(stage) {
+                Ok(admitted) => admitted,
+                Err(fatal) => {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+            };
+
+            if self.running_count > 0 {
+                if let Err(fatal) = self.wait_one_completion() {
+                    self.abort_running();
+                    return Err(fatal);
+                }
+            } else if !admitted_any {
+                if self
+                    .pool
+                    .lock()
+                    .expect("invariant: token pool lock not poisoned")
+                    .has_used_compute()
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                self.abort_running();
+                return Err(FatalGateError {
+                    exit_code: 1,
+                    message: "gate step DAG deadlocked: no pending step could be admitted"
+                        .to_owned(),
+                });
+            }
+        }
+
+        Ok(self.take_summary(None))
+    }
 }
 
 fn outcome_from_execution(
@@ -1538,111 +1795,7 @@ pub(crate) fn schedule_dag_with_pool(
     executor: &Arc<dyn StepExecutor>,
     pool: Arc<Mutex<TokenPool>>,
 ) -> Result<DagSummary, FatalGateError> {
-    let mut scheduler = SchedulerState::new(nodes, config, executor, pool);
-    let mut active_stage: Option<Stage> = None;
-
-    loop {
-        if let Some(sig) = executor.stop_signal() {
-            return Ok(scheduler.finish_on_signal(sig));
-        }
-
-        if scheduler.dirty_halted.is_some() {
-            if scheduler.running_count > 0 {
-                if let Err(fatal) = scheduler.wait_one_completion() {
-                    scheduler.abort_running();
-                    return Err(fatal);
-                }
-                continue;
-            }
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            break;
-        }
-
-        let next_stage = nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| scheduler.states[*i] != NodeState::Done)
-            .map(|(_, n)| n.stage)
-            .min();
-
-        let Some(stage) = next_stage else {
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            break;
-        };
-
-        if let Some(prev_stage) = active_stage
-            && stage != prev_stage
-        {
-            if scheduler.running_count > 0 {
-                if let Err(fatal) = scheduler.wait_one_completion() {
-                    scheduler.abort_running();
-                    return Err(fatal);
-                }
-                continue;
-            }
-            if let Err(fatal) = scheduler.flush_deferred_beside() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-            if config.fail_fast && !scheduler.red.is_empty() {
-                scheduler.halt_remaining_stages(prev_stage, stage);
-                break;
-            }
-        }
-        active_stage = Some(stage);
-
-        let only_after_left = nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, n)| n.stage == stage && scheduler.states[*i] != NodeState::Done)
-            .all(|(_, n)| n.kind == Kind::After);
-        if only_after_left
-            && scheduler.running_count == 0
-            && !scheduler.deferred_beside.is_empty()
-            && let Err(fatal) = scheduler.flush_deferred_beside()
-        {
-            scheduler.abort_running();
-            return Err(fatal);
-        }
-
-        let admitted_any = match scheduler.admit_ready_in_stage(stage) {
-            Ok(admitted) => admitted,
-            Err(fatal) => {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-        };
-
-        if scheduler.running_count > 0 {
-            if let Err(fatal) = scheduler.wait_one_completion() {
-                scheduler.abort_running();
-                return Err(fatal);
-            }
-        } else if !admitted_any {
-            if scheduler
-                .pool
-                .lock()
-                .expect("invariant: token pool lock not poisoned")
-                .has_used_compute()
-            {
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            scheduler.abort_running();
-            return Err(FatalGateError {
-                exit_code: 1,
-                message: "gate step DAG deadlocked: no pending step could be admitted".to_owned(),
-            });
-        }
-    }
-
-    Ok(scheduler.take_summary(None))
+    SchedulerState::new(nodes, config, executor, pool).run()
 }
 
 #[cfg(test)]
@@ -2178,10 +2331,16 @@ smoke-journeys.action=run\n";
     #[test]
     fn non_rust_dag_overlaps_with_playwright_at_twenty_or_more_cores_within_budget() {
         for (cores, mem, expected_pw, expected_vitest, expected_pytest) in [
-            (20usize, 45u64, 10usize, 10usize, 10usize),
-            (24, 64, 12, 12, 12),
-            (28, 107, 14, 12, 12),
+            (12usize, 45u64, 3usize, 4usize, 4usize),
+            (16, 45, 4, 6, 6),
+            (20, 45, 5, 7, 7),
+            (24, 64, 6, 9, 9),
+            (28, 107, 7, 10, 10),
         ] {
+            assert!(
+                expected_pw + expected_vitest + expected_pytest <= cores,
+                "combined overlap grants exceed {cores} cores"
+            );
             let nodes = super::build_non_rust_dag(
                 "t2",
                 cores,
@@ -2204,7 +2363,12 @@ smoke-journeys.action=run\n";
             assert_eq!(summary.red, [], "cores={cores} mem={mem}");
             assert!(
                 fake.playwright_overlap_detected.load(Ordering::SeqCst),
-                "expected Vitest and/or pytest to overlap with Playwright at {cores} cores"
+                "expected Vitest and pytest to overlap with Playwright at {cores} cores"
+            );
+            assert_eq!(
+                fake.peak_total.load(Ordering::SeqCst),
+                3,
+                "expected Playwright, Vitest, and pytest to all run concurrently at {cores} cores"
             );
             assert!(
                 fake.peak_cpu.load(Ordering::SeqCst) <= cores,
@@ -2230,14 +2394,18 @@ smoke-journeys.action=run\n";
                 expected_pytest.to_string()
             );
         }
+    }
 
-        // Tight RAM container at >= 20 cores must still respect memory token budget.
+    #[test]
+    fn non_rust_dag_respects_tight_ram_token_caps() {
+        // Tight RAM container (8 GiB at 24 cores: pw=6 GiB + vitest=5 GiB > 8 GiB)
+        // must still respect memory token budget and prevent Playwright overlap.
         let low_ram_nodes =
-            super::build_non_rust_dag("t2", 24, 12, None, false, &super::NonRustScope::ShuffledAll);
+            super::build_non_rust_dag("t2", 24, 8, None, false, &super::NonRustScope::ShuffledAll);
         let low_ram_fake = Arc::new(FakeExecutor::new(15));
         let low_ram_cfg = SchedulerConfig {
             total_cpu: 24,
-            total_memory_gib: 12,
+            total_memory_gib: 8,
             fail_fast: true,
             only: None,
             plan: None,
@@ -2249,23 +2417,55 @@ smoke-journeys.action=run\n";
             schedule_dag(&low_ram_nodes, &low_ram_cfg, &low_ram_exec).expect("low-ram dag runs");
         assert_eq!(low_ram_summary.red, []);
         assert!(
-            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
-            "low-RAM peak mem {} exceeded 12 GiB",
+            low_ram_fake.peak_mem.load(Ordering::SeqCst) <= 8,
+            "low-RAM peak mem {} exceeded 8 GiB",
             low_ram_fake.peak_mem.load(Ordering::SeqCst)
         );
         assert!(
             !low_ram_fake
                 .playwright_overlap_detected
                 .load(Ordering::SeqCst),
-            "Playwright must not overlap when combined memory tokens exceed 12 GiB"
+            "Playwright must not overlap when combined memory tokens exceed 8 GiB"
+        );
+
+        // Medium RAM container (12 GiB at 24 cores: pw=6 + vitest=5 = 11 <= 12,
+        // but all 3 = 16 > 12) must cap concurrency to respect 12 GiB.
+        let med_ram_nodes =
+            super::build_non_rust_dag("t2", 24, 12, None, false, &super::NonRustScope::ShuffledAll);
+        let med_ram_fake = Arc::new(FakeExecutor::new(15));
+        let med_ram_cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 12,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let med_ram_exec: Arc<dyn StepExecutor> =
+            Arc::clone(&med_ram_fake) as Arc<dyn StepExecutor>;
+        let med_ram_summary =
+            schedule_dag(&med_ram_nodes, &med_ram_cfg, &med_ram_exec).expect("med-ram dag runs");
+        assert_eq!(med_ram_summary.red, []);
+        assert!(
+            med_ram_fake.peak_mem.load(Ordering::SeqCst) <= 12,
+            "med-RAM peak mem {} exceeded 12 GiB",
+            med_ram_fake.peak_mem.load(Ordering::SeqCst)
+        );
+        assert!(
+            med_ram_fake.peak_total.load(Ordering::SeqCst) <= 2,
+            "all 3 runners must not overlap simultaneously at 12 GiB"
         );
     }
 
     #[test]
     fn non_rust_dag_serializes_at_full_grants_below_twenty_cores() {
-        for (cores, expected_pw, expected_vitest, expected_pytest) in
-            [(12usize, 6usize, 8usize, 8usize), (19, 9, 12, 12)]
-        {
+        for cores in [8usize, 11] {
+            let full = derive_runner_grants(cores, 45);
+            let (expected_pw, expected_vitest, expected_pytest) = (
+                full.playwright_workers,
+                full.vitest_workers,
+                full.pytest_workers,
+            );
             let nodes = super::build_non_rust_dag(
                 "t2",
                 cores,
@@ -2293,7 +2493,7 @@ smoke-journeys.action=run\n";
             );
             assert!(
                 !fake.playwright_overlap_detected.load(Ordering::SeqCst),
-                "Playwright must never overlap below 20 cores ({cores})"
+                "Playwright must never overlap below NON_RUST_OVERLAP_MIN_CORES ({cores})"
             );
             assert_eq!(
                 *fake.started_order.lock().unwrap(),
@@ -2317,8 +2517,24 @@ smoke-journeys.action=run\n";
     }
 
     #[test]
+    fn non_rust_dag_overlap_boundary_at_twelve_and_eleven_cores() {
+        let overlap_grants = super::derive_non_rust_grants(12, 45);
+        assert!(overlap_grants.overlap, "12 cores must allow overlap");
+        assert!(
+            overlap_grants.playwright_workers
+                + overlap_grants.vitest_workers
+                + overlap_grants.pytest_workers
+                <= 12,
+            "12-core overlap grants must fit within budget: {overlap_grants:?}"
+        );
+
+        let serial_grants = super::derive_non_rust_grants(11, 45);
+        assert!(!serial_grants.overlap, "11 cores must remain serial");
+    }
+
+    #[test]
     fn non_rust_single_unit_failure_is_isolated_with_junit_and_never_masked() {
-        for cores in [12usize, 24] {
+        for cores in [11usize, 12, 24] {
             for (failing, exit_code, expected_junit) in [
                 ("vitest", 1, "target/junit/vitest.xml"),
                 ("playwright", 2, "target/junit/playwright.xml"),
@@ -2762,7 +2978,7 @@ smoke-journeys.action=run\n";
         assert_eq!(empty_nodes[0].depends_on, Vec::<String>::new());
         assert_eq!(empty_nodes[0].skip_if_failed, Vec::<String>::new());
 
-        // TS-only subset below 20 cores: only vitest -> playwright -> docs-samples-check,
+        // TS-only subset below NON_RUST_OVERLAP_MIN_CORES: only vitest -> playwright -> docs-samples-check,
         // without `--shuffled-all` and without pytest.
         let ts_only = super::NonRustScope::Members {
             vitest: vec!["website".to_owned()],
@@ -2770,7 +2986,7 @@ smoke-journeys.action=run\n";
             pytest: Vec::new(),
         };
         assert!(ts_only.has_runners());
-        let serial_nodes = super::build_non_rust_dag("t2", 12, 45, None, false, &ts_only);
+        let serial_nodes = super::build_non_rust_dag("t2", 8, 45, None, false, &ts_only);
         let serial_names: Vec<&str> = serial_nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(
             serial_names,
@@ -2803,5 +3019,342 @@ smoke-journeys.action=run\n";
         assert_eq!(py_nodes[0].depends_on, Vec::<String>::new());
         assert_eq!(py_nodes[1].depends_on, vec!["pytest"]);
         assert_eq!(py_nodes[1].skip_if_failed, Vec::<String>::new());
+    }
+
+    #[test]
+    fn docs_site_axe_schedules_concurrently_with_t2_suite_after_docs_site_build() {
+        struct ConcurrentAxeAndT2Executor {
+            barrier: Arc<std::sync::Barrier>,
+            overlapped: std::sync::atomic::AtomicBool,
+            active_pair: std::sync::atomic::AtomicUsize,
+        }
+
+        impl StepExecutor for ConcurrentAxeAndT2Executor {
+            fn execute(
+                &self,
+                request: &StepExecutionRequest,
+            ) -> Result<RawExecutionResult, FatalGateError> {
+                if request.node.name == "docs-site-axe" || request.node.name == "t2-suite" {
+                    let prev = self.active_pair.fetch_add(1, Ordering::SeqCst);
+                    if prev >= 1 {
+                        self.overlapped.store(true, Ordering::SeqCst);
+                    }
+                    self.barrier.wait();
+                    self.active_pair.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(RawExecutionResult {
+                    raw_exit_status: 0,
+                    effective_status: 0,
+                    record_status: RecordStatus::Pass,
+                    elapsed_secs: 0,
+                    failure_class: FailureClass::None,
+                    log_path: None,
+                    junit_path: None,
+                    halt_kind: HaltKind::None,
+                    breaker_reason: None,
+                    record_evidence: Vec::new(),
+                    ran_test_step: true,
+                    interrupted: false,
+                })
+            }
+        }
+
+        let rendered = crate::gate::steps::render(crate::gate::steps::Form::T2);
+        let entries = parse_listing(&rendered).expect("parse T2 listing");
+        let nodes = build_dag(&entries, 24, 64);
+
+        let axe = nodes
+            .iter()
+            .find(|n| n.name == "docs-site-axe")
+            .expect("docs-site-axe node");
+        let t2 = nodes
+            .iter()
+            .find(|n| n.name == "t2-suite")
+            .expect("t2-suite node");
+
+        assert_eq!(
+            axe.depends_on,
+            vec!["docs-site-build".to_owned()],
+            "docs-site-axe should depend only on docs-site-build"
+        );
+        assert!(
+            axe.demand.exclusive.is_none(),
+            "docs-site-axe should not hold SharedCargoTarget"
+        );
+        assert!(
+            !t2.depends_on.iter().any(|dep| dep == "docs-site-axe"),
+            "t2-suite must not wait on docs-site-axe: {:?}",
+            t2.depends_on
+        );
+        assert!(
+            axe.demand.cpu_tokens + t2.demand.cpu_tokens <= 24
+                && axe.demand.memory_gib_tokens + t2.demand.memory_gib_tokens <= 64,
+            "docs-site-axe ({:?}) and t2-suite ({:?}) must fit concurrently in budget",
+            axe.demand,
+            t2.demand
+        );
+
+        // Prove actual concurrent execution in `schedule_dag` using a rendezvous barrier.
+        let subset: Vec<ListedStep> = entries
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.name.as_str(),
+                    "docs-site-build" | "docs-site-links" | "docs-site-axe" | "t2-suite"
+                )
+            })
+            .collect();
+        let sub_nodes = build_dag(&subset, 24, 64);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let exec_impl = Arc::new(ConcurrentAxeAndT2Executor {
+            barrier,
+            overlapped: std::sync::atomic::AtomicBool::new(false),
+            active_pair: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&sub_nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.overlapped.load(Ordering::SeqCst),
+            "docs-site-axe and t2-suite must execute concurrently"
+        );
+    }
+
+    fn ok_raw_result() -> RawExecutionResult {
+        RawExecutionResult {
+            raw_exit_status: 0,
+            effective_status: 0,
+            record_status: RecordStatus::Pass,
+            elapsed_secs: 0,
+            failure_class: FailureClass::None,
+            log_path: None,
+            junit_path: None,
+            halt_kind: HaltKind::None,
+            breaker_reason: None,
+            record_evidence: Vec::new(),
+            ran_test_step: false,
+            interrupted: false,
+        }
+    }
+
+    struct ConcurrentFormalAndT2Executor {
+        active_formal: AtomicUsize,
+        t2_started: AtomicBool,
+        all_three_active: AtomicBool,
+        gate_tx: Mutex<Vec<mpsc::Sender<()>>>,
+    }
+
+    impl StepExecutor for ConcurrentFormalAndT2Executor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            match request.node.name.as_str() {
+                "miri" | "loom" => {
+                    self.active_formal.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    self.gate_tx.lock().unwrap().push(tx);
+                    if self.t2_started.load(Ordering::SeqCst)
+                        && self.active_formal.load(Ordering::SeqCst) == 2
+                    {
+                        self.all_three_active.store(true, Ordering::SeqCst);
+                    }
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                    self.active_formal.fetch_sub(1, Ordering::SeqCst);
+                }
+                "t2-suite" => {
+                    self.t2_started.store(true, Ordering::SeqCst);
+                    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                    while std::time::Instant::now() < deadline {
+                        if self.active_formal.load(Ordering::SeqCst) == 2 {
+                            self.all_three_active.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    for tx in self.gate_tx.lock().unwrap().drain(..) {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    struct PriorityCheckExecutor {
+        started: Mutex<Vec<String>>,
+        release_beside: Mutex<Vec<mpsc::Sender<()>>>,
+        t2_admitted_while_beside_held: AtomicBool,
+    }
+
+    impl StepExecutor for PriorityCheckExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            self.started.lock().unwrap().push(request.node.name.clone());
+            if request.node.name == "t2-suite" {
+                self.t2_admitted_while_beside_held
+                    .store(true, Ordering::SeqCst);
+                for tx in self.release_beside.lock().unwrap().drain(..) {
+                    let _ = tx.send(());
+                }
+            } else {
+                let (tx, rx) = mpsc::channel();
+                self.release_beside.lock().unwrap().push(tx);
+                if !self.t2_admitted_while_beside_held.load(Ordering::SeqCst) {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                }
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    #[test]
+    fn miri_and_loom_do_not_starve_t2_suite_on_24_core_budget() {
+        let entries = vec![
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 45);
+        let miri = nodes.iter().find(|n| n.name == "miri").expect("miri node");
+        let loom = nodes.iter().find(|n| n.name == "loom").expect("loom node");
+        let t2 = nodes
+            .iter()
+            .find(|n| n.name == "t2-suite")
+            .expect("t2-suite node");
+        assert_eq!(miri.demand.cpu_tokens, 6);
+        assert_eq!(loom.demand.cpu_tokens, 6);
+        assert_eq!(t2.demand.cpu_tokens, 12);
+        assert!(
+            miri.demand.cpu_tokens + loom.demand.cpu_tokens + t2.demand.cpu_tokens <= 24,
+            "miri + loom + t2-suite must fit concurrently on a 24-core budget"
+        );
+
+        let exec_impl = Arc::new(ConcurrentFormalAndT2Executor {
+            active_formal: AtomicUsize::new(0),
+            t2_started: AtomicBool::new(false),
+            all_three_active: AtomicBool::new(false),
+            gate_tx: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.all_three_active.load(Ordering::SeqCst),
+            "miri, loom, and t2-suite must execute concurrently without token starvation"
+        );
+    }
+
+    #[test]
+    fn critical_path_t2_suite_is_admitted_ahead_of_beside_formal_steps() {
+        // tlc (12) + miri (6) + loom (6) = 24 CPU; without priority, beside steps
+        // listed ahead of t2-suite in Step::ALL would consume all 24 cores and
+        // starve t2-suite until one completes.
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 45);
+        let exec_impl = Arc::new(PriorityCheckExecutor {
+            started: Mutex::new(Vec::new()),
+            release_beside: Mutex::new(Vec::new()),
+            t2_admitted_while_beside_held: AtomicBool::new(false),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 45,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        let started = exec_impl.started.lock().unwrap();
+        let t2_pos = started
+            .iter()
+            .position(|name| name == "t2-suite")
+            .expect("t2-suite started");
+        let loom_pos = started
+            .iter()
+            .position(|name| name == "loom")
+            .expect("loom started");
+        assert!(
+            t2_pos < loom_pos,
+            "t2-suite must be admitted before loom does; started order: {started:?}"
+        );
+    }
+
+    #[test]
+    fn expand_plan_members_replaces_synthetic_unowned_placeholder() {
+        assert_eq!(
+            super::expand_plan_members(":unowned xtask goodfetch-engine", "-"),
+            vec!["xtask".to_owned(), "goodfetch-engine".to_owned()]
+        );
+        assert_eq!(
+            super::expand_plan_members(":unowned xtask", "conformance/mcp/tests/a.test.ts"),
+            vec![
+                "conformance/mcp/tests/a.test.ts".to_owned(),
+                "xtask".to_owned()
+            ]
+        );
     }
 }

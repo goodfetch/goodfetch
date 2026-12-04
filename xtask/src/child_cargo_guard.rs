@@ -60,7 +60,10 @@ fn should_scan(path: &str) -> bool {
     if SANCTIONED_LAUNCHERS.contains(&path) {
         return false;
     }
-    if path.contains("/generated/") || path.contains("/tests/it/fixtures/") {
+    if path.contains("/generated/")
+        || path.contains("/tests/it/fixtures/")
+        || path.contains("/tests/fixtures/")
+    {
         return false;
     }
     // Scan all of `crates/` (including inline `#[cfg(test)]` modules and

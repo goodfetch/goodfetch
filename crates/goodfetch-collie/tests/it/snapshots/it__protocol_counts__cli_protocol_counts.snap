@@ -3,43 +3,43 @@ source: crates/goodfetch-collie/tests/it/protocol_counts.rs
 expression: snapshot
 ---
 config explain
-1 x sent request hello, 223 bytes
-2 x received response, 1493 bytes
-1 x sent request config.explain, 101 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=324 received_bytes=1493
+1 x sent request hello
+2 x received response
+1 x sent request config.explain
+totals: sent_requests=2 received_answers=2 received_events=0
 
 run start
-1 x sent request hello, 223 bytes
-2 x received response, 1227 bytes
-1 x sent request run.start, 75 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=298 received_bytes=1227
+1 x sent request hello
+2 x received response
+1 x sent request run.start
+totals: sent_requests=2 received_answers=2 received_events=0
 
 run new-session
-1 x sent request hello, 223 bytes
-2 x received response, 1183 bytes
-1 x sent request run.new_session, 81 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=304 received_bytes=1183
+1 x sent request hello
+2 x received response
+1 x sent request run.new_session
+totals: sent_requests=2 received_answers=2 received_events=0
 
 session new-page
-1 x sent request hello, 223 bytes
-2 x received response, 1202 bytes
-1 x sent request session.new_page, 96 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=319 received_bytes=1202
+1 x sent request hello
+2 x received response
+1 x sent request session.new_page
+totals: sent_requests=2 received_answers=2 received_events=0
 
 page goto
-1 x sent request hello, 223 bytes
-2 x received response, 1459 bytes
-1 x sent request page.goto, 128 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=351 received_bytes=1459
+1 x sent request hello
+2 x received response
+1 x sent request page.goto
+totals: sent_requests=2 received_answers=2 received_events=0
 
 page formats (text)
-1 x sent request hello, 223 bytes
-2 x received response, 1363 bytes
-1 x sent request page.formats, 102 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=325 received_bytes=1363
+1 x sent request hello
+2 x received response
+1 x sent request page.formats
+totals: sent_requests=2 received_answers=2 received_events=0
 
 run finish
-1 x sent request hello, 223 bytes
-2 x received response, 151723 bytes
-1 x sent request run.finish, 76 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=299 received_bytes=151723
+1 x sent request hello
+2 x received response
+1 x sent request run.finish
+totals: sent_requests=2 received_answers=2 received_events=0

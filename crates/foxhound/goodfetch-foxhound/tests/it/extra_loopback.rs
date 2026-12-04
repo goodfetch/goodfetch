@@ -114,7 +114,7 @@ fn answer(inside: &mut Inside<'_>, params: &Value, blocked: &[&str]) -> Value {
 /// site from another address. Growth is `eager`, so each page, drawn while
 /// no other is in flight, opens a Session of its own.
 ///
-/// Covers: story:4-108, row:SA-25, story:4-44
+/// Covers: story:4-108, row:SA-25, story:4-44, story:4-47
 #[test]
 fn a_crawl_reaches_the_site_from_its_sessions_local_addresses() {
     let env = TestEnv::new();
@@ -296,23 +296,50 @@ fn a_run_that_sets_a_proxy_reaches_the_site_only_through_it_a_replacement_from_a
             .map(|(_, left)| *left)
             .collect()
     };
-    // The first Session read robots.txt before its page, which the block
-    // retired it on; the other two pages went to its replacement, opened
-    // on demand and kept, on a sticky session of its own (#2178).
+    // The first Session read robots.txt before `/consistency/1`, which the
+    // block retired it on; under ADR 0128 (`4f0377e5f0`) `/consistency/1` is
+    // re-admitted on a replacement Session with a fresh sticky exit (also
+    // blocked, spending the single-kind rotation budget and exhausting the
+    // two `/30` local-address blocks), and `/consistency/2` and `/version`
+    // each leave through the proxy on fresh sticky Sessions. The Proving
+    // ground's `residential` proxy binds its three sticky exits to
+    // `127.0.0.6..=127.0.0.8`, disjoint from `egress.local_addresses`
+    // (`127.0.0.2..=127.0.0.4`).
     let left = pages.map(left_from);
+    let robots_txt = left_from("/robots.txt");
     let stickies: BTreeSet<Option<&str>> =
         left.iter().flatten().map(|(sticky, _)| *sticky).collect();
     let exits: BTreeSet<&str> = left.iter().flatten().map(|(_, exit)| *exit).collect();
+    let blocked_page_exits: BTreeSet<&str> = left[0].iter().map(|(_, exit)| *exit).collect();
+    let site_sources = every_source(&observations);
+    let local_addresses = BTreeSet::from([ip("127.0.0.2"), ip("127.0.0.3"), ip("127.0.0.4")]);
+    let site_requests = sources(&observations, |request| {
+        request.host.starts_with("access.test")
+    })
+    .len();
     assert_eq!(
         (
-            every_source(&observations),
+            site_sources.is_disjoint(&local_addresses),
+            site_sources,
+            site_requests,
             left.each_ref().map(BTreeSet::len),
-            left_from("/robots.txt") == left[0],
+            robots_txt.len() == 1 && robots_txt.is_subset(&left[0]),
+            blocked_page_exits.len(),
             stickies.len(),
             stickies.contains(&None),
             exits.len(),
         ),
-        (BTreeSet::from([ip("127.0.0.1")]), [1; 3], true, 2, false, 2),
+        (
+            true,
+            BTreeSet::from([ip("127.0.0.6"), ip("127.0.0.7"), ip("127.0.0.8")]),
+            relays.len(),
+            [2, 1, 1],
+            true,
+            2,
+            4,
+            false,
+            3,
+        ),
         "{report}\n{relays:?}"
     );
 }

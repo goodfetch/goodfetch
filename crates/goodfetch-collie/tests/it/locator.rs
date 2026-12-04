@@ -452,15 +452,19 @@ fn traced_counts(env: &TestEnv) -> BTreeMap<String, usize> {
 
 /// A click on a target with no animation or transition running checks and
 /// arms in one round trip into the guard's world, sends its three pointer
-/// events and disarms: no stability wait, no second check (ADR 0019's
-/// speed target). Live hiding and the Consent prompt runner's answering
-/// are off, and the Page check matches by URL alone, so that the Run trace
-/// holds the guard's commands beside block detection's one read of the
-/// document the `goto` reached (a world and a call, since a rule reads a
-/// 200 page's captcha widget), the wall test's start in it, which runs
-/// with the answering off, and the `goto`'s question to the runner whether
-/// its first pass there found a prompt to wait on (a world and a call
-/// each, ADR 0048): the reads of each document are no action's.
+/// events and disarms through the kept guard bundle handle: no stability
+/// wait, no second check (ADR 0019's speed target; ADR 0140 C3 #1893,
+/// C4-1 `4b84d7e691`, and C4-2 `4727180a3f`). Live hiding and the Consent
+/// prompt runner's answering are off, and the Page check matches by URL
+/// alone, so every isolated-world call on the document shares its single
+/// kept guard world (1 `Page.createIsolatedWorld` total, ADR 0140 C4-2)
+/// and the Run trace holds 6 `Runtime.callFunctionOn` calls total:
+/// (1) the Consent wall test's start (`consent::begin`, ADR 0048),
+/// (2) composed block detection + first-pass prompt check (`C4-1`
+/// `4b84d7e691`), (3) `persist_page_state`'s `localStorage` read after
+/// `goto` (`a1a3b4f1d3`), (4) guard check/arm, (5) guard disarm via the
+/// kept bundle handle (`C3` `8d3b435599`), and (6) `persist_page_state`'s
+/// `localStorage` read after `act` (`a1a3b4f1d3`).
 /// Covers: story:5-2, operation:locator.click
 #[test]
 fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
@@ -497,7 +501,7 @@ fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
             counts.get("Input.dispatchMouseEvent"),
             counts.get("Runtime.enable"),
         ),
-        (&json!({}), Some(&4), Some(&5), Some(&3), None),
+        (&json!({}), Some(&1), Some(&6), Some(&3), None),
         "{counts:?}"
     );
 }
@@ -1039,6 +1043,47 @@ fn locator_press_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
     fails_with_closed(&["locator", "press", "--key", "Enter"], mode);
 }
 
+/// All Playwright locator action and state-query CLI commands generated from
+/// the catalog reach the CLI and fail with `closed` on an unknown page.
+#[rstest]
+/// Covers: command:locator.blur
+#[case::blur(&["locator", "blur"])]
+/// Covers: command:locator.check
+#[case::check(&["locator", "check"])]
+/// Covers: command:locator.clear
+#[case::clear(&["locator", "clear"])]
+/// Covers: command:locator.dblclick
+#[case::dblclick(&["locator", "dblclick"])]
+/// Covers: command:locator.drag-to
+#[case::drag_to(&["locator", "drag-to", "--target", r##"{"page_id":"page-1","selector":"#dest"}"##])]
+/// Covers: command:locator.focus
+#[case::focus(&["locator", "focus"])]
+/// Covers: command:locator.hover
+#[case::hover(&["locator", "hover"])]
+/// Covers: command:locator.is-hidden
+#[case::is_hidden(&["locator", "is-hidden"])]
+/// Covers: command:locator.is-visible
+#[case::is_visible(&["locator", "is-visible"])]
+/// Covers: command:locator.press-sequentially
+#[case::press_sequentially(&["locator", "press-sequentially", "--text", "hi"])]
+/// Covers: command:locator.scroll-into-view-if-needed
+#[case::scroll_into_view_if_needed(&["locator", "scroll-into-view-if-needed"])]
+/// Covers: command:locator.select-option
+#[case::select_option(&["locator", "select-option", "--values", r#"{"value":"a"}"#])]
+/// Covers: command:locator.select-text
+#[case::select_text(&["locator", "select-text"])]
+/// Covers: command:locator.set-checked
+#[case::set_checked(&["locator", "set-checked", "--checked"])]
+/// Covers: command:locator.set-input-files
+#[case::set_input_files(&["locator", "set-input-files", "--files", r#"{"name":"a.txt","mime_type":"text/plain","content_base64":""}"#])]
+/// Covers: command:locator.tap
+#[case::tap(&["locator", "tap"])]
+/// Covers: command:locator.uncheck
+#[case::uncheck(&["locator", "uncheck"])]
+fn locator_commands_on_a_page_no_engine_holds_fail_with_closed(#[case] command: &[&str]) {
+    fails_with_closed(command, Mode::Attached);
+}
+
 /// Runs the locator command `command` in `mode` on a page no engine
 /// holds, and asserts that it fails with `closed`, naming its operation.
 fn fails_with_closed(command: &[&str], mode: Mode) {
@@ -1065,7 +1110,7 @@ fn fails_with_closed(command: &[&str], mode: Mode) {
         (
             Some(3),
             &json!("closed"),
-            &json!(format!("locator.{}", command[1]))
+            &json!(format!("locator.{}", command[1].replace('-', "_"))),
         )
     );
 }

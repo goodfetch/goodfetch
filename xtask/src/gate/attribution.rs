@@ -367,7 +367,7 @@ fn tally(paths: &[PathBuf]) -> Result<BTreeMap<Test, Runs>, String> {
     for file in files {
         let text = std::fs::read_to_string(&file)
             .map_err(|error| format!("{} could not be read: {error}", file.display()))?;
-        let cases = junit::test_cases("nextest", &text)
+        let cases = junit::test_case_outcomes("nextest", &text)
             .map_err(|error| format!("{} could not be read: {error:#}", file.display()))?;
         let declared = junit::declared_tests(&text)
             .map_err(|error| format!("{} could not be read: {error:#}", file.display()))?;

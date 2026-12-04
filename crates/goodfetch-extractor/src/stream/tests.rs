@@ -110,11 +110,16 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<noscript><a href=/x>x</a></noscript>")),
         refused(page("", "<template><a href=/x>x</a></template>")),
         refused(page("", "<select><option>a<a href=/x>x</a></select>")),
-        // Quirks mode, an implied `<head>` or `<body>`, text in the head.
+        // Quirks mode, an implied `<head>` or `<body>`, text in the head, and
+        // documents ending before `<body>` where EOF implies missing elements.
         refused("<html><head></head><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><a href=/x>x</a>".to_owned()),
         refused("<!doctype html><html><head><title>t</title><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><html><head>text</head><body></body></html>".to_owned()),
+        refused("<!doctype html>\n".to_owned()),
+        refused("<!doctype html><html>".to_owned()),
+        refused("<!doctype html><html><head><title>t</title>".to_owned()),
+        refused("<!doctype html><html><head></head>".to_owned()),
         // An element after `</body>`, and HTML or a link inside SVG.
         refused("<!doctype html><html><head></head><body></body><a href=/x>x</a></html>".to_owned()),
         refused(page("", "<svg><a href=/x>x</a></svg>")),
@@ -234,11 +239,16 @@ fn large_page() -> String {
     )
 }
 
+/// Shared compiled selectors for the chunk and differential tests so proptest
+/// cases reuse one `StreamSelector` set per process instead of recompiling all
+/// 10 selectors on every case.
+static CHUNKS: LazyLock<Chunks> = LazyLock::new(Chunks::new);
+
 /// The large page and what one pass reads of it whole, read once for every
 /// case (#2776).
 static LARGE_PAGE: LazyLock<(String, Option<Vec<Vec<Streamed>>>)> = LazyLock::new(|| {
     let html = large_page();
-    let whole = Chunks::new().read(&html, &[]);
+    let whole = CHUNKS.read(&html, &[]);
     (html, whole)
 });
 
@@ -268,7 +278,7 @@ fn the_large_page_cut_at(cuts: &[prop::sample::Index]) -> Result<(), TestCaseErr
     let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(html.len() + 1)).collect();
     cuts.sort_unstable();
     prop_assert!(whole.is_some());
-    prop_assert_eq!(&Chunks::new().read(html, &cuts), whole);
+    prop_assert_eq!(&CHUNKS.read(html, &cuts), whole);
     Ok(())
 }
 
@@ -493,7 +503,7 @@ fn verify_differential_with_cuts(
     cut_indices: &[prop::sample::Index],
     must_stream_non_empty: bool,
 ) -> Result<(bool, bool), TestCaseError> {
-    let chunks = Chunks::new();
+    let chunks = &*CHUNKS;
     let mut cuts: Vec<usize> = cut_indices
         .iter()
         .map(|cut| cut.index(html.len() + 1))

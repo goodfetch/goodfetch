@@ -1,14 +1,17 @@
 //! The rules that turn a change's paths into the pull-request tier's
 //! selection, and the selection's `key=value` lines, which the workflow writes
 //! to its job outputs and `just` reads.
+//!
+//! Size: one cohesive concern — the pull-request selection rules, T2 path
+//! predicates, and `key=value` output formatter that `xtask affected` emits.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
 use super::path_rules::{
-    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_python_file,
-    is_typescript_file, is_visual_input, reaches_model,
+    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_published_docs_path,
+    is_python_file, is_typescript_file, is_visual_input, reaches_model,
 };
 use super::vitest_tiers::select_vitest_t2_tiers;
 use super::workspace::{Crate, Ecosystem, Package, Workspace};
@@ -90,6 +93,10 @@ enum Products {
     Both,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Selection stores independent orthogonal T2/gate path-gating predicates"
+)]
 pub(crate) struct Selection {
     jobs: BTreeSet<Job>,
     /// The changed crates and their dependants, with the crates whose tests
@@ -98,9 +105,29 @@ pub(crate) struct Selection {
     vitest_packages: BTreeSet<RepoPath>,
     /// Vitest cost tiers selected for `T2` (`hermetic` always when any
     /// TypeScript package is selected, plus `browser`, `container`, and/or
-    /// `registry` when path triggers or Rust executable build-closure changes
-    /// reach them; spec `#4339` / N6).
+    /// `registry` only when matching path triggers or workspace-wide inputs
+    /// reach them; spec `#4339` / N6, S2a).
     vitest_t2_tiers: BTreeSet<CostTier>,
+    /// Whether `t2-suite` runs Playwright (`B8`): gated on `Job::Docs`,
+    /// `website/`/`docs/`, Playwright config/harness, or `*.spec.ts` edits.
+    t2_playwright: bool,
+    /// Whether `t2-suite` runs Pytest `test_*_attached.py` Chromium tests
+    /// (`B3`): gated on Python SDK, `goodfetch-page`, `goodfetch-cdp`, or
+    /// `goodfetch-protocol` edits (always full in `T3`).
+    pytest_t2_attached: bool,
+    /// Whether `t2-suite` runs `conformance/mcp` TS/Python suites (`B7`):
+    /// gated on MCP, SDK, or `goodfetch-protocol` edits (always full in `T3`).
+    mcp_conformance_t2: bool,
+    /// Whether `Form::T2` runs `docker-sinks` (`C4` / `P1-11`): reuses
+    /// `touched_sinks` and triggers only when `crates/foxhound/sinks/` or
+    /// `crates/foxhound/goodfetch-sink/` is touched (`+0s` on other PRs).
+    t2_docker_sinks: bool,
+    /// Whether `Form::T2` runs the tight 4-test `[profile.browser]` Rust
+    /// browser canary (`C4` / `P1-11`): triggered only by
+    /// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`, or
+    /// `crates/goodfetch-engine/src/hooks*` (explicitly NOT
+    /// `goodfetch-protocol`).
+    rust_browser_canary: bool,
     pytest_packages: BTreeSet<RepoPath>,
     /// The Sinks whose suites run: every Sink until the merge queue exists
     /// (ADR 0032), whenever the Pre-merge suite runs.
@@ -129,6 +156,55 @@ pub(crate) struct Selection {
 
 /// The folder of every sink process (ADR 0087).
 const SINKS_FOLDER: &str = "crates/foxhound/sinks";
+
+/// The shared sink library crate folder (`C4` / `P1-11`).
+const GOODFETCH_SINK_FOLDER: &str = "crates/foxhound/goodfetch-sink";
+
+/// Path triggers that activate `t2-suite` Playwright execution (`B8`).
+fn is_playwright_t2_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("website")
+        || path.is_in("docs")
+        || raw == "playwright.config.ts"
+        || path.is_in("test-support/typescript")
+        || path.is_in("ci/visual")
+        || raw.ends_with(".spec.ts")
+}
+
+/// Path triggers that activate Pytest `test_*_attached.py` Chromium tests in
+/// `T2` (`B3`; always full in `T3`).
+fn is_pytest_attached_trigger(path: &RepoPath) -> bool {
+    path.is_in("sdks/python")
+        || path.is_in("test-support/python")
+        || path.is_in("crates/goodfetch-page")
+        || path.is_in("crates/goodfetch-cdp")
+        || path.is_in("crates/goodfetch-protocol")
+}
+
+/// Path triggers that activate `conformance/mcp` TS/Python tests in `T2`
+/// (`B7`; always full in `T3`).
+fn is_mcp_conformance_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("conformance/mcp")
+        || path.is_in("crates/goodfetch-mcp")
+        || path.is_in("sdks/typescript")
+        || path.is_in("sdks/python")
+        || path.is_in("crates/goodfetch-protocol")
+        || raw.contains("/mcp")
+}
+
+/// Tight path triggers for the `T2` Rust browser canary (`C4` / `P1-11`):
+/// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`,
+/// `crates/goodfetch-engine/src/plugin_kinds/hook.rs`, or
+/// `crates/goodfetch-collie/tests/it/hooks.rs` (explicitly excluding
+/// `goodfetch-protocol`).
+fn is_rust_browser_canary_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("crates/goodfetch-page")
+        || path.is_in("crates/goodfetch-cdp")
+        || raw == "crates/goodfetch-engine/src/plugin_kinds/hook.rs"
+        || raw == "crates/goodfetch-collie/tests/it/hooks.rs"
+}
 
 /// Paths no test reads: the Quick suite, which always runs, checks them.
 pub(super) fn needs_no_tests(path: &RepoPath) -> bool {
@@ -166,7 +242,7 @@ fn is_sink(krate: &Crate) -> bool {
 
 /// What owns a changed path: the member of any workspace whose folder holds
 /// it most closely.
-enum Owner<'a> {
+pub(super) enum Owner<'a> {
     Crate(&'a Crate),
     Package(&'a Package),
 }
@@ -221,7 +297,7 @@ pub(crate) fn strip_runner_prefix(member: &str) -> &str {
 /// In dual-manifest folders hosting both TypeScript and Python packages,
 /// language-specific edits return only the matching ecosystem while shared
 /// files return both.
-fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
+pub(super) fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
     let crates = workspace
         .crates
         .iter()
@@ -310,7 +386,7 @@ pub(crate) fn owner_name(workspace: &Workspace, path: &RepoPath) -> Option<Strin
 }
 
 /// `roots` and every member that depends on one of them, directly or not.
-fn with_dependants<'a, T>(
+pub(super) fn with_dependants<'a, T>(
     members: &[&'a T],
     roots: &BTreeSet<String>,
     name: impl Fn(&T) -> &str,
@@ -364,9 +440,6 @@ struct Changed<'a> {
     file_changed_packages: Vec<&'a Package>,
     /// Whether an unowned workspace-wide input forced everything to change.
     everything: bool,
-    /// Whether any changed Rust crate entered the executable build closure
-    /// (`built_from` + `package.runs`) of a TypeScript package.
-    ts_executable_closure: bool,
 }
 
 /// A path no member owns, such as a lockfile, a tool's settings or a
@@ -407,11 +480,10 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         packages: Vec::new(),
         file_changed_packages: Vec::new(),
         everything: false,
-        ts_executable_closure: false,
     };
     let mut everything = false;
     for path in paths {
-        if path.is_in("docs")
+        if is_published_docs_path(path.as_str())
             || path.is_in("website")
             || path.is_in(CATALOG_CRATE)
             || is_package_readme(path)
@@ -503,9 +575,6 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         .iter()
         .filter(|package| runs_a_built_executable(&package.runs))
         .collect();
-    changed.ts_executable_closure = executable_packages
-        .iter()
-        .any(|package| package.ecosystem == Ecosystem::TypeScript);
     changed.packages.extend(executable_packages);
     changed
 }
@@ -628,7 +697,6 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         crates: changed_crates,
         tested,
         everything,
-        ts_executable_closure,
         ..
     } = changed;
 
@@ -648,8 +716,12 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
             tested.contains(&krate.name) || built.iter().any(|other| other.name == krate.name)
         })
         .collect();
-    let vitest_t2_tiers =
-        select_vitest_t2_tiers(&vitest_packages, paths, everything, ts_executable_closure);
+    let vitest_t2_tiers = select_vitest_t2_tiers(&vitest_packages, paths, everything);
+    let t2_playwright =
+        jobs.contains(&Job::Docs) || everything || paths.iter().any(is_playwright_t2_trigger);
+    let pytest_t2_attached = everything || paths.iter().any(is_pytest_attached_trigger);
+    let mcp_conformance_t2 = everything || paths.iter().any(is_mcp_conformance_trigger);
+    let rust_browser_canary = paths.iter().any(is_rust_browser_canary_trigger);
     // A visual test exercises its own package and the packages it depends on.
     let reaches_a_visual_test = workspace.visual_tests.iter().any(|test| {
         owners(workspace, test).into_iter().any(|owned| {
@@ -696,15 +768,24 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     }
     select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
+    let touched_sinks = names(reached.iter().filter(|krate| is_sink(krate)));
+    let t2_docker_sinks = paths
+        .iter()
+        .any(|path| path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER));
     let dual_manifest_folders = dual_manifest_folders(workspace);
     Selection {
         jobs,
         crates: names(&reached),
         vitest_packages,
         vitest_t2_tiers,
+        t2_playwright,
+        pytest_t2_attached,
+        mcp_conformance_t2,
+        t2_docker_sinks,
+        rust_browser_canary,
         pytest_packages,
         sinks,
-        touched_sinks: names(reached.iter().filter(|krate| is_sink(krate))),
+        touched_sinks,
         bench_targets,
         models,
         documents_only: !paths.is_empty() && paths.iter().all(is_document),
@@ -840,6 +921,32 @@ impl Selection {
     pub(crate) fn vitest_t2_tags_filter(&self) -> Option<String> {
         let tiers: Vec<CostTier> = self.vitest_t2_tiers.iter().copied().collect();
         CostTier::vitest_tags_filter(&tiers)
+    }
+
+    /// Whether `t2-suite` runs Playwright (`B8`).
+    pub(crate) const fn runs_playwright_in_t2(&self) -> bool {
+        self.t2_playwright
+    }
+
+    /// Whether `t2-suite` runs Pytest `test_*_attached.py` Chromium tests (`B3`).
+    pub(crate) const fn runs_pytest_attached_in_t2(&self) -> bool {
+        self.pytest_t2_attached
+    }
+
+    /// Whether `t2-suite` runs `conformance/mcp` TS/Python suites (`B7`).
+    pub(crate) const fn runs_mcp_conformance_in_t2(&self) -> bool {
+        self.mcp_conformance_t2
+    }
+
+    /// Whether `Form::T2` runs `docker-sinks` (`C4` / `P1-11`).
+    pub(crate) const fn runs_docker_sinks_in_t2(&self) -> bool {
+        self.t2_docker_sinks
+    }
+
+    /// Whether `Form::T2` runs the tight `[profile.browser]` Rust browser
+    /// canary (`C4` / `P1-11`).
+    pub(crate) const fn runs_rust_browser_canary_in_t2(&self) -> bool {
+        self.rust_browser_canary
     }
 }
 

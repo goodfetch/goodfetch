@@ -662,12 +662,14 @@ fn run_rmcp_matrix_cell(
 #[case::http_2026_07_28(TransportKind::Http, "2026-07-28")]
 fn rmcp_client_matrix_cell(#[case] transport: TransportKind, #[case] revision: &str) {
     // ADR 0070 (#1369): Pre-merge runs only the TypeScript v2 client on Linux;
-    // Release (and direct `just mcp-matrix`) runs every `rmcp` cell on Linux
-    // and the stdio cells on non-Linux.
+    // Release, T3 (`GOODFETCH_MCP_MATRIX_FULL=1`), and direct `just mcp-matrix`
+    // run every `rmcp` cell on Linux and the stdio cells on non-Linux.
     let suite = Variables::from_process()
         .suite()
         .expect("GOODFETCH_TEST_SUITE names a suite");
-    if suite == Suite::PreMerge {
+    let full_matrix =
+        suite == Suite::Release || std::env::var("GOODFETCH_MCP_MATRIX_FULL").as_deref() == Ok("1");
+    if !full_matrix && suite == Suite::PreMerge {
         return;
     }
     if cfg!(not(target_os = "linux")) && !matches!(transport, TransportKind::Stdio) {

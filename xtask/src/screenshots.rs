@@ -68,7 +68,7 @@ pub(crate) fn orphans(root: &Path) -> Result<Vec<Finding>> {
 
 /// The xtask tests' fixtures, this check's own cases among them, which set
 /// tolerances on purpose.
-const OWN_CASES: &str = "xtask/tests/it/fixtures";
+const OWN_CASES: &str = "xtask/tests/fixtures";
 
 /// Every comparison tolerance set outside the shared visual config, in the
 /// files the suites run (fixtures and frozen `rnd/` aside), and every

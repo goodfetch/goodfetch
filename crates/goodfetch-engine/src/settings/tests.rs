@@ -3066,3 +3066,59 @@ fn invalid_locator_test_id_attribute_is_rejected_at_every_layer(
     );
     assert!(ok.is_ok(), "valid HTML attribute name should succeed");
 }
+
+#[test]
+fn cached_keys_and_lazy_defaults_match_the_protocol_catalog() {
+    let expected: Vec<(&'static Setting, Product)> = goodfetch_protocol::entries::MODULES
+        .into_iter()
+        .flat_map(|entries| {
+            let product = Product::of_module(entries.defined_in);
+            entries
+                .settings
+                .iter()
+                .map(move |setting| (setting, product))
+        })
+        .collect();
+
+    let actual: Vec<(&'static Setting, Product)> = super::keys::all()
+        .map(|key| (key.setting, key.product))
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for ((actual_setting, actual_product), (expected_setting, expected_product)) in
+        actual.iter().zip(&expected)
+    {
+        assert_eq!(actual_setting.name, expected_setting.name);
+        assert_eq!(actual_product, expected_product);
+
+        let found = super::keys::find(expected_setting.name).expect("key present in catalog");
+        assert!(std::ptr::eq(found.setting, *actual_setting));
+        assert_eq!(found.product, *expected_product);
+
+        let cached = super::keys::default_of(actual_setting);
+        assert_eq!(cached, &(expected_setting.default)());
+        assert!(std::ptr::eq(cached, super::keys::default_of(found.setting)));
+        assert!(std::ptr::eq(cached, super::catalog_value(expected_setting)));
+    }
+
+    assert!(super::keys::find("not.a.real.setting").is_none());
+
+    // Non-static stack copy exercises the name-lookup fallback and shares the
+    // exact same cached `&'static Value` slot.
+    let stack_copy = Setting {
+        name: TIMEOUT_NAVIGATION.name,
+        description: TIMEOUT_NAVIGATION.description,
+        kind: TIMEOUT_NAVIGATION.kind,
+        default: TIMEOUT_NAVIGATION.default,
+        clearable: TIMEOUT_NAVIGATION.clearable,
+        authority: TIMEOUT_NAVIGATION.authority,
+        weakens: TIMEOUT_NAVIGATION.weakens,
+        fixed_for_run: TIMEOUT_NAVIGATION.fixed_for_run,
+        unbuilt: TIMEOUT_NAVIGATION.unbuilt,
+        deprecated: TIMEOUT_NAVIGATION.deprecated,
+        arrived_in: TIMEOUT_NAVIGATION.arrived_in,
+    };
+    let via_const = super::keys::default_of(&TIMEOUT_NAVIGATION);
+    let via_stack = super::keys::default_of(&stack_copy);
+    assert_eq!(via_stack, &(TIMEOUT_NAVIGATION.default)());
+    assert!(std::ptr::eq(via_const, via_stack));
+}

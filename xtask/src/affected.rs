@@ -5,6 +5,7 @@
 //! merge base with `origin/main`, or with the branch `--since` names. Both
 //! modes feed the same rules.
 
+mod compile_scope;
 mod git;
 mod imports;
 mod parts;
@@ -23,8 +24,12 @@ use anyhow::Result;
 use crate::environment::Environment;
 use crate::output;
 
+pub(crate) use compile_scope::{
+    CompileScope, ScopeEvidence, UnitGraphParity, verify_unit_graph_parity,
+};
 pub(crate) use git::Range;
 pub(crate) use parts::ChangedParts;
+pub(crate) use path_rules::UNPUBLISHED_DOCS_FOLDERS;
 pub(crate) use readers::{literal_readers, tests_read_elsewhere};
 pub(crate) use selection::{Job, Selection, selectable_job_ids, strip_runner_prefix, tests_folder};
 use workspace::{Ecosystem, Workspace};
@@ -148,13 +153,23 @@ pub(crate) enum Kind {
 /// pnpm or uv package by its folder.
 pub(crate) struct WorkspaceMembers {
     workspace: Workspace,
+    cargo_packages: Vec<crate::metadata::Package>,
 }
 
 impl WorkspaceMembers {
     pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Self> {
+        let (workspace, cargo_packages) = workspace::read_with_packages(cargo, root)?;
         Ok(Self {
-            workspace: workspace::read(cargo, root)?,
+            workspace,
+            cargo_packages,
         })
+    }
+
+    /// Cargo workspace packages already loaded from `cargo metadata` when
+    /// constructing this [`WorkspaceMembers`], allowing callers such as
+    /// `evidence::rust_inputs` to avoid spawning `cargo metadata` a second time.
+    pub(crate) fn cargo_packages(&self) -> &[crate::metadata::Package] {
+        &self.cargo_packages
     }
 
     /// Whether `member` owns a visual test, which the visual job runs.
@@ -220,6 +235,25 @@ impl WorkspaceMembers {
     /// The selection for a change to `paths`, each changed throughout.
     pub(crate) fn select(&self, paths: &[RepoPath]) -> Selection {
         selection::select(&self.workspace, paths, &ChangedParts::default())
+    }
+
+    /// Fail-closed compile and lint scope classification for `paths` and
+    /// non-graph `evidence` (`SC1`, #4364).
+    pub(crate) fn compile_scope(
+        &self,
+        paths: &[RepoPath],
+        evidence: &ScopeEvidence,
+    ) -> CompileScope {
+        compile_scope::classify(&self.workspace, paths, evidence)
+    }
+
+    /// All Cargo workspace member crate names.
+    pub(crate) fn crate_names(&self) -> std::collections::BTreeSet<String> {
+        self.workspace
+            .crates
+            .iter()
+            .map(|krate| krate.name.clone())
+            .collect()
     }
 
     /// The ecosystem kind of workspace `member`, if it is a known crate or

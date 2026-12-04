@@ -390,7 +390,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
-    ureq::get(url)
+    crate::http::shared_agent()
+        .get(url)
         .call()
         .with_context(|| format!("downloading {url}"))?
         .body_mut()

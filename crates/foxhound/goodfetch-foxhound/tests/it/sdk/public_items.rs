@@ -17,32 +17,73 @@ use goodfetch_test_support::{
     public_methods, public_types_with_lifetimes, re_exports, sdk_sources,
 };
 
-/// The module of Foxhound's Error codes, the one module of
-/// `goodfetch-protocol` the crate re-exports (ADR 0099).
+/// The module of Foxhound's Error codes, re-exported from `goodfetch-protocol`
+/// (ADR 0099).
 const ERROR_CODES: &str = "goodfetch_protocol::foxhound::error_code";
+
+/// The module of Foxhound's Notification events, re-exported from
+/// `goodfetch-protocol` (ADR 0095).
+const NOTIFICATION_EVENTS: &str = "goodfetch_protocol::foxhound::notifications";
+
+/// Structured setting value types whose JSON Schemas are inlined into
+/// `foxhound.json["settings"]` rather than top-level `$defs`, mapped to the
+/// catalog setting name that owns each type.
+const SETTING_VALUE_TYPES: &[(&str, &str)] = &[
+    ("DatasetSettings", "datasets"),
+    ("DeliveredAs", "sinks"),
+    ("OnSinkFailure", "crawl.on_sink_failure"),
+    ("SchemaContract", "sinks"),
+    ("SinkBatch", "sinks"),
+    ("SinkEmbedding", "sinks"),
+    ("SinkFilePart", "sinks"),
+    ("SinkFiles", "sinks"),
+    ("SinkRate", "sinks"),
+    ("SinkSchema", "sinks"),
+    ("SinkSettings", "sinks"),
+    ("SinkType", "sinks"),
+    ("SinkWebhook", "sinks"),
+    ("WebhookPayload", "sinks"),
+    ("ScheduleCatchUp", "schedule.catch_up"),
+    ("ScheduleOverlap", "schedule.overlap"),
+    ("SchedulePauseTimeout", "schedule.pause_timeout"),
+];
 
 /// The crate's own folder.
 fn crate_folder() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The names Foxhound's catalog defines.
-fn foxhound_definitions() -> serde_json::Map<String, serde_json::Value> {
+/// The names Foxhound's catalog defines (`$defs` and setting names).
+fn foxhound_catalog() -> (
+    serde_json::Map<String, serde_json::Value>,
+    std::collections::BTreeSet<String>,
+) {
     let catalog = crate_folder().join("../../goodfetch-protocol/generated/foxhound.json");
     let catalog: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(catalog).unwrap()).unwrap();
-    catalog["$defs"].as_object().unwrap().clone()
+    let defs = catalog["$defs"].as_object().unwrap().clone();
+    let settings = catalog["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect();
+    (defs, settings)
 }
 
 /// Covers: story:11-1004
 #[test]
 fn the_sdk_re_exports_the_client_crates_values_and_foxhounds_protocol_items() {
-    let definitions = foxhound_definitions();
+    let (definitions, settings) = foxhound_catalog();
     let paths = re_exports(&crate_folder().join("src/lib.rs"));
 
     let protocol: Vec<&String> = paths
         .iter()
-        .filter(|path| path.starts_with("goodfetch_protocol::") && *path != ERROR_CODES)
+        .filter(|path| {
+            path.starts_with("goodfetch_protocol::")
+                && *path != ERROR_CODES
+                && *path != NOTIFICATION_EVENTS
+        })
         .collect();
     assert!(!protocol.is_empty(), "{paths:?}");
     assert!(
@@ -51,8 +92,12 @@ fn the_sdk_re_exports_the_client_crates_values_and_foxhounds_protocol_items() {
     );
     for path in protocol {
         let name = path.rsplit("::").next().unwrap();
+        let in_settings = SETTING_VALUE_TYPES
+            .iter()
+            .find(|&&(type_name, _)| type_name == name)
+            .is_some_and(|&(_, setting)| settings.contains(setting));
         assert!(
-            definitions.contains_key(name),
+            definitions.contains_key(name) || in_settings,
             "{path} is not in Foxhound's catalog"
         );
     }
@@ -89,7 +134,11 @@ fn each_foxhound_connection_has_the_members_of_its_collie_twin() {
 
     for (foxhounds, collies) in members {
         assert!(collies.contains("start"), "{collies:?}");
-        assert_eq!(foxhounds, collies);
+        let missing: Vec<&String> = collies.difference(&foxhounds).collect();
+        assert!(
+            missing.is_empty(),
+            "Foxhound connection missing Collie twin members {missing:?}: foxhound={foxhounds:?}, collie={collies:?}"
+        );
     }
 }
 

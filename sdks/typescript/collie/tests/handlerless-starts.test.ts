@@ -9,9 +9,14 @@
 // a Run opened by its Run ID closes without stopping it either. The last two
 // tests send the tags past their bounds that no script may send, to an
 // Attached engine and to the Daemon of Collie's executable of the same commit.
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+
 import { Collie } from "@goodfetch/collie";
 import {
+  REPLAY_WARC,
   failure,
+  replayWarcScript,
   scriptedEngineEnv,
   startRecordingLogger,
   startScriptedDaemon,
@@ -48,12 +53,14 @@ describe("A handler-less start on the Scripted engine as a Daemon", { tags: ["he
       ],
     },
     async ({ testEnv, processes, clientCase }) => {
-      const daemon = await startScriptedDaemon(
+      const replayPath = path.resolve(path.join(testEnv.folder, "shop.warc"));
+      writeFileSync(replayPath, REPLAY_WARC);
+      const scriptPath = replayWarcScript(
         testEnv,
-        processes,
         "run/detached-starts-from-a-daemon.json",
-        "socket",
+        replayPath,
       );
+      const daemon = await startScriptedDaemon(testEnv, processes, scriptPath, "socket");
       const { logger, logged } = startRecordingLogger();
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon", logger });
@@ -62,7 +69,7 @@ describe("A handler-less start on the Scripted engine as a Daemon", { tags: ["he
         tags: ["nightly", "prices"],
         limits: { requests: 500 },
         settings: { timeout: { wait: 5_000 } },
-        recording: { mode: "replay", path: "recordings/shop.warc" },
+        recording: { mode: "replay", path: replayPath },
         timeout: 3_600_000,
         detached: true,
       });
@@ -154,7 +161,10 @@ describe(
         ],
       },
       async ({ testEnv, clientCase }) => {
-        const env = scriptedEngineEnv(testEnv, "collie", "run/handlerless-starts.json");
+        const replayPath = path.resolve(path.join(testEnv.folder, "shop.warc"));
+        writeFileSync(replayPath, REPLAY_WARC);
+        const scriptPath = replayWarcScript(testEnv, "run/handlerless-starts.json", replayPath);
+        const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
         const { logger, logged, stderr } = startRecordingLogger();
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
@@ -164,7 +174,7 @@ describe(
           tags: ["nightly", "prices"],
           limits: { requests: 500 },
           settings: { timeout: { wait: 5_000 } },
-          recording: { mode: "replay", path: "recordings/shop.warc" },
+          recording: { mode: "replay", path: replayPath },
           timeout: 3_600_000,
         });
         await begun.close();

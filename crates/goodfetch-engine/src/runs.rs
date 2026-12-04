@@ -121,11 +121,12 @@ pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
 pub use self::progress::{
-    PartValue, PauseHeld, PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
+    HUMAN_PAUSE_ENDED_NOTIFICATION, HUMAN_PAUSE_STARTED_NOTIFICATION, PartValue, PauseHeld,
+    PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
 };
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
+pub use self::report::{ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
@@ -1865,6 +1866,9 @@ pub struct Runs {
     registry: Arc<TaskOwner>,
     /// How many Runs are live, as the registry last said.
     live: watch::Receiver<usize>,
+    /// Becomes `true` once the registry finishes its startup writes
+    /// (`write_managed`) and dead-run Slice reclaim.
+    startup_done: watch::Receiver<bool>,
 }
 
 /// The composition's Clean-up rules, and the engine's Product version, the
@@ -2226,6 +2230,7 @@ impl Runs {
     ) -> Self {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (live_count, live) = watch::channel(0);
+        let (startup_done_tx, startup_done) = watch::channel(false);
         let readers = Arc::clone(setup.engine.owner());
         let limits = Limits {
             owner: Arc::clone(&readers),
@@ -2251,6 +2256,7 @@ impl Runs {
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
+            startup_done,
         };
         let mut politeness_options = setup.politeness.clone();
         if politeness_options.metrics.is_none() {
@@ -2293,7 +2299,8 @@ impl Runs {
             unrecorded_redone: BTreeMap::new(),
             memory_stop: MemoryStop::Idle,
         };
-        runs.registry.spawn(registry.run(mailbox, startup));
+        runs.registry
+            .spawn(registry.run(mailbox, startup, startup_done_tx));
         // `owner`'s stop waits for the registry, as for one of its tasks,
         // while the registry's panic is told on an owner of its own.
         let registry = Arc::clone(&runs.registry);
@@ -2303,6 +2310,14 @@ impl Runs {
 
     fn downgrade(&self) -> mpsc::WeakSender<Command> {
         self.commands.downgrade()
+    }
+
+    /// Waits until the engine's startup writes (managed Operator policy
+    /// install Limits and dead-run Slice reclaim) have finished, or until the
+    /// registry stops before completing them.
+    pub(crate) async fn wait_startup(&self) {
+        let mut done = self.startup_done.clone();
+        let _ = done.wait_for(|&ready| ready).await;
     }
 
     /// The runtime's counted-work tracker, which what a start does before its
@@ -4756,6 +4771,7 @@ impl Registry {
         mut self,
         mut mailbox: mpsc::Receiver<Command>,
         startup: Pin<Box<dyn Future<Output = ()> + Send>>,
+        startup_done: watch::Sender<bool>,
     ) {
         // No command is answered before the reclaim ends, so a Run starts
         // on a ledger holding its major's managed Limits and rid of dead
@@ -4763,6 +4779,7 @@ impl Registry {
         // writes are done.
         startup.await;
         self.reclaim().await;
+        let _ = startup_done.send(true);
         self.rebuild_orphaned_rows().await;
         self.follow_governor();
         let mut queues = Queues::new();
@@ -5486,6 +5503,7 @@ impl Registry {
             self.memory_stop = MemoryStop::After(latest + 1);
         }
         if let Some(live) = self.live.remove(&run_id) {
+            self.setup.engine.blocking_off().clear_run(&run_id);
             // The lock goes before the report, so whoever the report wakes
             // finds the Run's writer gone.
             let Live {
@@ -5925,7 +5943,14 @@ impl Registry {
         };
         match (live.ended_by, letting) {
             (EndedBy::Finish, Letting::Finish) => {
-                self.end_or_report(run_id, End::Finished(Vec::new())).await
+                // Preserve a safe-point stop reason already recorded on the Run
+                // (e.g., `StopReason::Limit` set just before `run.finish` raced
+                // the background safe-point watcher).
+                let end = match live.run.as_ref().and_then(|run| run.identity.stop_reason()) {
+                    Some(reason) => End::Stopped(reason),
+                    None => End::Finished(Vec::new()),
+                };
+                self.end_or_report(run_id, end).await
             }
             (EndedBy::Driver, Letting::Finish) => {
                 if live.run.is_some() {
@@ -6093,7 +6118,7 @@ impl Registry {
             .upgrade()
             .expect("invariant: the registry runs while a handle sends to it");
         let (let_finish, finish) = watch::channel(false);
-        let warnings = ReportWarnings::new(state.clone(), keys.secrets.mask().clone());
+        let warnings = self.warnings(&state, keys.secrets.mask().clone());
         let keys = self.run_keys(keys, &identity, &state);
         let politeness = RunPoliteness::new(RunPolitenessParts {
             shared: Arc::clone(&self.politeness),
@@ -6295,10 +6320,14 @@ impl Registry {
         })
     }
 
+    fn warnings(&self, state: &RunState, mask: crate::mask::Mask) -> ReportWarnings {
+        ReportWarnings::new(state.clone(), mask, self.setup.trace_mirror.clone())
+    }
+
     /// The progress of the live Run `run_id`, as `start` is, whose every
     /// change goes out as `run.progress` (ADR 0102).
     fn progress(&self, run_id: &RunId, start: Progressing) -> Progress {
-        let progress = Progress::new(start);
+        let progress = Progress::new(start, self.setup.trace_mirror.clone());
         self.for_one_run.spawn(progress::publish(
             run_id.clone(),
             progress.subscribe(),

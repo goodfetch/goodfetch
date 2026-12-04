@@ -314,7 +314,7 @@ fn no_other_program_can_take_the_refused_cases_address() {
 /// past the crawl's end, whatever the handler made of the page; a 500
 /// holds it not at all.
 ///
-/// Covers: story:5-132, setting:politeness.backoff.initial, format:politeness-file
+/// Covers: story:5-132, setting:politeness.backoff.initial, format:politeness-file, story:3-158
 #[cfg(unix)]
 #[rstest]
 #[case::a_429(Page::Status(429), true)]
@@ -400,7 +400,7 @@ fn a_failing_site_backs_its_domain_off_and_a_500_does_not(
 /// `politeness.retry_after.max`, ends `failed` with `response_unavailable`,
 /// never sent (ADR 0118).
 ///
-/// Covers: story:5-132, setting:politeness.retry_after.max, error:response_unavailable
+/// Covers: story:5-132, setting:politeness.retry_after.max, error:response_unavailable, story:3-159, story:3-160
 #[cfg(unix)]
 #[rstest]
 fn the_sites_retry_after_holds_its_domain_and_nothing_is_sent_before_it(

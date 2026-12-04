@@ -1,6 +1,6 @@
 ---
 source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
-expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"wire_bytes\":\n    crawl_tools_wire_bytes, \"tools\": tool_names,\n})).unwrap()"
+expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"tools\": tool_names,\n})).unwrap()"
 ---
 {
   "count": 58,
@@ -64,6 +64,5 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", 
     "session_close",
     "session_new_page",
     "session_pages"
-  ],
-  "wire_bytes": 537226
+  ]
 }

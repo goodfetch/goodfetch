@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::ExitCode;
 
 use rstest::rstest;
 
@@ -23,14 +24,16 @@ use super::host::{
     worktree,
 };
 use super::plan::{
-    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, Touched, UNOWNED, gate_input, hosted_fingerprint,
-    is_gate_input_path, narrowed, plan, unit,
+    Action, Earlier, EarnedPasses, GLOBAL_CI_FILES, GateRun, Head, Layer, LintReads, LocalAncestor,
+    MAX_AGE, Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, XTASK,
+    gate_input, hosted_fingerprint, is_gate_input_path, is_global_ci_file, narrowed, plan,
+    scoped_ancestor, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
 use crate::affected::{Job, RepoPath};
 use crate::gate_narrowed;
+use crate::git;
 use crate::justfile::Justfile;
 
 const BASE: &str = "base";
@@ -62,6 +65,7 @@ fn green(origin: &str) -> Outcome {
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     }
 }
 
@@ -233,7 +237,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_NO_RESUME=1\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -1143,6 +1147,366 @@ fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
             "imported domain file {imported} must be registered in the narrowing map"
         );
     }
+}
+
+/// Exhaustiveness guard (`H5`, Spec H-C): every tracked file under `ci/` must
+/// be explicitly classified in `NARROWED`, `gate_narrowed::ZERO_STEP_NARROWED`,
+/// or `GLOBAL_CI_FILES`, and `GLOBAL_CI_FILES` must not overlap the narrowed
+/// maps. Also verifies `ci/fuzz-nightly.sh` is narrowed to `Step::Linux` and
+/// `XTASK` so `it_release::fuzz_nightly` still runs without busting L1.
+#[test]
+fn every_tracked_ci_file_is_classified_in_narrowing_or_global_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "ci/"])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files ci/");
+    assert!(
+        output.status.success(),
+        "git ls-files ci/ failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tracked = String::from_utf8(output.stdout).expect("utf-8 paths");
+
+    let mut unclassified = Vec::new();
+    let mut overlapping = Vec::new();
+    for line in tracked.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let repo_path = RepoPath::new(line);
+        let is_narrowed = narrowed(&repo_path).is_some();
+        let is_global = is_global_ci_file(&repo_path);
+        if !is_narrowed && !is_global {
+            unclassified.push(line.to_owned());
+        }
+        if is_narrowed && is_global {
+            overlapping.push(line.to_owned());
+        }
+    }
+    assert_eq!(
+        unclassified,
+        Vec::<String>::new(),
+        "unclassified ci/ files must be added to NARROWED, ZERO_STEP_NARROWED, or GLOBAL_CI_FILES"
+    );
+
+    for entry in GLOBAL_CI_FILES {
+        if narrowed(&RepoPath::new(*entry)).is_some() {
+            overlapping.push((*entry).to_owned());
+        }
+    }
+    assert_eq!(
+        overlapping,
+        Vec::<String>::new(),
+        "GLOBAL_CI_FILES must be disjoint from NARROWED and ZERO_STEP_NARROWED"
+    );
+
+    let fuzz = narrowed(&RepoPath::new("ci/fuzz-nightly.sh"))
+        .expect("ci/fuzz-nightly.sh must be registered in NARROWED");
+    assert_eq!(fuzz.steps, &[Step::Linux]);
+    assert_eq!(fuzz.member, Some(XTASK));
+}
+
+/// Lint guard (`H11`, Spec H-C): `ci/just/*.just` recipes must use `{{ _xtask }}`
+/// rather than hardcoding `cargo run ... --bin xtask`.
+#[test]
+fn ci_just_recipes_do_not_hardcode_cargo_run_xtask() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let just_dir = root.join("ci/just");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&just_dir).expect("read ci/just") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("just") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read just file");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with("echo ") {
+                continue;
+            }
+            if line.contains("cargo run") && line.contains("--bin xtask") {
+                offenders.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert_eq!(
+        offenders,
+        Vec::<String>::new(),
+        "ci/just/*.just must use `{{{{ _xtask }}}}` instead of hardcoding `cargo run ... --bin xtask`"
+    );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable script");
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just xtask_bin=<stub> audit` and
+/// `just xtask_bin=<stub> docs-site-build` forward `GOODFETCH_XTASK_BIN`.
+#[cfg(unix)]
+#[test]
+fn audit_and_docs_site_recipes_forward_xtask_bin() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+    std::fs::create_dir_all(temp.path().join("ci")).expect("mkdir ci");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(&stub_xtask, "#!/usr/bin/env bash\nexit 0\n");
+
+    let audit_env_log = temp.path().join("audit-env.log");
+    write_executable(
+        &temp.path().join("ci/audit.sh"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            audit_env_log.display()
+        ),
+    );
+
+    let pnpm_env_log = temp.path().join("pnpm-env.log");
+    write_executable(
+        &stub_bin.join("pnpm"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            pnpm_env_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for (recipe, log_path) in [
+        ("audit", &audit_env_log),
+        ("docs-site-build", &pnpm_env_log),
+    ] {
+        let out = std::process::Command::new("just")
+            .args([
+                "--justfile",
+                &root.join("justfile").display().to_string(),
+                "--working-directory",
+                &temp.path().display().to_string(),
+                &format!("xtask_bin={}", stub_xtask.display()),
+                recipe,
+            ])
+            .env("PATH", &path_env)
+            .env_remove("GOODFETCH_XTASK_BIN")
+            .output()
+            .expect("run just recipe");
+        assert!(
+            out.status.success(),
+            "just {recipe} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(log_path)
+                .expect("read forwarded env log")
+                .trim(),
+            stub_xtask.display().to_string(),
+            "just {recipe} must forward xtask_bin as GOODFETCH_XTASK_BIN"
+        );
+    }
+}
+
+/// Behavioral test (`H11`, Spec H-C): `website/package.json`'s `render` script
+/// executes `GOODFETCH_XTASK_BIN` directly without invoking `cargo`.
+#[cfg(unix)]
+#[test]
+fn website_render_script_executes_goodfetch_xtask_bin_without_cargo() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let xtask_log = temp.path().join("xtask.log");
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtask_log.display()
+        ),
+    );
+
+    let cargo_fail_log = temp.path().join("cargo-fail.log");
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
+            cargo_fail_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let pkg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("website/package.json"))
+            .expect("read website/package.json"),
+    )
+    .expect("parse website/package.json");
+    let render_script = pkg_json["scripts"]["render"]
+        .as_str()
+        .expect("website/package.json scripts.render");
+    let render_out = std::process::Command::new("sh")
+        .args(["-c", render_script])
+        .current_dir(root.join("website"))
+        .env("PATH", &path_env)
+        .env("GOODFETCH_XTASK_BIN", &stub_xtask)
+        .output()
+        .expect("run website render script");
+    assert!(
+        render_out.status.success(),
+        "website render script failed: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    let xtask_calls = std::fs::read_to_string(&xtask_log).expect("read xtask.log");
+    assert_eq!(xtask_calls.trim(), "docs-site render");
+    assert!(
+        !cargo_fail_log.exists(),
+        "website render must not invoke cargo when GOODFETCH_XTASK_BIN is set"
+    );
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just codegen-tests` invokes prebuilt
+/// `cargo-nextest nextest run --binaries-metadata ... --cargo-metadata ...`
+/// when both metadata env vars point to existing files, and falls back to
+/// `cargo nextest run --workspace --test it_heavy_fixtures` (never `-p xtask`)
+/// when unset.
+#[cfg(unix)]
+#[test]
+fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        "#!/usr/bin/env bash\nif [[ $1 == affected ]]; then echo 'codegen-tests=true'; fi\n",
+    );
+
+    let nextest_log = temp.path().join("cargo-nextest.log");
+    let cargo_log = temp.path().join("cargo.log");
+    write_executable(
+        &stub_bin.join("cargo-nextest"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            nextest_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            cargo_log.display()
+        ),
+    );
+
+    let bin_meta = temp.path().join("binaries-metadata.json");
+    let cargo_meta = temp.path().join("cargo-metadata.json");
+    std::fs::write(&bin_meta, "{}").expect("write bin_meta");
+    std::fs::write(&cargo_meta, "{}").expect("write cargo_meta");
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let just_args = [
+        "--justfile".to_owned(),
+        root.join("justfile").display().to_string(),
+        "--working-directory".to_owned(),
+        root.display().to_string(),
+        format!("xtask_bin={}", stub_xtask.display()),
+        "codegen-tests".to_owned(),
+        "--local".to_owned(),
+    ];
+
+    let prebuilt =
+        run_codegen_tests_hermetic(&just_args, &path_env, Some((&bin_meta, &cargo_meta)));
+    assert!(
+        prebuilt.status.success(),
+        "prebuilt codegen-tests failed: {}",
+        String::from_utf8_lossy(&prebuilt.stderr)
+    );
+    let nextest_args = std::fs::read_to_string(&nextest_log).expect("read cargo-nextest.log");
+    assert!(
+        nextest_args.contains("--binaries-metadata")
+            && nextest_args.contains("--cargo-metadata")
+            && nextest_args.contains("binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)"),
+        "expected prebuilt cargo-nextest invocation, got: {nextest_args}"
+    );
+    let prebuilt_cargo_args = std::fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        !prebuilt_cargo_args.contains("nextest"),
+        "cargo nextest must not run with prebuilt meta, got: {prebuilt_cargo_args}"
+    );
+
+    // 2. Fallback path (metadata unset)
+    std::fs::remove_file(&nextest_log).expect("clear nextest log");
+    let _ = std::fs::remove_file(&cargo_log);
+    let fallback = run_codegen_tests_hermetic(&just_args, &path_env, None);
+    assert!(
+        fallback.status.success(),
+        "fallback codegen-tests failed: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let cargo_args = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_args.contains("nextest run --workspace --test it_heavy_fixtures")
+            && !cargo_args.contains("-p xtask"),
+        "fallback must keep --workspace --test it_heavy_fixtures, got: {cargo_args}"
+    );
+    assert!(
+        !nextest_log.exists(),
+        "cargo-nextest must not run when metadata is unset"
+    );
+}
+
+fn run_codegen_tests_hermetic(
+    just_args: &[String],
+    path_env: &str,
+    metadata: Option<(&Path, &Path)>,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("just");
+    cmd.args(just_args).env("PATH", path_env);
+    for var in [
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG",
+        "CI",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some((bin_meta, cargo_meta)) = metadata {
+        cmd.env("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA", bin_meta)
+            .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", cargo_meta);
+    }
+    cmd.output().expect("run just codegen-tests")
 }
 
 /// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):
@@ -2371,6 +2735,7 @@ fn a_record_reads_back_as_written_and_its_last_line_for_a_unit_wins() {
             by: Layer::Preflight,
             earned_on: None,
             content_key: None,
+            scoped_from: None,
         })
     );
     assert_eq!(
@@ -2424,6 +2789,7 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -3184,6 +3550,7 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
         "tlc",
         "miri",
         "loom",
+        "docs-samples-changed",
         "t2-suite",
         "stress",
         "smoke-journeys",
@@ -3295,6 +3662,7 @@ fn a_reason_over_several_lines_stays_on_its_key_line() {
         },
         carried: BTreeMap::new(),
         earned: BTreeMap::new(),
+        scope: None,
     }];
 
     let text = render(None, None, "head", &BTreeSet::new(), &[], &plan);
@@ -3995,27 +4363,33 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
     let state_path = dir.path().join("t3-state.json");
 
     let initial = super::t3::load_state(&state_path).unwrap();
-    let initial_report = super::t3::debt_report(&initial, None, super::t3::DEFAULT_MERGE_THRESHOLD);
+    let initial_report =
+        super::t3::debt_report(&initial, None, None, super::t3::DEFAULT_MERGE_THRESHOLD);
     assert_eq!(initial_report.merges, 0);
+    assert_eq!(initial_report.fuzz_merges, 0);
     assert!(!initial_report.alert);
     assert_eq!(
         initial_report.summary_line(),
-        "0/10 merges since last green T3"
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=none)"
     );
 
     for expected in 1..=9 {
         let report =
             super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
         assert_eq!(report.merges, expected);
+        assert_eq!(report.fuzz_merges, expected);
         assert!(!report.alert, "should not alert at {expected}/10");
         assert_eq!(
             report.summary_line(),
-            format!("{expected}/10 merges since last green T3")
+            format!(
+                "{expected}/10 merges since last green T3 (fuzz: {expected} merges since last green fuzz, tier=none)"
+            )
         );
     }
 
     let tenth = super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
     assert_eq!(tenth.merges, 10);
+    assert_eq!(tenth.fuzz_merges, 10);
     assert!(tenth.alert);
     assert!(
         tenth
@@ -4030,24 +4404,260 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
         tenth.summary_line()
     );
 
-    let reset = super::t3::record_green(
+    // Green T3 with fuzz skipped/replay (`None`) resets T3 merge debt ONLY and
+    // leaves fuzz debt untouched.
+    let partial_reset = super::t3::record_green(
         &state_path,
         "0123456789abcdef0123456789abcdef01234567",
-        super::t3::T3Mode::QuietWindow,
+        super::t3_common::T3Mode::QuietWindow,
+        None,
         "2026-11-30T18:00:00Z",
         super::t3::DEFAULT_MERGE_THRESHOLD,
     )
     .unwrap();
-    assert_eq!(reset.merges, 0);
-    assert!(!reset.alert);
-    assert_eq!(reset.summary_line(), "0/10 merges since last green T3");
+    assert_eq!(partial_reset.merges, 0);
+    assert_eq!(partial_reset.fuzz_merges, 10);
+    assert_eq!(partial_reset.last_green_fuzz_tier, None);
+    assert!(!partial_reset.alert);
+    assert_eq!(
+        partial_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 10 merges since last green fuzz, tier=none)"
+    );
+
+    // Green T3 with `FuzzTier::Deep` resets both T3 and fuzz merge debt.
+    let deep_reset = super::t3::record_green(
+        &state_path,
+        "fedcba9876543210fedcba9876543210fedcba98",
+        super::t3_common::T3Mode::QuietWindow,
+        Some(super::t3::FuzzTier::Deep),
+        "2026-11-30T19:00:00Z",
+        super::t3::DEFAULT_MERGE_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(deep_reset.merges, 0);
+    assert_eq!(deep_reset.fuzz_merges, 0);
+    assert_eq!(
+        deep_reset.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
+    );
+    assert_eq!(
+        deep_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=deep)"
+    );
 
     let reloaded = super::t3::load_state(&state_path).unwrap();
     assert_eq!(
         reloaded.last_green_commit.as_deref(),
-        Some("0123456789abcdef0123456789abcdef01234567")
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_commit.as_deref(),
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
     );
     assert_eq!(reloaded.merges_since_last_green, 0);
+    assert_eq!(reloaded.merges_since_last_green_fuzz, 0);
+}
+
+#[test]
+fn t3_state_deserializes_legacy_four_field_json_with_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("t3-state.json");
+    std::fs::write(
+        &state_path,
+        r#"{
+  "last_green_commit": "0123456789abcdef0123456789abcdef01234567",
+  "last_green_at": "2026-11-30T18:00:00Z",
+  "merges_since_last_green": 4,
+  "last_mode": "quiet-window"
+}
+"#,
+    )
+    .unwrap();
+    let loaded = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(loaded.merges_since_last_green, 4);
+    assert_eq!(loaded.last_green_fuzz_commit, None);
+    assert_eq!(loaded.last_green_fuzz_at, None);
+    assert_eq!(loaded.last_green_fuzz_tier, None);
+    assert_eq!(loaded.merges_since_last_green_fuzz, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_run_cli_validates_fuzz_and_perf_flags() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+
+    // Valid flags pass dry-run preflight and report scope.
+    for args in [
+        &["--dry-run", "--skip-fuzz", "--perf=quick"][..],
+        &["--dry-run", "--fuzz=replay", "--perf", "full"][..],
+        &["--dry-run", "--fuzz", "quick", "--perf=full"][..],
+        &["--dry-run", "--fuzz=deep"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Invalid --fuzz / --perf values exit 2 with clear diagnostics.
+    for bad in [
+        &["--fuzz=bogus"][..],
+        &["--fuzz", "turbo"][..],
+        &["--perf=bogus"][..],
+        &["--perf", "fast"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .current_dir(repo_root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "bad args {bad:?} should exit 2, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_rejects_empty_and_invalid_fuzz_mode() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let sha = "1111111111111111111111111111111111111111";
+
+    for bad in [
+        &["status", "--fuzz-mode="][..],
+        &["record-green", sha, "--fuzz-mode="][..],
+        &["status", "--fuzz-mode=bogus"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {bad:?} should exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let state_path = records.join("t3-state.json");
+
+    let run = |args: &[&str]| {
+        Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap()
+    };
+
+    // Two merges advance both T3 and fuzz debt counters.
+    assert!(run(&["record-merge"]).status.success());
+    let second_stdout = String::from_utf8_lossy(&run(&["record-merge"]).stdout).into_owned();
+    assert!(
+        second_stdout.contains("2/10 merges since last green T3")
+            && second_stdout.contains("fuzz: 2 merges since last green fuzz, tier=none"),
+        "unexpected record-merge output: {second_stdout}"
+    );
+
+    // `off` and `replay` reset T3 merge debt while preserving fuzz debt.
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    for (sha, mode, fuzz_args) in [
+        (sha1, "quiet-window", &["--fuzz-mode", "off"][..]),
+        (sha2, "disjoint-cores", &["--fuzz-mode=replay"][..]),
+    ] {
+        let mut args = vec!["record-green", sha, "--mode", mode];
+        args.extend_from_slice(fuzz_args);
+        assert!(run(&args).status.success());
+        let state = super::t3::load_state(&state_path).unwrap();
+        assert_eq!(state.last_green_commit.as_deref(), Some(sha));
+        assert_eq!(state.merges_since_last_green, 0);
+        assert_eq!(state.merges_since_last_green_fuzz, 2);
+        assert_eq!(state.last_green_fuzz_commit, None);
+        assert_eq!(state.last_green_fuzz_tier, None);
+    }
+
+    // `quick` and `deep` reset fuzz debt and record their respective tiers.
+    let sha3 = "3333333333333333333333333333333333333333";
+    let sha4 = "4444444444444444444444444444444444444444";
+    for (sha, fuzz_args, expected_tier) in [
+        (
+            sha3,
+            &["--fuzz-mode", "quick"][..],
+            super::t3::FuzzTier::Quick,
+        ),
+        (sha4, &["--fuzz-mode=deep"][..], super::t3::FuzzTier::Deep),
+    ] {
+        assert!(run(&["record-merge"]).status.success());
+        let mut args = vec!["record-green", sha, "--mode", "quiet-window"];
+        args.extend_from_slice(fuzz_args);
+        assert!(run(&args).status.success());
+        let state = super::t3::load_state(&state_path).unwrap();
+        assert_eq!(state.last_green_fuzz_commit.as_deref(), Some(sha));
+        assert_eq!(state.last_green_fuzz_tier, Some(expected_tier));
+        assert_eq!(state.merges_since_last_green, 0);
+        assert_eq!(state.merges_since_last_green_fuzz, 0);
+    }
+
+    let status_stdout = String::from_utf8_lossy(&run(&["status"]).stdout).into_owned();
+    assert!(
+        status_stdout.contains("0/10 merges since last green T3")
+            && status_stdout.contains("fuzz: 0 merges since last green fuzz, tier=deep"),
+        "unexpected status output: {status_stdout}"
+    );
 }
 
 #[cfg(unix)]
@@ -4231,25 +4841,25 @@ fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_a
         .iter()
         .map(|entry| entry.name)
         .collect();
-    for expected in [
-        "docs-site-build",
-        "docs-site-links",
-        "docs-site-axe",
-        "docs-samples-changed",
-    ] {
+    for expected in ["docs-site-build", "docs-site-links", "docs-samples-changed"] {
         assert!(
             quick_names.contains(&expected),
             "Form::Quick must include {expected}: {quick_names:?}"
         );
     }
+    assert!(
+        !quick_names.contains(&"docs-site-axe"),
+        "Form::Quick must not include docs-site-axe (kept in Form::Docs, Form::T2, Form::All): {quick_names:?}"
+    );
     assert!(!quick_names.contains(&"lint-documents"));
 
     let t2_names: Vec<&str> = entries(Form::T2).iter().map(|entry| entry.name).collect();
     assert!(t2_names.contains(&"docs-site-build"));
     assert!(t2_names.contains(&"docs-site-links"));
     assert!(t2_names.contains(&"docs-site-axe"));
-    assert!(!t2_names.contains(&"docs-samples-changed"));
+    assert!(t2_names.contains(&"docs-samples-changed"));
     assert!(!t2_names.contains(&"lint-documents"));
+    assert_eq!(Step::T2Suite.covered_by(), Some(Step::PreMerge));
 
     let all_names: Vec<&str> = entries(Form::All).iter().map(|entry| entry.name).collect();
     assert!(all_names.contains(&"docs-site-build"));
@@ -4286,13 +4896,22 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         release_differs: &BTreeMap::new(),
         change_selects_docs: false,
     };
+    let expected_docs_steps: &[Step] = match form {
+        Form::Docs => &[
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSiteAxe,
+            Step::DocsSamplesChanged,
+        ],
+        Form::Quick => &[
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSamplesChanged,
+        ],
+        _ => unreachable!(),
+    };
     let fast_plan = plan(&head_non_site, &earlier(&[], &[]), &BTreeMap::new());
-    for step in [
-        Step::DocsSiteBuild,
-        Step::DocsSiteLinks,
-        Step::DocsSiteAxe,
-        Step::DocsSamplesChanged,
-    ] {
+    for &step in expected_docs_steps {
         let planned_step = fast_plan.iter().find(|p| p.step == step).unwrap();
         assert!(
             matches!(planned_step.action, Action::NotReached { .. }),
@@ -4304,10 +4923,16 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
             "NotReached must carry zero fake green units"
         );
     }
+    if form == Form::Quick {
+        assert!(
+            !steps::runs_in(Step::DocsSiteAxe, Form::Quick),
+            "Form::Quick must omit DocsSiteAxe"
+        );
+    }
 
     // 2. Docs change after an earlier full green run: Job::Docs in touched
-    //    must force all 4 docs steps to run (including DocsSamplesChanged, NOT
-    //    falsely covered by the stale PreMerge pass from EARLIER).
+    //    must force the form's docs steps to run (including DocsSamplesChanged,
+    //    NOT falsely covered by the stale PreMerge pass from EARLIER).
     let record = full_green_run();
     let touched = Touched {
         jobs: BTreeSet::from([Job::Docs]),
@@ -4323,12 +4948,7 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         &earlier(&prev, &[]),
         &touched_since_earlier(touched),
     );
-    for step in [
-        Step::DocsSiteBuild,
-        Step::DocsSiteLinks,
-        Step::DocsSiteAxe,
-        Step::DocsSamplesChanged,
-    ] {
+    for &step in expected_docs_steps {
         assert!(
             matches!(action(&docs_plan, step), Action::Run { .. }),
             "{form:?} {step:?} must rerun when Job::Docs changed, got {:?}",
@@ -4979,6 +5599,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
             by: Layer::Merge,
             earned_on: None,
             content_key: None,
+            scoped_from: None,
         },
     );
     let shared_record = GateRun {
@@ -5176,6 +5797,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let pass_on_h1 = mk_outcome(Status::Pass, &h1, &h1_tree);
     let fail_on_h1 = mk_outcome(Status::Fail, &h1, &h1_tree);
@@ -5462,6 +6084,7 @@ fn build_demo_t2_units(
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         );
     }
@@ -5498,6 +6121,7 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let write_rec = |rk: &runs::RecordKey, head: &str, units| {
         let run = GateRun {
@@ -5617,6 +6241,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -5636,6 +6261,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -5672,6 +6298,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                     by: Layer::Merge,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             )]),
             earned: BTreeMap::new(),
@@ -5865,6 +6492,7 @@ fn per_unit_ancestor_lookup_walks_past_closed_not_run_and_stops_on_all_five_barr
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let touched = BTreeMap::from([
         (older.to_owned(), Touched::default()),
@@ -6053,6 +6681,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -6072,6 +6701,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -6107,6 +6737,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                     by: Layer::Merge,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             )]),
             earned: BTreeMap::new(),
@@ -6125,4 +6756,716 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
     assert_eq!(pb.last_green_perf(), Some(h1.as_str()));
     assert!(crate::gate_key::perf_passed_signed(&records, &h1, &key));
     assert!(!crate::gate_key::perf_passed_signed(&records, &h2, &key));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive table of scoped_ancestor activation and fail-closed gates"
+)]
+fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
+    let ancestor = "a".repeat(40);
+    let mid = "b".repeat(40);
+    let head_sha = "c".repeat(40);
+    let members = BTreeSet::from(["goodfetch-crawl".to_owned()]);
+    let shuffled = BTreeSet::new();
+    let release_differs = BTreeMap::new();
+    let lint_ok = || Ok::<(), String>(());
+
+    let mk_head = |form: Form, layer: Layer| Head {
+        base: BASE,
+        members: &members,
+        shuffled: &shuffled,
+        tree: "tree-c",
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_ok),
+        form,
+        layer,
+        pin: Pin {
+            image: "img",
+            repository: "goodfetch/goodfetch",
+        },
+        release_differs: &release_differs,
+        change_selects_docs: false,
+    };
+
+    let green_ancestor = GateRun {
+        head: ancestor.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (unit(Step::CrossCompile, None), green(&ancestor)),
+            (unit(Step::Lint, None), green(&ancestor)),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let mid_not_run = GateRun {
+        head: mid.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::CrossCompile, None),
+                Outcome {
+                    status: Status::NotRun,
+                    ..green(&mid)
+                },
+            ),
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    status: Status::NotRun,
+                    ..green(&mid)
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let clean_touched = BTreeMap::from([(ancestor.clone(), Touched::default())]);
+
+    // 1. Activates in Quick and T2 (and walks past nearer closed `not-run`).
+    let chain = [
+        LocalAncestor::Record(mid_not_run),
+        LocalAncestor::Record(green_ancestor.clone()),
+    ];
+    let earlier = Earlier {
+        previous: &chain,
+        no_previous: "",
+        hosted: &[],
+    };
+    for form in [Form::Quick, Form::T2] {
+        let h = mk_head(form, Layer::Merge);
+        for step in [Step::CrossCompile, Step::Lint] {
+            assert_eq!(
+                scoped_ancestor(step, &head_sha, &h, &earlier, &clean_touched),
+                Some((ancestor.clone(), green(&ancestor).at)),
+                "expected scoped ancestor for {step:?} in {form:?}"
+            );
+        }
+    }
+
+    // 2. Never activates in T3 (`All`), `Changed`, `Batch`, `Docs`, `Preflight`,
+    //    `Layer::Release`, `Layer::Hosted`, or on unsupported steps.
+    for (form, layer) in [
+        (Form::All, Layer::Merge),
+        (Form::Changed, Layer::Merge),
+        (Form::Batch, Layer::Merge),
+        (Form::Docs, Layer::Merge),
+        (Form::Preflight, Layer::Preflight),
+        (Form::T2, Layer::Release),
+        (Form::T2, Layer::Hosted),
+    ] {
+        let h = mk_head(form, layer);
+        assert_eq!(
+            scoped_ancestor(Step::CrossCompile, &head_sha, &h, &earlier, &clean_touched),
+            None,
+            "scoped_ancestor must be None in ({form:?}, {layer:?})"
+        );
+        assert_eq!(
+            scoped_ancestor(Step::Lint, &head_sha, &h, &earlier, &clean_touched),
+            None
+        );
+    }
+    assert_eq!(
+        scoped_ancestor(
+            Step::Quick,
+            &head_sha,
+            &mk_head(Form::Quick, Layer::Merge),
+            &earlier,
+            &clean_touched
+        ),
+        None
+    );
+
+    // 3. Fails closed on empty `previous` (GOODFETCH_GATE_FULL), unreadable,
+    //    unclosed, host mismatch, expired, fail, waived, self-origin, gate_input,
+    //    and step-touched.
+    let h_t2 = mk_head(Form::T2, Layer::Merge);
+    let empty_earlier = Earlier {
+        previous: &[],
+        no_previous: "full",
+        hosted: &[],
+    };
+    assert_eq!(
+        scoped_ancestor(
+            Step::CrossCompile,
+            &head_sha,
+            &h_t2,
+            &empty_earlier,
+            &clean_touched
+        ),
+        None
+    );
+
+    let unreadable_chain = [
+        LocalAncestor::Unreadable {
+            head: mid.clone(),
+            why: "bad mac".to_owned(),
+        },
+        LocalAncestor::Record(green_ancestor.clone()),
+    ];
+    assert_eq!(
+        scoped_ancestor(
+            Step::Lint,
+            &head_sha,
+            &h_t2,
+            &Earlier {
+                previous: &unreadable_chain,
+                no_previous: "",
+                hosted: &[],
+            },
+            &clean_touched
+        ),
+        None
+    );
+
+    let mut unclosed = green_ancestor.clone();
+    unclosed.closed = false;
+    let mut wrong_host = green_ancestor.clone();
+    wrong_host.host = "other-host".to_owned();
+    let mut expired = green_ancestor.clone();
+    expired.units.get_mut("lint").unwrap().at = NOW - MAX_AGE - 1;
+    let mut failed = green_ancestor.clone();
+    failed.units.get_mut("lint").unwrap().status = Status::Fail;
+    let mut waived = green_ancestor.clone();
+    waived.units.get_mut("lint").unwrap().status = Status::Waived;
+    let mut hosted_lint = green_ancestor.clone();
+    hosted_lint.units.get_mut("lint").unwrap().by = Layer::Hosted;
+    let mut missing_carried_origin = green_ancestor.clone();
+    let absent_origin = "d".repeat(40);
+    missing_carried_origin.units.get_mut("lint").unwrap().origin = absent_origin.clone();
+    let touched_with_absent = BTreeMap::from([
+        (ancestor.clone(), Touched::default()),
+        (absent_origin, Touched::default()),
+    ]);
+
+    for bad_run in [
+        unclosed,
+        wrong_host,
+        expired,
+        failed,
+        waived,
+        hosted_lint,
+        missing_carried_origin,
+    ] {
+        let bad_chain = [LocalAncestor::Record(bad_run)];
+        assert_eq!(
+            scoped_ancestor(
+                Step::Lint,
+                &head_sha,
+                &h_t2,
+                &Earlier {
+                    previous: &bad_chain,
+                    no_previous: "",
+                    hosted: &[],
+                },
+                &touched_with_absent
+            ),
+            None
+        );
+    }
+
+    // Self-origin (`ancestor == head`) rejected.
+    assert_eq!(
+        scoped_ancestor(Step::Lint, &ancestor, &h_t2, &earlier, &clean_touched),
+        None
+    );
+
+    // `gate_input` or step-touched rejects scoping.
+    let gate_input_touched = BTreeMap::from([(
+        ancestor.clone(),
+        Touched {
+            gate_input: Some("Cargo.toml".to_owned()),
+            ..Touched::default()
+        },
+    )]);
+    assert_eq!(
+        scoped_ancestor(Step::Lint, &head_sha, &h_t2, &earlier, &gate_input_touched),
+        None
+    );
+    let step_touched = BTreeMap::from([(
+        ancestor.clone(),
+        Touched {
+            steps: BTreeSet::from([Step::CrossCompile]),
+            ..Touched::default()
+        },
+    )]);
+    assert_eq!(
+        scoped_ancestor(
+            Step::CrossCompile,
+            &head_sha,
+            &h_t2,
+            &earlier,
+            &step_touched
+        ),
+        None
+    );
+
+    // 4. `plan::plan` refuses to reuse a `scoped_from` outcome in `Form::All`
+    //    (T3), `Form::Batch`, and `Layer::Release`.
+    let mut scoped_run = green_ancestor;
+    scoped_run
+        .units
+        .get_mut("cross-compile")
+        .unwrap()
+        .scoped_from = Some("0".repeat(40));
+    scoped_run.units.get_mut("lint").unwrap().scoped_from = Some("0".repeat(40));
+    let scoped_chain = [LocalAncestor::Record(scoped_run)];
+    let scoped_earlier = Earlier {
+        previous: &scoped_chain,
+        no_previous: "",
+        hosted: &[],
+    };
+    let mut t3_head = mk_head(Form::All, Layer::Merge);
+    t3_head.tree = "tree";
+    let t3_plan = plan(&t3_head, &scoped_earlier, &clean_touched);
+    for step in [Step::CrossCompile, Step::Lint] {
+        assert!(
+            matches!(planned_step(&t3_plan, step).action, Action::Run { .. }),
+            "T3 full gate must never reuse a scoped pass for {step:?}"
+        );
+    }
+}
+
+#[test]
+fn runs_round_trips_signed_scoped_from_and_rejects_tamper() {
+    let key = runs::Key::new(vec![0x55; 32]);
+    let head = "1".repeat(40);
+    let ancestor = "2".repeat(40);
+    let id = runs::RecordKey::for_host(&head, HOST);
+    let record = GateRun {
+        head: head.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::CrossCompile, None),
+                Outcome {
+                    scoped_from: Some(ancestor.clone()),
+                    ..green(&head)
+                },
+            ),
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    scoped_from: Some(ancestor.clone()),
+                    ..green(&head)
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+
+    let rendered = runs::render_keyed(&id, &record, &key);
+    assert!(
+        rendered.contains(&format!("\t{}{ancestor}\t", runs::SCOPED_PREFIX)),
+        "rendered record must include signed scoped:<ancestor> field:\n{rendered}"
+    );
+    let parsed = runs::parse_keyed(&id, &rendered, &key).unwrap();
+    assert_eq!(parsed, record);
+
+    let tampered = rendered.replacen(&ancestor, &"3".repeat(40), 1);
+    assert!(
+        runs::parse_keyed(&id, &tampered, &key).is_err(),
+        "tampering with scoped:<ancestor> must invalidate HMAC"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "round-trip test across plan rendering, DAG scope parsing, and step argument generation"
+)]
+fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
+    let ancestor = "a".repeat(40);
+    let planned = [
+        Planned {
+            step: Step::CrossCompile,
+            action: Action::Run {
+                why: "change reaches crates".to_owned(),
+            },
+            carried: BTreeMap::new(),
+            earned: BTreeMap::new(),
+            scope: Some(StepScope {
+                ancestor: ancestor.clone(),
+                ancestor_at: NOW - 60,
+                kind: StepScopeKind::CrossCompile {
+                    packages: BTreeSet::from([
+                        "goodfetch-crawl".to_owned(),
+                        "goodfetch-foxhound".to_owned(),
+                    ]),
+                    features: vec!["goodfetch-collie/test-util".to_owned()],
+                    skip_benches_examples: true,
+                },
+            }),
+        },
+        Planned {
+            step: Step::Lint,
+            action: Action::Run {
+                why: "tree changed".to_owned(),
+            },
+            carried: BTreeMap::new(),
+            earned: BTreeMap::new(),
+            scope: Some(StepScope {
+                ancestor: ancestor.clone(),
+                ancestor_at: NOW - 60,
+                kind: StepScopeKind::Lint {
+                    clippy_crates: Some(BTreeSet::from(["goodfetch-crawl".to_owned()])),
+                    clippy_features: vec!["goodfetch-collie/opentelemetry".to_owned()],
+                    skip_clippy_excluded: true,
+                    skip_codegen: true,
+                    skip_compat: false,
+                },
+            }),
+        },
+    ];
+
+    let text = render(
+        Some(&ancestor),
+        None,
+        &"b".repeat(40),
+        &BTreeSet::new(),
+        &[],
+        &planned,
+    );
+    let kv = super::dag::KeyValues::parse(&text);
+    let cc_scope = super::dag::parse_step_scope("cross-compile", &kv).expect("cross-compile scope");
+    let lint_scope = super::dag::parse_step_scope("lint", &kv).expect("lint scope");
+    assert_eq!(Some(&cc_scope), planned[0].scope.as_ref());
+    assert_eq!(Some(&lint_scope), planned[1].scope.as_ref());
+
+    let mk_req = |name: &str, scope: Option<StepScope>| super::dag::StepExecutionRequest {
+        node: super::dag::DagNode {
+            name: name.to_owned(),
+            kind: steps::Kind::Step,
+            stage: steps::Stage::QuickAndLint,
+            just: vec![name.to_owned()],
+            depends_on: Vec::new(),
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
+            demand: super::dag::ResourceDemand {
+                cpu_tokens: 1,
+                memory_gib_tokens: 1,
+                exclusive: None,
+            },
+        },
+        action: super::dag::StepAction::Run,
+        members: Vec::new(),
+        all_plan_members: Vec::new(),
+        plan_members_raw: None,
+        previous: ancestor.clone(),
+        planned_head: "b".repeat(40),
+        perf_base: None,
+        earned_file: None,
+        scope,
+    };
+
+    let cc_args =
+        super::dag_exec::standard_step_args(&mk_req("cross-compile", Some(cc_scope)), "rec");
+    assert_eq!(
+        cc_args,
+        vec![
+            "cross-compile",
+            "--packages",
+            "goodfetch-crawl",
+            "goodfetch-foxhound",
+            "--features",
+            "goodfetch-collie/test-util",
+            "--skip-benches-examples",
+        ]
+    );
+
+    let lint_args = super::dag_exec::standard_step_args(&mk_req("lint", Some(lint_scope)), "rec");
+    assert_eq!(
+        lint_args,
+        vec![
+            "lint",
+            "--scope-crates",
+            "goodfetch-crawl",
+            "--clippy-features",
+            "goodfetch-collie/opentelemetry",
+            "--skip-clippy-excluded",
+            "--skip-codegen",
+        ]
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end verify test covering every fail-closed scoped ancestor provenance check"
+)]
+fn verify_validates_scoped_ancestor_provenance_and_rejects_all_fail_closed_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+
+    // Create an unrelated side branch commit `u` (not an ancestor of `h2`).
+    let git_ok = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git_ok(&["checkout", "-q", "-b", "unrelated", &h1]);
+    std::fs::write(root.join("unrelated.txt"), "side\n").unwrap();
+    git_ok(&["add", "unrelated.txt"]);
+    git_ok(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "unrelated commit",
+    ]);
+    let unrelated = git::commit(&root, "HEAD").unwrap();
+    let unrelated_tree = git::line(&root, &["rev-parse", "--verify", "HEAD^{tree}"]).unwrap();
+    git_ok(&["checkout", "-q", &h2]);
+
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-scoped";
+    let rk_h1 = runs::RecordKey::for_host(&h1, host);
+    let rk_h2 = runs::RecordKey::for_host(&h2, host);
+    let rk_u = runs::RecordKey::for_host(&unrelated, host);
+    let host_tag = rk_h2.host_tag.clone().unwrap();
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+    let docs_build = env.root.join("target/docs-site/build");
+
+    let mk =
+        |status: Status, origin: &str, tree: &str, at: u64, scoped_from: Option<String>| Outcome {
+            status,
+            origin: origin.to_owned(),
+            tree: tree.to_owned(),
+            at,
+            by: Layer::Merge,
+            earned_on: None,
+            content_key: None,
+            scoped_from,
+        };
+    let write_rec = |rk: &runs::RecordKey, head: &str, rec_host: &str, closed: bool, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: rec_host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+            closed,
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    let write_h2_scoped = |backing: &str, at: u64| {
+        let units = build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[
+                (
+                    unit(Step::Quick, Some("demo")),
+                    mk(Status::Pass, &h2, &h2_tree, NOW, None),
+                ),
+                (
+                    unit(Step::CrossCompile, None),
+                    mk(Status::Pass, &h2, &h2_tree, at, Some(backing.to_owned())),
+                ),
+                (
+                    unit(Step::Lint, None),
+                    mk(Status::Pass, &h2, &h2_tree, at, Some(backing.to_owned())),
+                ),
+            ],
+        );
+        write_rec(&rk_h2, &h2, host, true, units);
+    };
+    let verify_form = |form: Form| {
+        super::verdict::verify(
+            &env,
+            &records,
+            &key,
+            &h2,
+            form,
+            NOW,
+            &docs_build,
+            Some(&host_tag),
+            false,
+        )
+        .unwrap()
+    };
+
+    // 1. Valid closed, signed, unexpired, same-host ancestor `h1` passes in `Quick` and `T2`.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    write_h2_scoped(&h1, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::SUCCESS);
+    assert_eq!(verify_form(Form::Quick), ExitCode::SUCCESS);
+
+    // 2. Rejected in `Form::All` (T3), `Form::Batch`, and `Form::Changed`.
+    for disallowed in [Form::All, Form::Batch, Form::Changed] {
+        assert_eq!(
+            verify_form(disallowed),
+            ExitCode::FAILURE,
+            "verify must reject scoped passes in {disallowed:?}"
+        );
+    }
+
+    // 3. Rejected when backing ancestor is unclosed.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        false,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 4. Rejected when backing ancestor recorded Fail or Waived for `lint`.
+    for bad_status in [Status::Fail, Status::Waived, Status::NotRun] {
+        write_rec(
+            &rk_h1,
+            &h1,
+            host,
+            true,
+            build_demo_t2_units(
+                &h1,
+                &h1_tree,
+                &[(
+                    unit(Step::Lint, None),
+                    mk(bad_status, &h1, &h1_tree, NOW - 100, None),
+                )],
+            ),
+        );
+        assert_eq!(
+            verify_form(Form::T2),
+            ExitCode::FAILURE,
+            "verify must reject scoped pass backed by {bad_status:?} ancestor"
+        );
+    }
+
+    // 5. Rejected when backing ancestor is expired past MAX_AGE.
+    let expired_at = NOW - MAX_AGE - 1;
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(
+            &h1,
+            &h1_tree,
+            &[(
+                unit(Step::Lint, None),
+                mk(Status::Pass, &h1, &h1_tree, expired_at, None),
+            )],
+        ),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 6. Rejected when backing ancestor record has another host fingerprint (via legacy slot).
+    let _ = std::fs::remove_file(runs::file_for(&records, &rk_h1));
+    let legacy_h1 = runs::RecordKey::legacy(&h1);
+    write_rec(
+        &legacy_h1,
+        &h1,
+        "different-host",
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+    let _ = std::fs::remove_file(runs::file_for(&records, &legacy_h1));
+
+    // 7. Rejected when backing ancestor record is missing.
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 8. Rejected when backing ancestor record is tampered / unsigned.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    let h1_path = runs::file_for(&records, &rk_h1);
+    let tampered = format!(
+        "{}lint\tpass\t{h1}\t{h1_tree}\t{NOW}\tmerge\t{}\n",
+        std::fs::read_to_string(&h1_path).unwrap(),
+        "0".repeat(64)
+    );
+    std::fs::write(&h1_path, tampered).unwrap();
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 9. Rejected when backing commit is not a Git ancestor (`unrelated`).
+    write_rec(
+        &rk_u,
+        &unrelated,
+        host,
+        true,
+        build_demo_t2_units(&unrelated, &unrelated_tree, &[]),
+    );
+    write_h2_scoped(&unrelated, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 10. Rejected when backing commit equals head (self-loop).
+    write_h2_scoped(&h2, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 11. Rejected when backing ancestor record carried a hosted (`Layer::Hosted`) pass for `lint`.
+    let mut hosted_lint_outcome = mk(Status::Pass, &h1, &h1_tree, NOW - 100, None);
+    hosted_lint_outcome.by = Layer::Hosted;
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(
+            &h1,
+            &h1_tree,
+            &[(unit(Step::Lint, None), hosted_lint_outcome)],
+        ),
+    );
+    write_h2_scoped(&h1, NOW - 50);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+}
+
+#[test]
+fn resolve_lint_scope_with_empty_crates_skips_clippy_and_exclusive_checks() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask manifest dir has repo root parent");
+    let cargo_os = std::ffi::OsStr::new("cargo");
+    let ws_crates = BTreeSet::from(["goodfetch-crawl".to_owned(), "xtask".to_owned()]);
+
+    // `resolve_lint_scope` with empty crates skips clippy + exclusive checks without spawning cargo.
+    let empty_lint = super::resolve_lint_scope(
+        (cargo_os, root, &ws_crates),
+        BTreeSet::new(),
+        (false, false, false),
+    );
+    assert!(matches!(
+        empty_lint,
+        Some(super::StepScopeKind::Lint {
+            clippy_crates: Some(ref c),
+            skip_clippy_excluded: true,
+            skip_codegen: true,
+            skip_compat: true,
+            ..
+        }) if c.is_empty()
+    ));
 }

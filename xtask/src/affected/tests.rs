@@ -23,7 +23,10 @@ fn library(name: &str, folder: &str, dependencies: &[&str]) -> Crate {
         dependencies: names(dependencies),
         built_from: names(dependencies),
         benches: BTreeSet::new(),
+        examples: BTreeSet::new(),
         executable: false,
+        proc_macro: false,
+        build_scripts: BTreeSet::new(),
         runs: BTreeSet::new(),
         reads: BTreeSet::new(),
     }
@@ -416,16 +419,16 @@ fn the_gate_is_quick_only_when_no_job_but_the_docs_runs(
 #[case::the_engine_path_variables(&["crates/goodfetch-protocol/src/settings/deployment.rs"], "true")]
 #[case::the_format_types(&["crates/goodfetch-protocol/src/formats.rs"], "true")]
 #[case::the_refusal_types(&["crates/goodfetch-protocol/src/refusals.rs"], "true")]
-#[case::the_tests(&["xtask/tests/it/codegen.rs"], "true")]
-#[case::their_workspace_helper(&["xtask/tests/it/workspace.rs"], "true")]
-#[case::their_fixture(&["xtask/tests/it/fixtures/codegen/crates/goodfetch-protocol/generated/catalog.json"], "true")]
-#[case::their_snapshot(&["xtask/tests/it/snapshots/it__codegen__sdks__typescript__collie-client__src__generated.snap"], "true")]
+#[case::the_tests(&["xtask/tests/it_heavy_fixtures/codegen.rs"], "true")]
+#[case::their_workspace_helper(&["xtask/tests/common/workspace.rs"], "true")]
+#[case::their_fixture(&["xtask/tests/fixtures/codegen/crates/goodfetch-protocol/generated/catalog.json"], "true")]
+#[case::their_snapshot(&["xtask/tests/it_heavy_fixtures/snapshots/it_heavy_fixtures__codegen__sdks__typescript__collie-client__src__generated.snap"], "true")]
 #[case::another_protocol_module(&["crates/goodfetch-protocol/src/foxhound.rs"], "false")]
 #[case::another_xtask_module(&["xtask/src/gate/plan.rs"], "false")]
 #[case::another_compat_module(&["xtask/src/compat.rs"], "false")]
 #[case::another_settings_module(&["crates/goodfetch-protocol/src/settings.rs"], "false")]
-#[case::another_xtask_test(&["xtask/tests/it/affected.rs"], "false")]
-#[case::another_tests_snapshot(&["xtask/tests/it/snapshots/it__affected__selection.snap"], "false")]
+#[case::another_xtask_test(&["xtask/tests/it_gate/affected.rs"], "false")]
+#[case::another_tests_snapshot(&["xtask/tests/it_gate/snapshots/it_gate__affected__selection.snap"], "false")]
 #[case::a_crate(&["crates/goodfetch-engine/src/lib.rs"], "false")]
 #[case::a_workspace_input(&["Cargo.lock"], "false")]
 #[case::no_change(&[], "false")]
@@ -449,7 +452,8 @@ fn a_change_to_what_only_the_codegen_tests_check_selects_them(
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 fn each_protocol_file_the_codegen_fixture_copies_selects_the_codegen_tests() {
-    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/codegen.rs");
+    let tests =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it_heavy_fixtures/codegen.rs");
     let text = std::fs::read_to_string(&tests).unwrap();
     let copy_test = text
         .find("fn the_fixtures_catalog_module_is_the_protocol_crates_own(")
@@ -544,6 +548,7 @@ fn a_document_is_read_only_where_code_names_the_file_itself(
     write(root.path(), "crates/goodfetch-collie/tests/it.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let paths: Vec<RepoPath> = paths.iter().map(|path| RepoPath::new(*path)).collect();
 
@@ -579,6 +584,7 @@ fn xtask_reads_a_document_only_through_a_path_from_its_folder(
     write(root.path(), "xtask/tests/it/notes.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
 
     let selection = select_with_readers(
@@ -655,6 +661,7 @@ fn a_document_tests_read_by_part_selects_only_the_readers_of_its_changed_parts(
     write(root.path(), "xtask/tests/it/budgets.rs", source);
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let testing = RepoPath::new("TESTING.md");
     let after = TESTING_BEFORE.replace(edit.0, edit.1);
@@ -852,8 +859,8 @@ fn shared_crate_change_selects_both_products_tests() {
     jobs=["pre-merge","sinks","perf","visual","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier
     vitest-packages=test-support/typescript widgets
-    vitest-t2-tiers=hermetic browser container registry
-    vitest-t2-tags-filter=
+    vitest-t2-tiers=hermetic
+    vitest-t2-tags-filter=!browser && !container && !registry
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -1125,6 +1132,7 @@ fn selection_with_one_reader(reader: &str, text: &str, changed: &str) -> (Select
     write(root.path(), changed, "");
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let selection = select_with_readers(
         root.path(),
@@ -1232,6 +1240,7 @@ fn workspace_input_change_selects_everything() {
 fn the_members_that_own_a_visual_test_are_known() {
     let members = super::WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
 
     assert!(members.owns_a_visual_test("widgets"));
@@ -1318,10 +1327,10 @@ fn t2_affected_selection_covers_each_surface(
     "hermetic registry",
     "!browser && !container"
 )]
-#[case::rust_executable_build_closure_triggers_all_heavy_vitest_tiers(
+#[case::rust_executable_build_closure_triggers_hermetic_only(
     &["crates/goodfetch-engine/src/lib.rs"],
-    "hermetic browser container registry",
-    ""
+    "hermetic",
+    "!browser && !container && !registry"
 )]
 fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
     #[case] paths: &[&str],
@@ -1338,6 +1347,161 @@ fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
         value(&selection, "vitest-t2-tags-filter"),
         expected_filter,
         "{selection}"
+    );
+}
+
+#[rstest]
+#[case::rust_engine_skips_playwright_attached_mcp_sinks_canary(
+    &["crates/goodfetch-engine/src/lib.rs"],
+    false,
+    false,
+    false,
+    false,
+    false
+)]
+#[case::website_triggers_playwright_only(
+    &["website/src/pages/index.tsx"],
+    true,
+    false,
+    false,
+    false,
+    false
+)]
+#[case::goodfetch_page_triggers_attached_and_browser_canary(
+    &["crates/goodfetch-page/src/lib.rs"],
+    false,
+    true,
+    false,
+    false,
+    true
+)]
+#[case::goodfetch_cdp_triggers_attached_and_browser_canary(
+    &["crates/goodfetch-cdp/src/lib.rs"],
+    false,
+    true,
+    false,
+    false,
+    true
+)]
+#[case::engine_hooks_triggers_browser_canary(
+    &["crates/goodfetch-engine/src/plugin_kinds/hook.rs"],
+    false,
+    false,
+    false,
+    false,
+    true
+)]
+#[case::collie_hooks_triggers_browser_canary(
+    &["crates/goodfetch-collie/tests/it/hooks.rs"],
+    false,
+    false,
+    false,
+    false,
+    true
+)]
+#[case::protocol_does_not_trigger_browser_canary_or_docker_sinks(
+    &["crates/goodfetch-protocol/src/lib.rs"],
+    true,
+    true,
+    true,
+    false,
+    false
+)]
+#[case::collie_mcp_triggers_mcp_conformance(
+    &["crates/goodfetch-collie/src/mcp/mod.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
+#[case::goodfetch_mcp_crate_triggers_mcp_conformance(
+    &["crates/goodfetch-mcp/src/lib.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
+#[case::sink_crate_triggers_docker_sinks(
+    &["crates/foxhound/sinks/goodfetch-sink-kafka/src/lib.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_src_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/src/postgres.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_it_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/tests/it/postgres.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+fn t2_path_gating_predicates_match_expected_surfaces(
+    #[case] paths: &[&str],
+    #[case] expects_playwright: bool,
+    #[case] expects_pytest_attached: bool,
+    #[case] expects_mcp_conformance: bool,
+    #[case] expects_docker_sinks: bool,
+    #[case] expects_browser_canary: bool,
+) {
+    let mut ws = fixture();
+    for (name, folder) in [
+        ("goodfetch-page", "crates/goodfetch-page"),
+        ("goodfetch-cdp", "crates/goodfetch-cdp"),
+        ("goodfetch-mcp", "crates/goodfetch-mcp"),
+        ("goodfetch-sink", "crates/foxhound/goodfetch-sink"),
+    ] {
+        ws.crates.push(Crate {
+            name: name.to_owned(),
+            folder: RepoPath::new(folder),
+            executable: false,
+            proc_macro: false,
+            dependencies: BTreeSet::new(),
+            built_from: BTreeSet::new(),
+            runs: BTreeSet::new(),
+            reads: BTreeSet::new(),
+            benches: BTreeSet::new(),
+            examples: BTreeSet::new(),
+            build_scripts: BTreeSet::new(),
+        });
+    }
+    let repo_paths: Vec<RepoPath> = paths.iter().map(|p| RepoPath::new(*p)).collect();
+    let selection = select(&ws, &repo_paths, &ChangedParts::default());
+    assert_eq!(
+        selection.runs_playwright_in_t2(),
+        expects_playwright,
+        "t2-playwright mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_pytest_attached_in_t2(),
+        expects_pytest_attached,
+        "pytest-t2-attached mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_mcp_conformance_in_t2(),
+        expects_mcp_conformance,
+        "mcp-conformance-t2 mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_docker_sinks_in_t2(),
+        expects_docker_sinks,
+        "t2-docker-sinks mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_rust_browser_canary_in_t2(),
+        expects_browser_canary,
+        "rust-browser-canary mismatch for {paths:?}:\n{selection}"
     );
 }
 
@@ -1413,6 +1577,7 @@ fn selection_with_readers(files: &[(&str, &str)], changed: &str) -> (Selection, 
     write(root.path(), changed, "// witness test fixture\n");
     let members = WorkspaceMembers {
         workspace: fixture(),
+        cargo_packages: Vec::new(),
     };
     let selection = select_with_readers(
         root.path(),
@@ -1722,7 +1887,10 @@ fn dual_manifest_adapter_folders_preserve_per_runner_identity_for_python_ts_and_
     }
 
     // WorkspaceMembers emits prefixed identities for dual-manifest folders and resolves folders back.
-    let members = WorkspaceMembers { workspace };
+    let members = WorkspaceMembers {
+        workspace,
+        cargo_packages: Vec::new(),
+    };
     let all: BTreeSet<String> = members.all().map(|(name, _)| name).collect();
     assert!(all.contains("ts:adapters/collie/langchain"));
     assert!(all.contains("pytest:adapters/collie/langchain"));
@@ -1929,9 +2097,38 @@ fn zero_step_narrowed_dev_just_routes_to_quick_unless_read_by_a_test() {
     assert_eq!(value(&dev_only, "gate"), "quick", "{dev_only}");
     assert_eq!(value(&dev_only, "jobs"), "[]", "{dev_only}");
 
-    let dev_and_doc = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
-    assert_eq!(value(&dev_and_doc, "gate"), "quick", "{dev_and_doc}");
-    assert_eq!(value(&dev_and_doc, "jobs"), "[\"docs\"]", "{dev_and_doc}");
+    let dev_and_adr = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
+    assert_eq!(value(&dev_and_adr, "gate"), "quick", "{dev_and_adr}");
+    assert_eq!(
+        value(&dev_and_adr, "jobs"),
+        "[]",
+        "unpublished ADR must not select Job::Docs:\n{dev_and_adr}"
+    );
+
+    let dev_and_published_doc = select_paths(&["ci/just/dev.just", "docs/collie/index.md"]);
+    assert_eq!(
+        value(&dev_and_published_doc, "gate"),
+        "quick",
+        "{dev_and_published_doc}"
+    );
+    assert_eq!(
+        value(&dev_and_published_doc, "jobs"),
+        "[\"docs\"]",
+        "published docs page must select Job::Docs:\n{dev_and_published_doc}"
+    );
+
+    for unpublished in [
+        "docs/testing/merging.md",
+        "docs/adr/0135-local-gate.md",
+        "docs/agents/issue-tracker.md",
+    ] {
+        let sel = select_paths(&[unpublished]);
+        assert_eq!(
+            value(&sel, "jobs"),
+            "[]",
+            "unpublished internal doc `{unpublished}` must not select Job::Docs:\n{sel}"
+        );
+    }
 
     let formal = select_paths(&["ci/just/formal.just"]);
     assert_eq!(value(&formal, "gate"), "full", "{formal}");

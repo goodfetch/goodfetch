@@ -16,6 +16,10 @@
 //! Each crawl's Label samples one request (`fetch.sample.count: 1`) on a
 //! page the tiers serve alike, so its later requests run on `http` under
 //! `auto`, not as samples, whose browser run would hide the move.
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -43,15 +47,18 @@ fn seeds(proving_ground: &ProvingGround, paths: &[&str]) -> Vec<Value> {
 
 /// The settings of a crawl on `tier`, its Label sampling one request and
 /// its HTTP sent from the browser (`fetch.http_from: browser`), with one
-/// Session in each pool at a time.
+/// Session in each pool at a time. Forced non-browser tiers disable the
+/// ADR 0048 consent wall probe so the test asserts exact single-fetch and
+/// Session-numbering behaviour.
 fn crawl_settings(proving_ground: &ProvingGround, tier: &str) -> Value {
-    settings(
-        proving_ground,
-        &json!({
-            "fetch": { "tier": tier, "http_from": "browser", "sample": { "count": 1 } },
-            "session": { "pool": { "max_size": 1 } },
-        }),
-    )
+    let mut more = json!({
+        "fetch": { "tier": tier, "http_from": "browser", "sample": { "count": 1 } },
+        "session": { "pool": { "max_size": 1 } },
+    });
+    if tier == "http" {
+        more["consent"] = json!({ "handling": "off" });
+    }
+    settings(proving_ground, &more)
 }
 
 /// Each handler request as the handler saw it: the path, the pool Session
@@ -265,6 +272,7 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
             &proving_ground,
             &json!({
                 "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
+                "consent": { "handling": "off" },
                 "session": { "pool": { "max_size": 1 } },
             }),
         ),
@@ -294,6 +302,59 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
             1,
         )
     );
+}
+
+/// With `fetch.block_classification` off and `consent.handling` left on its
+/// default (`answer`), the ADR 0048 forced-tier consent probe does not
+/// short-circuit on a non-consent Challenge block: the forced `http` tier
+/// still serves the page to its handler and the request succeeds.
+///
+/// Covers: story:8-210, setting:fetch.block_classification
+#[test]
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut handled_by = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "unclassified-with-probe",
+        &seeds(&proving_ground, &["/corpus/interstitial"]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
+                "session": { "pool": { "max_size": 1 } },
+            }),
+        ),
+        &mut |_, handle| {
+            handled_by.push(seen(handle));
+            json!({ "result": {} })
+        },
+    );
+    let ended = ended(&mut engine, "unclassified-with-probe");
+    assert!(engine.finished());
+
+    assert_eq!(
+        (&finished["result"]["lifecycle"], handled_by.len(), ended),
+        (
+            &json!("finished"),
+            1,
+            vec![(
+                "/corpus/interstitial".to_owned(),
+                json!("succeeded"),
+                Value::Null
+            )],
+        )
+    );
+    assert_eq!(handled_by[0].0, "/corpus/interstitial");
+    assert_eq!(handled_by[0].2, json!("http"));
 }
 
 /// A Challenge the program's own code names on a page served over HTTP,
@@ -721,7 +782,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
 /// Frontier nothing: pending pages on the Label are not merged on the
 /// discarded lesson (issue 1775).
 ///
-/// Covers: story:6-216, setting:fetch.tier
+/// Covers: story:6-216, setting:fetch.tier, setting:run_state.batch.per_attempt
 #[test]
 fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     let env = TestEnv::new();
@@ -820,5 +881,62 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
             false,
         ),
         "handled_by={handled_by:?}, rules={rules:?}"
+    );
+}
+
+/// Covers: story:8-240
+#[rstest::rstest]
+#[case::base_trial_due(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+#[case::base_trial_passed(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::base_trial_blocked(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::escalated_trial_passed(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::escalated_trial_blocked(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::trialing_trial_due(
+    goodfetch_session_pool::escalation::State::Trialing,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+fn refused_escalation_transitions_return_internal_error_naming_escalation_state_and_event(
+    #[case] state: goodfetch_session_pool::escalation::State,
+    #[case] event: goodfetch_session_pool::escalation::Event,
+) {
+    use goodfetch_session_pool::escalation::{OBJECT, TierPosition, apply, refusal_error};
+
+    let invalid = apply(
+        state,
+        event,
+        TierPosition {
+            has_higher_kind: true,
+            below_is_lowest: true,
+        },
+    )
+    .unwrap_err();
+    let error = refusal_error(invalid);
+    assert_eq!(error.code(), "internal");
+    let details = error.details().unwrap();
+    assert_eq!(details.get("object"), Some(&json!(OBJECT)), "{details:?}");
+    assert_eq!(
+        details.get("state"),
+        Some(&json!(state.as_str())),
+        "{details:?}"
+    );
+    assert_eq!(
+        details.get("event"),
+        Some(&json!(event.as_str())),
+        "{details:?}"
     );
 }

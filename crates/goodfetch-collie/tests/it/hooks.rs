@@ -137,7 +137,7 @@ fn setup_layered_hooks(home: &Path, target_url: &str) {
 /// sent and blocks a resource, and the Run trace records the single catalog
 /// `snake_case` stage name everywhere.
 ///
-/// Covers: story:7-63, story:7-69, story:7-110
+/// Covers: story:7-63, story:7-69, story:7-110, setting:hooks
 #[test]
 fn settings_named_hooks_run_in_layer_order_and_set_cookie_around_navigation() {
     let env = TestEnv::new();

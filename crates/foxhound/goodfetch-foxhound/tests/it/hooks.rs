@@ -1202,12 +1202,18 @@ fn drive_route_own_fetch_crawl(
     }));
 
     let mut route_errors = std::collections::BTreeMap::new();
+    let mut pending_route_cont: std::collections::BTreeMap<String, (String, Value)> =
+        std::collections::BTreeMap::new();
+    let mut pending_enq = 0usize;
+    let mut arm_reply_id: Option<Value> = None;
     let mut armed = false;
     let mut call_seq = 0u32;
+    let mut finished = false;
     loop {
-        let message = engine
-            .next()
-            .expect("the engine closed before the Run ended");
+        let Some(message) = engine.next() else {
+            assert!(finished, "the engine closed before the Run ended");
+            break;
+        };
         match message["method"].as_str() {
             Some("route.handle") => {
                 let req_url = message["params"]["request"]["url"]
@@ -1216,16 +1222,14 @@ fn drive_route_own_fetch_crawl(
                     .to_owned();
                 let override_params = urls.override_for(&req_url, &message["params"]["route_id"]);
                 call_seq += 1;
-                let cont = engine.call(
-                    &format!("route-cont-{call_seq}"),
-                    "route.continue",
-                    &override_params,
-                    &mut |_| None,
-                );
-                if let Some(code) = cont.pointer("/error/data/code") {
-                    route_errors.insert(req_url, code.clone());
-                }
-                send_reply(engine, &message["id"], &json!({}));
+                let call_id = format!("route-cont-{call_seq}");
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "route.continue",
+                    "params": override_params,
+                }));
+                pending_route_cont.insert(call_id, (req_url, message["id"].clone()));
             }
             Some("crawl_request.handle") => {
                 let req_url = message["params"]["crawl_request"]["url"]
@@ -1234,6 +1238,9 @@ fn drive_route_own_fetch_crawl(
                 if req_url == urls.arm && !armed {
                     armed = true;
                     call_seq += 1;
+                    // `session.route` is a long-lived subscription whose JSON-RPC
+                    // answer only arrives when the session closes; arm it now and
+                    // enqueue the cases immediately without blocking on its reply.
                     engine.send(&json!({
                         "jsonrpc": "2.0",
                         "id": format!("session-route-{call_seq}"),
@@ -1243,24 +1250,28 @@ fn drive_route_own_fetch_crawl(
                             "url": { "kind": "glob", "pattern": "**/*" },
                         },
                     }));
+                    let crawl_request_id = message["params"]["crawl_request"]["id"].clone();
+                    let lease_epoch = message["params"]["lease_epoch"].clone();
                     for target in urls.enqueued() {
                         call_seq += 1;
-                        let enq = engine.call(
-                            &format!("enq-{call_seq}"),
-                            "crawl_request.enqueue",
-                            &json!({
+                        pending_enq += 1;
+                        engine.send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("enq-{call_seq}"),
+                            "method": "crawl_request.enqueue",
+                            "params": {
                                 "run_id": run_id,
-                                "crawl_request_id": message["params"]["crawl_request"]["id"],
-                                "lease_epoch": message["params"]["lease_epoch"],
+                                "crawl_request_id": crawl_request_id,
+                                "lease_epoch": lease_epoch,
                                 "url": target,
                                 "label": "item",
-                            }),
-                            &mut |_| None,
-                        );
-                        assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
+                            },
+                        }));
                     }
+                    arm_reply_id = Some(message["id"].clone());
+                } else {
+                    send_reply(engine, &message["id"], &json!({}));
                 }
-                send_reply(engine, &message["id"], &json!({}));
             }
             _ if message["id"] == "start" => {
                 assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
@@ -1277,7 +1288,24 @@ fn drive_route_own_fetch_crawl(
                     json!("finished"),
                     "{message}"
                 );
-                break;
+                finished = true;
+                if pending_route_cont.is_empty() {
+                    break;
+                }
+            }
+            _ if message["id"]
+                .as_str()
+                .is_some_and(|id| pending_route_cont.contains_key(id)) =>
+            {
+                let id = message["id"].as_str().unwrap();
+                let (req_url, handle_id) = pending_route_cont.remove(id).unwrap();
+                if let Some(code) = message.pointer("/error/data/code") {
+                    route_errors.insert(req_url, code.clone());
+                }
+                send_reply(engine, &handle_id, &json!({}));
+                if finished && pending_route_cont.is_empty() {
+                    break;
+                }
             }
             _ if message["id"]
                 .as_str()
@@ -1288,10 +1316,72 @@ fn drive_route_own_fetch_crawl(
                     "session.route failed unexpectedly: {message}"
                 );
             }
+            _ if message["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("enq-")) =>
+            {
+                assert_eq!(message["result"]["kind"], json!("added"), "{message}");
+                pending_enq -= 1;
+                if pending_enq == 0
+                    && let Some(handle_id) = arm_reply_id.take()
+                {
+                    send_reply(engine, &handle_id, &json!({}));
+                }
+            }
             _ => {}
         }
     }
     route_errors
+}
+
+fn await_collie_routed_goto(
+    engine: &mut goodfetch_test_client::Attached,
+    collie_target_url: &str,
+) -> Value {
+    let mut pending: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut seq = 0u32;
+    let mut goto: Option<Value> = None;
+    loop {
+        let Some(msg) = engine.next() else {
+            return goto.expect("the engine closed before Collie page.goto answered");
+        };
+        if msg["method"] == "route.handle" {
+            seq += 1;
+            let call_id = format!("collie-route-cont-{seq}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "method": "route.continue",
+                "params": {
+                    "route_id": msg["params"]["route_id"],
+                    "url": collie_target_url,
+                    "method": "POST",
+                    "post_data": "aGVsbG8=",
+                    "headers": {
+                        "cookie": "collie=1",
+                        "authorization": "Bearer collie-raw",
+                    },
+                },
+            }));
+            pending.insert(call_id, msg["id"].clone());
+        } else if let Some(handle_id) = msg["id"].as_str().and_then(|id| pending.remove(id)) {
+            assert!(
+                msg.get("result").is_some(),
+                "Collie route.continue failed: {msg}"
+            );
+            send_reply(engine, &handle_id, &json!({}));
+            if pending.is_empty()
+                && let Some(reply) = goto.take()
+            {
+                return reply;
+            }
+        } else if msg["id"] == "collie-goto" {
+            if pending.is_empty() {
+                return msg;
+            }
+            goto = Some(msg);
+        }
+    }
 }
 
 fn run_collie_route_positive_control(
@@ -1348,35 +1438,7 @@ fn run_collie_route_positive_control(
         "method": "page.goto",
         "params": { "page_id": collie_page_id, "url": collie_start_url },
     }));
-    let goto = loop {
-        let msg = engine
-            .next()
-            .expect("the engine closed before Collie page.goto answered");
-        if msg["method"] == "route.handle" {
-            let cont = engine.call(
-                "collie-route-cont",
-                "route.continue",
-                &json!({
-                    "route_id": msg["params"]["route_id"],
-                    "url": collie_target_url,
-                    "method": "POST",
-                    "post_data": "aGVsbG8=",
-                    "headers": {
-                        "cookie": "collie=1",
-                        "authorization": "Bearer collie-raw",
-                    },
-                }),
-                &mut |_| None,
-            );
-            assert!(
-                cont.get("result").is_some(),
-                "Collie route.continue failed: {cont}"
-            );
-            send_reply(engine, &msg["id"], &json!({}));
-        } else if msg["id"] == "collie-goto" {
-            break msg;
-        }
-    };
+    let goto = await_collie_routed_goto(engine, &collie_target_url);
     assert!(
         goto.get("result").is_some(),
         "Collie route override should succeed: {goto}"
@@ -1541,5 +1603,381 @@ fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unc
         &by_url,
         &secret_value,
         &stderr,
+    );
+}
+
+/// A `before_record_commit` Hook that stays silent past its Label's
+/// `timeout.hook` receives `$/cancel` and is retried, committing only the
+/// succeeding retry's record.
+///
+/// Covers: story:3-169
+#[test]
+fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |_| {});
+    let target_url = proving_ground.url(HOST, PATH);
+
+    let mut crawl_settings = hook_settings(&proving_ground, "http", &json!({}));
+    crawl_settings["timeout"] = json!({ "hook": 5_000 });
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "hook-timeout-169",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": target_url, "label": "listing" }],
+            "labels": {
+                "listing": {
+                    "settings": { "timeout": { "hook": 500 } }
+                }
+            },
+            "settings": crawl_settings,
+            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
+        },
+    }));
+
+    let (mut cancels, mut hook_attempts, mut push_count) = (0usize, 0u64, 0u32);
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == json!("start") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": "hook-timeout-169" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish") {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("$/cancel") => {
+                cancels += 1;
+            }
+            Some("crawl_request.handle") => {
+                push_count += 1;
+                let attempt = message["params"]["attempt"].clone();
+                let pushed = engine.call(
+                    &format!("push-{push_count}"),
+                    "crawl_request.push",
+                    &json!({
+                        "run_id": message["params"]["run_id"],
+                        "crawl_request_id": message["params"]["crawl_request"]["id"],
+                        "lease_epoch": message["params"]["lease_epoch"],
+                        "dataset": "default",
+                        "records": [{ "attempt": attempt }],
+                    }),
+                    &mut |_| None,
+                );
+                assert!(pushed.get("result").is_some(), "push: {pushed}");
+                send_reply(&mut engine, &message["id"], &json!({}));
+            }
+            Some("crawl_hook.handle") => {
+                hook_attempts += 1;
+                if hook_attempts == 1 {
+                    // Stay silent past `timeout.hook` so the engine sends `$/cancel`.
+                    continue;
+                }
+                send_reply(&mut engine, &message["id"], &json!({}));
+            }
+            _ => {}
+        }
+    }
+
+    let ended = outcomes(&mut engine, "hook-timeout-169");
+    let read = engine.call(
+        "read",
+        "dataset.page",
+        &json!({ "run_id": "hook-timeout-169", "dataset": "default" }),
+        &mut |_| None,
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+    let values: Vec<Value> = read["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{read}\n{stderr}"))
+        .iter()
+        .map(|row| row["value"].clone())
+        .collect();
+
+    assert_eq!(
+        (cancels, hook_attempts, ended, values),
+        (
+            1,
+            2,
+            vec![(target_url, json!("succeeded"), Value::Null)],
+            vec![json!({ "attempt": 2 })],
+        ),
+        "{stderr}"
+    );
+    assert_hook_timeout_attempt_error(&env, "hook-timeout-169", 500, "before_record_commit");
+}
+
+fn assert_hook_timeout_attempt_error(env: &TestEnv, run_id: &str, limit_ms: u64, stage: &str) {
+    let db = rusqlite::Connection::open(
+        goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id),
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare_cached("SELECT code, details FROM attempt_errors")
+        .unwrap();
+    let errors: Vec<(String, Value)> = stmt
+        .query_map([], |row| {
+            let code: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((code, serde_json::from_str(&raw).unwrap()))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let (code, details) = &errors[0];
+    assert_eq!(code, "deadline_exceeded", "{errors:?}");
+    assert_eq!(details["limit"]["key"], json!("timeout.hook"), "{details}");
+    assert_eq!(details["limit"]["value"], json!(limit_ms), "{details}");
+    assert_eq!(
+        details["waited_for"],
+        json!(format!("answer of a `{stage}` Hook")),
+        "{details}"
+    );
+}
+
+fn send_hook_failed(
+    engine: &mut goodfetch_test_client::Attached,
+    id: &Value,
+    exception_message: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32000,
+            "message": "hook raised",
+            "data": {
+                "code": "hook_failed",
+                "group": "handler",
+                "retryable": true,
+                "exception_type": "TypeError",
+                "exception_message": exception_message,
+            },
+        },
+    }));
+}
+
+fn drive_hook_fail_no_retry(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    target_url: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-no-retry",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "hook-fail-no-retry",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": target_url, "label": "listing" }],
+            "labels": { "listing": {} },
+            "settings": hook_settings(proving_ground, "http", &json!({})),
+            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
+        },
+    }));
+    let mut handle_attempts = 0u32;
+    let mut hook_attempts = 0u32;
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == json!("start-no-retry") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish-no-retry",
+                "method": "run.finish",
+                "params": { "run_id": "hook-fail-no-retry" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish-no-retry") {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("crawl_request.handle") => {
+                handle_attempts += 1;
+                let pushed = engine.call(
+                    &format!("push-no-retry-{handle_attempts}"),
+                    "crawl_request.push",
+                    &json!({
+                        "run_id": message["params"]["run_id"],
+                        "crawl_request_id": message["params"]["crawl_request"]["id"],
+                        "lease_epoch": message["params"]["lease_epoch"],
+                        "dataset": "default",
+                        "records": [{ "attempt": handle_attempts }],
+                    }),
+                    &mut |_| None,
+                );
+                assert!(pushed.get("result").is_some(), "push: {pushed}");
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_hook.handle") => {
+                hook_attempts += 1;
+                send_hook_failed(engine, &message["id"], "no price");
+            }
+            _ => {}
+        }
+    }
+    let no_retry_outcomes = outcomes(engine, "hook-fail-no-retry");
+    assert_eq!(
+        (handle_attempts, hook_attempts, no_retry_outcomes),
+        (
+            1,
+            1,
+            vec![(target_url.to_owned(), json!("failed"), json!("hook_failed"))]
+        )
+    );
+}
+
+fn drive_hook_fail_with_rollback(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    target_url: &str,
+    discarded_url: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-rollback",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "hook-fail-rollback",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": target_url, "label": "listing" }],
+            "labels": {
+                "listing": {
+                    "settings": { "crawl": { "retry": { "handler_failed": true } } }
+                }
+            },
+            "settings": hook_settings(proving_ground, "http", &json!({})),
+            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
+        },
+    }));
+    let mut seq = 0u32;
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == json!("start-rollback") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish-rollback",
+                "method": "run.finish",
+                "params": { "run_id": "hook-fail-rollback" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish-rollback") {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("crawl_request.handle") => {
+                let attempt = message["params"]["attempt"].as_u64().unwrap();
+                let run_id = &message["params"]["run_id"];
+                let req_id = &message["params"]["crawl_request"]["id"];
+                let epoch = &message["params"]["lease_epoch"];
+                let calls = if attempt == 1 {
+                    vec![
+                        (
+                            "crawl_request.push",
+                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "dataset": "default", "records": [{ "pushed": 1 }] }),
+                        ),
+                        (
+                            "crawl_request.enqueue",
+                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "url": discarded_url, "label": "listing" }),
+                        ),
+                        (
+                            "key_value_store.set",
+                            json!({ "run_id": run_id, "key": "discarded", "value": 1, "attempt": { "crawl_request_id": req_id, "lease_epoch": epoch } }),
+                        ),
+                    ]
+                } else {
+                    vec![(
+                        "crawl_request.push",
+                        json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "dataset": "default", "records": [{ "attempt": attempt }] }),
+                    )]
+                };
+                for (method, params) in calls {
+                    seq += 1;
+                    let reply =
+                        engine.call(&format!("stage-{seq}"), method, &params, &mut |_| None);
+                    assert!(reply.get("result").is_some(), "{method}: {reply}");
+                }
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_hook.handle") => {
+                if message["params"]["attempt"].as_u64() == Some(1) {
+                    send_hook_failed(engine, &message["id"], "rollback me");
+                } else {
+                    send_reply(engine, &message["id"], &json!({}));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `before_record_commit` Hook that raises fails with `hook_failed` (not
+/// retried by default, retried under `crawl.retry.handler_failed = true`)
+/// and rolls back everything staged by the failed attempt: pushed records,
+/// enqueued URLs, and Key-value store writes.
+///
+/// Covers: story:3-170, story:3-171
+#[test]
+fn a_failed_before_record_commit_hook_rolls_back_staged_writes_and_respects_handler_failed_retry() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |_| {});
+    let target_url = proving_ground.url(HOST, PATH);
+    let discarded_url = proving_ground.url(HOST, "/catalog/2");
+
+    drive_hook_fail_no_retry(&mut engine, &proving_ground, &target_url);
+    drive_hook_fail_with_rollback(&mut engine, &proving_ground, &target_url, &discarded_url);
+
+    let rollback_outcomes = outcomes(&mut engine, "hook-fail-rollback");
+    let dataset = engine.call(
+        "read-ds",
+        "dataset.page",
+        &json!({ "run_id": "hook-fail-rollback", "dataset": "default" }),
+        &mut |_| None,
+    );
+    let kv = engine.call(
+        "read-kv",
+        "key_value_store.get",
+        &json!({ "run_id": "hook-fail-rollback", "key": "discarded" }),
+        &mut |_| None,
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+    let values: Vec<Value> = dataset["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{dataset}\n{stderr}"))
+        .iter()
+        .map(|row| row["value"].clone())
+        .collect();
+
+    assert_eq!(
+        (rollback_outcomes, values, kv["result"]["value"].clone()),
+        (
+            vec![(target_url, json!("succeeded"), Value::Null)],
+            vec![json!({ "attempt": 2 })],
+            Value::Null,
+        ),
+        "{stderr}"
     );
 }

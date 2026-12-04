@@ -199,6 +199,50 @@ fn path_attribute(attributes: &[syn::Attribute]) -> Option<String> {
     })
 }
 
+/// The `fn` items of a `prop_state_machine!` or `proptest!` invocation, each
+/// as the test function it expands to in the invoking module: its attributes,
+/// its name and its body (empty for a state machine's `fn name(...);`).
+pub(crate) fn parse_proptest_functions(
+    tokens: proc_macro2::TokenStream,
+) -> syn::Result<Vec<syn::ItemFn>> {
+    struct PropertyTests(Vec<syn::ItemFn>);
+
+    impl syn::parse::Parse for PropertyTests {
+        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+            // The `#![proptest_config(…)]` both macros take first.
+            input.call(syn::Attribute::parse_inner)?;
+            let mut functions = Vec::new();
+            while !input.is_empty() {
+                let attributes = input.call(syn::Attribute::parse_outer)?;
+                input.parse::<syn::Token![fn]>()?;
+                let name: syn::Ident = input.parse()?;
+                let arguments: proc_macro2::Group = input.parse()?;
+                if arguments.delimiter() != proc_macro2::Delimiter::Parenthesis {
+                    return Err(syn::Error::new(
+                        arguments.span(),
+                        "expected the test's arguments",
+                    ));
+                }
+                // A state machine's test ends at `;`, a property test's body is
+                // a block.
+                let body: syn::Block = if input.peek(syn::Token![;]) {
+                    input.parse::<syn::Token![;]>()?;
+                    syn::parse_quote!({})
+                } else {
+                    input.parse()?
+                };
+                functions.push(syn::parse_quote! {
+                    #(#attributes)*
+                    fn #name() #body
+                });
+            }
+            Ok(Self(functions))
+        }
+    }
+
+    syn::parse2::<PropertyTests>(tokens).map(|PropertyTests(functions)| functions)
+}
+
 /// The folder `file` sits in.
 fn beside(file: &Path) -> PathBuf {
     file.parent().map(Path::to_path_buf).unwrap_or_default()

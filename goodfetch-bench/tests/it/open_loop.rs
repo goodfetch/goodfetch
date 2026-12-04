@@ -1,10 +1,19 @@
 //! Integration tests for Layer 2 coordinated-omission-free open-loop arrival
 //! generator and merged `HdrHistogram` service benchmarks (#4169).
 
-use goodfetch_bench::open_loop::histogram::{HdrHistogram, merge_histograms};
-use goodfetch_bench::open_loop::{OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport, OpenLoopTarget};
+use std::time::Duration;
+
+use goodfetch_bench::bricks::build_runtime;
+use goodfetch_bench::open_loop::histogram::{HdrHistogram, QuantileSummary, merge_histograms};
+use goodfetch_bench::open_loop::{
+    ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport, OpenLoopTarget,
+    drive_open_loop, generate_arrival_offsets_ns,
+};
+use goodfetch_bench::schema::MicroError;
 use goodfetch_bench::types::ExecutionClass;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::task::JoinSet;
 
 use crate::run_cli;
 
@@ -109,4 +118,124 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
             );
         }
     }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test opens a local loopback stall fixture outside engine transport (ADR 0060)"
+)]
+fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let rt = build_runtime("open-loop/loopback-stall", 2, 2).expect("build runtime");
+
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback stall target");
+        let addr = listener.local_addr().expect("local addr");
+
+        let stall_duration = Duration::from_millis(180);
+        let stall_request_idx = 10_u64;
+        let total_requests = 40_u64;
+
+        // Single-server FIFO loopback target that injects a real 180 ms stall on request #10.
+        let mut server_tasks = JoinSet::new();
+        server_tasks.spawn(async move {
+            for req_idx in 0..total_requests {
+                let (mut sock, _) = listener.accept().await.expect("accept request");
+                let mut byte = [0_u8; 1];
+                sock.read_exact(&mut byte).await.expect("read probe byte");
+                if req_idx == stall_request_idx {
+                    tokio::time::sleep(stall_duration).await;
+                }
+                sock.write_all(&[1_u8]).await.expect("write ack byte");
+            }
+        });
+
+        let schedule = ArrivalSchedule::Poisson {
+            rate_per_sec: 100.0,
+            seed: 4169,
+        };
+        let offsets =
+            generate_arrival_offsets_ns(schedule, total_requests).expect("generate poisson");
+
+        // Drive the real production open-loop scheduler with concurrency 1 so arrivals
+        // landing during the server stall queue behind it without Coordinated Omission.
+        let samples = drive_open_loop(&offsets, 1, "open-loop/loopback-stall", |_req_idx| {
+            async move {
+                let mut stream = TcpStream::connect(addr).await.map_err(|source| {
+                    MicroError::Io {
+                        context: "connect loopback target".to_owned(),
+                        source,
+                    }
+                })?;
+                stream
+                    .write_all(&[1_u8])
+                    .await
+                    .map_err(|source| MicroError::Io {
+                        context: "write probe".to_owned(),
+                        source,
+                    })?;
+                let mut ack = [0_u8; 1];
+                stream
+                    .read_exact(&mut ack)
+                    .await
+                    .map_err(|source| MicroError::Io {
+                        context: "read ack".to_owned(),
+                        source,
+                    })?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("drive_open_loop succeeded");
+
+        while let Some(res) = server_tasks.join_next().await {
+            res.expect("server task succeeded");
+        }
+
+        let mut resp_hist = HdrHistogram::default_nanos();
+        let mut svc_hist = HdrHistogram::default_nanos();
+        let mut max_queue_depth = 0_u64;
+        for sample in &samples {
+            resp_hist.record(sample.response_time_ns);
+            svc_hist.record(sample.service_time_ns);
+            max_queue_depth = max_queue_depth.max(sample.queue_depth);
+        }
+
+        let resp_summary = QuantileSummary::from_histogram(&resp_hist);
+        let svc_summary = QuantileSummary::from_histogram(&svc_hist);
+        assert_eq!(resp_summary.sample_count, total_requests);
+
+        let max_ns = resp_summary.max_ns.expect("max_ns present");
+        let p95_ns = resp_summary.p95_ns.expect("p95_ns unlocked at N=40");
+        let svc_p95_ns = svc_summary.p95_ns.expect("service p95_ns unlocked at N=40");
+
+        // Open-loop response time (from scheduled_at) MUST expose the full >=150 ms stall
+        // AND the queueing tail across arrivals that landed during the stall.
+        assert!(
+            max_ns >= 150_000_000,
+            "open-loop max_ns must capture full >=150ms stall, got {max_ns}ns"
+        );
+        assert!(
+            p95_ns >= 100_000_000,
+            "open-loop p95_ns must reflect stall queueing delay (>=100ms), got {p95_ns}ns"
+        );
+        assert!(
+            max_queue_depth >= 5,
+            "arrivals during 180ms stall at 100 req/s must build queue depth >= 5, got {max_queue_depth}"
+        );
+        // Contrast against service time (what a closed-loop harness sees): only 1 of 40 requests
+        // stalled, so open-loop p95 must clearly exceed service p95 while service p95 stays bounded.
+        assert!(
+            p95_ns >= svc_p95_ns.saturating_mul(2),
+            "open-loop p95_ns ({p95_ns}ns) must be at least 2x service p95_ns ({svc_p95_ns}ns)"
+        );
+        assert!(
+            svc_p95_ns < 120_000_000,
+            "pure service p95_ns should stay below 120ms ceiling (only 1/40 stalled), got {svc_p95_ns}ns"
+        );
+    });
 }

@@ -85,7 +85,7 @@ reads = [
 
 [package.metadata.cargo-shear]
 # Included via `include!()` or fixture sources read by integration tests.
-ignored-paths = ["generated/test_facts.rs", "tests/it/fixtures/**/*.rs"]
+ignored-paths = ["generated/test_facts.rs", "tests/fixtures/**/*.rs"]
 
 [lints]
 workspace = true

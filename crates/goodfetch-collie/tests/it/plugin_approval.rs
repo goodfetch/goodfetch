@@ -274,8 +274,7 @@ fn plugin_add_shows_everything_granted_before_writing_the_approval(
 /// results from the cached Plugin index, and `plugin index import --json` is
 /// refused with `person_required` (exit 4) naming `plugin index import`.
 ///
-/// Covers: story:7-1, story:7-9, command:plugin.search
-// Covers: operation:plugin.index_import
+/// Covers: story:7-1, story:7-9, command:plugin.search, command:plugin.index.import
 #[test]
 fn plugin_search_lists_index_and_index_import_requires_a_person() {
     let env = TestEnv::new();
@@ -580,7 +579,7 @@ fn plugin_update_prints_digest_signer_and_diff_once_in_pty(
 /// refused with `person_required` and exit `4`, its `fix` naming `plugin
 /// update`, before any engine call.
 ///
-/// Covers: story:7-11, story:7-12, operation:plugin.update
+/// Covers: story:7-11, story:7-12, command:plugin.update
 #[test]
 fn plugin_update_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();
@@ -722,4 +721,28 @@ fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
         pipe_out.stderr.contains("person_required") || pipe_out.stderr.contains("plugin setup"),
         "{pipe_out:?}"
     );
+}
+
+/// Under `--json` and in a non-terminal pipe/script, `plugin remove` is refused
+/// with `person_required` and exit `4`, before any engine call.
+///
+/// Covers: story:7-15, command:plugin.remove
+#[test]
+fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
+    let env = TestEnv::new();
+
+    let json_out = cli(&env, COLLIE)
+        .args(["plugin", "remove", "kettle", "--json"])
+        .run()
+        .unwrap();
+    let failed: Value = serde_json::from_str(&json_out.stdout).unwrap();
+    assert_eq!(json_out.exit, Some(4), "{json_out:?}");
+    assert_eq!(failed["error"]["code"], json!("person_required"));
+
+    let pipe_out = cli(&env, COLLIE)
+        .args(["plugin", "remove", "kettle"])
+        .stdin("y\n")
+        .run()
+        .unwrap();
+    assert_eq!(pipe_out.exit, Some(4), "{pipe_out:?}");
 }

@@ -56,7 +56,10 @@ use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use self::check::{CHECK, CLICK_EVENTS, CheckExtras, HOVER_EVENTS, Seen, Step, TAP_EVENTS, Target};
+use self::check::{
+    CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
+    TAP_EVENTS, Target,
+};
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
@@ -66,35 +69,6 @@ use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
 use crate::page_reads::Turn;
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
-
-/// The disarm, which says where the gesture landed.
-const DISARM: &str = include_str!("guard/disarm.js");
-
-/// The fill of an input whose value a person picks rather than types.
-const SET_VALUE: &str = include_str!("guard/set_value.js");
-
-/// One-time installer expression evaluated once per guard world context
-/// (`Runtime.evaluate`, `returnByValue: false`), returning a remote-object
-/// bundle holding `check`, `disarm`, `setValue`, and `settled` so no action
-/// check, disarm, picked fill, or press resends script source (ADR 0140's
-/// C3, #1893, cases C3-1..C3-5).
-static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
-    let resolve = locator::RESOLVE_JS;
-    format!(
-        "(() => {{\n\
-         {resolve}\n\
-         {CHECK}\n\
-         {DISARM}\n\
-         {SET_VALUE}\n\
-         return {{\n\
-           check(arg) {{ return check(arg, resolveLocator); }},\n\
-           disarm() {{ return disarm(); }},\n\
-           setValue(value) {{ return setValue(value); }},\n\
-           settled() {{}},\n\
-         }};\n\
-         }})()"
-    )
-});
 
 /// Standalone check function used strictly on fallback isolated-frame probes
 /// (closed shadow roots / child frames / OOPIFs).
@@ -106,7 +80,6 @@ static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Short invocation stubs called on the kept guard bundle handle (`objectId`).
-const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 const CALL_DISARM: &str = "function(){return this.disarm()}";
 const CALL_SET_VALUE: &str = "function(value){return this.setValue(value)}";
 const CALL_SETTLED: &str = "function(){return this.settled()}";
@@ -754,7 +727,7 @@ async fn attempt(
                 )))
                 .await
             else {
-                return Err(deadline_error(&request, last, budget.spent()));
+                return Err(deadline_error(&request, seen, budget.spent()));
             };
             if let Some(isolated) = isolated {
                 seen = isolated;

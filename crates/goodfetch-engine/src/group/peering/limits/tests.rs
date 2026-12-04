@@ -2,6 +2,10 @@
 //! Lead Daemon behavior, 10-minute token check cache, and group erasure
 //! broadcasts over loopback mutual TLS (ADRs 0041, 0046 and 0055, issue 258).
 #![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
+#![expect(
     clippy::disallowed_methods,
     reason = "loopback tests write Lead Daemon files and run blocking Charging calls on test threads"
 )]
@@ -598,7 +602,7 @@ fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
 /// - the last pushed Operator policy still applies;
 /// - `group.lead_reachability_changed` is published on transitions.
 ///
-/// Covers: story:3-112, story:3-115
+/// Covers: story:3-112, story:3-115, event:group.lead_reachability_changed
 #[test]
 fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
     let runtime = real_time_runtime();

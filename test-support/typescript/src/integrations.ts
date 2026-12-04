@@ -495,6 +495,10 @@ export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWo
         `${options.customExtensionsDir}:/tmp/n8n-custom:ro`,
       );
     }
+    const outputFilename = `n8n-out-${randomUUID()}.txt`;
+    const outputPath = join(folder, outputFilename);
+    writeFileSync(outputPath, "", "utf8");
+    chmodSync(outputPath, 0o666);
     args.push(
       "-v",
       `${folder}:/tmp/bridge:rw`,
@@ -502,12 +506,18 @@ export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWo
       "sh",
       image,
       "-c",
-      `${startupPrefix}${importCredsStep}n8n import:workflow --input=/tmp/bridge/workflow.json && n8n execute --id="$1"`,
+      `${startupPrefix}${importCredsStep}n8n import:workflow --input=/tmp/bridge/workflow.json && n8n execute --id="$1" > /tmp/bridge/${outputFilename}`,
       "--",
       options.workflowId,
     );
     try {
-      return await runCommand(engine, args, options.timeoutMs ?? 120_000);
+      const result = await runCommand(engine, args, options.timeoutMs ?? 120_000);
+      const executeStdout = readFileSync(outputPath, "utf8");
+      return {
+        exitCode: result.exitCode,
+        stdout: `${result.stdout}${executeStdout}`,
+        stderr: result.stderr,
+      };
     } catch (error) {
       await forceRemoveContainer(engine, containerName);
       throw error;

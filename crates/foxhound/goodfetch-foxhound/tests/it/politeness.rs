@@ -281,8 +281,9 @@ fn two_engines_crawling_one_site_keep_its_429_halving_together() {
     env.user_configuration("governor.http.floor = 4\ngovernor.http.ceiling = 4\n");
     let four = json!({
         "crawl": { "handler": { "concurrency": 4 } },
+        "fetch": { "block_classification": false },
         "politeness": {
-            "domain": { "concurrency": 4 },
+            "domain": { "concurrency": 4, "delay": 0 },
             "backoff": { "initial": 1_000, "max": 1_000 },
         },
     });

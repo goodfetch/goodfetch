@@ -386,7 +386,11 @@ async fn follow(mut events: HidingEvents, page: Arc<PageHiding>) {
                 };
                 match event {
                     HidingEvent::Navigated(navigated) => {
-                        page.navigated(&navigated.frame, &navigated.loader).await;
+                        tokio::select! {
+                            biased;
+                            () = owner.cancelled() => return,
+                            () = page.navigated(&navigated.frame, &navigated.loader) => {}
+                        }
                         let waited = Arc::clone(&page);
                         let (frame, loader) = (navigated.frame, navigated.loader);
                         timers.push(Box::pin(async move {

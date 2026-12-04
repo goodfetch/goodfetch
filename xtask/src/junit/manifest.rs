@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) const EVIDENCE_ROOT: &str = "target/gate-evidence";
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// Subdirectory inside a merged Level 2 evidence directory holding verified raw
+/// `<runner>-attempt-<n>.xml` files for ADR 0064 dual-attempt flake ingestion.
+pub(crate) const RAW_ATTEMPTS_DIR: &str = "raw-attempts";
 
 /// One test runner's outcome and produced JUnit XML paths within a single
 /// step/chunk invocation (`E1`, #4320; also read by `E5` and `E6`).

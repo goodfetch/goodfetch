@@ -808,11 +808,7 @@ async fn serve_carried(
     );
     let trace_mirror = access.trace_mirror();
     if let Some(mirror) = &trace_mirror {
-        mirror.attach(outgoing.clone());
-        connection
-            .engine
-            .known_certificates()
-            .attach_mirror(outgoing.clone());
+        attach_browser_host_mirrors(mirror, &connection, &outgoing, owner);
     }
     let mut session = Session {
         dispatch,
@@ -837,12 +833,7 @@ async fn serve_carried(
     };
     let ended = session.run(&mut reading).await;
     if let Some(mirror) = &trace_mirror {
-        mirror.detach();
-        session
-            .connection
-            .engine
-            .known_certificates()
-            .detach_mirror();
+        detach_browser_host_mirrors(mirror, &session.connection);
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
@@ -903,11 +894,71 @@ fn open_context(
         let _ = connection.behind_gateway.set(false);
         let _ = connection.settings.set(Map::new());
         let _ = connection.registered.set(Map::new());
+        let _ = connection.sdk_handlers.set(BTreeMap::new());
         ConnectionState::Open
     } else {
         ConnectionState::Opening
     };
     (connection, state)
+}
+
+/// Attaches Browser host outgoing mirrors and remote Response cache proxy to
+/// the active connection.
+fn attach_browser_host_mirrors(
+    mirror: &crate::run_trace::TraceMirror,
+    connection: &ConnectionContext,
+    outgoing: &mpsc::Sender<Line>,
+    owner: &crate::tasks::TaskStarter,
+) {
+    mirror.attach(outgoing.clone(), owner.clone());
+    connection
+        .engine
+        .known_certificates()
+        .attach_mirror(outgoing.clone());
+    connection
+        .engine
+        .run_index()
+        .attach_mirror(outgoing.clone());
+    connection
+        .engine
+        .blocking_off()
+        .attach_mirror(outgoing.clone());
+    connection
+        .engine
+        .response_cache()
+        .attach_remote(Arc::new(ClientCacheTransport(connection.client.clone())));
+}
+
+/// Detaches Browser host outgoing mirrors and remote Response cache proxy when
+/// the connection ends.
+fn detach_browser_host_mirrors(
+    mirror: &crate::run_trace::TraceMirror,
+    connection: &ConnectionContext,
+) {
+    mirror.detach();
+    connection.engine.known_certificates().detach_mirror();
+    connection.engine.run_index().detach_mirror();
+    connection.engine.blocking_off().detach_mirror();
+    connection.engine.response_cache().detach_remote();
+}
+
+/// Proxies a Browser host's Response cache operations over its reverse
+/// JSON-RPC [`Client`] connection back to the driving engine.
+#[derive(Debug)]
+struct ClientCacheTransport(Client);
+
+impl crate::response_cache::remote::RemoteCacheTransport for ClientCacheTransport {
+    fn call<'a>(
+        &'a self,
+        method: &'static str,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut sent = self.0.send_raw(method, &params).await.ok()?;
+            let received = sent.answer().await.ok()?;
+            received.read::<Value>().ok()
+        })
+    }
 }
 
 /// Once the engine closed a Connection whose Client still sends, such as
@@ -1284,6 +1335,11 @@ impl Session<'_> {
                     && self.access.trace_mirror().is_some()
                 {
                     self.seed_cert_pins(&notification).await;
+                } else if notification.method()
+                    == crate::blocking_off::BLOCKING_OFF_LEARNED_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    self.seed_blocking_off(&notification);
                 } else {
                     self.notification(notification);
                 }
@@ -1965,6 +2021,7 @@ impl Session<'_> {
         };
         let meta = self.trace_for(preamble.meta.as_ref());
         let span = trace::server_span(operation.name, &id, &preamble.ids, meta);
+        let closing = self.closing.clone().filter(|_| operation.cancellable);
         // Only a raw call's answer is wrapped (ADR 0099): a generated
         // call's goes on as it was, and adds no work.
         let answer = if preamble.raw {
@@ -1980,6 +2037,7 @@ impl Session<'_> {
                 connection: Arc::clone(&self.connection),
                 runs_of_calls: Arc::clone(&self.dispatch.runs_of_calls),
                 cancelled: operation.cancellable.then(|| token.clone()),
+                closing: closing.clone(),
             }
             .recorded(answer)
         } else {
@@ -1999,7 +2057,6 @@ impl Session<'_> {
             },
         );
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
-        let closing = self.closing.clone().filter(|_| operation.cancellable);
         let form = preamble.form.unwrap_or_else(|| self.form());
         // Each call keeps its own task (the audit's E1-4, kept by #1898):
         // the Connection goes on reading while a handler waits, a
@@ -2009,7 +2066,7 @@ impl Session<'_> {
             let line = await_call(
                 answer,
                 operation.name,
-                operation.cancellable,
+                operation.cancellable && !preamble.raw,
                 &id,
                 &token,
                 closing.as_ref(),
@@ -2184,6 +2241,22 @@ impl Session<'_> {
                 tracing::warn!(host = %entry.host, %error, "could not seed synced certificate pin on Browser host");
             }
         }
+    }
+
+    fn seed_blocking_off(&self, notification: &Call) {
+        #[derive(serde::Deserialize)]
+        struct Params {
+            run_id: String,
+            domains: Vec<String>,
+        }
+        let Some(Params { run_id, domains }) = read_params(notification) else {
+            tracing::debug!("a `$/blocking_off_learned` notification was unreadable");
+            return;
+        };
+        let Ok(run_id) = RunId::parse(&run_id) else {
+            return;
+        };
+        self.connection.engine.blocking_off().seed(&run_id, domains);
     }
 
     fn notification(&mut self, notification: Call) {

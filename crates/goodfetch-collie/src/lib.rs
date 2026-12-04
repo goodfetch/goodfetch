@@ -95,10 +95,9 @@ pub use goodfetch_protocol::run::{
 };
 pub use goodfetch_protocol::schedule::{
     CronTrigger, EveryTrigger, PreviewOccurrence, RecipeTarget, RunTarget,
-    ScheduleCapExceededDetails, ScheduleCapKind, ScheduleCatchUp, ScheduleDefinition, ScheduleId,
-    ScheduleInfo, ScheduleOverlap, SchedulePauseTimeout, SchedulePeriodLimits, SchedulePreview,
-    ScheduleState, ScheduleTarget, ScheduleTrigger, ScheduleWarning, StructuredTriggerDescription,
-    TriggerDescription,
+    ScheduleCapExceededDetails, ScheduleCapKind, ScheduleDefinition, ScheduleId, ScheduleInfo,
+    SchedulePeriodLimits, SchedulePreview, ScheduleState, ScheduleTarget, ScheduleTrigger,
+    ScheduleWarning, StructuredTriggerDescription, TriggerDescription,
 };
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,

@@ -102,15 +102,21 @@ loom:
 # itself and the command that runs it again. The scenarios run no test tool,
 # so the step builds none beside the host's suites. A scenario of a module a
 # TLA+ model describes writes each seed's model trace into
-# `target/simulation/model-traces/<model>/` (GOODFETCH_MODEL_TRACES), and
-# TLC then validates each one against the model's trace spec (issue 360);
-# without Java that part is listed as skipped.
+# `target/simulation/model-traces/seed-<seed>/<model>/`
+# (`GOODFETCH_MODEL_TRACES`), and TLC then validates each one against the
+# model's trace spec (issue 360); without Java that part is listed as skipped.
+# The test binaries are compiled once via `cargo nextest list --list-type
+# binaries-only` and the 16 seeds run in parallel batches (4-8 concurrent seeds,
+# `GOODFETCH_SIMULATION_JOBS`) with disjoint per-seed trace subdirectories.
 simulation:
     #!/usr/bin/env bash
     set -euo pipefail
-    traces="${CARGO_TARGET_DIR:-$PWD/target}/simulation/model-traces"
-    rm -rf "$traces"
-    mkdir -p "$traces"
+    sim_target_dir="${CARGO_TARGET_DIR:-$PWD/target}/simulation"
+    traces="$sim_target_dir/model-traces"
+    sim_meta_dir="$sim_target_dir/nextest-metadata"
+    sim_logs_dir="$sim_target_dir/seed-logs"
+    rm -rf "$traces" "$sim_meta_dir" "$sim_logs_dir"
+    mkdir -p "$traces" "$sim_meta_dir" "$sim_logs_dir"
     metadata=$(cargo metadata --no-deps --format-version 1)
     packages=()
     while IFS= read -r folder; do
@@ -121,6 +127,14 @@ simulation:
       echo "No crate has a Simulation scenario."
       exit 0
     fi
+    # Build simulation test binaries once and reuse metadata across all 16 seeds.
+    sim_cargo_meta="$sim_meta_dir/cargo-metadata.json"
+    sim_bin_meta="$sim_meta_dir/binaries-metadata.json"
+    cargo metadata --format-version 1 > "$sim_cargo_meta"
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="$sim_target_dir" \
+      cargo nextest list --locked --list-type binaries-only --message-format json \
+      "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
+      > "$sim_bin_meta"
     # Each seed runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry). In T3 (`GOODFETCH_SWARM_T3=1`), seeds rotate from a
     # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
@@ -144,22 +158,64 @@ simulation:
     else
       seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
     fi
-    idx=0
-    for seed in "${seeds[@]}"; do
-      idx=$((idx + 1))
-      echo "The Simulation from seed $seed ($idx of ${#seeds[@]}):"
-      GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
-        RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
-        cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
-        -E "$sim_filter" || red+=("$seed")
+    total_threads="${NEXTEST_TEST_THREADS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+    [[ "$total_threads" =~ ^[1-9][0-9]*$ ]] || total_threads=4
+    if [[ -n ${GOODFETCH_SIMULATION_JOBS:-} && ${GOODFETCH_SIMULATION_JOBS} =~ ^[1-9][0-9]*$ ]]; then
+      sim_jobs="$GOODFETCH_SIMULATION_JOBS"
+    else
+      sim_jobs=$((total_threads / 4))
+      ((sim_jobs >= 4)) || sim_jobs=4
+      ((sim_jobs <= 8)) || sim_jobs=8
+    fi
+    ((sim_jobs <= ${#seeds[@]})) || sim_jobs=${#seeds[@]}
+    per_seed_threads=$((total_threads / sim_jobs))
+    ((per_seed_threads >= 1)) || per_seed_threads=1
+    nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
+    echo "Running ${#seeds[@]} simulation seeds (${sim_jobs} concurrent, ${per_seed_threads} test threads/seed)"
+    total=${#seeds[@]}
+    for ((offset = 0; offset < total; offset += sim_jobs)); do
+      batch_pids=()
+      batch_seeds=()
+      batch_logs=()
+      for ((slot = 0; slot < sim_jobs && offset + slot < total; slot++)); do
+        idx=$((offset + slot + 1))
+        seed="${seeds[$((offset + slot))]}"
+        seed_traces="$traces/seed-$seed"
+        seed_log="$sim_logs_dir/seed-$seed.log"
+        mkdir -p "$seed_traces"
+        (
+          echo "The Simulation from seed $seed ($idx of $total):"
+          GOODFETCH_TEST_SEED="$seed" \
+            GOODFETCH_TEST_SUITE=pre-merge \
+            GOODFETCH_MODEL_TRACES="$seed_traces" \
+            NEXTEST_TEST_THREADS="$per_seed_threads" \
+            "$nextest_bin" nextest run \
+              --binaries-metadata "$sim_bin_meta" \
+              --cargo-metadata "$sim_cargo_meta" \
+              -E "$sim_filter"
+        ) >"$seed_log" 2>&1 &
+        batch_pids+=("$!")
+        batch_seeds+=("$seed")
+        batch_logs+=("$seed_log")
+      done
+      for ((slot = 0; slot < ${#batch_pids[@]}; slot++)); do
+        seed="${batch_seeds[$slot]}"
+        seed_log="${batch_logs[$slot]}"
+        rc=0
+        wait "${batch_pids[$slot]}" || rc=$?
+        cat "$seed_log"
+        if ((rc != 0)); then
+          red+=("$seed")
+        fi
+      done
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
-    if compgen -G "$traces/*/*.ndjson" >/dev/null; then
+    if compgen -G "$traces/seed-*/*/*.ndjson" >/dev/null; then
       ci/tool.sh java {{ just_executable() }} tlc-fetch
-      for trace in "$traces"/*/*.ndjson; do
+      for trace in "$traces"/seed-*/*/*.ndjson; do
         model=$(basename "$(dirname "$trace")")
-        ci/tool.sh java cargo run --quiet --bin xtask -- tlc validate "$model" --trace "$trace" \
+        ci/tool.sh java {{ _xtask }} tlc validate "$model" --trace "$trace" \
           || unmatched+=("$trace")
       done
     fi
@@ -231,7 +287,7 @@ _tlc all="":
     case "{{ all }}" in
       all) models=(--all) ;;
       "")
-        selection=$(cargo run --quiet --bin xtask -- affected --local)
+        selection=$({{ _xtask }} affected --local)
         source ci/output-value.sh
         selected=$(output_value models "$selection")
         read -ra models <<< "$selected"

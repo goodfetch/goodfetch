@@ -183,6 +183,32 @@ gate_detect_host_capacity() {
   fi
 }
 
+# Raises the soft open-file-descriptor limit (`ulimit -Sn`) to `min(65536, hard)`
+# (guarding macOS `ulimit -Hn == unlimited`) and warns if the resulting soft
+# limit remains below 8192, preventing `EMFILE` under concurrent runners (`H13`).
+gate_raise_nofile_limit() {
+  local soft hard target
+  soft=$(ulimit -Sn 2>/dev/null || true)
+  hard=$(ulimit -Hn 2>/dev/null || true)
+  if [[ -z $hard ]]; then
+    return 0
+  fi
+  if [[ $hard == unlimited ]] || { [[ $hard =~ ^[0-9]+$ ]] && ((hard >= 65536)); }; then
+    target=65536
+  elif [[ $hard =~ ^[0-9]+$ ]]; then
+    target=$hard
+  else
+    return 0
+  fi
+  if [[ $soft != unlimited ]] && { ! [[ $soft =~ ^[0-9]+$ ]] || ((soft < target)); }; then
+    ulimit -Sn "$target" 2>/dev/null || true
+  fi
+  soft=$(ulimit -Sn 2>/dev/null || true)
+  if [[ $soft != unlimited && $soft =~ ^[0-9]+$ ]] && ((soft < 8192)); then
+    echo "warning: open file descriptor soft limit (ulimit -Sn=$soft, hard=$hard) is below 8192; concurrent test runners may hit EMFILE" >&2
+  fi
+}
+
 # Exports explicit budget-derived runner grants under the reserved
 # fingerprint-invariant `GOODFETCH_GATE_RUNTIME_GRANT_*` prefix (`S2`, #4329).
 gate_export_runner_grants() {
@@ -393,6 +419,8 @@ gate_compute_budget() {
       fi
       ;;
   esac
+
+  gate_raise_nofile_limit
 
   # Inside a re-exec'd cgroup scope, reuse the outer launch-time elastic budget
   # verbatim so host reserve and co-tenant demand are never subtracted twice.

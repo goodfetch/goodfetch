@@ -61,6 +61,9 @@ pub(crate) enum CostTier {
     /// `lazyfs`, `service_manager`, `source_build`, `tc_netem`, `simulation`,
     /// `online`, `cargo_consumer`, and `xtask` fixture-building tests.
     Heavy,
+    /// Workspace-wide `proptest!`, `prop_state_machine!`, and `proptest_config()`
+    /// tests discovered from Rust sources for T3 `swarm-dst-proptest` (H6).
+    Proptest,
 }
 
 impl CostTier {
@@ -87,6 +90,7 @@ impl CostTier {
             Self::Container => "container",
             Self::Registry => "registry",
             Self::Heavy => "heavy",
+            Self::Proptest => "proptest",
         }
     }
 
@@ -141,8 +145,12 @@ impl CostTier {
 const REQUIRED_SUITE_PROFILES: [&str; 3] = ["t2", "smoke", "t3"];
 
 /// Reads the canonical `default-filter` expression for a cost tier from
-/// `.config/nextest.toml`.
+/// `.config/nextest.toml`, or generates the static workspace proptest filterset
+/// when `tier == CostTier::Proptest` (H6).
 pub(crate) fn tier_filter_expr(root: &Path, tier: CostTier) -> Result<String> {
+    if tier == CostTier::Proptest {
+        return proptest_filter_expr(root);
+    }
     let config_path = root.join(NEXTEST_CONFIG);
     let text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
@@ -1306,6 +1314,405 @@ fn parse_module_regex(part: &str) -> Result<Vec<String>> {
     Ok(modules)
 }
 
+/// Discovers every `proptest!`, `prop_state_machine!`, and `proptest_config()` /
+/// `TestRunner` test across workspace crates (unit `lib`/`bin` targets and
+/// non-simulation `tests/` integration targets) and emits a single nextest `-E`
+/// filterset that runs 100% of workspace proptests while excluding non-proptest
+/// unit tests (H6).
+pub(crate) fn proptest_filter_expr(root: &Path) -> Result<String> {
+    let member_dirs = discover_workspace_member_dirs(root)?;
+    let mut unit_patterns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut it_patterns: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    for member_dir in member_dirs {
+        let manifest_path = member_dir.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest_text = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let manifest: Table = toml::from_str(&manifest_text)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        let Some(pkg_name) = manifest
+            .get("package")
+            .and_then(Value::as_table)
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+
+        let src_dir = member_dir.join("src");
+        if src_dir.is_dir() {
+            let mut found = BTreeSet::new();
+            scan_proptest_tree(&src_dir, &src_dir, false, &mut found)?;
+            if !found.is_empty() {
+                unit_patterns
+                    .entry(pkg_name.clone())
+                    .or_default()
+                    .extend(found);
+            }
+        }
+
+        let tests_dir = member_dir.join("tests");
+        if tests_dir.is_dir() {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&tests_dir)
+                .with_context(|| format!("reading {}", tests_dir.display()))?
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort();
+            for entry in entries {
+                if entry.is_dir() {
+                    let Some(target_name) = entry.file_name().and_then(OsStr::to_str) else {
+                        continue;
+                    };
+                    if target_name == "common" || !entry.join("main.rs").is_file() {
+                        continue;
+                    }
+                    let mut found = BTreeSet::new();
+                    scan_proptest_tree(&entry, &entry, true, &mut found)?;
+                    if !found.is_empty() {
+                        it_patterns
+                            .entry((pkg_name.clone(), target_name.to_owned()))
+                            .or_default()
+                            .extend(found);
+                    }
+                } else if entry.extension().is_some_and(|ext| ext == "rs") {
+                    let Some(target_name) = entry.file_stem().and_then(OsStr::to_str) else {
+                        continue;
+                    };
+                    let source = std::fs::read_to_string(&entry)
+                        .with_context(|| format!("reading {}", entry.display()))?;
+                    let found = collect_proptest_patterns_in_source(&source, &[]);
+                    if !found.is_empty() {
+                        it_patterns
+                            .entry((pkg_name.clone(), target_name.to_owned()))
+                            .or_default()
+                            .extend(found);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut clauses = Vec::new();
+    for (pkg, patterns) in unit_patterns {
+        let regex = join_nextest_regex(&patterns);
+        clauses.push(format!(
+            "(package(={pkg}) & (kind(lib) | kind(bin)) & test(/{regex}/))"
+        ));
+    }
+    for ((pkg, target), patterns) in it_patterns {
+        let regex = join_nextest_regex(&patterns);
+        clauses.push(format!("(binary_id(={pkg}::{target}) & test(/{regex}/))"));
+    }
+
+    if clauses.is_empty() {
+        Ok("none()".to_owned())
+    } else {
+        Ok(clauses.join(" | "))
+    }
+}
+
+fn join_nextest_regex(patterns: &BTreeSet<String>) -> String {
+    if patterns.len() == 1 {
+        let only = patterns.iter().next().map_or("", String::as_str);
+        format!("^{only}")
+    } else {
+        let body: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        format!("^({})", body.join("|"))
+    }
+}
+
+/// Resolves workspace member directories from root `Cargo.toml` (`[workspace].members`)
+/// without invoking `cargo metadata`.
+fn discover_workspace_member_dirs(root: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let root_manifest = root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&root_manifest)
+        .with_context(|| format!("reading {}", root_manifest.display()))?;
+    let table: Table =
+        toml::from_str(&text).with_context(|| format!("parsing {}", root_manifest.display()))?;
+    let members = table
+        .get("workspace")
+        .and_then(Value::as_table)
+        .and_then(|ws| ws.get("members"))
+        .and_then(Value::as_array)
+        .context("root Cargo.toml has no `[workspace].members` array")?;
+
+    let mut dirs = BTreeSet::new();
+    for entry in members {
+        let Some(pattern) = entry.as_str() else {
+            continue;
+        };
+        if let Some((parent_rel, glob)) = pattern.rsplit_once('/')
+            && let Some(prefix) = glob.strip_suffix('*')
+        {
+            let parent = root.join(parent_rel);
+            if !parent.is_dir() {
+                continue;
+            }
+            for child in std::fs::read_dir(&parent)
+                .with_context(|| format!("reading {}", parent.display()))?
+            {
+                let path = child?.path();
+                if path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| name.starts_with(prefix))
+                {
+                    dirs.insert(path);
+                }
+            }
+        } else {
+            let path = root.join(pattern);
+            if path.is_dir() {
+                dirs.insert(path);
+            }
+        }
+    }
+    Ok(dirs.into_iter().collect())
+}
+
+fn scan_proptest_tree(
+    base_dir: &Path,
+    dir: &Path,
+    skip_simulation: bool,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if skip_simulation
+                && dir == base_dir
+                && path.file_name().is_some_and(|name| name == "simulation")
+            {
+                continue;
+            }
+            scan_proptest_tree(base_dir, &path, skip_simulation, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if !source.contains("proptest")
+                && !source.contains("prop_state_machine")
+                && !source.contains("TestRunner")
+            {
+                continue;
+            }
+            let file_mod = file_module_path(base_dir, &path);
+            out.extend(collect_proptest_patterns_in_source(&source, &file_mod));
+        }
+    }
+    Ok(())
+}
+
+fn file_module_path(base_dir: &Path, file_path: &Path) -> Vec<String> {
+    let rel = file_path.strip_prefix(base_dir).unwrap_or(file_path);
+    let mut parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        let stem = last.strip_suffix(".rs").unwrap_or(last.as_str()).to_owned();
+        if matches!(stem.as_str(), "lib" | "main" | "mod") {
+            parts.pop();
+        } else {
+            *last = stem;
+        }
+    }
+    parts
+}
+
+struct ProptestFnNames(Vec<String>);
+
+fn drain_parse_buffer(buf: &syn::parse::ParseBuffer<'_>) -> syn::Result<()> {
+    buf.step(|cursor| {
+        let mut rest = *cursor;
+        while let Some((_, next)) = rest.token_tree() {
+            rest = next;
+        }
+        Ok(((), rest))
+    })
+}
+
+impl syn::parse::Parse for ProptestFnNames {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let _ = input.call(syn::Attribute::parse_inner)?;
+        let mut names = Vec::new();
+        while !input.is_empty() {
+            let _ = input.call(syn::Attribute::parse_outer)?;
+            input.parse::<syn::Token![fn]>()?;
+            let name: syn::Ident = input.parse()?;
+            let args;
+            syn::parenthesized!(args in input);
+            drain_parse_buffer(&args)?;
+            if input.peek(syn::Token![;]) {
+                input.parse::<syn::Token![;]>()?;
+            } else {
+                let body;
+                syn::braced!(body in input);
+                drain_parse_buffer(&body)?;
+            }
+            names.push(name.to_string());
+        }
+        Ok(Self(names))
+    }
+}
+
+/// Parses one Rust source file and returns regex suffixes (relative to `^`)
+/// matching every proptest in the file:
+/// - exact `<mod>::<fn>$` for every `fn` declared inside `proptest!` or
+///   `prop_state_machine!` (falling back to `<mod>::` if a macro body has
+///   non-standard syntax),
+/// - exact `<mod>::<fn>$` for any `#[test]` / `#[tokio::test]` / `#[rstest]`
+///   function whose body calls `proptest_config` or `TestRunner`,
+/// - module prefix `<mod>::` for a module with no `proptest!`/`prop_state_machine!`
+///   macro that defines a helper calling `proptest_config(` alongside `#[test]`
+///   functions (excluding the canonical `proptest_config` definition itself).
+pub(crate) fn collect_proptest_patterns_in_source(
+    source: &str,
+    file_mod_path: &[String],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(parsed) = syn::parse_file(source) else {
+        return out;
+    };
+    let mut mod_stack: Vec<String> = file_mod_path.to_vec();
+    collect_proptest_items(&parsed.items, &mut mod_stack, &mut out);
+    out
+}
+
+fn collect_proptest_items(
+    items: &[syn::Item],
+    mod_stack: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut has_proptest_macro = false;
+    let mut has_helper_proptest_config = false;
+    let mut plain_test_fns: Vec<String> = Vec::new();
+
+    for item in items {
+        match item {
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, sub_items)) = &item_mod.content {
+                    mod_stack.push(item_mod.ident.to_string());
+                    collect_proptest_items(sub_items, mod_stack, out);
+                    mod_stack.pop();
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                let is_proptest_macro = item_macro.mac.path.segments.last().is_some_and(|seg| {
+                    seg.ident == "proptest" || seg.ident == "prop_state_machine"
+                });
+                if !is_proptest_macro {
+                    continue;
+                }
+                has_proptest_macro = true;
+                match syn::parse2::<ProptestFnNames>(item_macro.mac.tokens.clone()) {
+                    Ok(ProptestFnNames(names)) if !names.is_empty() => {
+                        for fn_name in names {
+                            out.insert(format_exact_test_pattern(mod_stack, &fn_name));
+                        }
+                    }
+                    _ => {
+                        if let Some(prefix) = format_module_prefix(mod_stack) {
+                            out.insert(prefix);
+                        }
+                    }
+                }
+            }
+            syn::Item::Fn(item_fn) => {
+                let fn_name = item_fn.sig.ident.to_string();
+                let is_test = has_test_attribute(&item_fn.attrs);
+                let calls_proptest_runner = block_calls_proptest_runner(&item_fn.block);
+                if is_test {
+                    if calls_proptest_runner {
+                        // Exclude unit tests of `proptest_config` itself in `runtime.rs`.
+                        let is_config_unit_test =
+                            mod_stack.first().is_some_and(|first| first == "runtime");
+                        if !is_config_unit_test {
+                            out.insert(format_exact_test_pattern(mod_stack, &fn_name));
+                        }
+                    } else {
+                        plain_test_fns.push(fn_name);
+                    }
+                } else if calls_proptest_runner
+                    && fn_name != "proptest_config"
+                    && fn_name != "proptest_config_for"
+                {
+                    has_helper_proptest_config = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if has_helper_proptest_config && !has_proptest_macro && !plain_test_fns.is_empty() {
+        if let Some(prefix) = format_module_prefix(mod_stack) {
+            out.insert(prefix);
+        } else {
+            for fn_name in plain_test_fns {
+                out.insert(format!("{fn_name}$"));
+            }
+        }
+    }
+}
+
+fn has_test_attribute(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "test" || seg.ident == "rstest")
+    })
+}
+
+fn block_calls_proptest_runner(block: &syn::Block) -> bool {
+    struct ProptestCallFinder {
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ProptestCallFinder {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            if self.found {
+                return;
+            }
+            if path
+                .segments
+                .iter()
+                .any(|seg| seg.ident == "TestRunner" || seg.ident == "proptest_config")
+            {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut finder = ProptestCallFinder { found: false };
+    syn::visit::visit_block(&mut finder, block);
+    finder.found
+}
+
+fn format_exact_test_pattern(mod_stack: &[String], fn_name: &str) -> String {
+    if mod_stack.is_empty() {
+        format!("{fn_name}$")
+    } else {
+        format!("{}::{fn_name}$", mod_stack.join("::"))
+    }
+}
+
+fn format_module_prefix(mod_stack: &[String]) -> Option<String> {
+    if mod_stack.is_empty() {
+        None
+    } else {
+        Some(format!("{}::", mod_stack.join("::")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,6 +2067,116 @@ _test-doctests *packages:
         assert_eq!(
             source_doctest_trigger("//// ```\n//// let x = 1;\n//// ```\n"),
             None
+        );
+    }
+
+    #[test]
+    fn collects_proptest_and_prop_state_machine_and_direct_runner_patterns() {
+        let src = r"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plain_unit_test() {
+        assert_eq!(1 + 1, 2);
+    }
+
+    #[test]
+    fn direct_runner_test() {
+        let _cfg = goodfetch_test_support::proptest_config();
+    }
+
+    proptest! {
+        #![proptest_config(goodfetch_test_support::proptest_config())]
+
+        #[test]
+        fn prop_roundtrip(x in 0u32..10) {
+            let _ = x;
+        }
+    }
+
+    prop_state_machine! {
+        #![proptest_config(goodfetch_test_support::proptest_config())]
+
+        #[test]
+        fn prop_machine(sequential 1..20 => Model);
+    }
+}
+";
+        let patterns =
+            collect_proptest_patterns_in_source(src, &["alpha".to_owned(), "beta".to_owned()]);
+        assert_eq!(
+            patterns,
+            BTreeSet::from([
+                "alpha::beta::tests::direct_runner_test$".to_owned(),
+                "alpha::beta::tests::prop_machine$".to_owned(),
+                "alpha::beta::tests::prop_roundtrip$".to_owned(),
+            ])
+        );
+
+        // Module with a helper calling `proptest_config()` and no `proptest!` macro
+        // matches the module prefix so all its tests run.
+        let helper_src = r"
+fn config() -> Config {
+    Config { ..proptest_config() }
+}
+
+#[test]
+fn fuzz_case() {
+    let _ = config();
+}
+";
+        let helper_patterns = collect_proptest_patterns_in_source(
+            helper_src,
+            &["protocol_fuzz".to_owned(), "tests".to_owned()],
+        );
+        assert_eq!(
+            helper_patterns,
+            BTreeSet::from(["protocol_fuzz::tests::".to_owned()])
+        );
+    }
+
+    #[test]
+    fn proptest_filter_covers_workspace_proptests_and_excludes_non_proptest_unit_tests() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives under workspace root");
+        let expr = tier_filter_expr(root, CostTier::Proptest).unwrap();
+        assert_ne!(expr, "none()");
+        // Representative unit proptests (`proptest!` and `prop_state_machine!`).
+        assert!(
+            expr.contains("package(=goodfetch-protocol) & (kind(lib) | kind(bin))"),
+            "missing goodfetch-protocol unit proptests: {expr}"
+        );
+        assert!(
+            expr.contains("naming::tests::a_camel_case_name_reads_back_as_its_words$"),
+            "missing naming proptest: {expr}"
+        );
+        assert!(
+            expr.contains("package(=goodfetch-crawl) & (kind(lib) | kind(bin))"),
+            "missing goodfetch-crawl prop_state_machine tests: {expr}"
+        );
+        // Representative `tests/it/` proptest suites.
+        assert!(
+            expr.contains("binary_id(=goodfetch-identity-profile::it)"),
+            "missing drawing IT proptest: {expr}"
+        );
+        assert!(
+            expr.contains("binary_id(=goodfetch-extractor::it)"),
+            "missing microdata_budget IT proptest: {expr}"
+        );
+        assert!(
+            expr.contains("binary_id(=goodfetch-collie::it)"),
+            "missing invalid_calls IT proptest: {expr}"
+        );
+        // Simulation tests run separately under `--cfg tokio_unstable` and must be excluded.
+        assert!(
+            !expr.contains("simulation::"),
+            "proptest filter must not include simulation:: tests: {expr}"
+        );
+        // Non-proptest unit tests in crates with proptests must be excluded (not whole-crate).
+        assert!(
+            !expr.contains("package(=goodfetch-engine) & (kind(lib) | kind(bin)) & all()"),
+            "filter must not select entire crate: {expr}"
         );
     }
 }

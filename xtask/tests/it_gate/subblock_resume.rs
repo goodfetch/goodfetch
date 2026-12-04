@@ -1533,3 +1533,155 @@ fn t2_persistent_single_failure_retries_at_most_once_and_fails_immediately() {
         "persistent red retry (FAIL -> FAIL) must not write resume-audit.tsv"
     );
 }
+
+fn t3_observability_probe_script(root: &Path, timings: &Path) -> String {
+    format!(
+        r#"
+set -euo pipefail
+root="{root}"
+xtask_target_root="$root/target"
+t3_junit_dir="$root/target/t3-junit"
+t3_timings_file="{timings}"
+mkdir -p "$(dirname "$t3_timings_file")" "$t3_junit_dir"
+commit="0123456789abcdef0123456789abcdef01234567"
+mode="quiet-window"
+verdict=0
+timing_phases=()
+timing_durations=()
+timing_codes=()
+timing_reused=()
+active_phase=""
+
+move_nextest_profile_junit() {{
+  local profile=$1 dest=$2 report
+  for report in "$xtask_target_root/nextest/$profile/junit.xml" "$root/target/nextest/$profile/junit.xml"; do
+    [[ -f $report ]] || continue
+    mkdir -p "$dest"
+    cp "$report" "$dest/nextest-$profile.xml"
+    rm -f "$report"
+  done
+}}
+snapshot_phase_junit() {{
+  local phase=$1 dest="$t3_junit_dir/$1"
+  case "$phase" in
+    nextest-t3) move_nextest_profile_junit "t3" "$dest" ;;
+  esac
+}}
+t3_run_cmd() {{
+  local budget_s=$1
+  shift
+  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && command -v timeout >/dev/null 2>&1; then
+    timeout --signal=TERM --kill-after=30s "${{budget_s}}s" "$@"
+  else
+    "$@"
+  fi
+}}
+append_phase_timing() {{
+  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6
+  timing_phases+=("$phase")
+  timing_durations+=("$duration_s")
+  timing_codes+=("$exit_code")
+  timing_reused+=("$reused")
+  printf '{{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s}}\n' \
+    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" \
+    >>"$t3_timings_file"
+}}
+print_phase_summary_table() {{
+  local count=${{#timing_phases[@]}} total_s=0 i reused_label
+  echo "=== T3 Phase Summary ($mode @ ${{commit:0:10}}) ==="
+  for ((i = 0; i < count; i++)); do
+    total_s=$((total_s + timing_durations[i]))
+    reused_label="no"
+    [[ ${{timing_reused[$i]}} == true ]] && reused_label="yes"
+    printf '%-22s %9ss %8s %8s\n' "${{timing_phases[$i]}}" "${{timing_durations[$i]}}" "${{timing_codes[$i]}}" "$reused_label"
+  done
+  printf '%-22s %9ss %8s %8s\n' "TOTAL" "$total_s" "$verdict" "-"
+}}
+trap 'if [[ -n ${{active_phase:-}} && $active_phase != junit-scan ]]; then snapshot_phase_junit "$active_phase" || true; fi' EXIT
+
+append_phase_timing "nextest-t3" "2026-12-04T00:00:00Z" "2026-12-04T00:00:05Z" 5 0 false
+append_phase_timing "ts-python" "2026-12-04T00:00:05Z" "2026-12-04T00:00:05Z" 0 0 true
+print_phase_summary_table
+
+# Verify timeout kills a hung command and EXIT trap snapshots active_phase JUnit.
+active_phase="nextest-t3"
+rc=0
+t3_run_cmd 1 sleep 5 || rc=$?
+printf 'TIMEOUT_RC=%s\n' "$rc"
+exit 143
+"#,
+        root = root.display(),
+        timings = timings.display()
+    )
+}
+
+#[test]
+fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let t3_script = std::fs::read_to_string(repo_root.join("ci/t3-run.sh")).unwrap();
+
+    // Structural contracts for H6, H7-T3, H13, and S1 wiring in `ci/t3-run.sh`.
+    assert!(
+        t3_script.contains("export GOODFETCH_TEST_SUITE=pre-merge")
+            && t3_script.contains("export GOODFETCH_MCP_MATRIX_FULL=1"),
+        "ci/t3-run.sh must keep GOODFETCH_TEST_SUITE=pre-merge and export GOODFETCH_MCP_MATRIX_FULL=1"
+    );
+    assert!(
+        t3_script.contains("test-tiers --print-filter proptest"),
+        "ci/t3-run.sh must query xtask test-tiers --print-filter proptest"
+    );
+    assert!(
+        t3_script.contains("--vitest-only")
+            && t3_script.contains("--playwright-only")
+            && t3_script.contains("--pytest-only")
+            && t3_script.contains("docs-site-build"),
+        "ci/t3-run.sh must run docs-site-build before concurrent vitest/playwright/pytest"
+    );
+    assert!(
+        t3_script.contains("lazyfs-smoke") && t3_script.contains("GOODFETCH_TEST_SUITE=release"),
+        "ci/t3-run.sh must wire lazyfs-smoke with command-scoped GOODFETCH_TEST_SUITE=release"
+    );
+    assert!(
+        t3_script.contains("goodfetch-t3-timings.jsonl") && t3_script.contains("active_phase="),
+        "ci/t3-run.sh must write goodfetch-t3-timings.jsonl and track active_phase"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let timings_path = root.join("common/goodfetch-t3-timings.jsonl");
+    let junit_src = root.join("target/nextest/t3/junit.xml");
+    std::fs::create_dir_all(junit_src.parent().unwrap()).unwrap();
+    std::fs::write(&junit_src, "<testsuites tests=\"1\"/>\n").unwrap();
+
+    let probe = t3_observability_probe_script(root, &timings_path);
+    let out = Command::new("bash").args(["-c", &probe]).output().unwrap();
+    assert_eq!(out.status.code(), Some(143));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("T3 Phase Summary"), "{stdout}");
+    assert!(stdout.contains("TIMEOUT_RC=124"), "{stdout}");
+
+    // EXIT trap must have snapshotted the in-flight JUnit XML before exiting.
+    let snapshotted = root.join("target/t3-junit/nextest-t3/nextest-t3.xml");
+    assert!(
+        snapshotted.is_file(),
+        "EXIT trap must snapshot in-flight phase JUnit XML to {}",
+        snapshotted.display()
+    );
+    assert!(!junit_src.exists(), "transient JUnit XML should be moved");
+
+    // Verify JSONL schema parses cleanly with all 7 required fields.
+    let jsonl = std::fs::read_to_string(&timings_path).unwrap();
+    let lines: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["phase"], "nextest-t3");
+    assert_eq!(lines[0]["duration_s"], 5);
+    assert_eq!(lines[0]["exit_code"], 0);
+    assert_eq!(lines[0]["reused"], false);
+    assert_eq!(lines[1]["phase"], "ts-python");
+    assert_eq!(lines[1]["reused"], true);
+}

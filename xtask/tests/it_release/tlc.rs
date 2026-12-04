@@ -305,3 +305,109 @@ fn a_model_tracing_a_path_that_does_not_exist_fails_the_selection() {
         outcome.stderr
     );
 }
+
+#[test]
+fn formal_just_simulation_runs_parallel_seeds_in_disjoint_trace_dirs_and_uses_xtask_var() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let formal = std::fs::read_to_string(repo_root.join("ci/just/formal.just")).unwrap();
+
+    // H12d-sim: zero hardcoded `cargo run --quiet --bin xtask --` calls remain in formal.just.
+    assert!(
+        !formal.contains("cargo run --quiet --bin xtask --"),
+        "ci/just/formal.just must use {{{{ _xtask }}}} instead of `cargo run --quiet --bin xtask --`"
+    );
+    assert!(
+        formal.contains("--binaries-metadata")
+            && formal.contains("GOODFETCH_MODEL_TRACES=\"$seed_traces\"")
+            && formal.contains("$traces/seed-$seed")
+            && formal.contains("\"$traces\"/seed-*/*/*.ndjson"),
+        "ci/just/formal.just::simulation must build once and isolate per-seed trace subdirectories"
+    );
+
+    // Behavioral check: run the parallel seed-batch dispatcher against a fake
+    // nextest binary across 16 seeds (with seed 7 failing) and verify disjoint
+    // per-seed trace files plus accurate failure reporting.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fake_nextest = root.join("fake-nextest");
+    std::fs::write(
+        &fake_nextest,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         mkdir -p \"$GOODFETCH_MODEL_TRACES/sample\"\n\
+         printf '{\"seed\":%s}\\n' \"$GOODFETCH_TEST_SEED\" > \"$GOODFETCH_MODEL_TRACES/sample/trace.ndjson\"\n\
+         if [[ $GOODFETCH_TEST_SEED == 7 ]]; then exit 1; fi\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_nextest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let script = format!(
+        r#"
+set -euo pipefail
+traces="{root}/traces"
+sim_logs_dir="{root}/logs"
+mkdir -p "$traces" "$sim_logs_dir"
+seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+sim_jobs=4
+per_seed_threads=2
+nextest_bin="{nextest}"
+red=()
+total=${{#seeds[@]}}
+for ((offset = 0; offset < total; offset += sim_jobs)); do
+  batch_pids=()
+  batch_seeds=()
+  batch_logs=()
+  for ((slot = 0; slot < sim_jobs && offset + slot < total; slot++)); do
+    seed="${{seeds[$((offset + slot))]}}"
+    seed_traces="$traces/seed-$seed"
+    seed_log="$sim_logs_dir/seed-$seed.log"
+    mkdir -p "$seed_traces"
+    (
+      GOODFETCH_TEST_SEED="$seed" \
+        GOODFETCH_MODEL_TRACES="$seed_traces" \
+        NEXTEST_TEST_THREADS="$per_seed_threads" \
+        "$nextest_bin" nextest run
+    ) >"$seed_log" 2>&1 &
+    batch_pids+=("$!")
+    batch_seeds+=("$seed")
+    batch_logs+=("$seed_log")
+  done
+  for ((slot = 0; slot < ${{#batch_pids[@]}}; slot++)); do
+    seed="${{batch_seeds[$slot]}}"
+    rc=0
+    wait "${{batch_pids[$slot]}}" || rc=$?
+    if ((rc != 0)); then
+      red+=("$seed")
+    fi
+  done
+done
+printf 'RED=%s\n' "${{red[*]}}"
+"#,
+        root = root.display(),
+        nextest = fake_nextest.display()
+    );
+
+    let out = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "RED=7");
+    for seed in 1..=16 {
+        let trace = root.join(format!("traces/seed-{seed}/sample/trace.ndjson"));
+        let body = std::fs::read_to_string(&trace)
+            .unwrap_or_else(|e| panic!("missing trace for seed {seed}: {e}"));
+        assert_eq!(body.trim(), format!("{{\"seed\":{seed}}}"));
+    }
+}

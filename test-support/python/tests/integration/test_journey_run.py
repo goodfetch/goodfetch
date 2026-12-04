@@ -428,3 +428,23 @@ def test_journey_fails_its_test_when_the_variant_is_not_proved(
 
     assert outcome.results == {"test_j002": "failure"}, outcome.output
     assert "VariantNotProved" in outcome.output
+
+
+def test_sample_run_does_not_write_to_outer_result_documents(
+    sample_run: "SampleRun",
+    test_env: TestEnv,
+) -> None:
+    """Nested sample runs must not overwrite an outer run's result documents."""
+    outer_documents = test_env.folder / "outer-result-documents"
+    outer_documents.mkdir()
+
+    outcome = sample_run.run(
+        DECLARED,
+        base_env={
+            **os.environ,
+            "GOODFETCH_TEST_RESULT_DOCUMENTS": str(outer_documents),
+        },
+    )
+
+    assert outcome.results == {"test_j002": "failure"}, outcome.output
+    assert list(outer_documents.iterdir()) == []

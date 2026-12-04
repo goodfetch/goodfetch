@@ -40,13 +40,46 @@ pub(crate) enum ExclusiveToken {
     /// (`cross-compile`, `quick`, `pre-merge`, `t2-suite`, `stress`, `kennel`,
     /// etc.) so sibling steps never race on shared executables or artifacts.
     SharedCargoTarget,
+    /// T3 phases reading or writing the debug Cargo target profile directory.
+    TargetDebug,
+    /// T3 phases building or running release / bench Cargo targets (`counts-deep`, `perf`).
+    TargetRelease,
+    /// T3 phases writing to shared transient JUnit output paths (`target/nextest/<profile>/junit.xml`, `target/junit/`).
+    JunitShared,
+    /// T3 phases exercising the host Docker daemon (`docker-sinks`).
+    Docker,
+    /// T3 phases mounting FUSE / LazyFS fault-injection filesystems (`lazyfs-smoke`).
+    Fuse,
+    /// T3 phases creating or pruning auxiliary worktrees against the shared git common dir (`heavy-stress`, `perf`).
+    GitCommon,
+    /// T3 phases operating inside the isolated `fuzz-nightly` worktree (`fuzz-build`, `fuzz-run`, `fuzz-32`).
+    FuzzWorktree,
     /// Serializes Vitest, Playwright, and pytest whenever `budget_cores` is
     /// below [`NON_RUST_OVERLAP_MIN_CORES`] so Playwright never contends with
     /// sibling runners for CPU or memory on constrained hosts.
     NonRustSerial,
-    /// Whole-host exclusive execution barrier (`windows` under Wine, `Kind::After`),
-    /// which starts only after every other step has completed and been recorded.
+    /// Whole-host exclusive execution barrier (`windows` under Wine, `Kind::After`,
+    /// `junit-scan`, non-folded `fuzz-run`), which starts only after every other
+    /// step has completed and been recorded.
     ExclusiveHost,
+}
+
+impl ExclusiveToken {
+    /// Stable kebab-case label used in T3 schedule plan output and diagnostics.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedCargoTarget => "shared-cargo-target",
+            Self::TargetDebug => "target-debug",
+            Self::TargetRelease => "target-release",
+            Self::JunitShared => "junit-shared",
+            Self::Docker => "docker",
+            Self::Fuse => "fuse",
+            Self::GitCommon => "git-common",
+            Self::FuzzWorktree => "fuzz-worktree",
+            Self::NonRustSerial => "non-rust-serial",
+            Self::ExclusiveHost => "exclusive-host",
+        }
+    }
 }
 
 /// Resource-token demand of one DAG node.
@@ -87,52 +120,101 @@ impl TokenPool {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn can_acquire(&self, demand: ResourceDemand) -> bool {
+        self.can_acquire_with_extras(demand, &[])
+    }
+
+    pub(crate) fn can_acquire_with_extras(
+        &self,
+        demand: ResourceDemand,
+        extras: &[ExclusiveToken],
+    ) -> bool {
         if self
             .active_exclusives
             .contains(&ExclusiveToken::ExclusiveHost)
         {
             return false;
         }
-        if demand.exclusive == Some(ExclusiveToken::ExclusiveHost) {
-            return self.active_count == 0;
-        }
-        if let Some(token) = demand.exclusive
-            && self.active_exclusives.contains(&token)
-        {
-            return false;
+        let all_tokens = demand.exclusive.iter().chain(extras.iter()).copied();
+        for token in all_tokens {
+            if token == ExclusiveToken::ExclusiveHost {
+                if self.active_count != 0 {
+                    return false;
+                }
+            } else if self.active_exclusives.contains(&token) {
+                return false;
+            }
         }
         let (cpu, mem) = self.effective(demand);
         self.used_cpu.saturating_add(cpu) <= self.total_cpu
             && self.used_memory_gib.saturating_add(mem) <= self.total_memory_gib
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire(&mut self, demand: ResourceDemand) {
+        self.acquire_with_extras(demand, &[]);
+    }
+
+    pub(crate) fn acquire_with_extras(
+        &mut self,
+        demand: ResourceDemand,
+        extras: &[ExclusiveToken],
+    ) {
         let (cpu, mem) = self.effective(demand);
         self.used_cpu = self.used_cpu.saturating_add(cpu);
         self.used_memory_gib = self.used_memory_gib.saturating_add(mem);
-        if let Some(token) = demand.exclusive {
+        for token in demand.exclusive.iter().chain(extras.iter()).copied() {
             self.active_exclusives.insert(token);
         }
         self.active_count = self.active_count.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn try_acquire(&mut self, demand: ResourceDemand) -> bool {
-        if !self.can_acquire(demand) {
+        self.try_acquire_with_extras(demand, &[])
+    }
+
+    pub(crate) fn try_acquire_with_extras(
+        &mut self,
+        demand: ResourceDemand,
+        extras: &[ExclusiveToken],
+    ) -> bool {
+        if !self.can_acquire_with_extras(demand, extras) {
             return false;
         }
-        self.acquire(demand);
+        self.acquire_with_extras(demand, extras);
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn release(&mut self, demand: ResourceDemand) {
+        self.release_with_extras(demand, &[]);
+    }
+
+    pub(crate) fn release_with_extras(
+        &mut self,
+        demand: ResourceDemand,
+        extras: &[ExclusiveToken],
+    ) {
         let (cpu, mem) = self.effective(demand);
         self.used_cpu = self.used_cpu.saturating_sub(cpu);
         self.used_memory_gib = self.used_memory_gib.saturating_sub(mem);
-        if let Some(token) = demand.exclusive {
+        for token in demand.exclusive.iter().chain(extras.iter()).copied() {
             self.active_exclusives.remove(&token);
         }
         self.active_count = self.active_count.saturating_sub(1);
+    }
+
+    /// Releases `delta` CPU tokens from a running node whose live demand was
+    /// downgraded (e.g. `perf` announcing `<= 2` active measurements).
+    pub(crate) fn release_cpu_tokens(&mut self, delta: usize) {
+        self.used_cpu = self.used_cpu.saturating_sub(delta);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn used_cpu(&self) -> usize {
+        self.used_cpu
     }
 
     /// Temporarily releases only the CPU and memory tokens of `demand` while
@@ -896,6 +978,13 @@ pub(crate) struct FatalGateError {
     pub(crate) message: String,
 }
 
+/// Start-only admission decision returned by [`StepExecutor::check_admission`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionDecision {
+    Admit,
+    Defer,
+}
+
 /// Execution seam allowing deterministic unit tests with a fake executor and
 /// production process-group execution through `dag_exec::ProcessStepExecutor`.
 pub(crate) trait StepExecutor: Send + Sync {
@@ -904,6 +993,26 @@ pub(crate) trait StepExecutor: Send + Sync {
 
     fn record(&self, _node: &DagNode, _result: &RawExecutionResult) -> Result<(), FatalGateError> {
         Ok(())
+    }
+
+    fn extra_exclusives(&self, _node: &DagNode) -> Vec<ExclusiveToken> {
+        Vec::new()
+    }
+
+    fn check_admission(&self, _node: &DagNode, _running_count: usize) -> AdmissionDecision {
+        AdmissionDecision::Admit
+    }
+
+    fn prepare_request(
+        &self,
+        _request: &mut StepExecutionRequest,
+        _remaining_nodes: &[&str],
+        _has_red: bool,
+    ) {
+    }
+
+    fn cpu_downgrade(&self, _node: &DagNode) -> Option<usize> {
+        None
     }
 
     fn keep_results(&self, _node: &DagNode) {}
@@ -1164,6 +1273,7 @@ struct SchedulerState<'a> {
     name_to_idx: BTreeMap<&'a str, usize>,
     pool: Arc<Mutex<TokenPool>>,
     states: Vec<NodeState>,
+    held_demands: Vec<Option<(ResourceDemand, Vec<ExclusiveToken>)>>,
     scheduled_actions: Vec<StepAction>,
     outcomes: Vec<Option<StepOutcome>>,
     red: Vec<(String, i32)>,
@@ -1209,6 +1319,7 @@ impl<'a> SchedulerState<'a> {
             name_to_idx,
             pool,
             states: vec![NodeState::Pending; nodes.len()],
+            held_demands: vec![None; nodes.len()],
             scheduled_actions: vec![StepAction::Run; nodes.len()],
             outcomes: vec![None; nodes.len()],
             red: Vec::new(),
@@ -1262,13 +1373,38 @@ impl<'a> SchedulerState<'a> {
         Ok(())
     }
 
+    fn apply_cpu_downgrades(&mut self) {
+        for i in 0..self.nodes.len() {
+            if self.states[i] != NodeState::Running {
+                continue;
+            }
+            let Some(target_cpu) = self.executor.cpu_downgrade(&self.nodes[i]) else {
+                continue;
+            };
+            if let Some((held, _)) = &mut self.held_demands[i] {
+                let clamped = target_cpu.clamp(1, held.cpu_tokens);
+                if clamped < held.cpu_tokens {
+                    let delta = held.cpu_tokens - clamped;
+                    held.cpu_tokens = clamped;
+                    self.pool
+                        .lock()
+                        .expect("invariant: token pool lock not poisoned")
+                        .release_cpu_tokens(delta);
+                }
+            }
+        }
+    }
+
     fn wait_one_completion(&mut self) -> Result<(), FatalGateError> {
         if let Ok((idx, res)) = self.rx.recv_timeout(Duration::from_millis(25)) {
             self.running_count -= 1;
+            let (held, extras) = self.held_demands[idx]
+                .take()
+                .unwrap_or_else(|| (self.nodes[idx].demand, Vec::new()));
             self.pool
                 .lock()
                 .expect("invariant: token pool lock not poisoned")
-                .release(self.nodes[idx].demand);
+                .release_with_extras(held, &extras);
             self.states[idx] = NodeState::Done;
             let exec_res = res?;
             if exec_res.ran_test_step {
@@ -1343,8 +1479,9 @@ impl<'a> SchedulerState<'a> {
         }
     }
 
-    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<bool, FatalGateError> {
+    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<(bool, bool), FatalGateError> {
         let mut admitted_any = false;
+        let mut deferred_any = false;
         let mut candidates: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| self.states[i] == NodeState::Pending && self.nodes[i].stage == stage)
             .collect();
@@ -1429,18 +1566,56 @@ impl<'a> SchedulerState<'a> {
                 admitted_any = true;
                 continue;
             }
-            if !self
-                .pool
-                .lock()
-                .expect("invariant: token pool lock not poisoned")
-                .try_acquire(self.nodes[i].demand)
-            {
+            if !self.try_admit_node(i, action, members, &mut deferred_any) {
                 continue;
             }
-            self.spawn_step(i, action, members);
             admitted_any = true;
         }
-        Ok(admitted_any)
+        Ok((admitted_any, deferred_any))
+    }
+
+    fn try_admit_node(
+        &mut self,
+        idx: usize,
+        action: StepAction,
+        members: Vec<String>,
+        deferred_any: &mut bool,
+    ) -> bool {
+        let extras = self.executor.extra_exclusives(&self.nodes[idx]);
+        let can_acquire = self
+            .pool
+            .lock()
+            .expect("invariant: token pool lock not poisoned")
+            .can_acquire_with_extras(self.nodes[idx].demand, &extras);
+        if !can_acquire {
+            return false;
+        }
+        if self
+            .executor
+            .check_admission(&self.nodes[idx], self.running_count)
+            == AdmissionDecision::Defer
+        {
+            *deferred_any = true;
+            return false;
+        }
+        let held = {
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned");
+            if !pool.try_acquire_with_extras(self.nodes[idx].demand, &extras) {
+                return false;
+            }
+            let (cpu, mem) = pool.effective(self.nodes[idx].demand);
+            ResourceDemand {
+                cpu_tokens: cpu,
+                memory_gib_tokens: mem,
+                exclusive: self.nodes[idx].demand.exclusive,
+            }
+        };
+        self.held_demands[idx] = Some((held, extras));
+        self.spawn_step(idx, action, members);
+        true
     }
 
     fn handle_non_running_plan_action(
@@ -1570,7 +1745,7 @@ impl<'a> SchedulerState<'a> {
         } else {
             None
         };
-        let request = StepExecutionRequest {
+        let mut request = StepExecutionRequest {
             node: self.nodes[idx].clone(),
             action,
             members,
@@ -1582,6 +1757,15 @@ impl<'a> SchedulerState<'a> {
             earned_file: self.config.plan_header.earned_file.clone(),
             scope,
         };
+        let remaining_nodes: Vec<&str> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.states[*i] != NodeState::Done)
+            .map(|(_, n)| n.name.as_str())
+            .collect();
+        self.executor
+            .prepare_request(&mut request, &remaining_nodes, !self.red.is_empty());
         let exec = Arc::clone(self.executor);
         let tx = self.tx.clone();
         self.handles.push(std::thread::spawn(move || {
@@ -1710,8 +1894,10 @@ impl<'a> SchedulerState<'a> {
                 return Err(fatal);
             }
 
-            let admitted_any = match self.admit_ready_in_stage(stage) {
-                Ok(admitted) => admitted,
+            self.apply_cpu_downgrades();
+
+            let (admitted_any, deferred_any) = match self.admit_ready_in_stage(stage) {
+                Ok(pair) => pair,
                 Err(fatal) => {
                     self.abort_running();
                     return Err(fatal);
@@ -1724,11 +1910,12 @@ impl<'a> SchedulerState<'a> {
                     return Err(fatal);
                 }
             } else if !admitted_any {
-                if self
-                    .pool
-                    .lock()
-                    .expect("invariant: token pool lock not poisoned")
-                    .has_used_compute()
+                if deferred_any
+                    || self
+                        .pool
+                        .lock()
+                        .expect("invariant: token pool lock not poisoned")
+                        .has_used_compute()
                 {
                     std::thread::sleep(Duration::from_millis(25));
                     continue;

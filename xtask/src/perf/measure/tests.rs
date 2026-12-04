@@ -2,47 +2,10 @@ use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-
-use anyhow::bail;
 
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
-use super::{at_once, cargo_bench, size_limit};
-
-/// Once the base's build fails, the head's starts no further command, and
-/// the build fails with the base's failure alone: the head stopped, it did
-/// not fail.
-#[test]
-fn once_one_build_fails_the_other_starts_no_further_command() {
-    let result = at_once(
-        |_| -> anyhow::Result<()> { bail!("building the base's goodfetch-frontier/heap failed") },
-        |builds| {
-            let started = Instant::now();
-            let mut commands = 0;
-            while builds
-                .run(
-                    "head",
-                    &mut Command::new("true"),
-                    "building the head's target",
-                )
-                .is_ok()
-            {
-                commands += 1;
-                if started.elapsed() > Duration::from_secs(10) {
-                    bail!("the head ran {commands} commands after the base failed");
-                }
-            }
-            Ok(())
-        },
-    );
-
-    let error = result.unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "building the base's goodfetch-frontier/heap failed"
-    );
-}
+use super::{cargo_bench, cargo_bench_batches, measure_at_once_with_workers, size_limit};
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
     let cwd = std::env::current_dir().expect("invariant: process has a current directory");
@@ -113,71 +76,196 @@ fn size_limit_replaces_stale_self_loop_symlink() {
     assert!(body.contains("\"collie\""), "unexpected report: {body}");
 }
 
-/// When one side fails while the other has an in-flight child (`sleep 60`),
-/// `at_once` kills the sibling's process group immediately (well under 2 s)
-/// and surfaces only the failing side's error.
-#[cfg(unix)]
-#[test]
-fn at_once_kills_in_flight_sibling_when_the_other_side_fails() {
-    let temp = tempfile::tempdir().expect("invariant: tempdir");
-    let started_marker = temp.path().join("sibling-started");
-    let marker_for_head = started_marker.clone();
-    let marker_for_base = started_marker.clone();
-
-    let result = at_once(
-        move |_| -> anyhow::Result<()> {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !marker_for_base.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for sibling sleep process to start"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            bail!("base build failed immediately");
-        },
-        move |builds| {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "touch \"$1\" && exec sleep 60", "sh"])
-                .arg(&marker_for_head);
-            builds.run("head", &mut cmd, "long-running head build")
-        },
-    );
-
-    let elapsed_after_marker = started_marker
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|mtime| mtime.elapsed().ok())
-        .unwrap_or_default();
-    assert!(
-        elapsed_after_marker < Duration::from_secs(2),
-        "in-flight sibling took {elapsed_after_marker:?} to terminate after failure (limit 2 s)"
-    );
-    let error = result.unwrap_err();
-    assert_eq!(format!("{error:#}"), "base build failed immediately");
+fn expected_batch_args(packages: &[&str], benches: &[&str]) -> Vec<String> {
+    let mut args = vec!["bench".to_owned(), "--locked".to_owned()];
+    for pkg in packages {
+        args.push("--package".to_owned());
+        args.push((*pkg).to_owned());
+    }
+    args.push("--package".to_owned());
+    args.push(BENCH_FEATURE_UNIFIER_PACKAGE.to_owned());
+    for bench in benches {
+        args.push("--bench".to_owned());
+        args.push((*bench).to_owned());
+    }
+    args.push("--no-run".to_owned());
+    args
 }
 
-/// When both sides fail independently (without one being cancelled by the
-/// other), `at_once` reports both failures.
+/// `cargo_bench_batches` groups symmetric library targets into one batch,
+/// avoids Cartesian-product over-compilation on asymmetric bench sets, and
+/// always isolates `goodfetch-foxhound` and `goodfetch-collie` into separate
+/// feature-isolated partitions from library bench crates.
 #[test]
-fn when_both_sides_fail_independently_each_failure_is_reported() {
-    let barrier = std::sync::Barrier::new(2);
-    let result = at_once(
-        |_| -> anyhow::Result<()> {
-            barrier.wait();
-            bail!("base failed")
-        },
-        |_| -> anyhow::Result<()> {
-            barrier.wait();
-            bail!("head failed")
-        },
+fn cargo_bench_batches_unifies_targets_and_isolates_collie_from_foxhound() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("invariant: xtask has workspace parent");
+    let target_dir = workspace_root.join("target");
+    let batch_args = |targets: &[&str]| -> Vec<Vec<String>> {
+        let owned: Vec<String> = targets.iter().map(|t| (*t).to_owned()).collect();
+        cargo_bench_batches(OsStr::new("cargo"), workspace_root, &target_dir, &owned)
+            .into_iter()
+            .map(|(_, cmd)| {
+                cmd.get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect()
+    };
+
+    // Symmetric library bench sets stay in 1 unified batch.
+    assert_eq!(
+        batch_args(&[
+            "goodfetch-engine/instructions",
+            "goodfetch-engine/heap",
+            "goodfetch-frontier/instructions",
+            "goodfetch-frontier/heap",
+        ]),
+        vec![expected_batch_args(
+            &["goodfetch-engine", "goodfetch-frontier"],
+            &["heap", "instructions"],
+        )]
     );
 
-    let message = format!("{:#}", result.unwrap_err());
-    assert!(message.contains("both builds failed:"), "{message}");
-    assert!(message.contains("base failed"), "{message}");
-    assert!(message.contains("head failed"), "{message}");
+    // Asymmetric library bench sets split by exact bench set so unselected
+    // Cartesian-product benches (e.g. `goodfetch-frontier/heap`) are never built.
+    assert_eq!(
+        batch_args(&[
+            "goodfetch-engine/instructions",
+            "goodfetch-engine/heap",
+            "goodfetch-frontier/instructions",
+        ]),
+        vec![
+            expected_batch_args(&["goodfetch-engine"], &["heap", "instructions"]),
+            expected_batch_args(&["goodfetch-frontier"], &["instructions"]),
+        ]
+    );
+
+    // `goodfetch-foxhound` and `goodfetch-collie` are always isolated into
+    // their own partitions away from library crates (3 partitions total when
+    // all three are present).
+    assert_eq!(
+        batch_args(&[
+            "goodfetch-collie/startup",
+            "goodfetch-engine/instructions",
+            "goodfetch-foxhound/heap",
+            "goodfetch-foxhound/startup",
+        ]),
+        vec![
+            expected_batch_args(&["goodfetch-engine"], &["instructions"]),
+            expected_batch_args(&["goodfetch-foxhound"], &["heap", "startup"]),
+            expected_batch_args(&["goodfetch-collie"], &["startup"]),
+        ]
+    );
+
+    // Even when only one of `goodfetch-foxhound` or `goodfetch-collie` is
+    // selected alongside library crates, it is still isolated into its own batch.
+    assert_eq!(
+        batch_args(&[
+            "goodfetch-engine/instructions",
+            "goodfetch-foxhound/instructions",
+        ]),
+        vec![
+            expected_batch_args(&["goodfetch-engine"], &["instructions"]),
+            expected_batch_args(&["goodfetch-foxhound"], &["instructions"]),
+        ]
+    );
+    assert_eq!(
+        batch_args(&[
+            "goodfetch-engine/instructions",
+            "goodfetch-collie/instructions",
+        ]),
+        vec![
+            expected_batch_args(&["goodfetch-engine"], &["instructions"]),
+            expected_batch_args(&["goodfetch-collie"], &["instructions"]),
+        ]
+    );
+}
+
+/// `measure_at_once` runs targets in parallel, preserves target order in the
+/// combined report, and returns per-target raw chunks for additive caching.
+#[test]
+fn measure_at_once_runs_in_parallel_and_returns_per_target_chunks() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let barrier = temp.path().join("barrier");
+    std::fs::create_dir_all(&barrier).expect("invariant: create barrier dir");
+    let report = temp.path().join("reference.jsonl");
+    std::fs::File::create(&report).expect("invariant: create report");
+    let targets = vec![
+        "goodfetch-engine/instructions".to_owned(),
+        "goodfetch-frontier/heap".to_owned(),
+    ];
+    let by_target = measure_at_once_with_workers("reference", &targets, &report, 2, |target| {
+        let safe = target.replace('/', "_");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"touch "$1/$2"
+waited=0
+while [ "$(ls "$1" | wc -l)" -lt 2 ]; do
+  if [ "$waited" -ge 100 ]; then
+    echo "targets did not run in parallel" >&2
+    exit 1
+  fi
+  sleep 0.02
+  waited=$((waited + 1))
+done
+printf '{"target":"%s"}\n' "$3""#,
+            "sh",
+        ])
+        .arg(&barrier)
+        .arg(&safe)
+        .arg(target);
+        cmd
+    })
+    .expect("parallel measure_at_once must succeed");
+
+    assert_eq!(
+        by_target
+            .get("goodfetch-engine/instructions")
+            .map(String::as_str),
+        Some("{\"target\":\"goodfetch-engine/instructions\"}\n")
+    );
+    assert_eq!(
+        by_target.get("goodfetch-frontier/heap").map(String::as_str),
+        Some("{\"target\":\"goodfetch-frontier/heap\"}\n")
+    );
+    let combined = std::fs::read_to_string(&report).expect("invariant: read report");
+    assert_eq!(
+        combined,
+        "{\"target\":\"goodfetch-engine/instructions\"}\n{\"target\":\"goodfetch-frontier/heap\"}\n"
+    );
+}
+
+/// `ci/preserved-target-dirs.txt` preserves the perf reference target folder,
+/// host-local reference cache JSON, and local checkpoint JSONL across worktree
+/// checkouts (ADR 0071).
+#[test]
+fn preserved_target_dirs_includes_perf_reference_and_checkpoints() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("invariant: xtask has workspace parent");
+    let raw = std::fs::read_to_string(workspace_root.join("ci/preserved-target-dirs.txt"))
+        .expect("invariant: read ci/preserved-target-dirs.txt");
+    let entries: Vec<&str> = raw
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for required in [
+        "perf-base",
+        "perf-base-tree",
+        "perf-reference",
+        "perf-reference-cache.json",
+        "perf-checkpoints.jsonl",
+        "stress-base",
+    ] {
+        assert!(
+            entries.contains(&required),
+            "ci/preserved-target-dirs.txt must include {required}: {entries:?}"
+        );
+    }
 }
 
 /// `cargo_bench` selects `BENCH_FEATURE_UNIFIER_PACKAGE` alongside the target

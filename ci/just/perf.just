@@ -100,14 +100,14 @@ counts *args:
 # are `just counted-rows`'. Natively on Linux, in the pinned CI image through
 # Docker or Podman elsewhere, and listed as skipped without either (ci/perf.sh).
 perf *args:
-    ci/perf.sh {{ args }}
+    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/perf.sh {{ args }}
 
 # The Quality register's counted rows alone, as the gate runs them, a step
 # of their own beside perf's: `counts --fast`, then `counts --deep`, and
 # conditional `--prove-if-changed` when counter-infrastructure inputs changed
 # (ADR 0140; ci/perf.sh), where perf runs and is skipped where it is.
 counted-rows:
-    ci/perf.sh --counted-rows
+    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/perf.sh --counted-rows
 
 # Unified cross-platform benchmarking harness (ADRs 0025, 0071, 0087; specs #4140-#4145).
 # Dispatches Layer 1 atomic microbenchmarks, Layer 2 ablation/open-loop/extraction,

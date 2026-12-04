@@ -351,3 +351,102 @@ fn a_red_bench_build_fails_perf_before_it_measures() {
         run.calls
     );
 }
+
+/// `ci/perf.sh` dispatches directly to `GOODFETCH_XTASK_BIN` when it points to
+/// an executable regular file, and falls back to `cargo run --quiet --bin xtask --`
+/// when it points to a missing path or an executable directory.
+#[test]
+fn perf_script_uses_goodfetch_xtask_bin_and_falls_back_on_directory_or_missing() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_ins = stand_ins(&workspace);
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for script in ["ci/perf.sh", "ci/container.sh", "ci/output-value.sh"] {
+        workspace.write(script, &std::fs::read(repository.join(script)).unwrap());
+        std::fs::set_permissions(
+            workspace.path().join(script),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    workspace.commit_all();
+
+    let xtask_calls = stand_ins.join("xtask-bin-calls");
+    let xtask_bin = stand_ins.join("fake-xtask");
+    std::fs::write(
+        &xtask_bin,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            xtask_calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&xtask_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Valid executable file -> invoked directly, Cargo is never called.
+    let direct = workspace
+        .command(workspace.path().join("ci/perf.sh"))
+        .arg("drift-scan")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_ins.display()))
+        .env("CARGO", stand_ins.join("cargo"))
+        .env("GOODFETCH_XTASK_BIN", &xtask_bin)
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    assert_eq!(
+        direct.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&xtask_calls).unwrap_or_default(),
+        "perf drift-scan\n"
+    );
+    assert!(
+        !stand_ins.join("calls").exists(),
+        "cargo must not run when GOODFETCH_XTASK_BIN is an executable file"
+    );
+
+    // 2. Executable directory -> falls back to cargo run.
+    let dir_fallback = workspace
+        .command(workspace.path().join("ci/perf.sh"))
+        .arg("drift-scan")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_ins.display()))
+        .env("CARGO", stand_ins.join("cargo"))
+        .env("GOODFETCH_XTASK_BIN", &stand_ins)
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dir_fallback.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dir_fallback.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(stand_ins.join("calls")).unwrap_or_default(),
+        "perf drift-scan\n"
+    );
+
+    // 3. Non-existent path -> falls back to cargo run.
+    std::fs::remove_file(stand_ins.join("calls")).unwrap();
+    let missing_fallback = workspace
+        .command(workspace.path().join("ci/perf.sh"))
+        .arg("drift-scan")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_ins.display()))
+        .env("CARGO", stand_ins.join("cargo"))
+        .env("GOODFETCH_XTASK_BIN", stand_ins.join("does-not-exist"))
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing_fallback.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&missing_fallback.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(stand_ins.join("calls")).unwrap_or_default(),
+        "perf drift-scan\n"
+    );
+}

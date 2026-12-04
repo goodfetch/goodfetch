@@ -1364,7 +1364,9 @@ impl Drop for Subject {
             // A registered init script removes itself on a task of its own.
             let _entered = self.runtime.enter();
             state.scripts.clear();
-            state.owners.close(&[state.page_id.clone()]);
+            if !std::thread::panicking() {
+                state.owners.close(&[state.page_id.clone()]);
+            }
             state.session.cancel();
             drop(state);
         }

@@ -1,0 +1,28 @@
+#:schema ./journey.schema.json
+id = "J-167"
+title = "Run CLI commands with `--json` and parse one JSON value from stdout on success and on error"
+goal = """
+A script author runs CLI commands with `--json` on success, with a warning, \
+and on error. On success, stdout MUST hold exactly one JSON value in \
+`snake_case` while warnings go only to stderr; on error, stdout MUST hold \
+exactly one `{ "error": ... }` JSON object carrying `code`, `group`, \
+`retryable`, `message` and `operation` with a non-zero exit status (ADR 0069)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-204"]
+
+[surfaces]
+cli = "M1"
+
+[[steps]]
+text = "Run succeeding CLI commands with `--json`, including one that emits a warning"
+
+[[steps]]
+text = "Run a failing CLI command with `--json` against a Run ID that does not exist"
+
+[[expect]]
+text = "Each succeeding `--json` command leaves exactly one `snake_case` JSON value on stdout, and warnings go only to stderr"
+
+[[expect]]
+text = "The failing `--json` command exits non-zero and leaves exactly one `{ \"error\": ... }` JSON object with `code`, `group`, `retryable`, `message` and `operation` on stdout"

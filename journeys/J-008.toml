@@ -10,7 +10,7 @@ return every item of the site's list."""
 area = 5
 product = "foxhound"
 status = "active"
-covers = ["row:SA-22", "row:ST-08", "row:ST-09", "row:CO-12", "story:8-218", "story:8-219", "story:8-224"]
+covers = ["row:SA-22", "row:ST-08", "row:ST-09", "row:CO-12", "story:8-209", "story:8-218", "story:8-219", "story:8-224"]
 
 [proving_ground]
 seed = 8
@@ -27,6 +27,9 @@ text = "Give the Session pool three of the Proving ground's forward proxies, eac
 [[steps]]
 text = "Crawl the site's list through the proxies"
 
+[[steps]]
+text = "Crawl a domain whose challenge page answers on the HTTP tier under `fetch.tier = auto`"
+
 [[expect]]
 text = "The run reports the Block cause of each address the site flagged"
 
@@ -39,3 +42,6 @@ text = "Usage reports proxy_bytes_by_kind for datacenter, isp, and residential a
 [[expect]]
 text = "The oracle verifies the Crawl's Records"
 task = "limits/2"
+
+[[expect]]
+text = "A challenge page met on the HTTP tier moves the request to the browser tier, and the domain's next request starts on the browser tier"

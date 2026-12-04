@@ -7,9 +7,11 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::{
-    B1, B2, B3, B4, BENCH_FEATURE_UNIFIER_PACKAGE, BuildProfile, CALLGRIND_NAMES_VARIABLE,
-    FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, UnderValgrind, build_bench_batch_command,
-    build_command, is_counter_infra_path, median_u64, valgrind_bench_command,
+    Arguments, B1, B2, B3, B4, BENCH_FEATURE_UNIFIER_PACKAGE, BuildProfile,
+    CALLGRIND_NAMES_VARIABLE, FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, RunMode, UnderValgrind,
+    build_bench_batch_command, build_command, is_counter_infra_path, median_u64,
+    parallel_cargo_build_jobs, run_cancellable_stdout, run_parallel_builds, select_rows,
+    valgrind_bench_command, valgrind_bench_prebuild_command,
 };
 
 /// The rows whose figure a benchmark reads outside Counted work: Callgrind's
@@ -493,4 +495,307 @@ fn preserved_target_dirs_includes_callgrind_names_simulation_and_tests() {
             "ci/preserved-target-dirs.txt must include {required}: {entries:?}"
         );
     }
+}
+
+/// `RunMode::Deep` plans Build 1 (`B1` under `BenchCallgrindNames`), Build 2
+/// (`B1`, `B3`, `B4` under unified `--profile bench`), and a single merged B3
+/// Valgrind prebuild for `["heap", "instructions"]` after Build 2, honoring
+/// `--plant` narrowing when set.
+#[test]
+fn deep_build_plan_partitions_callgrind_names_bench_batch_and_b3_prebuild() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let register = crate::register::manifest::QualityRegister::read(&root).unwrap();
+
+    let deep_args = Arguments {
+        deep: true,
+        ..Arguments::default()
+    };
+    let rows = select_rows(&deep_args, RunMode::Deep, &register);
+    let plan = deep_args.build_plan(&rows, RunMode::Deep, &register);
+
+    let names = |families: &[&super::Family]| -> Vec<&str> {
+        families.iter().map(|family| family.name).collect()
+    };
+    assert!(
+        plan.dev_families.is_empty(),
+        "RunMode::Deep must not schedule dev builds: {:?}",
+        names(&plan.dev_families)
+    );
+    assert_eq!(
+        names(&plan.valgrind_example_families),
+        vec!["B1"],
+        "Build 1 must build B1 under BenchCallgrindNames"
+    );
+    assert_eq!(
+        names(&plan.bench_families),
+        vec!["B1", "B3", "B4"],
+        "Build 2 must batch B1, B3, and B4 under --profile bench"
+    );
+    let prebuilds: Vec<(&str, Vec<&str>)> = plan
+        .valgrind_bench_prebuilds
+        .iter()
+        .map(|(family, targets)| (family.name, targets.clone()))
+        .collect();
+    assert_eq!(
+        prebuilds,
+        vec![("B3", vec!["heap", "instructions"])],
+        "B3 must prebuild both heap and instructions targets in sorted order"
+    );
+
+    // `--plant` narrows B3's prebuild to only the planted row's target.
+    let planted_args = Arguments {
+        deep: true,
+        plant: Some("E1.instructions".to_owned()),
+        ..Arguments::default()
+    };
+    let planted_plan = planted_args.build_plan(&rows, RunMode::Deep, &register);
+    let planted_prebuilds: Vec<(&str, Vec<&str>)> = planted_plan
+        .valgrind_bench_prebuilds
+        .iter()
+        .map(|(family, targets)| (family.name, targets.clone()))
+        .collect();
+    assert_eq!(
+        planted_prebuilds,
+        vec![("B3", vec!["instructions"])],
+        "--plant E1.instructions must narrow B3 prebuild to instructions only"
+    );
+
+    // Planting a non-Valgrind-benchmark row schedules no B3 Valgrind prebuild.
+    let planted_example_args = Arguments {
+        deep: true,
+        plant: Some("F1.clean_up_instructions".to_owned()),
+        ..Arguments::default()
+    };
+    let planted_example_plan = planted_example_args.build_plan(&rows, RunMode::Deep, &register);
+    assert!(
+        planted_example_plan.valgrind_bench_prebuilds.is_empty(),
+        "planting a non-Valgrind-benchmark row must schedule no B3 prebuild"
+    );
+}
+
+/// `valgrind_bench_prebuild_command` builds all selected B3 bench targets in
+/// one `cargo bench --no-run` command with the exact same feature-unifier
+/// package selection and `GOODFETCH_CALLGRIND_NAMES` removal as
+/// `valgrind_bench_command`.
+#[test]
+fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgrind_names() {
+    let root = Path::new("/tmp/root");
+    let cmd =
+        valgrind_bench_prebuild_command(&B3, &["heap", "instructions"], root, OsStr::new("cargo"));
+    let args: Vec<&str> = cmd
+        .get_args()
+        .map(|arg| arg.to_str().expect("UTF-8 cargo arg"))
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "bench",
+            "--locked",
+            "--package",
+            "goodfetch-engine",
+            "--package",
+            BENCH_FEATURE_UNIFIER_PACKAGE,
+            "--bench",
+            "heap",
+            "--bench",
+            "instructions",
+            "--no-run",
+        ],
+        "unexpected valgrind_bench_prebuild_command args"
+    );
+    assert_eq!(cmd.get_current_dir(), Some(root));
+    assert!(
+        cmd.get_envs()
+            .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_none()),
+        "valgrind bench prebuild command must clear {CALLGRIND_NAMES_VARIABLE}"
+    );
+}
+
+#[test]
+fn parallel_cargo_build_jobs_splits_evenly_without_oversubscribing() {
+    // Lane M: 8 granted cores -> 4 jobs per concurrent Cargo build.
+    assert_eq!(parallel_cargo_build_jobs(None, Some(8), 32), 4);
+    assert_eq!(parallel_cargo_build_jobs(Some("8"), Some(8), 32), 4);
+    // Explicit smaller CARGO_BUILD_JOBS is honored and split.
+    assert_eq!(parallel_cargo_build_jobs(Some("6"), Some(8), 32), 3);
+    // Ambient CARGO_BUILD_JOBS larger than granted cores is clamped to cores.
+    assert_eq!(parallel_cargo_build_jobs(Some("16"), Some(8), 32), 4);
+    // Falls back to available_parallelism when neither env nor gate_cores is set.
+    assert_eq!(parallel_cargo_build_jobs(None, None, 10), 5);
+    // Clamps to at least 1 job per concurrent build.
+    assert_eq!(parallel_cargo_build_jobs(Some("1"), None, 8), 1);
+    assert_eq!(parallel_cargo_build_jobs(None, Some(1), 8), 1);
+    // Ignores non-numeric CARGO_BUILD_JOBS and falls back cleanly.
+    assert_eq!(parallel_cargo_build_jobs(Some("invalid"), Some(8), 32), 4);
+}
+
+/// `run_parallel_builds` executes both branches concurrently inside
+/// `std::thread::scope` and returns both results on success.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous concurrency test polling a rendezvous flag with bounded sleep"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous xtask unit test outside loom-tested async crates (ADR 0060)"
+)]
+fn run_parallel_builds_executes_both_branches_concurrently() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let first_entered = AtomicBool::new(false);
+    let second_entered = AtomicBool::new(false);
+    let wait_for = |flag: &AtomicBool, label: &str| -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for {label} (branches did not overlap)");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+
+    let (a, b) = run_parallel_builds(
+        |_cancel| {
+            first_entered.store(true, Ordering::Release);
+            wait_for(&second_entered, "second branch")?;
+            Ok("build-1")
+        },
+        |_cancel| {
+            second_entered.store(true, Ordering::Release);
+            wait_for(&first_entered, "first branch")?;
+            Ok("build-2")
+        },
+    )
+    .expect("concurrent branches must both succeed");
+    assert_eq!((a, b), ("build-1", "build-2"));
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous Unix process-group kill test helper in xtask (STYLE.md)"
+)]
+#[expect(
+    unsafe_code,
+    reason = "probes whether the grandchild PID was terminated via libc::kill(pid, 0)"
+)]
+fn assert_fail_fast_kills_grandchild(fail_first: bool) {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("grandchild.pid");
+    let started = dir.path().join("started");
+    let script = format!(
+        "sleep 60 & echo $! > '{}' && touch '{}' && wait",
+        pid_file.display(),
+        started.display()
+    );
+    let root_msg = if fail_first {
+        "simulated root error in build 1"
+    } else {
+        "simulated root error in build 2"
+    };
+    let wait_and_fail = || -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for marker {}",
+                started.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::bail!("{root_msg}")
+    };
+    let run_sleeper = |cancel: &std::sync::atomic::AtomicBool| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        run_cancellable_stdout(&mut cmd, cancel, "sibling build").map(|_| ())
+    };
+
+    let start = Instant::now();
+    let err = if fail_first {
+        run_parallel_builds(|_| wait_and_fail(), run_sleeper)
+    } else {
+        run_parallel_builds(run_sleeper, |_| wait_and_fail())
+    }
+    .expect_err("root failure must fail the parallel build");
+
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "fail-fast must abort sibling quickly, took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.to_string().contains(root_msg),
+        "root error must win over sibling cancellation error: {err:#}"
+    );
+    let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: signal 0 only tests whether `grandchild_pid` still exists.
+        if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild pid {grandchild_pid} survived sibling process-group kill"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// On first build failure, `run_parallel_builds` sets `cancel`, kills the
+/// sibling's entire child process group (`process_group(0)` + `SIGKILL`,
+/// including grandchildren), and returns the root error rather than the
+/// sibling's cancellation error regardless of which branch failed.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::build_2_fails(false)]
+#[case::build_1_fails(true)]
+fn run_parallel_builds_fail_fast_kills_sibling_process_group_and_returns_root_error(
+    #[case] fail_first: bool,
+) {
+    assert_fail_fast_kills_grandchild(fail_first);
+}
+
+/// `run_cancellable_stdout` drains stdout concurrently with waiting so output
+/// larger than a typical OS pipe buffer (> 64 KiB) completes without deadlock.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous Unix stdout drain test in xtask (STYLE.md)"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous xtask unit test outside loom-tested async crates (ADR 0060)"
+)]
+fn run_cancellable_stdout_drains_large_output_without_deadlock() {
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    let cancel = AtomicBool::new(false);
+    let mut cmd = Command::new("sh");
+    // Emit 131_072 bytes (128 KiB), exceeding Linux's default 64 KiB pipe buffer.
+    cmd.args([
+        "-c",
+        "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'x'",
+    ]);
+    let (status, bytes) =
+        run_cancellable_stdout(&mut cmd, &cancel, "large stdout test").expect("must succeed");
+    assert!(status.success());
+    assert_eq!(bytes.len(), 128 * 1024);
 }

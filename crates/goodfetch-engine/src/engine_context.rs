@@ -260,15 +260,12 @@ pub(crate) fn has_display(environment: &BTreeMap<OsString, OsString>) -> bool {
     })
 }
 
-/// The host's time zone as an IANA name, read once from the engine's
-/// environment map as the C library reads `TZ` (with or without a leading
-/// `:`, UTC when empty), the system's when `TZ` is unset; UTC, with a
-/// warning, when neither names an IANA zone, such as a POSIX rule.
-pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
-    let zone = match environment
-        .get(OsStr::new("TZ"))
-        .map(|value| value.to_str())
-    {
+/// Resolves the host's time zone as an IANA name from a captured `TZ` value
+/// (with or without a leading `:`, UTC when empty), the system's when `TZ`
+/// is unset; UTC, with a warning, when neither names an IANA zone, such as
+/// a POSIX rule.
+fn resolve_host_zone(tz: Option<&OsStr>) -> String {
+    let zone = match tz.map(OsStr::to_str) {
         None => TimeZone::try_system().ok(),
         Some(Some(value)) => match value.strip_prefix(':').unwrap_or(value) {
             "" => Some(TimeZone::UTC),
@@ -281,6 +278,31 @@ pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
     }
     tracing::warn!("the host's time zone has no IANA name; schedules default to UTC");
     "UTC".to_owned()
+}
+
+/// The host's time zone as an IANA name, resolved lazily on first read from
+/// the `TZ` variable captured at engine startup so engines that never need a
+/// time zone skip probing the host's time zone database.
+pub(crate) struct HostZone {
+    tz: Option<OsString>,
+    resolved: OnceLock<String>,
+}
+
+impl HostZone {
+    /// Captures `TZ` from `environment` without probing the host's time zone
+    /// database until [`Self::get`] is first called.
+    pub(crate) fn from_environment(environment: &BTreeMap<OsString, OsString>) -> Self {
+        Self {
+            tz: environment.get(OsStr::new("TZ")).cloned(),
+            resolved: OnceLock::new(),
+        }
+    }
+
+    /// Resolves (once) and returns the host's IANA time zone name.
+    pub(crate) fn get(&self) -> &str {
+        self.resolved
+            .get_or_init(|| resolve_host_zone(self.tz.as_deref()))
+    }
 }
 
 /// The host's `LANG` environment variable as read once from the engine's
@@ -580,8 +602,8 @@ pub trait GroupPeer: Send + Sync {
 pub(crate) struct Host {
     /// The OS user's name ([`os_user`]).
     pub(crate) person: String,
-    /// The host's time zone ([`host_zone`]).
-    pub(crate) zone: String,
+    /// The host's time zone ([`HostZone`]).
+    pub(crate) zone: HostZone,
     /// The host's `LANG` environment variable ([`host_lang`]).
     pub(crate) lang: Option<String>,
     /// Whether the host names a display server ([`has_display`]).
@@ -749,7 +771,7 @@ struct Held {
     audit: Arc<AuditLog>,
     needs_you: NeedsYou,
     person: String,
-    zone: String,
+    zone: HostZone,
     lang: Option<String>,
     display: bool,
     entropy: Mutex<Entropy>,
@@ -1153,10 +1175,10 @@ impl EngineContext {
         &self.held.person
     }
 
-    /// The host's time zone, an IANA name read once from the engine's
-    /// environment map ([`host_zone`]).
+    /// The host's time zone, an IANA name resolved lazily on first read from
+    /// the engine's environment map ([`HostZone`]).
     pub fn host_zone(&self) -> &str {
-        &self.held.zone
+        self.held.zone.get()
     }
 
     /// Whether the engine's environment map names a display server

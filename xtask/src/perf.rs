@@ -206,13 +206,14 @@ pub(crate) enum Command {
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("reports").required(true).multiple(true).args(["gungraun", "size_head", "protocol_head"])))]
 pub(crate) struct Reports {
-    /// gungraun's JSON summaries of the head, run with `--baseline=base`
-    /// (repeatable).
+    /// gungraun's JSON summaries of the head (repeatable); joined with
+    /// `--gungraun-base` in `xtask` when given, or read standalone with legacy
+    /// `--baseline=base` `old` values when `--gungraun-base` is omitted.
     #[arg(long)]
     gungraun: Vec<PathBuf>,
-    /// gungraun's JSON summaries of the base, run with
-    /// `--save-baseline=base` (repeatable): a ceiling whose benchmark the
-    /// base measured fails when the head has no figure for it.
+    /// gungraun's JSON summaries of the base (repeatable): joined with
+    /// `--gungraun` on `(benchmark_id, figure)` (amended ADR 0071), and a
+    /// ceiling whose benchmark the base measured fails when the head lacks it.
     #[arg(long)]
     gungraun_base: Vec<PathBuf>,
     /// size-limit's `--json` report of the base.
@@ -483,10 +484,16 @@ fn resolve_series_path(
 fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let joined =
         |paths: &[PathBuf]| -> Vec<PathBuf> { paths.iter().map(|path| root.join(path)).collect() };
-    let mut measured = gungraun::read(&joined(&reports.gungraun))?;
+    let head_paths = joined(&reports.gungraun);
+    let base_paths = joined(&reports.gungraun_base);
+    let mut measured = if base_paths.is_empty() {
+        gungraun::read(&head_paths)?
+    } else {
+        gungraun::read_joined(&base_paths, &head_paths)?
+    };
     // What the base measured, so a ceiling whose benchmark or entry the head
     // lost still fails.
-    let mut base_measured = gungraun::benchmarks(&joined(&reports.gungraun_base))?;
+    let mut base_measured = gungraun::benchmarks(&base_paths)?;
     if let Some(head) = &reports.size_head {
         let base = reports.size_base.as_ref().map(|path| root.join(path));
         if let Some(base) = &base {

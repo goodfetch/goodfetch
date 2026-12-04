@@ -1251,10 +1251,18 @@ fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(run.stderr.contains(key), "{}", run.stderr);
-    assert_eq!(
-        normalize_non_rust_order(on_the_host(run)),
-        calls_between(HOST_SETUP, &ALL_HOST_CALLS[..ran], &["_skips-report"])
-    );
+    let actual = normalize_non_rust_order(on_the_host(run));
+    let mut expected = calls_between(HOST_SETUP, &ALL_HOST_CALLS[..ran], &["_skips-report"]);
+    // `docs-site-axe` branches concurrently off `docs-site-build` (#4387) and is
+    // not a prerequisite of `pre-merge` or `stress`, so a gate that halts after
+    // `docs-site-build` may stop before `docs-site-axe` starts. When it does run,
+    // `normalize_non_rust_order` only normalizes it if it ran after `docs-site-build`.
+    if expected.iter().any(|call| call == "docs-site-axe")
+        && !actual.iter().any(|call| call == "docs-site-axe")
+    {
+        expected.retain(|call| call != "docs-site-axe");
+    }
+    assert_eq!(actual, expected);
 }
 
 /// The plan's own lines come first: without them no step starts at all.

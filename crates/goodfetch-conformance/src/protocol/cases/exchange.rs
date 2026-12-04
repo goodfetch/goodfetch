@@ -3,7 +3,7 @@
 //! so no call's answer is lost to another's wait, and the events the
 //! case's subscription and its listening calls deliver are gathered apart.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use goodfetch_protocol::connection::CANCEL;
 use goodfetch_protocol::events::{CREDIT, EVENTS};
@@ -181,6 +181,42 @@ impl<'connection> Exchange<'connection> {
             }
             if let Some(message) = self.read(BROWSER_DEADLINE)? {
                 self.kept.push(message);
+            }
+        }
+    }
+
+    /// The data of the first gathered event `name` whose data `holds` if it
+    /// arrives within `deadline`, every other message kept.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the synchronous harness bounds its event wait on its own thread, outside any async worker (ADR 0060's note for the harness)"
+    )]
+    pub(super) fn until_within(
+        &mut self,
+        name: &str,
+        holds: impl Fn(&Value) -> bool,
+        deadline: Duration,
+    ) -> Result<Option<Value>, Gone> {
+        let end = Instant::now() + deadline;
+        loop {
+            if let Some(event) = self
+                .events
+                .iter()
+                .find(|event| event["event"] == json!(name) && holds(&event["data"]))
+            {
+                return Ok(Some(event["data"].clone()));
+            }
+            let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match self.read(remaining) {
+                Ok(Some(message)) => self.kept.push(message),
+                Ok(None) => {}
+                Err(Gone::Silent(_)) => return Ok(None),
+                Err(gone) => return Err(gone),
             }
         }
     }

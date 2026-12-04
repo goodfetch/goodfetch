@@ -12,9 +12,15 @@
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-process ban targets async crates (STYLE.md)"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "xtask is a synchronous CLI tool outside loom-tested async crates (ADR 0060)"
+)]
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The variables `cargo run` sets for the program it runs, but `CARGO`,
 /// which names Cargo itself (The Cargo Book, "Environment variables Cargo
@@ -70,6 +76,8 @@ pub(crate) struct Message {
 pub(crate) struct MessageTarget {
     pub(crate) name: String,
     pub(crate) kind: Vec<String>,
+    #[serde(default)]
+    pub(crate) src_path: Option<std::path::PathBuf>,
 }
 
 /// Each message of a Cargo build's JSON output, one a line. Cargo passes on
@@ -120,6 +128,101 @@ fn push(paths: &mut Vec<String>, token: &mut String) {
         paths.push(path.to_owned());
     }
     token.clear();
+}
+
+/// Typed error marking a child command aborted because a sibling build failed.
+#[derive(Debug)]
+pub(crate) struct CancelledError(pub(crate) String);
+
+impl std::fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cancelled after sibling build failure: {}", self.0)
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+/// Returns `true` when `error` is a [`CancelledError`] caused by sibling
+/// cancellation rather than a root build failure.
+pub(crate) fn is_cancelled_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CancelledError>().is_some()
+}
+
+/// Sets `cancel` when `result` is `Err`, returning `result` unchanged.
+pub(crate) fn record_cancel_on_err<T>(
+    cancel: &AtomicBool,
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if result.is_err() {
+        cancel.store(true, Ordering::Release);
+    }
+    result
+}
+
+/// Waits for `child` to exit while polling `cancel`. On cancellation or a
+/// `try_wait` error, kills the child's process group and reaps the child.
+pub(crate) fn wait_cancellable(
+    child: &mut Child,
+    cancel: &AtomicBool,
+    what: &str,
+) -> anyhow::Result<ExitStatus> {
+    use anyhow::Context as _;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_process_group(child);
+                let _ = child.wait();
+                return Err(err).with_context(|| format!("{what}: waiting"));
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            kill_process_group(child);
+            let _ = child.wait();
+            return Err(anyhow::Error::new(CancelledError(what.to_owned())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Places `command` in its own Unix process group so [`kill_process_group`]
+/// terminates the entire child process tree.
+#[cfg(unix)]
+pub(crate) fn set_own_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    command.process_group(0);
+}
+
+/// No-op on non-Unix platforms where `CommandExt::process_group` is unavailable.
+#[cfg(not(unix))]
+pub(crate) fn set_own_process_group(_command: &mut Command) {}
+
+/// Sends `SIGKILL` to `child`'s process group on Unix (created by
+/// [`set_own_process_group`]) and falls back to `child.kill()`.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "terminates the entire child process group created by CommandExt::process_group(0)"
+)]
+pub(crate) fn kill_process_group(child: &mut Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: `pgid > 0` targets a child process group created by this
+        // process via `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Terminates `child` on non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn kill_process_group(child: &mut Child) {
+    let _ = child.kill();
 }
 
 #[cfg(test)]

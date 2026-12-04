@@ -58,6 +58,29 @@ pub(crate) use reference::PIN_FILE as REFERENCE_FILE;
 /// The file that holds the absolute ceilings, relative to the repository.
 pub(crate) const BUDGET_FILE: &str = "xtask/src/perf/budget.rs";
 
+/// Companion workspace package selected alongside every `--profile bench`
+/// build in `xtask counts` and `xtask perf` (example builds in `Bench` /
+/// `BenchCallgrindNames` and gungraun `cargo bench` targets) so Cargo resolver
+/// 3 unifies features identically across all of them and `sccache` serves the
+/// second compile (#3411).
+///
+/// `goodfetch-dev-workspace-hack` unifies every registry crate except the
+/// vendored `reqwest` fork (excluded in `.config/hakari.toml` so
+/// `cargo fmt --all` does not traverse `vendor/reqwest`). Selecting
+/// `goodfetch-crawl` (which depends on `goodfetch-fetch-tier` -> `reqwest`
+/// with `http2` and `rustls-no-provider`, and declares no `counts` example or
+/// `instructions`/`heap` bench of its own) unifies `reqwest` and its
+/// transitive dependents (`rmcp`, `goodfetch-dev-workspace-hack`,
+/// `goodfetch-test-support`) with zero extra compiled targets and zero
+/// changes to `goodfetch-engine`'s library features.
+pub(crate) const BENCH_FEATURE_UNIFIER_PACKAGE: &str = "goodfetch-crawl";
+
+/// Manifest path of [`BENCH_FEATURE_UNIFIER_PACKAGE`] relative to the workspace
+/// root, used by `xtask perf` to include the unifier only in workspaces that
+/// contain it.
+pub(crate) const BENCH_FEATURE_UNIFIER_MANIFEST: &str =
+    "crates/foxhound/goodfetch-crawl/Cargo.toml";
+
 /// The crates whose benchmarks an absolute ceiling reads, so a change to the
 /// ceilings selects their bench targets (`xtask affected`).
 pub(crate) fn ceilinged_crates() -> std::collections::BTreeSet<&'static str> {

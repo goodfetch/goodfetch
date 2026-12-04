@@ -34,7 +34,7 @@ use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 
-const COUNTS_TARGET: &str = "goodfetch-foxhound/examples/counts";
+const COUNTS_TARGET: &str = "goodfetch-foxhound/examples/counts-foxhound";
 const DATASET_TARGET: &str = "goodfetch-dataset/benches/instructions";
 
 const BENCH_TABLES: RunStateTables = RunStateTables {

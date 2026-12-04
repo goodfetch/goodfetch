@@ -308,7 +308,7 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
 /// both exit before cancellation arrives), without surfacing `Stopped`.
 #[cfg(unix)]
 #[test]
-fn when_both_sides_fail_each_failure_is_reported() {
+fn when_both_sides_fail_reports_failure_without_stopped() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions"]);
     let base = workspace.commit_all();

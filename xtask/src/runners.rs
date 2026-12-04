@@ -394,6 +394,7 @@ fn is_heavy_nextest_name(name: &str) -> bool {
             "service_manager::",
             "virtual_display::",
             "compile_fail::",
+            "endpoint_timing::",
         ],
     )
 }

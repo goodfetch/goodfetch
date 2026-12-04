@@ -127,6 +127,13 @@ pythonpath = ["sdks/python/collie/tests/programs"]
 # A starter (`starters`) is a new project's template, whose test runs in the
 # project `init` writes, from its own folder, never in this workspace.
 norecursedirs = [".*", "rnd", "ci", "fixtures", "node_modules", "starters", "target"]
+# Silence expected ExperimentalWarning noise from generated SDK members
+# (ADR 0030); tests explicitly asserting warnings with `pytest.warns` remain
+# unaffected (`warnings.catch_warnings(record=True)` inherits `ignore` unless
+# `warnings.simplefilter("always")` is called).
+filterwarnings = [
+  "ignore::goodfetch_collie_client.markers.ExperimentalWarning",
+]
 
 [tool.ruff]
 extend-exclude = ["rnd", "ci/proofs", "**/generated", "**/fixtures"]

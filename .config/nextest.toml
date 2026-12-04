@@ -110,8 +110,9 @@ and not (
 # client's per-message deadline over a long browser run, the 5 seconds a
 # held blocking pool waits for the work it holds it for
 # (`with_the_blocking_pool_held`), the bound on Welch's t between two kinds
-# of timed work (`endpoint::tests`, which failed a gate under a load of
-# about 30 on 2026-11-26). On a CPU-starved
+# of timed work (`goodfetch-engine::it` `endpoint_timing`, moved out of
+# `endpoint::tests` after it failed a gate under a load of about 30 on
+# 2026-11-26). On a CPU-starved
 # host their checks fail with no change to the product (fix-queue items 67,
 # 77, 79, 80, 82, 84, 87, 88 and 95), so at most four run at once whatever
 # the run's thread count, as when every run was capped at four, and the
@@ -223,8 +224,8 @@ filter = """
 (binary_id(goodfetch-bench::it) & test(/^core::/))
 | (binary_id(goodfetch-collie::it) & test(/^(browser_pool|daemon|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
-| (binary_id(goodfetch-engine) & test(/^(endpoint::tests|engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
-| (binary_id(goodfetch-engine::it) & test(/^(downloads|politeness_store)::/))
+| (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing|politeness_store)::/))
 | (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
@@ -332,14 +333,14 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.container.junit]
 path = "junit.xml"
 
-# Cost tier: `heavy` (31 modules across 15 integration binaries).
+# Cost tier: `heavy` (32 modules across 15 integration binaries).
 [profile.heavy]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(http_parse|validate_core_competitors|validate_scaffolds)::/))
 | (binary_id(goodfetch-collie::it) & test(/^(invalid_calls|lazyfs|service_manager|source_build)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-counted-work::it) & test(/^compile_fail::/))
-| (binary_id(goodfetch-engine::it) & test(/^(heap|lazyfs|simulation)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(endpoint_timing|heap|lazyfs|simulation)::/))
 | (binary_id(goodfetch-foxhound::it) & test(/^(service_manager|soak)::/))
 | (binary_id(goodfetch-foxhound-compile-fail::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-frontier::it) & test(/^at_scale::/))

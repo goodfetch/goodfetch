@@ -31,7 +31,13 @@
     "vitest/no-standalone-expect": [
       "error",
       {
-        "additionalTestBlockFunctions": ["test", "test.fails", "test.for", "test.concurrent"]
+        "additionalTestBlockFunctions": [
+          "test",
+          "test.fails",
+          "test.for",
+          "test.concurrent",
+          "test.skipIf"
+        ]
       }
     ]
   },

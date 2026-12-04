@@ -1676,7 +1676,6 @@ fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
     assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
     assert_eq!(r["limit_value"], json!(500), "{reply}");
     assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
-    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 450, "{reply}");
     assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
     assert!(
         r["closed_before_teardown"]

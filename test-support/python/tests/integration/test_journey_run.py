@@ -447,4 +447,5 @@ def test_sample_run_does_not_write_to_outer_result_documents(
     )
 
     assert outcome.results == {"test_j002": "failure"}, outcome.output
+    assert "VariantNotProved" in outcome.output
     assert list(outer_documents.iterdir()) == []

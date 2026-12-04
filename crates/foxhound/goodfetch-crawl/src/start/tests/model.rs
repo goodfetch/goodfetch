@@ -46,7 +46,8 @@ use proptest_state_machine::{ReferenceStateMachine, StateMachineTest};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::blocking_client::{BlockingClient, run_state_machine_sharded};
+use super::blocking_client::BlockingClient;
+use super::sharded_model::run_state_machine_sharded;
 use super::{PANICS, POLICY, as_sent, configure, default_dependencies, work_items};
 use crate::policy::CrawlPolicy;
 

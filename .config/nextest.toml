@@ -209,6 +209,15 @@ test-group = "browser-fleet"
 filter = "binary_id(goodfetch-bench::it) & test(/^core::synthetic_cpu_bound/)"
 threads-required = "num-test-threads"
 
+# `goodfetch-crawl`'s start-table and delivery state-machine model tests shard
+# their 256-case Pre-merge/T3 runs across 6 deterministic worker threads via
+# `run_state_machine_sharded` (up to 6x CPU/wall when `cases >= 16`), so each
+# reserves 6 test threads to avoid oversubscribing the host's cores (TESTING.md,
+# Time).
+[[profile.default.overrides]]
+filter = "binary_id(goodfetch-crawl) & (test(/^start::tests::start_table::a_start_answers_/) | test(/^start::tests::model::delivery_commits_/))"
+threads-required = 6
+
 [[profile.default.overrides]]
 filter = """
 (binary_id(goodfetch-bench::it) & test(/^core::/))

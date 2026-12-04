@@ -1202,6 +1202,10 @@ fn drive_route_own_fetch_crawl(
     }));
 
     let mut route_errors = std::collections::BTreeMap::new();
+    let mut pending_route_cont: std::collections::BTreeMap<String, (String, Value)> =
+        std::collections::BTreeMap::new();
+    let mut pending_enq = 0usize;
+    let mut arm_reply_id: Option<Value> = None;
     let mut armed = false;
     let mut call_seq = 0u32;
     loop {
@@ -1216,16 +1220,14 @@ fn drive_route_own_fetch_crawl(
                     .to_owned();
                 let override_params = urls.override_for(&req_url, &message["params"]["route_id"]);
                 call_seq += 1;
-                let cont = engine.call(
-                    &format!("route-cont-{call_seq}"),
-                    "route.continue",
-                    &override_params,
-                    &mut |_| None,
-                );
-                if let Some(code) = cont.pointer("/error/data/code") {
-                    route_errors.insert(req_url, code.clone());
-                }
-                send_reply(engine, &message["id"], &json!({}));
+                let call_id = format!("route-cont-{call_seq}");
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "route.continue",
+                    "params": override_params,
+                }));
+                pending_route_cont.insert(call_id, (req_url, message["id"].clone()));
             }
             Some("crawl_request.handle") => {
                 let req_url = message["params"]["crawl_request"]["url"]
@@ -1234,6 +1236,9 @@ fn drive_route_own_fetch_crawl(
                 if req_url == urls.arm && !armed {
                     armed = true;
                     call_seq += 1;
+                    // `session.route` is a long-lived subscription whose JSON-RPC
+                    // answer only arrives when the session closes; arm it now and
+                    // enqueue the cases immediately without blocking on its reply.
                     engine.send(&json!({
                         "jsonrpc": "2.0",
                         "id": format!("session-route-{call_seq}"),
@@ -1243,24 +1248,28 @@ fn drive_route_own_fetch_crawl(
                             "url": { "kind": "glob", "pattern": "**/*" },
                         },
                     }));
+                    let crawl_request_id = message["params"]["crawl_request"]["id"].clone();
+                    let lease_epoch = message["params"]["lease_epoch"].clone();
                     for target in urls.enqueued() {
                         call_seq += 1;
-                        let enq = engine.call(
-                            &format!("enq-{call_seq}"),
-                            "crawl_request.enqueue",
-                            &json!({
+                        pending_enq += 1;
+                        engine.send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("enq-{call_seq}"),
+                            "method": "crawl_request.enqueue",
+                            "params": {
                                 "run_id": run_id,
-                                "crawl_request_id": message["params"]["crawl_request"]["id"],
-                                "lease_epoch": message["params"]["lease_epoch"],
+                                "crawl_request_id": crawl_request_id,
+                                "lease_epoch": lease_epoch,
                                 "url": target,
                                 "label": "item",
-                            }),
-                            &mut |_| None,
-                        );
-                        assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
+                            },
+                        }));
                     }
+                    arm_reply_id = Some(message["id"].clone());
+                } else {
+                    send_reply(engine, &message["id"], &json!({}));
                 }
-                send_reply(engine, &message["id"], &json!({}));
             }
             _ if message["id"] == "start" => {
                 assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
@@ -1281,6 +1290,17 @@ fn drive_route_own_fetch_crawl(
             }
             _ if message["id"]
                 .as_str()
+                .is_some_and(|id| pending_route_cont.contains_key(id)) =>
+            {
+                let id = message["id"].as_str().unwrap();
+                let (req_url, handle_id) = pending_route_cont.remove(id).unwrap();
+                if let Some(code) = message.pointer("/error/data/code") {
+                    route_errors.insert(req_url, code.clone());
+                }
+                send_reply(engine, &handle_id, &json!({}));
+            }
+            _ if message["id"]
+                .as_str()
                 .is_some_and(|id| id.starts_with("session-route-")) =>
             {
                 assert!(
@@ -1288,10 +1308,63 @@ fn drive_route_own_fetch_crawl(
                     "session.route failed unexpectedly: {message}"
                 );
             }
+            _ if message["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("enq-")) =>
+            {
+                assert_eq!(message["result"]["kind"], json!("added"), "{message}");
+                pending_enq -= 1;
+                if pending_enq == 0
+                    && let Some(handle_id) = arm_reply_id.take()
+                {
+                    send_reply(engine, &handle_id, &json!({}));
+                }
+            }
             _ => {}
         }
     }
     route_errors
+}
+
+fn await_collie_routed_goto(
+    engine: &mut goodfetch_test_client::Attached,
+    collie_target_url: &str,
+) -> Value {
+    let mut pending: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut seq = 0u32;
+    loop {
+        let msg = engine
+            .next()
+            .expect("the engine closed before Collie page.goto answered");
+        if msg["method"] == "route.handle" {
+            seq += 1;
+            let call_id = format!("collie-route-cont-{seq}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "method": "route.continue",
+                "params": {
+                    "route_id": msg["params"]["route_id"],
+                    "url": collie_target_url,
+                    "method": "POST",
+                    "post_data": "aGVsbG8=",
+                    "headers": {
+                        "cookie": "collie=1",
+                        "authorization": "Bearer collie-raw",
+                    },
+                },
+            }));
+            pending.insert(call_id, msg["id"].clone());
+        } else if let Some(handle_id) = msg["id"].as_str().and_then(|id| pending.remove(id)) {
+            assert!(
+                msg.get("result").is_some(),
+                "Collie route.continue failed: {msg}"
+            );
+            send_reply(engine, &handle_id, &json!({}));
+        } else if msg["id"] == "collie-goto" {
+            return msg;
+        }
+    }
 }
 
 fn run_collie_route_positive_control(
@@ -1348,35 +1421,7 @@ fn run_collie_route_positive_control(
         "method": "page.goto",
         "params": { "page_id": collie_page_id, "url": collie_start_url },
     }));
-    let goto = loop {
-        let msg = engine
-            .next()
-            .expect("the engine closed before Collie page.goto answered");
-        if msg["method"] == "route.handle" {
-            let cont = engine.call(
-                "collie-route-cont",
-                "route.continue",
-                &json!({
-                    "route_id": msg["params"]["route_id"],
-                    "url": collie_target_url,
-                    "method": "POST",
-                    "post_data": "aGVsbG8=",
-                    "headers": {
-                        "cookie": "collie=1",
-                        "authorization": "Bearer collie-raw",
-                    },
-                }),
-                &mut |_| None,
-            );
-            assert!(
-                cont.get("result").is_some(),
-                "Collie route.continue failed: {cont}"
-            );
-            send_reply(engine, &msg["id"], &json!({}));
-        } else if msg["id"] == "collie-goto" {
-            break msg;
-        }
-    };
+    let goto = await_collie_routed_goto(engine, &collie_target_url);
     assert!(
         goto.get("result").is_some(),
         "Collie route override should succeed: {goto}"

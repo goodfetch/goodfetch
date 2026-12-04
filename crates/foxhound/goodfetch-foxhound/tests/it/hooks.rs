@@ -1208,10 +1208,12 @@ fn drive_route_own_fetch_crawl(
     let mut arm_reply_id: Option<Value> = None;
     let mut armed = false;
     let mut call_seq = 0u32;
+    let mut finished = false;
     loop {
-        let message = engine
-            .next()
-            .expect("the engine closed before the Run ended");
+        let Some(message) = engine.next() else {
+            assert!(finished, "the engine closed before the Run ended");
+            break;
+        };
         match message["method"].as_str() {
             Some("route.handle") => {
                 let req_url = message["params"]["request"]["url"]
@@ -1286,7 +1288,10 @@ fn drive_route_own_fetch_crawl(
                     json!("finished"),
                     "{message}"
                 );
-                break;
+                finished = true;
+                if pending_route_cont.is_empty() {
+                    break;
+                }
             }
             _ if message["id"]
                 .as_str()
@@ -1298,6 +1303,9 @@ fn drive_route_own_fetch_crawl(
                     route_errors.insert(req_url, code.clone());
                 }
                 send_reply(engine, &handle_id, &json!({}));
+                if finished && pending_route_cont.is_empty() {
+                    break;
+                }
             }
             _ if message["id"]
                 .as_str()
@@ -1332,10 +1340,11 @@ fn await_collie_routed_goto(
 ) -> Value {
     let mut pending: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     let mut seq = 0u32;
+    let mut goto: Option<Value> = None;
     loop {
-        let msg = engine
-            .next()
-            .expect("the engine closed before Collie page.goto answered");
+        let Some(msg) = engine.next() else {
+            return goto.expect("the engine closed before Collie page.goto answered");
+        };
         if msg["method"] == "route.handle" {
             seq += 1;
             let call_id = format!("collie-route-cont-{seq}");
@@ -1361,8 +1370,16 @@ fn await_collie_routed_goto(
                 "Collie route.continue failed: {msg}"
             );
             send_reply(engine, &handle_id, &json!({}));
+            if pending.is_empty()
+                && let Some(reply) = goto.take()
+            {
+                return reply;
+            }
         } else if msg["id"] == "collie-goto" {
-            return msg;
+            if pending.is_empty() {
+                return msg;
+            }
+            goto = Some(msg);
         }
     }
 }

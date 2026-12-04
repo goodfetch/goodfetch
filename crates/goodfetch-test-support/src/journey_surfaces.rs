@@ -10,7 +10,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -266,6 +266,10 @@ impl McpStdioJourneyClient {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test helper's wall-clock limit on draining a child's stdout, outside any async worker (ADR 0062)"
+    )]
     fn write_line(&mut self, payload: &Value) -> Result<(), JourneySurfaceError> {
         let mut line = serde_json::to_string(payload)
             .map_err(|err| JourneySurfaceError::Protocol(format!("serialize JSON-RPC: {err}")))?;
@@ -282,8 +286,18 @@ impl McpStdioJourneyClient {
         if let Err(err) = write_result {
             // If the child wrote stray stdout and exited before reading stdin,
             // drain stdout first so the StrictStdout violation surfaces instead
-            // of a racing EPIPE write error.
-            while !self.stdout.is_quiet_for(Duration::from_secs(1)) {
+            // of a racing EPIPE write error, bounded so a chatty child that
+            // closes stdin without exiting cannot hang forever.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || self
+                        .stdout
+                        .is_quiet_for(remaining.min(Duration::from_secs(1)))
+                {
+                    break;
+                }
                 if self
                     .stdout
                     .try_next()

@@ -2,8 +2,56 @@
 //! it has one; a test points `url` at a local stand-in (TESTING.md, true
 //! externals).
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use anyhow::{Context as _, Result};
 use serde::de::DeserializeOwned;
+
+/// Timeout for establishing a TCP connection and TLS handshake.
+pub(crate) const HTTP_TIMEOUT_CONNECT: Duration = Duration::from_secs(15);
+/// Timeout for writing HTTP request headers.
+pub(crate) const HTTP_TIMEOUT_SEND_REQUEST: Duration = Duration::from_secs(30);
+/// Timeout for receiving HTTP response headers.
+pub(crate) const HTTP_TIMEOUT_RECV_RESPONSE: Duration = Duration::from_secs(30);
+/// Timeout for receiving the HTTP response body (allows large advisory zips
+/// such as npm's ~219 MB OSV archive while still bounding stalled streams).
+pub(crate) const HTTP_TIMEOUT_RECV_BODY: Duration = Duration::from_secs(120);
+
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(http_agent);
+
+/// Returns the process-wide `ureq::Agent` configured with bounded network
+/// timeouts.
+pub(crate) fn shared_http_agent() -> &'static ureq::Agent {
+    &HTTP_AGENT
+}
+
+/// Builds a `ureq::Agent` with bounded connect, request-send, response-header,
+/// and response-body timeouts so a half-open TCP socket cannot hang forever.
+pub(crate) fn http_agent() -> ureq::Agent {
+    http_agent_with_timeouts(
+        HTTP_TIMEOUT_CONNECT,
+        HTTP_TIMEOUT_SEND_REQUEST,
+        HTTP_TIMEOUT_RECV_RESPONSE,
+        HTTP_TIMEOUT_RECV_BODY,
+    )
+}
+
+/// Builds a `ureq::Agent` with caller-chosen phase timeouts.
+pub(crate) fn http_agent_with_timeouts(
+    connect: Duration,
+    send_request: Duration,
+    recv_response: Duration,
+    recv_body: Duration,
+) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(connect))
+        .timeout_send_request(Some(send_request))
+        .timeout_recv_response(Some(recv_response))
+        .timeout_recv_body(Some(recv_body))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
 
 /// The arguments of every command that reads or writes GitHub.
 #[derive(clap::Args)]
@@ -79,7 +127,10 @@ impl Api<'_> {
 
     fn find_accepting<T: DeserializeOwned>(&self, path: &str, accept: &str) -> Result<Option<T>> {
         let url = self.url(path);
-        match self.headers_accepting(ureq::get(&url), accept).call() {
+        match self
+            .headers_accepting(shared_http_agent().get(&url), accept)
+            .call()
+        {
             Ok(mut response) => response
                 .body_mut()
                 .read_json()
@@ -95,7 +146,7 @@ impl Api<'_> {
     /// with a redirect to its storage, which ureq follows without the token.
     pub(crate) fn download(&self, path: &str, maximum: u64) -> Result<Vec<u8>> {
         let url = self.url(path);
-        self.headers_accepting(ureq::get(&url), "application/octet-stream")
+        self.headers_accepting(shared_http_agent().get(&url), "application/octet-stream")
             .call()
             .with_context(|| format!("downloading {url}"))?
             .body_mut()
@@ -124,7 +175,7 @@ impl Api<'_> {
     /// there; GitHub answers with no body.
     pub(crate) fn delete(&self, path: &str) -> Result<()> {
         let url = self.url(path);
-        self.headers(ureq::delete(&url))
+        self.headers(shared_http_agent().delete(&url))
             .call()
             .with_context(|| format!("deleting {url}"))?;
         Ok(())
@@ -136,9 +187,10 @@ impl Api<'_> {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let agent = shared_http_agent();
         let request = match method {
-            Write::Post => ureq::post(url),
-            Write::Patch => ureq::patch(url),
+            Write::Post => agent.post(url),
+            Write::Patch => agent.patch(url),
         };
         self.headers(request)
             .send_json(body)
@@ -221,4 +273,65 @@ pub(crate) enum List {
 pub(crate) enum Write {
     Post,
     Patch,
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds a local loopback TcpListener to simulate a silent peer"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test spawns a local loopback server thread and measures timeout in synchronous xtask"
+)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn http_agent_sets_bounded_timeouts() {
+        let agent = http_agent();
+        let timeouts = agent.config().timeouts();
+        assert_eq!(timeouts.connect, Some(HTTP_TIMEOUT_CONNECT));
+        assert_eq!(timeouts.send_request, Some(HTTP_TIMEOUT_SEND_REQUEST));
+        assert_eq!(timeouts.recv_response, Some(HTTP_TIMEOUT_RECV_RESPONSE));
+        assert_eq!(timeouts.recv_body, Some(HTTP_TIMEOUT_RECV_BODY));
+    }
+
+    #[test]
+    fn http_agent_times_out_on_silent_tcp_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        let addr = listener.local_addr().expect("read local addr");
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                // Hold the accepted socket open without writing any bytes until
+                // the client times out and signals shutdown.
+                let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let tiny = Duration::from_millis(150);
+        let agent = http_agent_with_timeouts(tiny, tiny, tiny, tiny);
+        let start = Instant::now();
+        let result = agent.get(&format!("http://{addr}/stalled")).call();
+        let elapsed = start.elapsed();
+
+        let _ = stop_tx.send(());
+        server.join().expect("server thread finishes cleanly");
+
+        assert!(
+            matches!(result, Err(ureq::Error::Timeout(_))),
+            "expected ureq::Error::Timeout, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "silent socket took too long to time out: {elapsed:?}"
+        );
+    }
 }

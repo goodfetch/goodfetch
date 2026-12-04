@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 
-use super::{has_display, host_zone, os_user, places};
+use super::{HostZone, has_display, host_zone, os_user, places};
 use crate::home::Home;
 
 /// The environment map of `variables`.
@@ -97,4 +97,24 @@ fn the_hosts_zone_comes_from_tz_as_an_iana_name(#[case] tz: &str, #[case] expect
     let environment = [(OsString::from("TZ"), OsString::from(tz))].into();
 
     assert_eq!(host_zone(&environment), expected);
+    let lazy = HostZone::from_environment(&environment);
+    assert!(
+        lazy.resolved.get().is_none(),
+        "HostZone must not resolve eagerly on construction"
+    );
+    let first = lazy.get();
+    assert_eq!(first, expected);
+    assert!(lazy.resolved.get().is_some());
+    assert!(std::ptr::eq(first, lazy.get()));
+}
+
+#[test]
+fn lazy_host_zone_matches_eager_helper_when_tz_is_unset() {
+    let environment = BTreeMap::new();
+    let lazy = HostZone::from_environment(&environment);
+    assert!(lazy.resolved.get().is_none());
+
+    let resolved = lazy.get();
+    assert_eq!(resolved, host_zone(&environment));
+    assert!(std::ptr::eq(resolved, lazy.get()));
 }

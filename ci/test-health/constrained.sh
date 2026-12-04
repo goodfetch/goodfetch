@@ -61,13 +61,22 @@ if $t3_mode; then
   export GOODFETCH_TEST_KEEP_GOING=1
   export NEXTEST_TEST_THREADS="$reduced_cpus"
   export CARGO_BUILD_JOBS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS="$reduced_cpus"
   export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"
-  export CI=true
+  if [[ -d target/docs-site ]]; then
+    export GOODFETCH_DOCS_SITE_PREBUILT=1
+  fi
 
   echo "T3 constrained/shuffled pass: GOODFETCH_ORDER_SEED=$seed GOODFETCH_DETECT_ASYNC_LEAKS=1 CPUQuota=${cpu_quota}% MemoryHigh=${reduced_mem_gb}G NEXTEST_TEST_THREADS=$reduced_cpus CARGO_BUILD_JOBS=$reduced_cpus"
 
   if $dry_run; then
     exit 0
+  fi
+
+  just_args=(test pre-merge)
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} ]]; then
+    just_args=(xtask_bin="$GOODFETCH_XTASK_BIN" "${just_args[@]}")
   fi
 
   if [[ $(uname -s) == Linux ]] && command -v systemd-run >/dev/null 2>&1 &&
@@ -80,10 +89,10 @@ if $t3_mode; then
       -p "CPUQuota=${cpu_quota}%" \
       -p "MemoryAccounting=yes" \
       -p "MemoryHigh=${reduced_mem_gb}G" \
-      -- just test pre-merge
+      -- just "${just_args[@]}"
   fi
 
-  exec just test pre-merge
+  exec just "${just_args[@]}"
 fi
 
 seed=${GOODFETCH_ORDER_SEED:?the workflow draws a fresh order seed}

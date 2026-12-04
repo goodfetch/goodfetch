@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `just t3-run [--mode quiet-window|disjoint-cores] [--dry-run] [--no-resume]`:
+# `just t3-run [--mode quiet-window|disjoint-cores] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume]`:
 # Event-driven, zero-cron `T3` full-workspace safety net on CCX53
 # (ADR 0135, spec #4188 / #4213-#4217, D1/D3; spec #4371 / #4377, MR6).
 #
@@ -26,6 +26,14 @@
 #     `cgroup v2` (`systemd-run --user --scope`) for functional suites and
 #     fuzzing (excluding metrology workloads `counts --deep`, `xtask perf`,
 #     and isolated `Daemon soak`, which require `--mode quiet-window`).
+#   --fuzz off|replay|quick|deep (default deep): selects `fuzz-32` intensity.
+#     `off` (or `--skip-fuzz`) skips `fuzz-32` with an explicit partial-scope
+#     banner and does not reset fuzz debt; `replay` replays committed seeds and
+#     crashers only (does not reset fuzz debt); `quick` and `deep` run live
+#     libFuzzer rounds (`deep` is required for `x.y.0` releases per ADR 0067).
+#   --skip-fuzz: explicit alias for `--fuzz=off`.
+#   --perf quick|full (default full): `full` runs `just perf --all`; `quick`
+#     runs `just perf` (affected benches + cached `[reference]`).
 #   --no-resume (or GOODFETCH_GATE_NO_RESUME=1): forces fresh execution of
 #     every phase, bypassing Level 1 cache, Level 2 journal, and
 #     `PhaseCheckpoint` reads/writes.
@@ -34,6 +42,8 @@
 set -euo pipefail
 
 mode="quiet-window"
+fuzz_mode="deep"
+perf_mode="full"
 dry_run=false
 no_resume=false
 records=""
@@ -44,7 +54,7 @@ case "${GOODFETCH_GATE_NO_RESUME:-}" in
   *) no_resume=true ;;
 esac
 
-usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--dry-run] [--no-resume] [--records <dir>] [--target-dir <dir>]"
+usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume] [--records <dir>] [--target-dir <dir>]"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +64,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mode=*)
       mode=${1#--mode=}
+      shift
+      ;;
+    --fuzz)
+      fuzz_mode=${2:?$usage}
+      shift 2
+      ;;
+    --fuzz=*)
+      fuzz_mode=${1#--fuzz=}
+      shift
+      ;;
+    --skip-fuzz)
+      fuzz_mode="off"
+      shift
+      ;;
+    --perf)
+      perf_mode=${2:?$usage}
+      shift 2
+      ;;
+    --perf=*)
+      perf_mode=${1#--perf=}
       shift
       ;;
     --dry-run)
@@ -87,6 +117,22 @@ case "$mode" in
   quiet-window | disjoint-cores) ;;
   *)
     echo "error: --mode must be \`quiet-window\` or \`disjoint-cores\`, not \`$mode\`" >&2
+    exit 2
+    ;;
+esac
+
+case "$fuzz_mode" in
+  off | replay | quick | deep) ;;
+  *)
+    echo "error: --fuzz must be \`off\`, \`replay\`, \`quick\`, or \`deep\`, not \`$fuzz_mode\`" >&2
+    exit 2
+    ;;
+esac
+
+case "$perf_mode" in
+  quick | full) ;;
+  *)
+    echo "error: --perf must be \`quick\` or \`full\`, not \`$perf_mode\`" >&2
     exit 2
     ;;
 esac
@@ -130,7 +176,7 @@ if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
 fi
 gate_compute_budget "t3-$mode"
 if [[ $mode == disjoint-cores ]] && ! $dry_run; then
-  reexec_args=(--mode "$mode" --records "$records" --target-dir "$target_dir")
+  reexec_args=(--mode "$mode" --fuzz "$fuzz_mode" --perf "$perf_mode" --records "$records" --target-dir "$target_dir")
   if $no_resume; then
     reexec_args+=(--no-resume)
   fi
@@ -142,7 +188,7 @@ gate_acquire_quiet_share_lock "t3-run:$mode" "$common"
 interrupted=false
 active_phase=""
 trap 'interrupted=true' INT TERM
-trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; gate_release_quiet_share_lock' EXIT
+trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base"; fi; gate_release_quiet_share_lock' EXIT
 
 commit=$(git rev-parse --verify HEAD)
 last_green=$("$here/t3-debt.sh" last-green --records "$records" || true)
@@ -173,6 +219,7 @@ phases+=(
 )
 
 echo "T3 safety net ($mode) at $commit (fail-fast=false, cores=$gate_cores, memory_high=${gate_memory_high_gb}G)"
+echo "Scope: fuzz=$fuzz_mode perf=$perf_mode"
 if $no_resume; then
   echo "Resume: disabled (--no-resume)"
 else
@@ -313,8 +360,10 @@ phase_timeout_seconds() {
     visual-docs) printf '1200\n' ;;
     docker-sinks | swarm-dst-proptest) printf '1800\n' ;;
     lazyfs-smoke) printf '600\n' ;;
-    counts-deep | perf) printf '2700\n' ;;
-    daemon-soak | heavy-stress | constrained-shuffled) printf '2400\n' ;;
+    counts-deep) printf '2700\n' ;;
+    perf) printf '4800\n' ;;
+    daemon-soak | heavy-stress) printf '2400\n' ;;
+    constrained-shuffled) printf '4200\n' ;;
     fuzz-32) printf '7200\n' ;;
     *) printf '1800\n' ;;
   esac
@@ -494,7 +543,10 @@ run_prebuilt_nextest() {
 
 is_checkpoint_phase() {
   case "$1" in
-    counts-deep | perf | daemon-soak | fuzz-32 | swarm-dst-proptest | constrained-shuffled)
+    fuzz-32)
+      [[ $fuzz_mode != off ]]
+      ;;
+    counts-deep | perf | daemon-soak | swarm-dst-proptest | constrained-shuffled)
       return 0
       ;;
     *)
@@ -503,16 +555,41 @@ is_checkpoint_phase() {
   esac
 }
 
+checkpoint_env() {
+  local phase=$1
+  case "$phase" in
+    fuzz-32)
+      if [[ -n $gate_vars ]]; then
+        printf '%s\nGOODFETCH_FUZZ_MODE=%s\n' "$gate_vars" "$fuzz_mode"
+      else
+        printf 'GOODFETCH_FUZZ_MODE=%s\n' "$fuzz_mode"
+      fi
+      ;;
+    perf)
+      if [[ -n $gate_vars ]]; then
+        printf '%s\nGOODFETCH_T3_PERF_MODE=%s\n' "$gate_vars" "$perf_mode"
+      else
+        printf 'GOODFETCH_T3_PERF_MODE=%s\n' "$perf_mode"
+      fi
+      ;;
+    *)
+      printf '%s' "$gate_vars"
+      ;;
+  esac
+}
+
 checkpoint_check() {
   local phase=$1
   local dest="$t3_junit_dir/$phase"
+  local ck_env
+  ck_env=$(checkpoint_env "$phase")
   local args=(
     gate phase-checkpoint check
     --records "$records"
     --head "$commit"
     --mode "$mode"
     --phase "$phase"
-    --environment "$gate_vars"
+    --environment "$ck_env"
     --restore-junit "$dest"
   )
   if $no_resume; then
@@ -527,13 +604,15 @@ checkpoint_check() {
 checkpoint_record() {
   local phase=$1
   local dest="$t3_junit_dir/$phase"
+  local ck_env
+  ck_env=$(checkpoint_env "$phase")
   local args=(
     gate phase-checkpoint record
     --records "$records"
     --head "$commit"
     --mode "$mode"
     --phase "$phase"
-    --environment "$gate_vars"
+    --environment "$ck_env"
   )
   if [[ -d $dest ]]; then
     args+=(--junit-dir "$dest")
@@ -961,7 +1040,11 @@ run_perf() {
   else
     perf_base=HEAD~1
   fi
-  t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf --all "$perf_base"
+  if [[ $perf_mode == quick ]]; then
+    t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf "$perf_base"
+  else
+    t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf --all "$perf_base"
+  fi
 }
 
 run_daemon_soak() {
@@ -970,8 +1053,13 @@ run_daemon_soak() {
 }
 
 run_fuzz_32() {
+  if [[ $fuzz_mode == off ]]; then
+    echo "PARTIAL T3: fuzz-32 skipped (--fuzz=off / --skip-fuzz)"
+    return 0
+  fi
   t3_run_cmd "$(phase_timeout_seconds "fuzz-32")" env \
     GOODFETCH_FUZZ_IN_T3=1 \
+    "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
     "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
     "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
     "$here/fuzz-nightly.sh" "$commit"
@@ -1031,6 +1119,7 @@ run_heavy_stress() {
   t3_run_cmd "$(phase_timeout_seconds "heavy-stress")" env \
     GOODFETCH_STRESS_TIER=t3 \
     "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" stress "$base" || status=$?
+  rm -rf "$xtask_target_root/stress-base"
   snapshot_phase_junit "heavy-stress"
   record_t3_phase "heavy-stress" "$status" "$dest" "" "$base"
   return "$status"
@@ -1157,8 +1246,24 @@ done
 print_phase_summary_table
 
 if ((verdict == 0)); then
-  "$here/t3-debt.sh" record-green "$commit" --mode "$mode" --records "$records" --xtask "$GOODFETCH_XTASK_BIN"
-  echo "T3 safety net ($mode) passed at $commit."
+  scope_notes=()
+  if [[ $fuzz_mode == off ]]; then
+    scope_notes+=("fuzz-32 skipped (--fuzz=off)")
+  elif [[ $fuzz_mode == replay ]]; then
+    scope_notes+=("fuzz-32 replay-only (--fuzz=replay; fuzz debt not reset)")
+  fi
+  if [[ $perf_mode == quick ]]; then
+    scope_notes+=("perf quick (--perf=quick)")
+  fi
+  "$here/t3-debt.sh" record-green "$commit" \
+    --mode "$mode" \
+    --fuzz-mode "$fuzz_mode" \
+    --records "$records" \
+    --xtask "$GOODFETCH_XTASK_BIN"
+  if ((${#scope_notes[@]} > 0)); then
+    echo "PARTIAL T3 SCOPE ($mode @ $commit): ${scope_notes[*]}"
+  fi
+  echo "T3 safety net ($mode, fuzz=$fuzz_mode, perf=$perf_mode) passed at $commit."
   exit 0
 fi
 

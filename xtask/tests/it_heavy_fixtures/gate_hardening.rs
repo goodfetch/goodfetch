@@ -1974,16 +1974,12 @@ fn assert_planted_docs_link_and_wcag_break(form: &str, touched_file: &str, bytes
     let plan_out = plan_raw(&workspace, &records, "CI=", &["--form", form]);
     assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
     let (_, head, actions) = parse_plan_actions(&plan_out);
-    let required_steps: &[&str] = if form == "docs" {
-        &[
-            "docs-site-build",
-            "docs-site-links",
-            "docs-site-axe",
-            "docs-samples-changed",
-        ]
-    } else {
-        &["docs-site-build", "docs-site-links", "docs-site-axe"]
-    };
+    let required_steps: &[&str] = &[
+        "docs-site-build",
+        "docs-site-links",
+        "docs-site-axe",
+        "docs-samples-changed",
+    ];
     for &step in required_steps {
         assert_eq!(
             actions.get(step).map(String::as_str),
@@ -2069,7 +2065,7 @@ fn assert_wcag_and_link_verify_sequence(
     );
     record_step(workspace, records, head, "docs-site-axe", "fail");
 
-    let has_docs_samples = form == "docs";
+    let has_docs_samples = matches!(form, "docs" | "t2");
     let red_verify = verify(workspace, records, head, form);
     assert_ne!(
         red_verify.code, 0,

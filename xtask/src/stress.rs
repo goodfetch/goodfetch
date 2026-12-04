@@ -500,6 +500,12 @@ fn quarantine_at(root: &Path, commit: &str) -> Result<Vec<quarantine::Entry>> {
         .with_context(|| format!("reading {object}"))
 }
 
+struct ListedRunner {
+    runner: Runner,
+    raw_output: Vec<u8>,
+    ids: BTreeSet<TestId>,
+}
+
 /// Each runner's tests at `base`: from the listings saved for it when they
 /// exist, else listed from a checkout of it.
 fn base_listings(
@@ -542,31 +548,58 @@ fn base_listings(
                 }
                 let checkout_path = checkout.path();
                 let target_dir = target_directory.as_path();
-                let results: Vec<Result<(Runner, BTreeSet<TestId>)>> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = missing
-                            .iter()
-                            .copied()
-                            .map(|runner| {
-                                scope.spawn(move || {
-                                    let output = runners
-                                        .checkout_output(runner, checkout_path, target_dir)?;
-                                    Ok((runner, ids(runner, checkout_path, &output)?))
+                let results: Vec<Result<ListedRunner>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = missing
+                        .iter()
+                        .copied()
+                        .map(|runner| {
+                            scope.spawn(move || {
+                                let raw_output =
+                                    runners.checkout_output(runner, checkout_path, target_dir)?;
+                                let ids = ids(runner, checkout_path, &raw_output)?;
+                                Ok(ListedRunner {
+                                    runner,
+                                    raw_output,
+                                    ids,
                                 })
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join()
-                                    .expect("invariant: base listing worker panicked")
-                            })
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .expect("invariant: base listing worker panicked")
+                        })
+                        .collect()
+                });
                 results.into_iter().collect::<Result<Vec<_>>>()
             });
         checkout.remove()?;
-        listings.extend(listed?);
+        let listed = listed?;
+        if let Some(dir) = saved {
+            let base_dir = dir.join(base);
+            std::fs::create_dir_all(&base_dir).with_context(|| {
+                format!("creating saved base listings folder {}", base_dir.display())
+            })?;
+            for item in &listed {
+                let filename = saved_file(item.runner);
+                let dest = base_dir.join(filename);
+                let tmp = base_dir.join(format!(".{filename}.tmp.{}", std::process::id()));
+                std::fs::write(&tmp, &item.raw_output)
+                    .with_context(|| format!("writing temporary base listing {}", tmp.display()))?;
+                std::fs::rename(&tmp, &dest).with_context(|| {
+                    format!(
+                        "persisting base listing {} from {}",
+                        dest.display(),
+                        tmp.display()
+                    )
+                })?;
+            }
+        }
+        for item in listed {
+            listings.insert(item.runner, item.ids);
+        }
     }
     Ok(listings)
 }

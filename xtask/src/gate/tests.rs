@@ -1444,17 +1444,8 @@ fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
         "--local".to_owned(),
     ];
 
-    // 1. Prebuilt metadata path
-    let prebuilt = std::process::Command::new("just")
-        .args(&just_args)
-        .env("PATH", &path_env)
-        .env(
-            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
-            &bin_meta,
-        )
-        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", &cargo_meta)
-        .output()
-        .expect("run just codegen-tests prebuilt");
+    let prebuilt =
+        run_codegen_tests_hermetic(&just_args, &path_env, Some((&bin_meta, &cargo_meta)));
     assert!(
         prebuilt.status.success(),
         "prebuilt codegen-tests failed: {}",
@@ -1476,13 +1467,7 @@ fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
     // 2. Fallback path (metadata unset)
     std::fs::remove_file(&nextest_log).expect("clear nextest log");
     let _ = std::fs::remove_file(&cargo_log);
-    let fallback = std::process::Command::new("just")
-        .args(&just_args)
-        .env("PATH", &path_env)
-        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA")
-        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA")
-        .output()
-        .expect("run just codegen-tests fallback");
+    let fallback = run_codegen_tests_hermetic(&just_args, &path_env, None);
     assert!(
         fallback.status.success(),
         "fallback codegen-tests failed: {}",
@@ -1498,6 +1483,30 @@ fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
         !nextest_log.exists(),
         "cargo-nextest must not run when metadata is unset"
     );
+}
+
+fn run_codegen_tests_hermetic(
+    just_args: &[String],
+    path_env: &str,
+    metadata: Option<(&Path, &Path)>,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("just");
+    cmd.args(just_args).env("PATH", path_env);
+    for var in [
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG",
+        "CI",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some((bin_meta, cargo_meta)) = metadata {
+        cmd.env("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA", bin_meta)
+            .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", cargo_meta);
+    }
+    cmd.output().expect("run just codegen-tests")
 }
 
 /// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):
@@ -4354,27 +4363,33 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
     let state_path = dir.path().join("t3-state.json");
 
     let initial = super::t3::load_state(&state_path).unwrap();
-    let initial_report = super::t3::debt_report(&initial, None, super::t3::DEFAULT_MERGE_THRESHOLD);
+    let initial_report =
+        super::t3::debt_report(&initial, None, None, super::t3::DEFAULT_MERGE_THRESHOLD);
     assert_eq!(initial_report.merges, 0);
+    assert_eq!(initial_report.fuzz_merges, 0);
     assert!(!initial_report.alert);
     assert_eq!(
         initial_report.summary_line(),
-        "0/10 merges since last green T3"
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=none)"
     );
 
     for expected in 1..=9 {
         let report =
             super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
         assert_eq!(report.merges, expected);
+        assert_eq!(report.fuzz_merges, expected);
         assert!(!report.alert, "should not alert at {expected}/10");
         assert_eq!(
             report.summary_line(),
-            format!("{expected}/10 merges since last green T3")
+            format!(
+                "{expected}/10 merges since last green T3 (fuzz: {expected} merges since last green fuzz, tier=none)"
+            )
         );
     }
 
     let tenth = super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
     assert_eq!(tenth.merges, 10);
+    assert_eq!(tenth.fuzz_merges, 10);
     assert!(tenth.alert);
     assert!(
         tenth
@@ -4389,24 +4404,144 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
         tenth.summary_line()
     );
 
-    let reset = super::t3::record_green(
+    // Green T3 with fuzz skipped/replay (`None`) resets T3 merge debt ONLY and
+    // leaves fuzz debt untouched.
+    let partial_reset = super::t3::record_green(
         &state_path,
         "0123456789abcdef0123456789abcdef01234567",
         super::t3_common::T3Mode::QuietWindow,
+        None,
         "2026-11-30T18:00:00Z",
         super::t3::DEFAULT_MERGE_THRESHOLD,
     )
     .unwrap();
-    assert_eq!(reset.merges, 0);
-    assert!(!reset.alert);
-    assert_eq!(reset.summary_line(), "0/10 merges since last green T3");
+    assert_eq!(partial_reset.merges, 0);
+    assert_eq!(partial_reset.fuzz_merges, 10);
+    assert_eq!(partial_reset.last_green_fuzz_tier, None);
+    assert!(!partial_reset.alert);
+    assert_eq!(
+        partial_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 10 merges since last green fuzz, tier=none)"
+    );
+
+    // Green T3 with `FuzzTier::Deep` resets both T3 and fuzz merge debt.
+    let deep_reset = super::t3::record_green(
+        &state_path,
+        "fedcba9876543210fedcba9876543210fedcba98",
+        super::t3_common::T3Mode::QuietWindow,
+        Some(super::t3::FuzzTier::Deep),
+        "2026-11-30T19:00:00Z",
+        super::t3::DEFAULT_MERGE_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(deep_reset.merges, 0);
+    assert_eq!(deep_reset.fuzz_merges, 0);
+    assert_eq!(
+        deep_reset.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
+    );
+    assert_eq!(
+        deep_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=deep)"
+    );
 
     let reloaded = super::t3::load_state(&state_path).unwrap();
     assert_eq!(
         reloaded.last_green_commit.as_deref(),
-        Some("0123456789abcdef0123456789abcdef01234567")
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_commit.as_deref(),
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
     );
     assert_eq!(reloaded.merges_since_last_green, 0);
+    assert_eq!(reloaded.merges_since_last_green_fuzz, 0);
+}
+
+#[test]
+fn t3_state_deserializes_legacy_four_field_json_with_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("t3-state.json");
+    std::fs::write(
+        &state_path,
+        r#"{
+  "last_green_commit": "0123456789abcdef0123456789abcdef01234567",
+  "last_green_at": "2026-11-30T18:00:00Z",
+  "merges_since_last_green": 4,
+  "last_mode": "quiet-window"
+}
+"#,
+    )
+    .unwrap();
+    let loaded = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(loaded.merges_since_last_green, 4);
+    assert_eq!(loaded.last_green_fuzz_commit, None);
+    assert_eq!(loaded.last_green_fuzz_at, None);
+    assert_eq!(loaded.last_green_fuzz_tier, None);
+    assert_eq!(loaded.merges_since_last_green_fuzz, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_run_cli_validates_fuzz_and_perf_flags() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+
+    // Valid flags pass dry-run preflight and report scope.
+    for args in [
+        &["--dry-run", "--skip-fuzz", "--perf=quick"][..],
+        &["--dry-run", "--fuzz=replay", "--perf", "full"][..],
+        &["--dry-run", "--fuzz", "quick", "--perf=full"][..],
+        &["--dry-run", "--fuzz=deep"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Invalid --fuzz / --perf values exit 2 with clear diagnostics.
+    for bad in [
+        &["--fuzz=bogus"][..],
+        &["--fuzz", "turbo"][..],
+        &["--perf=bogus"][..],
+        &["--perf", "fast"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .current_dir(repo_root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "bad args {bad:?} should exit 2, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -845,3 +845,19 @@ exit 0
         "{fail_stderr}"
     );
 }
+
+#[test]
+fn fuzz_nightly_grants_acl_on_night_home_and_tmp() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = std::fs::read_to_string(repo_root.join("ci/fuzz-nightly.sh")).unwrap();
+    let grants_line = script
+        .lines()
+        .find(|line| line.trim_start().starts_with("grants=("))
+        .expect("ci/fuzz-nightly.sh must define grants=(...) for setfacl");
+    assert!(
+        grants_line.contains("\"$night/home\"") && grants_line.contains("\"$night/tmp\""),
+        "ci/fuzz-nightly.sh grants must include \"$night/home\" and \"$night/tmp\" so goodfetch-fuzz can write TMPDIR/HOME: {grants_line}"
+    );
+}

@@ -1,0 +1,49 @@
+# Unified Cargo workspace for Goodfetch's cargo-fuzz crates (ADR 0067;
+# TESTING.md, Fuzzing). Kept separate from the root Cargo.toml so fuzz builds
+# never inherit the main workspace's `lto = "fat"` or `strip = "debuginfo"` and
+# never touch the root `Cargo.lock`, while sharing one `fuzz/Cargo.lock`, one
+# `[patch.crates-io]` table, and one feature-unification crate (`fuzz/union`)
+# so `goodfetch-engine` compiles once across all fuzz crates.
+#
+# This virtual manifest intentionally does NOT carry `cargo-fuzz = true`;
+# discovery scripts (`ci/fuzz-check.sh`, `ci/fuzz-nightly.sh`) enumerate only
+# the member manifests that declare `cargo-fuzz = true`.
+[workspace]
+resolver = "3"
+members = [
+  "union",
+  "../crates/foxhound/goodfetch-dataset/fuzz",
+  "../crates/foxhound/goodfetch-fetch-tier/fuzz",
+  "../crates/foxhound/goodfetch-frontier/fuzz",
+  "../crates/foxhound/goodfetch-sink/fuzz",
+  "../crates/goodfetch-cdp/fuzz",
+  "../crates/goodfetch-engine/fuzz",
+  "../crates/goodfetch-extractor/fuzz",
+  "../crates/goodfetch-page/fuzz",
+  "../crates/goodfetch-protocol/fuzz",
+  "../crates/goodfetch-schedule/fuzz",
+]
+
+# Goodfetch's forks matching the root `Cargo.toml` `[patch.crates-io]` table
+# (all seven entries, restoring the patched `reqwest` fork for
+# `goodfetch-sink/fuzz`).
+[patch.crates-io]
+dom_smoothie = { path = "../vendor/dom_smoothie" }
+html-cleaning = { path = "../vendor/html-cleaning" }
+quick_html2md = { path = "../vendor/quick_html2md" }
+reqwest = { path = "../vendor/reqwest" }
+rs-trafilatura = { path = "../vendor/rs-trafilatura" }
+wreq = { path = "../vendor/wreq" }
+wreq-util = { path = "../vendor/wreq-util" }
+
+# Optimized fuzz profile with line tables for symbolized ASan reports and no
+# cross-crate LTO.
+[profile.release]
+opt-level = 3
+lto = false
+debug = "line-tables-only"
+
+# DuckDB's build script defines `DEBUG` (enabling assertions) whenever Cargo
+# passes debuginfo, line tables included (`Cargo.toml` issue 3233).
+[profile.release.package.libduckdb-sys]
+debug = false

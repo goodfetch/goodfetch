@@ -156,6 +156,7 @@ timing-sensitive = { max-threads = 4 }
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-foxhound::it) & test(/^soak::/)"
 threads-required = "num-test-threads"
+priority = 100
 
 # Foxhound's compile-fail tests run alone by the same rule (TESTING.md, Time
 # and Isolation). The first of them builds trybuild's project: a `cargo
@@ -175,6 +176,7 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-foxhound-compile-fail::it) & test(/^compile_fail::/)"
 threads-required = "num-test-threads"
+priority = 100
 
 # The build of goodfetch-collie from source in a clean container (story
 # 11-280), in the Release suite alone: six builds of the crate's whole
@@ -188,6 +190,7 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-collie::it) & (test(/^source_build::/) | test(/^init::projects::the_rust_starter/))"
 threads-required = "num-test-threads"
+priority = 100
 slow-timeout = { period = "60s", terminate-after = 60 }
 
 [[profile.default.overrides]]
@@ -209,6 +212,7 @@ test-group = "browser-fleet"
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-bench::it) & test(/^core::synthetic_cpu_bound/)"
 threads-required = "num-test-threads"
+priority = 100
 
 # `goodfetch-crawl`'s start-table and delivery state-machine model tests shard
 # their 256-case Pre-merge/T3 runs across 6 deterministic worker threads via
@@ -235,9 +239,10 @@ filter = """
 test-group = "timing-sensitive"
 
 # Longest-processing-time (LPT) static priority overrides for top long-pole
-# suites so nextest starts them first even without an ephemeral historical
-# `--tool-config-file` (nextest evaluates `priority` independently of
-# `test-group` / `threads-required`).
+# suites so nextest starts them immediately after the `priority = 100`
+# exclusive (`threads-required = "num-test-threads"`) tests, even without an
+# ephemeral historical `--tool-config-file` (nextest evaluates `priority`
+# independently of `test-group` / `threads-required`).
 [[profile.default.overrides]]
 filter = """
 (binary_id(goodfetch-conformance::it) & test(/^(page|protocol)::/))
@@ -247,7 +252,7 @@ filter = """
 | (binary_id(goodfetch-page::it) & test(/^session_counts::/))
 | (binary_id(xtask::it_heavy_fixtures) & test(/^(codegen|stress)::/))
 """
-priority = 100
+priority = 90
 
 # Declarative cost-tier filtersets across all 26 workspace `tests/it/` binaries
 # (spec #4187, #4207). `xtask test-tiers` (wired into `just lint`) enforces

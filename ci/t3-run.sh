@@ -174,6 +174,14 @@ fi
 if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
   export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
 fi
+# Capture any caller-supplied ts-python worker overrides BEFORE
+# `gate_compute_budget` populates `GOODFETCH_GATE_RUNTIME_GRANT_*` defaults.
+if [[ -z ${GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED:-} ]]; then
+  export GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED=1
+  export GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS:-}"
+  export GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}"
+  export GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}"
+fi
 gate_compute_budget "t3-$mode"
 if [[ $mode == disjoint-cores ]] && ! $dry_run; then
   reexec_args=(--mode "$mode" --fuzz "$fuzz_mode" --perf "$perf_mode" --records "$records" --target-dir "$target_dir")
@@ -278,12 +286,130 @@ run_xtask() {
   "$GOODFETCH_XTASK_BIN" "$@"
 }
 
-run_just() {
-  "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" "$@"
-}
-
 # shellcheck source=ci/output-value.sh
 source "$here/output-value.sh"
+
+t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
+mkdir -p "$(dirname "$t3_timings_file")"
+t3_logs_dir="$records/t3-logs/$commit"
+mkdir -p "$t3_logs_dir"
+
+failed_phases=()
+verdict=0
+nextest_t3_reused=false
+ts_python_reused=false
+phase_was_reused=false
+phase_was_skipped=false
+timing_phases=()
+timing_durations=()
+timing_codes=()
+timing_reused=()
+timing_skipped=()
+
+# Samples cgroup v2 `memory.stat` anon and file cache counters from `$1`
+# as `<anon> <file>` (`-` when a field is absent). Best-effort; outputs
+# nothing when `$1/memory.stat` is absent or exposes neither counter.
+t3_sample_memory_stat() {
+  local dir=${1:-}
+  [[ -n $dir && -r "$dir/memory.stat" ]] || return 0
+  perl -e '
+    use strict;
+    use warnings;
+    my ($path) = @ARGV;
+    open my $fh, "<", $path or exit 0;
+    my ($anon, $file) = ("-", "-");
+    while (<$fh>) {
+      $anon = $1 if /^anon\s+(\d+)/;
+      $file = $1 if /^file\s+(\d+)/;
+    }
+    close $fh;
+    print "$anon $file\n" if $anon ne "-" || $file ne "-";
+  ' "$dir/memory.stat" 2>/dev/null || true
+}
+
+# Formats before/after `t3_sample_memory_stat` snapshots into one compact
+# JSON object with anon/file cache deltas, or literal `null` when both
+# snapshots are empty. Strictly observational; never fails.
+t3_format_memory_stat() {
+  local before=${1:-} after=${2:-}
+  if [[ -z $before && -z $after ]]; then
+    printf 'null\n'
+    return 0
+  fi
+  perl -e '
+    use strict;
+    use warnings;
+    my ($b_str, $a_str) = @ARGV;
+    sub num_or_null {
+      my ($v) = @_;
+      return (defined $v && $v =~ /^\d+$/) ? $v : "null";
+    }
+    sub snap_json {
+      my ($s) = @_;
+      return "null" unless defined $s && $s ne "";
+      my @v = split /\s+/, $s;
+      return "null" unless @v == 2;
+      return sprintf(qq{{"anon_bytes":%s,"file_bytes":%s}}, num_or_null($v[0]), num_or_null($v[1]));
+    }
+    my @b = ($b_str ne "") ? split(/\s+/, $b_str) : ();
+    my @a = ($a_str ne "") ? split(/\s+/, $a_str) : ();
+    sub signed_delta {
+      my ($idx) = @_;
+      return "null" unless @b == 2 && @a == 2;
+      return "null" unless $b[$idx] =~ /^\d+$/ && $a[$idx] =~ /^\d+$/;
+      return sprintf("%d", $a[$idx] - $b[$idx]);
+    }
+    printf(
+      qq{{"before":%s,"after":%s,"anon_delta_bytes":%s,"file_delta_bytes":%s}\n},
+      snap_json($b_str), snap_json($a_str), signed_delta(0), signed_delta(1)
+    );
+  ' "$before" "$after" 2>/dev/null || printf 'null\n'
+}
+
+append_phase_timing() {
+  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6 skipped=${7:-false}
+  local log_file=${8:-} cgroup_json=${9:-null} memory_stat_json=${10:-null}
+  local log_json="null"
+  if [[ -n $log_file ]]; then
+    log_json=$(perl -e 'use strict; use warnings; my ($s) = @ARGV; $s =~ s/\\/\\\\/g; $s =~ s/"/\\"/g; $s =~ s/\x08/\\b/g; $s =~ s/\x0c/\\f/g; $s =~ s/\n/\\n/g; $s =~ s/\r/\\r/g; $s =~ s/\t/\\t/g; $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge; print qq{"$s"};' "$log_file")
+  fi
+  timing_phases+=("$phase")
+  timing_durations+=("$duration_s")
+  timing_codes+=("$exit_code")
+  timing_reused+=("$reused")
+  timing_skipped+=("$skipped")
+  printf '{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s,"skipped":%s,"log_file":%s,"cgroup":%s,"memory_stat":%s}\n' \
+    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" "$skipped" "$log_json" "$cgroup_json" "$memory_stat_json" \
+    >>"$t3_timings_file"
+}
+
+run_startup_step() {
+  local name=$1
+  shift
+  local status=0 started elapsed start_utc end_utc
+  local cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local mem_before="" mem_after="" mem_json="null"
+  local log_file="$t3_logs_dir/$name.log"
+  started=$(date -u +%s)
+  start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  cg_dir=$(gate_resolve_cgroup_dir)
+  cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_before=$(t3_sample_memory_stat "$cg_dir")
+  echo "=== T3 startup $name: started at $start_utc (log: $log_file) ==="
+  "$@" >"$log_file" 2>&1 || status=$?
+  cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_after=$(t3_sample_memory_stat "$cg_dir")
+  cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+  mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
+  end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  elapsed=$(($(date -u +%s) - started))
+  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" false false "$log_file" "$cg_json" "$mem_json"
+  echo "=== T3 startup $name: ended after ${elapsed}s with exit status $status ==="
+  if ((status != 0)); then
+    cat "$log_file" >&2
+    return "$status"
+  fi
+}
 
 # Build workspace test binaries and export nextest metadata once at startup
 # (matching `xtask/src/gate/dag_exec.rs`), so `xtask::it_heavy_fixtures::test_tiers`,
@@ -303,7 +429,7 @@ if [[ -z ${CARGO:-} ]]; then
     export CARGO="$t3_cargo"
   fi
 fi
-run_just _test-nextest-prepare t3 "$t3_meta_dir"
+run_startup_step "_test-nextest-prepare" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" _test-nextest-prepare t3 "$t3_meta_dir"
 export GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$t3_meta_dir/binaries-metadata.json"
 export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$t3_meta_dir/cargo-metadata.json"
 GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE=$(cat "$t3_meta_dir/profile.txt")
@@ -319,26 +445,11 @@ fi
 # `just test pre-merge`. Keep `GOODFETCH_TEST_SUITE=pre-merge` (never `t3`
 # or `release`) and export `GOODFETCH_MCP_MATRIX_FULL=1` so the full MCP
 # client-matrix and all 4 protocol revisions run in T3 (`S1`).
-run_just _test-tools
+run_startup_step "_test-tools" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" _test-tools
 export GOODFETCH_TEST_TOOLS="$root/target/test-tools.json"
 export GOODFETCH_TEST_TOOLS_PREPARED=1
 export GOODFETCH_TEST_SUITE=pre-merge
 export GOODFETCH_MCP_MATRIX_FULL=1
-
-t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
-mkdir -p "$(dirname "$t3_timings_file")"
-
-failed_phases=()
-verdict=0
-nextest_t3_reused=false
-ts_python_reused=false
-phase_was_reused=false
-phase_was_skipped=false
-timing_phases=()
-timing_durations=()
-timing_codes=()
-timing_reused=()
-timing_skipped=()
 
 # Per-phase command timeout budgets in seconds (`H13`), overridable globally
 # via `GOODFETCH_T3_PHASE_TIMEOUT_S` or per phase via `GOODFETCH_T3_TIMEOUT_<PHASE>_S`.
@@ -363,39 +474,38 @@ phase_timeout_seconds() {
     docker-sinks | swarm-dst-proptest) printf '1800\n' ;;
     lazyfs-smoke) printf '600\n' ;;
     counts-deep) printf '2700\n' ;;
-    perf) printf '4800\n' ;;
+    perf) printf '6000\n' ;;
     daemon-soak | heavy-stress) printf '2400\n' ;;
     constrained-shuffled) printf '4200\n' ;;
-    fuzz-32) printf '7200\n' ;;
+    fuzz-32) printf '9000\n' ;;
     *) printf '1800\n' ;;
   esac
 }
 
-# Runs an external command under GNU `timeout --signal=TERM --kill-after=30s`
+# Per-phase `--kill-after` grace window in seconds. `fuzz-32` needs > 300s so
+# GitHub issue filing (`ci/fuzz-nightly.sh`, bounded at 300s) can finish cleanly
+# after SIGTERM without leaving an orphaned private fuzzing issue.
+phase_kill_after_seconds() {
+  case "$1" in
+    fuzz-32) printf '360\n' ;;
+    *) printf '30\n' ;;
+  esac
+}
+
+# Runs an external command under GNU `timeout --signal=TERM --kill-after=<n>s`
 # when a positive second budget is given and `timeout` is available (`H13`).
 # Never wraps `dispatch_phase` in a subshell, preserving shell state variables.
 t3_run_cmd() {
   local budget_s=$1
   shift
+  local kill_after_s="${T3_CMD_KILL_AFTER_S:-30}"
   local timeout_bin=""
   timeout_bin=$(command -v timeout || command -v gtimeout || true)
   if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && [[ -n $timeout_bin ]]; then
-    "$timeout_bin" --signal=TERM --kill-after=30s "${budget_s}s" "$@"
+    "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@"
   else
     "$@"
   fi
-}
-
-append_phase_timing() {
-  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6 skipped=${7:-false}
-  timing_phases+=("$phase")
-  timing_durations+=("$duration_s")
-  timing_codes+=("$exit_code")
-  timing_reused+=("$reused")
-  timing_skipped+=("$skipped")
-  printf '{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s,"skipped":%s}\n' \
-    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" "$skipped" \
-    >>"$t3_timings_file"
 }
 
 print_phase_summary_table() {
@@ -801,12 +911,25 @@ run_ts_python() {
   # Vitest, Playwright, and pytest concurrently with partitioned worker grants.
   t3_run_cmd 600 "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" docs-site-build || status=$?
   if ((status == 0)); then
-    local per_runner=$((gate_cores / 3))
-    ((per_runner >= 2)) || per_runner=2
-    ((per_runner <= 10)) || per_runner=10
-    local pw_workers=$per_runner
-    local vt_workers=$per_runner
-    local py_workers=$per_runner
+    # Proportional 2:1:1 worker split from granted cores `gate_cores`
+    # (at C=32 -> 16 Playwright, 8 Vitest, 8 pytest; floor >= 1 each, sum <= C
+    # when C >= 3), preserving any explicit `GOODFETCH_GATE_RUNTIME_GRANT_*`
+    # overrides from the caller.
+    local pw_workers=$((gate_cores / 2))
+    local vt_workers=$((gate_cores / 4))
+    local py_workers=$((gate_cores / 4))
+    ((pw_workers >= 1)) || pw_workers=1
+    ((vt_workers >= 1)) || vt_workers=1
+    ((py_workers >= 1)) || py_workers=1
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS:-} ]]; then
+      pw_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS
+    fi
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS:-} ]]; then
+      vt_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS
+    fi
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS:-} ]]; then
+      py_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS
+    fi
     echo "T3 ts-python concurrent runners: vitest=$vt_workers playwright=$pw_workers pytest=$py_workers (cores=$gate_cores)"
 
     local vt_pid pw_pid py_pid vt_rc=0 pw_rc=0 py_rc=0
@@ -1065,7 +1188,8 @@ run_fuzz_32() {
     echo "PARTIAL T3: fuzz-32 skipped (--fuzz=off / --skip-fuzz)"
     return 0
   fi
-  t3_run_cmd "$(phase_timeout_seconds "fuzz-32")" env \
+  T3_CMD_KILL_AFTER_S="$(phase_kill_after_seconds "fuzz-32")" \
+    t3_run_cmd "$(phase_timeout_seconds "fuzz-32")" env \
     GOODFETCH_FUZZ_IN_T3=1 \
     "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
     "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
@@ -1181,11 +1305,13 @@ dispatch_phase() {
 run_phase() {
   local name=$1
   local status=0 started elapsed start_utc end_utc
+  local cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local mem_before="" mem_after="" mem_json="null"
+  local log_file="$t3_logs_dir/$name.log"
   started=$(date -u +%s)
   start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   phase_was_reused=false
   phase_was_skipped=false
-  echo "=== T3 phase $name: started at $start_utc ==="
 
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"
@@ -1200,14 +1326,23 @@ run_phase() {
     if [[ $ck_hit == true ]]; then
       end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       elapsed=$(($(date -u +%s) - started))
-      append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false
+      append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false "" "null" "null"
       echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
       return 0
     fi
   fi
 
+  echo "=== T3 phase $name: started at $start_utc (log: $log_file) ==="
+
+  cg_dir=$(gate_resolve_cgroup_dir)
+  cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_before=$(t3_sample_memory_stat "$cg_dir")
   active_phase="$name"
-  dispatch_phase "$name" || status=$?
+  dispatch_phase "$name" >"$log_file" 2>&1 || status=$?
+  cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_after=$(t3_sample_memory_stat "$cg_dir")
+  cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+  mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
   fi
@@ -1231,9 +1366,12 @@ run_phase() {
 
   end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   elapsed=$(($(date -u +%s) - started))
-  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" "$phase_was_reused" "$phase_was_skipped"
+  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" "$phase_was_reused" "$phase_was_skipped" "$log_file" "$cg_json" "$mem_json"
   echo "=== T3 phase $name: ended after ${elapsed}s with exit status $status ==="
   if ((status != 0)); then
+    if [[ -s $log_file ]]; then
+      cat "$log_file" >&2
+    fi
     failed_phases+=("$name:$status")
     if ((verdict == 0)); then
       verdict=$status

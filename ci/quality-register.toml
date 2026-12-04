@@ -2384,7 +2384,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
-today = { value = 118302 }
+today = { value = 90883 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -2398,7 +2398,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
-today = { value = 11088372 }
+today = { value = 3108954 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 

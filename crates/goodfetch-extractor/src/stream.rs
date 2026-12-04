@@ -814,12 +814,18 @@ impl State {
     }
 
     /// The matches, once the document was read whole with `written` end
-    /// tags in its text: none when one of them closed no element, as an
-    /// end tag that the tree reads as a start tag (`</p>`, `</br>`) or
-    /// that closes another element can.
+    /// tags in its text: none when the document ended before `<body>` (so
+    /// HTML tree construction would imply `<html>`, `<head>` or `<body>`),
+    /// or when an end tag closed no element, as an end tag that the tree
+    /// reads as a start tag (`</p>`, `</br>`) or that closes another element
+    /// can.
     fn finished(mut self, written: usize) -> Option<Vec<Vec<Streamed>>> {
         self.flush().ok()?;
-        (written == self.end_tags + self.accounted).then_some(self.matches)
+        let reached_body = matches!(
+            self.phase,
+            Phase::InBody | Phase::AfterBody | Phase::AfterHtml
+        );
+        (reached_body && written == self.end_tags + self.accounted).then_some(self.matches)
     }
 }
 

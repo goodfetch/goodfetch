@@ -303,8 +303,8 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `F1.host_cache_entries` | F1 | B4 | `per_run` | `counts_fast` | ≤ 1,024 (`filter_lists.host_cache`) | 1024 | must not grow | 0 | — |
 | `F1.host_cache_bytes` | F1 | B4 | `per_run` | `counts_fast` | reported, then a ceiling from spec #2164's measured figure | 705536 (689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024) | must not grow | 0 | — |
 | `F1.clean_up_instructions` | F1 | B4 | `marginal_slope` | `counts_deep` | at most 40 % of spec #2164's base, which is this row's first figure (#2191) | 887064.563 | must not grow | 0.5 % | — |
-| `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 118302 | must not grow | 0.5 % | — |
-| `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 11088372 | must not grow | 0.5 % | — |
+| `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 90883 | must not grow | 0.5 % | — |
+| `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 3108954 | must not grow | 0.5 % | — |
 | `C2.closed_root_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 3 | not run yet (#726) | must not grow | 0 | — |
 | `C2.live_view_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | not run yet (#1683) | must not grow | 0 | — |
 | `E1.handled_page_wire_share` | E1 | B1 | `marginal_slope` | `counts_deep` | no cap (the owner reads it) | 11.524 | must not grow | 0.5 % | — |

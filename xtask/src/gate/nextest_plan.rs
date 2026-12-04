@@ -33,7 +33,10 @@ const MIN_LPT_SECONDS: f64 = 2.0;
 const MAX_LPT_TESTS: usize = 500;
 
 /// Priority tier assigned to tests at or above 30 seconds.
-const PRIORITY_CRITICAL: i8 = 100;
+/// Kept strictly below 100 so exclusive `threads-required = "num-test-threads"`
+/// overrides in `.config/nextest.toml` (priority 100) always schedule first,
+/// while remaining above static long-pole overrides (priority 90).
+const PRIORITY_CRITICAL: i8 = 95;
 
 /// Priority tier assigned to tests at or above 10 seconds.
 const PRIORITY_HIGH: i8 = 50;
@@ -577,7 +580,7 @@ mod tests {
         let plan = synthesize_lpt_toml(&durations, &known);
         assert_eq!(plan.rules_emitted, 3);
         assert_eq!(plan.tests_prioritized, 3);
-        assert!(plan.toml.contains("priority = 100"));
+        assert!(plan.toml.contains("priority = 95"));
         assert!(plan.toml.contains("priority = 50"));
         assert!(plan.toml.contains("priority = 20"));
         assert!(

@@ -158,7 +158,7 @@ fn a_raw_client_certificate_key_is_refused_with_setting_invalid_naming_no_value(
     );
 }
 
-/// Covers: story:4-49, setting:run_state.key_reference, setting:secrets.by_reference
+/// Covers: story:4-49, setting:run_state.key_reference
 #[test]
 fn config_explain_shows_the_key_reference_never_its_value() {
     let env = TestEnv::new();

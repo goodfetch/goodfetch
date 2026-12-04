@@ -511,7 +511,7 @@ fn block_on_without_executor<F: std::future::Future>(future: F) -> F::Output {
 /// - a call dropped unanswered fails `page.formats` with `extractor_unavailable` (retryable);
 /// - dropping the stream mid-Run holds no call open (subsequent call fails promptly with `extractor_unavailable`).
 ///
-/// Covers: story:7-74, setting:browser.backend, setting:challenge.solver, setting:search.provider, error:setting_invalid, error:extractor_unavailable
+/// Covers: story:7-74, error:setting_invalid, error:extractor_unavailable
 #[test]
 fn rust_extractor_requests_event_stream_and_drop_unavailable() {
     let env = TestEnv::new();
@@ -634,10 +634,22 @@ fn rust_handler_event_stream_is_executor_free() {
             let collie = Collie::connect(options).await.unwrap();
             let explained = collie
                 .explain_settings()
-                .keys(["content.extractor", "proxy.provider", "browser.backend"])
+                .keys([
+                    "content.extractor",
+                    "proxy.provider",
+                    "browser.backend",
+                    "challenge.solver",
+                    "search.provider",
+                ])
                 .await
                 .unwrap();
-            for key in ["content.extractor", "proxy.provider", "browser.backend"] {
+            for key in [
+                "content.extractor",
+                "proxy.provider",
+                "browser.backend",
+                "challenge.solver",
+                "search.provider",
+            ] {
                 let row = explained
                     .settings
                     .iter()

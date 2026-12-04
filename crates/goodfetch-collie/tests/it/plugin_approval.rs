@@ -726,7 +726,7 @@ fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
 /// Under `--json` and in a non-terminal pipe/script, `plugin remove` is refused
 /// with `person_required` and exit `4`, before any engine call.
 ///
-/// Covers: story:7-5, command:plugin.remove
+/// Covers: story:7-15, command:plugin.remove
 #[test]
 fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();

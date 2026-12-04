@@ -302,7 +302,7 @@ async fn run_add_checked(
 /// Operator policy digest override, returns its verified signer identity,
 /// and records the signer identity in `goodfetch-plugins.lock`.
 ///
-/// Covers: story:7-7, error:plugin_attestation_invalid
+/// Covers: story:7-7
 #[test]
 fn toy_plugin_with_matching_attestation_installs_and_records_signer_in_lockfile() {
     let env = TestEnv::new();

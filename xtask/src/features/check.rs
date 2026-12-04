@@ -32,21 +32,20 @@ use crate::check::Finding;
 use crate::products;
 
 /// Whether the declarations hold every runner's: without the runners'
-/// listings, a generated Feature only a Vitest, Playwright or pytest test
-/// declares would look untested.
+/// listings, Vitest, Playwright and pytest declarations are read statically
+/// from source in process.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Declarations {
-    /// Rust's, the Journeys' and the conformance cases' only.
+    /// Rust's, the Journeys' and the conformance cases' declarations, plus an
+    /// in-process static scan of TypeScript and Python test files.
     WithoutListings,
     /// Every idiom's, the runners' listings included.
     All,
 }
 
-/// What the check found: the findings fail it; the notes, each an untested
-/// generated Feature the declarations it read may miss, do not.
+/// What the check found: every finding fails it.
 pub(crate) struct Verdict {
     pub(crate) findings: Vec<Finding>,
-    pub(crate) notes: Vec<Finding>,
 }
 
 pub(crate) fn check(
@@ -69,10 +68,7 @@ pub(crate) fn check(
     stories(root, &mut findings)?;
     rows(root, &mut findings)?;
     let Some(inventory) = inventory else {
-        return Ok(Verdict {
-            findings,
-            notes: Vec::new(),
-        });
+        return Ok(Verdict { findings });
     };
     let features: BTreeMap<&str, &Feature> = inventory
         .features
@@ -103,10 +99,7 @@ pub(crate) fn check(
         &mut findings,
     );
     findings.append(&mut untested);
-    Ok(Verdict {
-        findings,
-        notes: Vec::new(),
-    })
+    Ok(Verdict { findings })
 }
 
 /// A file's value, or a `schema` finding when it breaks its schema.
@@ -347,7 +340,6 @@ pub(crate) fn of_packages(
     };
     Verdict {
         findings: verdict.findings.into_iter().filter(&keep).collect(),
-        notes: verdict.notes.into_iter().filter(&keep).collect(),
     }
 }
 

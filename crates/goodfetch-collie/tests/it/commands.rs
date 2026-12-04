@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use goodfetch_protocol::home::RUNS;
+use goodfetch_protocol::home::{RESPONSE_CACHE, RUNS};
 use goodfetch_test_support::{
     CliOutput, Mode, SnapshotValues, TestEnv, assert_cli_snapshot, cli, snapshot_settings,
 };
@@ -878,6 +878,10 @@ fn a_handlerless_start_is_refused_until_the_engine_runs_its_target(
 ///
 /// Covers: command:cache.verify, command:cache.clear
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a sync CLI test inspects its own Goodfetch home for cache files"
+)]
 fn cache_verify_and_clear_on_empty_cache_succeed_without_creating_files() {
     let env = TestEnv::new();
 
@@ -887,6 +891,9 @@ fn cache_verify_and_clear_on_empty_cache_succeed_without_creating_files() {
         .json("CacheVerified")
         .unwrap();
     assert_eq!(verified.output.exit, Some(0), "{}", verified.output);
+    assert_eq!(verified.documents[0]["entries"], json!(0));
+    assert_eq!(verified.documents[0]["bodies"], json!(0));
+    assert_eq!(verified.documents[0]["damaged"], json!([]));
 
     let cleared = cli(&env, COLLIE)
         .args(["cache", "clear", "--json"])
@@ -894,6 +901,24 @@ fn cache_verify_and_clear_on_empty_cache_succeed_without_creating_files() {
         .json("CacheCleared")
         .unwrap();
     assert_eq!(cleared.output.exit, Some(0), "{}", cleared.output);
+    assert_eq!(cleared.documents[0]["entries"], json!(0));
+    assert_eq!(cleared.documents[0]["bodies"], json!(0));
+    assert_eq!(cleared.documents[0]["bytes"], json!(0));
+
+    assert!(
+        !env.home().join(RESPONSE_CACHE).exists(),
+        "empty cache commands must not create {RESPONSE_CACHE} at home root"
+    );
+    if let Ok(entries) = std::fs::read_dir(env.home()) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(RESPONSE_CACHE);
+            assert!(
+                !candidate.exists(),
+                "empty cache commands must not create {}",
+                candidate.display()
+            );
+        }
+    }
 }
 
 /// `notification subscribe` registers a webhook channel and returns its
@@ -941,11 +966,11 @@ fn notification_subscribe_and_unsubscribe_via_cli_succeed() {
 /// Covers: command:page.pause
 #[case::page_pause(&["page", "pause", "missing-page"])]
 /// Covers: command:page.keyboard.down
-#[case::keyboard_down(&["page", "keyboard.down", "--key", "KeyA", "missing-page"])]
+#[case::keyboard_down(&["page", "keyboard.down", "--key", "Enter", "missing-page"])]
 /// Covers: command:page.keyboard.up
-#[case::keyboard_up(&["page", "keyboard.up", "--key", "KeyA", "missing-page"])]
+#[case::keyboard_up(&["page", "keyboard.up", "--key", "Enter", "missing-page"])]
 /// Covers: command:page.keyboard.press
-#[case::keyboard_press(&["page", "keyboard.press", "--key", "KeyA", "missing-page"])]
+#[case::keyboard_press(&["page", "keyboard.press", "--key", "Enter", "missing-page"])]
 /// Covers: command:page.keyboard.type
 #[case::keyboard_type(&["page", "keyboard.type", "--text", "hi", "missing-page"])]
 /// Covers: command:page.keyboard.insert-text
@@ -973,9 +998,10 @@ fn page_pause_and_input_commands_reach_the_cli(#[case] command: &[&str]) {
         .mode(Mode::Attached)
         .json("CommandFailed")
         .unwrap();
-    assert_ne!(checked.output.exit, Some(0), "{}", checked.output);
-    assert!(
-        checked.documents[0]["error"]["code"].is_string(),
+    assert_eq!(checked.output.exit, Some(3), "{}", checked.output);
+    assert_eq!(
+        checked.documents[0]["error"]["code"],
+        json!("closed"),
         "{}",
         checked.output
     );

@@ -67,7 +67,7 @@ fn pins(path: &Path) -> PluginLockfile {
 /// lockfile it makes, its folder with it; adding it again answers the same
 /// without a pull.
 ///
-/// Covers: story:7-5, error:plugin_installed
+/// Covers: story:7-5
 #[test]
 fn a_plugin_added_is_installed_and_pinned_and_a_repeat_pulls_nothing() {
     let env = TestEnv::new();

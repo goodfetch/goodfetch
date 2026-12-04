@@ -5,6 +5,10 @@
 //! - a dropped call or a stream dropped mid-Run fails with the kind's
 //!   unreachable code;
 //! - `fail(BoxError)` raises `<kind>_handler_failed` with the type and message.
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

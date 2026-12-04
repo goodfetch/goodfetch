@@ -404,7 +404,7 @@ async fn wait_for_cached_limits(node: &GroupNode, expected: usize) {
 /// statements (`E3`), while taking a Slice costs 1 SQLite transaction on the
 /// Lead Daemon.
 ///
-/// Covers: story:3-112, story:3-115, event:group.lead_reachability_changed
+/// Covers: story:3-112, story:3-115
 #[test]
 fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
     let runtime = real_time_runtime();

@@ -1011,9 +1011,10 @@ fn crawl_request_kept_responses_cli_refuses_unknown_run() {
         ])
         .json("CommandFailed")
         .unwrap();
-    assert_ne!(failed.output.exit, Some(0), "{}", failed.output);
-    assert!(
-        failed.documents[0]["error"]["code"].is_string(),
+    assert_eq!(failed.output.exit, Some(3), "{}", failed.output);
+    assert_eq!(
+        failed.documents[0]["error"]["code"],
+        json!("attempt_ended"),
         "{}",
         failed.output
     );

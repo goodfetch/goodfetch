@@ -189,7 +189,7 @@ fn deliver(signer: Signer, payload: Payload) -> (Result<(), Failure>, Vec<Delive
 /// A delivery is a Standard Webhooks body whose `webhook-id` is the event
 /// ID, signed so that the reference verifier accepts it under the key's
 /// own scheme, `v1` HMAC by default or `v2a` ed25519 for an endpoint.
-/// Covers: story:11-269, story:11-272, setting:webhook.signing
+/// Covers: story:11-269, story:11-272
 #[rstest]
 #[case::v1(&[V1_SECRET], None)]
 #[case::v2a(&[V2A_SECRET], Some(V2A_ENDPOINT))]

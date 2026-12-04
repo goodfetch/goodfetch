@@ -198,6 +198,30 @@ pub fn capturing(
     (subscriber, captured)
 }
 
+/// Like [`capturing`], with [`exercise_layer`] attached so dispatch and outcome
+/// records still reach the test's exercise record while this subscriber is
+/// installed via `tracing::subscriber::with_default`.
+pub fn capturing_with_exercise(
+    levels: &[(&str, tracing::Level)],
+) -> (impl tracing::Subscriber + Send + Sync + use<>, CapturedLog) {
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let targets = levels
+        .iter()
+        .fold(Targets::new(), |targets, &(target, level)| {
+            targets.with_target(target, level)
+        });
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_filter(targets),
+        )
+        .with(exercise_layer(|| SystemTime::UNIX_EPOCH));
+    (subscriber, captured)
+}
+
 /// A `tracing` writer that keeps the bytes a subscriber wrote, shared by
 /// its clones: [`logged`]'s, and one a test hands to
 /// [`subscriber_writing_to`] as `move || writer.clone()`.

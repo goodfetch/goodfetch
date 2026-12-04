@@ -38,7 +38,8 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::clean_up_rules::{CleanUpRulesManifest, RulesLists, RulesSource};
 use goodfetch_protocol::plugin::approvals::{Origin, admit};
 use goodfetch_protocol::plugin::index::{
-    ConformanceResult, IndexEntry, PLUGIN_REVOKED_AUDIT, PluginIndex, Revocation, SignerIdentity,
+    ConformanceResult, IndexEntry, PLUGIN_INDEX_URL, PLUGIN_REVOKED_AUDIT, PluginIndex, Revocation,
+    SignerIdentity,
 };
 use goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME;
 use goodfetch_protocol::plugin::{PluginKindName, PluginManifest};
@@ -698,11 +699,28 @@ fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
         let fetching = stand_in.fetching();
         let url_v2 = format!("https://{}/plugin-index/v2.json", stand_in.authority());
         let url_v1 = format!("https://{}/plugin-index/v1.json", stand_in.authority());
+        let mut settings_map = serde_json::Map::new();
+        settings_map.insert(PLUGIN_INDEX_URL.name.to_owned(), json!(url_v2));
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                &settings_map,
+                Product::Collie,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+        let resolved_url = resolved
+            .value(&PLUGIN_INDEX_URL)
+            .as_str()
+            .expect("plugin.index.url resolves to a string");
+        assert_eq!(resolved_url, url_v2);
 
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let blocking = owner.blocking_threads();
         let applied = index_store
-            .refresh(&url_v2, &fetching, &trust, now, &blocking)
+            .refresh(resolved_url, &fetching, &trust, now, &blocking)
             .await
             .unwrap();
         assert_eq!(applied.version, 2);

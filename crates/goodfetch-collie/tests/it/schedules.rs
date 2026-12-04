@@ -542,7 +542,7 @@ fn schedule_info_reads_the_stored_schedule() {
 /// A Schedule whose target sets `cache.mode` to `replay` is refused with
 /// `replay_not_allowed` (ADRs 0036 and 0046).
 ///
-/// Covers: story:10-10, command:schedule.create, error:replay_not_allowed
+/// Covers: story:10-26, story:6-50, command:schedule.create, error:replay_not_allowed
 #[test]
 fn schedule_create_refuses_target_with_cache_mode_replay() {
     let env = TestEnv::new();

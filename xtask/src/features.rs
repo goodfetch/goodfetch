@@ -74,8 +74,8 @@ pub(crate) enum Command {
     /// Feature, a generated Feature with no declaring test, no exception or
     /// not one owning area, a wrong exception, a story's missing, unknown or
     /// extra `not_journey`, and a file that breaks its schema. Without
-    /// `--listings`, a generated Feature no Rust test, Journey or conformance
-    /// case declares is only noted.
+    /// `--listings`, Vitest, Playwright and pytest declarations are scanned
+    /// statically from source in process.
     Check {
         #[command(flatten)]
         listings: Listings,
@@ -155,12 +155,6 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             let mut verdict = check::check(root, &declarations, read)?;
             if !packages.is_empty() {
                 verdict = check::of_packages(verdict, &declarations, &packages);
-            }
-            for note in &verdict.notes {
-                output::line(&format!(
-                    "note[{}] {}: {}; `just features-tests` also reads the Vitest, Playwright and pytest declarations",
-                    note.kind, note.subject, note.message
-                ));
             }
             Ok(crate::check::report(&verdict.findings))
         }

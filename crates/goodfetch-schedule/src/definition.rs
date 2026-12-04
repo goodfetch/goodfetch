@@ -8,12 +8,14 @@
 //! `setting_not_applicable`, and enforcing Operator policy locks and caps),
 //! and enforces the three Operator policy caps (`schedule.max_count`,
 //! `schedule.min_interval` and `schedule.limits_max`) with
-//! `schedule_cap_exceeded`.
+//! `schedule_cap_exceeded`, and refuses a target whose settings set
+//! `cache.mode` to `"replay"` with `replay_not_allowed`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::settings::{Layers, MachineLayers, Resolved, SettingsError, Values, resolve};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
 use goodfetch_protocol::run::RunLimit;
 use goodfetch_protocol::schedule::{
     SCHEDULE_AUTO_PAUSE_FAILURES, SCHEDULE_CATCH_UP, SCHEDULE_JITTER, SCHEDULE_LIMITS_MAX,
@@ -178,8 +180,10 @@ pub(crate) struct CheckedDefinition {
 /// # Errors
 ///
 /// [`DefinitionError`] on an invalid trigger, unknown time zone, malformed
-/// period Limits, refused setting layer/lock/cap, or exceeded Operator
-/// policy cap (`schedule_cap_exceeded`).
+/// period Limits, a target setting `cache.mode` to `"replay"`
+/// ([`DefinitionError::ReplayNotAllowed`], `replay_not_allowed`),
+/// refused setting layer/lock/cap, or exceeded Operator policy cap
+/// (`schedule_cap_exceeded`).
 pub(crate) fn check(
     definition: ScheduleDefinition,
     context: CheckContext<'_>,
@@ -404,15 +408,19 @@ fn target_sets_cache_replay(target: &ScheduleTarget) -> bool {
     let Some(settings) = settings else {
         return false;
     };
-    if settings.get("cache.mode").and_then(Value::as_str) == Some("replay") {
+    let replay = Some(CacheMode::Replay.as_str());
+    if settings.get(CACHE_MODE.name).and_then(Value::as_str) == replay {
         return true;
     }
+    let Some((section, leaf)) = CACHE_MODE.name.split_once('.') else {
+        return false;
+    };
     settings
-        .get("cache")
+        .get(section)
         .and_then(Value::as_object)
-        .and_then(|cache| cache.get("mode"))
+        .and_then(|cache| cache.get(leaf))
         .and_then(Value::as_str)
-        == Some("replay")
+        == replay
 }
 
 #[cfg(test)]

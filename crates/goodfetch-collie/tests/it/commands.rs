@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use goodfetch_protocol::home::RUNS;
+use goodfetch_protocol::home::{RESPONSE_CACHE, RUNS};
 use goodfetch_test_support::{
     CliOutput, Mode, SnapshotValues, TestEnv, assert_cli_snapshot, cli, snapshot_settings,
 };
@@ -364,7 +364,7 @@ fn a_failed_call_prints_its_message_code_and_retryability_on_stderr(#[case] mode
     );
 }
 
-/// Covers: story:11-198, command:page.body
+/// Covers: story:11-198, command:page.body, story:3-10
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -546,7 +546,7 @@ fn run_progress_answers_the_last_progress_of_a_run_that_ended(#[case] mode: Mode
     );
 }
 
-/// Covers: story:3-165, command:run.report
+/// Covers: story:3-165, command:run.report, story:3-154
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -868,6 +868,140 @@ fn a_handlerless_start_is_refused_until_the_engine_runs_its_target(
             &json!(operation),
             &json!(target)
         ),
+        "{}",
+        checked.output
+    );
+}
+
+/// `cache verify` and `cache clear` on an empty Response cache both succeed
+/// without creating cache files (ADR 0046).
+///
+/// Covers: command:cache.verify, command:cache.clear
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a sync CLI test inspects its own Goodfetch home for cache files"
+)]
+fn cache_verify_and_clear_on_empty_cache_succeed_without_creating_files() {
+    let env = TestEnv::new();
+
+    let verified = cli(&env, COLLIE)
+        .args(["cache", "verify", "--json"])
+        .mode(Mode::Attached)
+        .json("CacheVerified")
+        .unwrap();
+    assert_eq!(verified.output.exit, Some(0), "{}", verified.output);
+    assert_eq!(verified.documents[0]["entries"], json!(0));
+    assert_eq!(verified.documents[0]["bodies"], json!(0));
+    assert_eq!(verified.documents[0]["damaged"], json!([]));
+
+    let cleared = cli(&env, COLLIE)
+        .args(["cache", "clear", "--json"])
+        .mode(Mode::Attached)
+        .json("CacheCleared")
+        .unwrap();
+    assert_eq!(cleared.output.exit, Some(0), "{}", cleared.output);
+    assert_eq!(cleared.documents[0]["entries"], json!(0));
+    assert_eq!(cleared.documents[0]["bodies"], json!(0));
+    assert_eq!(cleared.documents[0]["bytes"], json!(0));
+
+    assert!(
+        !env.home().join(RESPONSE_CACHE).exists(),
+        "empty cache commands must not create {RESPONSE_CACHE} at home root"
+    );
+    if let Ok(entries) = std::fs::read_dir(env.home()) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(RESPONSE_CACHE);
+            assert!(
+                !candidate.exists(),
+                "empty cache commands must not create {}",
+                candidate.display()
+            );
+        }
+    }
+}
+
+/// `notification subscribe` registers a webhook channel and returns its
+/// signing secret once; `notification unsubscribe` removes it cleanly.
+///
+/// Covers: command:notification.subscribe, command:notification.unsubscribe
+#[test]
+fn notification_subscribe_and_unsubscribe_via_cli_succeed() {
+    let env = TestEnv::new();
+
+    let subscribed = cli(&env, COLLIE)
+        .args([
+            "notification",
+            "subscribe",
+            "--channel",
+            "cli-trigger",
+            "--url",
+            "https://hooks.example.com/goodfetch",
+            "--json",
+        ])
+        .mode(Mode::Attached)
+        .json("NotificationSubscribeResult")
+        .unwrap();
+    assert_eq!(subscribed.output.exit, Some(0), "{}", subscribed.output);
+    assert_eq!(subscribed.documents[0]["channel"], json!("cli-trigger"));
+
+    let unsubscribed = cli(&env, COLLIE)
+        .args([
+            "notification",
+            "unsubscribe",
+            "--channel",
+            "cli-trigger",
+            "--json",
+        ])
+        .mode(Mode::Attached)
+        .json("NotificationUnsubscribeResult")
+        .unwrap();
+    assert_eq!(unsubscribed.output.exit, Some(0), "{}", unsubscribed.output);
+}
+
+/// Page pause and no-target input CLI commands (`page pause`, `page keyboard.*`,
+/// `page mouse.*`, `page touchscreen.tap`) reach the CLI and fail cleanly when
+/// given an unknown page ID.
+#[rstest]
+/// Covers: command:page.pause
+#[case::page_pause(&["page", "pause", "missing-page"])]
+/// Covers: command:page.keyboard.down
+#[case::keyboard_down(&["page", "keyboard.down", "--key", "Enter", "missing-page"])]
+/// Covers: command:page.keyboard.up
+#[case::keyboard_up(&["page", "keyboard.up", "--key", "Enter", "missing-page"])]
+/// Covers: command:page.keyboard.press
+#[case::keyboard_press(&["page", "keyboard.press", "--key", "Enter", "missing-page"])]
+/// Covers: command:page.keyboard.type
+#[case::keyboard_type(&["page", "keyboard.type", "--text", "hi", "missing-page"])]
+/// Covers: command:page.keyboard.insert-text
+#[case::keyboard_insert_text(&["page", "keyboard.insert-text", "--text", "hi", "missing-page"])]
+/// Covers: command:page.mouse.move
+#[case::mouse_move(&["page", "mouse.move", "--x", "10", "--y", "20", "missing-page"])]
+/// Covers: command:page.mouse.down
+#[case::mouse_down(&["page", "mouse.down", "missing-page"])]
+/// Covers: command:page.mouse.up
+#[case::mouse_up(&["page", "mouse.up", "missing-page"])]
+/// Covers: command:page.mouse.click
+#[case::mouse_click(&["page", "mouse.click", "--x", "10", "--y", "20", "missing-page"])]
+/// Covers: command:page.mouse.dblclick
+#[case::mouse_dblclick(&["page", "mouse.dblclick", "--x", "10", "--y", "20", "missing-page"])]
+/// Covers: command:page.mouse.wheel
+#[case::mouse_wheel(&["page", "mouse.wheel", "--delta-x", "0", "--delta-y", "120", "missing-page"])]
+/// Covers: command:page.touchscreen.tap
+#[case::touchscreen_tap(&["page", "touchscreen.tap", "--x", "10", "--y", "20", "missing-page"])]
+fn page_pause_and_input_commands_reach_the_cli(#[case] command: &[&str]) {
+    let env = TestEnv::new();
+
+    let checked = cli(&env, COLLIE)
+        .args(command)
+        .arg("--json")
+        .mode(Mode::Attached)
+        .json("CommandFailed")
+        .unwrap();
+    assert_eq!(checked.output.exit, Some(3), "{}", checked.output);
+    assert_eq!(
+        checked.documents[0]["error"]["code"],
+        json!("closed"),
         "{}",
         checked.output
     );

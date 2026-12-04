@@ -128,7 +128,7 @@ const ZERO_STEP_ENTRY: Narrowed = Narrowed {
 /// and non-gate helper scripts) live canonically in
 /// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
 /// share one Guard-v2-verified source of truth.
-const NARROWED: [Narrowed; 44] = [
+const NARROWED: [Narrowed; 53] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -156,6 +156,41 @@ const NARROWED: [Narrowed; 44] = [
         steps: &[Step::Linux],
         member: Some(XTASK),
     },
+    Narrowed {
+        path: "ci/fuzz-nightly.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/fuzz-user.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/preserved-target-dirs.txt",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/private-fuzz",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/scorecard.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/live-checks.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/pypi-quota.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
     // Reader-audited policy/allowlist data files (`R6`, spec #4342 / #4348):
     // - `ci/egress/endpoints.toml`: read locally by `xtask egress check`
     //   inside `just lint` (`Step::Lint`) and by `xtask/tests/it/plugin_index_workflows.rs`
@@ -171,6 +206,8 @@ const NARROWED: [Narrowed; 44] = [
     //   (`Step::DeslopPlease`, `Reach::Tree`) and guarded by the always-run
     //   `Step::FloorGuard` (`TESTING.md`, Floor), with no test reader.
     read_by("ci/deslop-please.allow", &[Step::DeslopPlease]),
+    read_by("ci/deslop-please.sh", &[Step::DeslopPlease]),
+    read_by("ci/live", &[Step::Lint, Step::LintDocuments]),
     // Literally imported domain recipe files (`R4`, owner decision `P18`,
     // #4347): `ci/just/dev.just` and `ci/just/release.just` live in
     // `gate_narrowed::ZERO_STEP_NARROWED` (zero gate steps).
@@ -304,6 +341,100 @@ const NARROWED: [Narrowed; 44] = [
         ],
     ),
 ];
+
+/// Tracked `ci/` files and folders that intentionally remain global gate inputs
+/// (not narrowed in [`NARROWED`] or [`gate_narrowed::ZERO_STEP_NARROWED`]),
+/// causing full gate invalidation when modified. Every tracked path under `ci/`
+/// must be classified here or in the narrowing maps; enforced by
+/// `gate::tests::every_tracked_ci_file_is_classified_in_narrowing_or_global_map`
+/// (`H5`, Spec H-C).
+#[cfg(test)]
+pub(crate) const GLOBAL_CI_FILES: &[&str] = &[
+    "ci/alpine",
+    "ci/apparmor",
+    "ci/azurite",
+    "ci/batch-check.sh",
+    "ci/change-base.sh",
+    "ci/chrome-for-testing-fetch.sh",
+    "ci/claude-code-fetch.sh",
+    "ci/clippy-excluded.sh",
+    "ci/compiler-cache",
+    "ci/compiler-cache.sh",
+    "ci/compiler-launcher.sh",
+    "ci/copies.json",
+    "ci/copies.sh",
+    "ci/doctest-env.sh",
+    "ci/doctest-run.sh",
+    "ci/egress/egress.sh",
+    "ci/egress/host.sh",
+    "ci/egress/under-deny.sh",
+    "ci/egress/windows.ps1",
+    "ci/evidence-manifest.sh",
+    "ci/fake-gcs",
+    "ci/fetch-assets.sh",
+    "ci/ftp",
+    "ci/gate-host.sh",
+    "ci/gate-plan.sh",
+    "ci/gate-records.sh",
+    "ci/gate-variables.sh",
+    "ci/gate-worktree.sh",
+    "ci/host",
+    "ci/hosted",
+    "ci/hosted-records.sh",
+    "ci/image",
+    "ci/insta-nextest-wrapper.sh",
+    "ci/integration-accounts.sh",
+    "ci/integrations",
+    "ci/junit-context.sh",
+    "ci/leaks.sh",
+    "ci/lightpanda-fetch.sh",
+    "ci/local-models-fetch.sh",
+    "ci/lychee-fetch.sh",
+    "ci/mariadb",
+    "ci/merge-pr.sh",
+    "ci/musl",
+    "ci/nextest-skips.sh",
+    "ci/object-storage",
+    "ci/order-arguments.sh",
+    "ci/order-seed.sh",
+    "ci/os-services.sh",
+    "ci/output-value.sh",
+    "ci/pgo",
+    "ci/postgres",
+    "ci/pre-merge.sh",
+    "ci/pypiserver",
+    "ci/quick-nextest.sh",
+    "ci/quick-targets.sh",
+    "ci/registry",
+    "ci/results",
+    "ci/runner",
+    "ci/runtimes.toml",
+    "ci/rustfs",
+    "ci/sanitizer-toolchain.toml",
+    "ci/secrets.toml",
+    "ci/sftp",
+    "ci/source-build",
+    "ci/target-stamp.sh",
+    "ci/tool-versions.sh",
+    "ci/tool.sh",
+    "ci/toxiproxy-fetch.sh",
+    "ci/v8",
+    "ci/valkey",
+    "ci/vm/common.sh",
+    "ci/vm/exec.sh",
+    "ci/vm/in-container.sh",
+    "ci/vm/lima.yaml",
+    "ci/vm/rosetta-trial.sh",
+    "ci/vm/start.sh",
+    "ci/vm/stop.sh",
+];
+
+/// Whether `path` is explicitly classified as a global `ci/` gate input in
+/// [`GLOBAL_CI_FILES`].
+#[cfg(test)]
+pub(crate) fn is_global_ci_file(path: &RepoPath) -> bool {
+    GLOBAL_CI_FILES.iter().any(|entry| path.is_in(entry))
+}
 
 /// What the map says of `path`.
 pub(crate) fn narrowed(path: &RepoPath) -> Option<&'static Narrowed> {

@@ -110,8 +110,9 @@ and not (
 # client's per-message deadline over a long browser run, the 5 seconds a
 # held blocking pool waits for the work it holds it for
 # (`with_the_blocking_pool_held`), the bound on Welch's t between two kinds
-# of timed work (`endpoint::tests`, which failed a gate under a load of
-# about 30 on 2026-11-26). On a CPU-starved
+# of timed work (`goodfetch-engine::it` `endpoint_timing`, moved out of
+# `endpoint::tests` after it failed a gate under a load of about 30 on
+# 2026-11-26). On a CPU-starved
 # host their checks fail with no change to the product (fix-queue items 67,
 # 77, 79, 80, 82, 84, 87, 88 and 95), so at most four run at once whatever
 # the run's thread count, as when every run was capped at four, and the
@@ -223,9 +224,9 @@ filter = """
 (binary_id(goodfetch-bench::it) & test(/^core::/))
 | (binary_id(goodfetch-collie::it) & test(/^(browser_pool|daemon|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
-| (binary_id(goodfetch-engine) & test(/^(endpoint::tests|engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
-| (binary_id(goodfetch-engine::it) & test(/^(downloads|politeness_store)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
+| (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing|politeness_store)::/))
+| (binary_id(goodfetch-foxhound::it) & (test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/) | test(/^foxhound_heavy::(two_crawls_take_the_governors_http_admissions_in_turn|the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max|membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches)($|::)/)))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))
@@ -253,12 +254,12 @@ priority = 100
 # that every top-level `mod` in every workspace `tests/it/main.rs` belongs to
 # exactly one of `hermetic`, `browser`, `container`, or `heavy`.
 
-# Cost tier: `hermetic` (554 modules across 22 integration binaries).
+# Cost tier: `hermetic` (549 modules across 22 integration binaries).
 [profile.hermetic]
 default-filter = """
-(binary_id(goodfetch-bench::it) & test(/^(calibrate_baseline|compare_two_axis_pgo|core|extraction|frontier_storage|http_parse|linux_host_backend|macos_host_backend|memory_politeness_ipc|open_loop|publish_results|views_stats_release_gate|windows_host_backend)::/))
+(binary_id(goodfetch-bench::it) & test(/^(calibrate_baseline|compare_two_axis_pgo|core|extraction|frontier_storage|linux_host_backend|macos_host_backend|memory_politeness_ipc|open_loop|publish_results|views_stats_release_gate|windows_host_backend)::/))
 | (binary_id(goodfetch-clean-up-rules::it) & test(/^(consent|hiding|matching|memory|page_load|removal|versions)::/))
-| (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|invalid_calls|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(attached|call_cancelled|caller_secret_resolution|calls_in_flight|cancellation|cdp_url_errors|closing|connection|cookies_and_storage|daemon|daemon_group|effects|ending_a_run|errors_and_outcomes|events|file_saving|frame_logs|handler_requests|handlerless_starts|identities|limits|logging|navigations|partial_results|plugin_handler_streams|points_in_time|proxy_and_credentials|reconnect|response_recordings|results|run_view_and_copies|scripted_daemon|sdk_handlers_conformance|session_events|sessions|settings|start|start_options|unknown_values|web_socket)::/))
 | (binary_id(goodfetch-confinement::it) & test(/^(launch|macos_launch|macos_probes|probes|windows_launch|windows_probes)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(case_log|cdp_conformance|client_case|gate|harness_failures|journey_document|keep|plugin|read_command|refusals|self_test|write_command)::/))
@@ -270,7 +271,7 @@ default-filter = """
 | (binary_id(goodfetch-frontier::it) & test(/^seeds_in_memory::/))
 | (binary_id(goodfetch-identity-profile::it) & test(/^(drawing|narrowing)::/))
 | (binary_id(goodfetch-notification::it) & test(/^(chat|email|email_api|sns|subscriptions|webhook)::/))
-| (binary_id(goodfetch-page::it) & test(/^(hop_page_reuse|lending|page_close|page_events_lost|robots_txt|root_events_lost|session_counts|session_end|url_pattern)::/))
+| (binary_id(goodfetch-page::it) & test(/^(hop_page_reuse|lending|page_close|page_events_lost|robots_txt|root_events_lost|session_end|url_pattern)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(access|actionability|adversarial|agent|body_limits|browserless|cache_host|canaries|clients|connections|crawl_pages|crawler|dns|document_language|encodings|extra_loopback|extraction|extraction_content_modes|extraction_families|extraction_markdown|extraction_references|extraction_structured|facets|fake_model|fetch_edge|fields|files|firefox_profile|forward_proxy|google_hosts|hostile|identity|incidents|languages|limits|links|login|model_recordings|network|observations|oracle|pacing|page_load|pages|parameters|payments|plain_hosts|portal|protection|proving_ground|quotes|raw_clients|reading|relative_times|replay|scale|schedule|scope|search|sensor_solver|serve|service_worker_challenge|site_tools|sitemap_seed|sitemaps|solvers|statuses|stop|task_list|tiers|transport|traps)::/))
 | (binary_id(goodfetch-secret-providers::it) & test(/^(aws_access_keys|azure_access_tokens|gcp_access_tokens|group_secrets|providers|support)::/))
 | (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|conformance|dead_letters|faults|files|model|outlive|plugin_conformance|retries|run_files|schema_drift|throughput|webhook|write_modes)::/))
@@ -278,8 +279,8 @@ default-filter = """
 | (binary_id(goodfetch-stub-gateway::it) & test(/^(cloud_readiness|gateway)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(canaries|cli|cli_json|dns_namespace|downloads|endpoints|exercise_record|extra_loopback|hostile_tables|identity_consistency|journey_surfaces|local_model|media_samples|net_log|no_exec|observation_log|probe|proving_ground|pty|recordings|reported|scripted_daemon|scripted_engine|seed|seeded_kill|ssrf_table|strict_stdout|teardown|test_env|test_env_daemon|tools)::/))
 | (binary_id(xtask::it_docs_features) & test(/^(api_check|artifacts|clients|diagnostic|doc_obligations|docs_reference|docs_samples|docs_site|exercise_audit|existing_code|features|features_report|fixture_size|ignored_sources|ingest|integration_docs|journal|journey_selection|journey_variants|journeys|journeys_recipe|journeys_report|live_check|live_run|load_proofs|minute_ceiling|mocking_lockfile|models|older_engine_recipe|package_dependencies|package_readmes|probes|recordings|refusals|scorecard|screenshots|sdk_api|sdk_exports|sdk_manifests|telemetry)::/))
-| (binary_id(xtask::it_gate) & test(/^(advisories|affected|all_green|allure|budgets|child_cargo_guard|clippy_excluded|commit_messages|compiler_cache|containment|counts|dco|deny_products|dependency_direction|evict_caches|floor_guard|head_order|host_env|interrupted_locks|junit_summary|lint|mask_writers|modules|no_retry|order_seed|output_scans|quarantine|received_requests|register|register_coverage|repeat|scan|subblock_resume|sweep_target|t3_triage|test_health|test_recipe|test_seams|tool_versions|wording|workflow_policy|workflow_secrets|workspace_hack)::/))
-| (binary_id(xtask::it_heavy_fixtures) & test(/^(batch_check|egress|egress_canary|egress_hosts|egress_named|egress_rules|flake_check|gate|gate_hardening|gate_worktree|merge_pr|mutants|mutants_typescript|pre_merge|quick|test_tiers)::/))
+| (binary_id(xtask::it_gate) & test(/^(advisories|affected|all_green|allure|budgets|child_cargo_guard|clippy_excluded|commit_messages|compiler_cache|containment|counts|dco|deny_products|dependency_direction|evict_caches|floor_guard|head_order|host_env|interrupted_locks|junit_summary|lint|mask_writers|modules|no_retry|order_seed|output_scans|quarantine|received_requests|register|register_coverage|scan|subblock_resume|sweep_target|t3_triage|test_health|test_recipe|test_seams|tool_versions|wording|workflow_policy|workflow_secrets|workspace_hack)::/))
+| (binary_id(xtask::it_heavy_fixtures) & test(/^(batch_check|egress|egress_canary|egress_hosts|egress_named|egress_rules|flake_check|gate|gate_worktree|merge_pr|mutants|mutants_typescript|pre_merge|quick|test_tiers)::/))
 | (binary_id(xtask::it_release) & test(/^(browser_releases|chromium_expectations|chromium_gate|chromium_package|chromium_protocol|chromium_regenerate|chromium_surfaces|cross_compile|deploy_templates|fuzz_nightly|image_pins|kennel_manifest|lazyfs_build|notices|os_services|perf|perf_ceilings|perf_drift|perf_reference|perf_run|perf_script|pgo|plugin_index_workflows|release|release_assets|release_benchmark|release_build|release_ceilings|release_cloud_run|release_digests|release_line|release_nightly|release_private_fuzz|release_python_index|release_rehearsal|release_signing|release_size_ci|release_suite|release_v8|release_workflow|rss|runtimes|seccomp|semver_checks|size|skew_jobs|skew_script|static_pie|targets|tlc|watchlist)::/))
 """
 retries = 0
@@ -299,7 +300,7 @@ default-filter = """
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pacing_browser|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
 | (binary_id(goodfetch-page::it) & test(/^(borrow|browser_recycle|cdp_session|code_sources|effect_window|gesture_input|gesture_navigation|guard_isolation|guard_listener|handler_page|human_pause|input_no_target|installed_browser|listener_arming|locator_fill|navigation_gate|page_navigation|page_request|page_reuse|profile_directory|proxy_challenge|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|served_calls|turns|version_check|wall_allowance)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(browser|browser_builds|canvas|codecs|consistency|fake_model_vision|fonts|key_events|layout|live_updates|printing|rendered|rungs|sites)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(browser_cache|chromium_probe_pages|journey_run)::/))
@@ -332,23 +333,25 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.container.junit]
 path = "junit.xml"
 
-# Cost tier: `heavy` (26 modules across 13 integration binaries).
+# Cost tier: `heavy` (33 modules across 15 integration binaries).
 [profile.heavy]
 default-filter = """
-(binary_id(goodfetch-bench::it) & test(/^(validate_core_competitors|validate_scaffolds)::/))
-| (binary_id(goodfetch-collie::it) & test(/^(lazyfs|service_manager|source_build)::/))
+(binary_id(goodfetch-bench::it) & test(/^(http_parse|validate_core_competitors|validate_scaffolds)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(invalid_calls|lazyfs|service_manager|source_build)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-counted-work::it) & test(/^compile_fail::/))
-| (binary_id(goodfetch-engine::it) & test(/^(heap|lazyfs|simulation)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(service_manager|soak)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(endpoint_timing|heap|lazyfs|simulation)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(foxhound_heavy|service_manager|soak)::/))
 | (binary_id(goodfetch-foxhound-compile-fail::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-frontier::it) & test(/^at_scale::/))
+| (binary_id(goodfetch-page::it) & test(/^session_counts::/))
 | (binary_id(goodfetch-partitioned-crawl::it) & test(/^simulation::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(online|tc_netem)::/))
 | (binary_id(goodfetch-simulation::it) & test(/^simulation::/))
 | (binary_id(goodfetch-sink::it) & test(/^simulation::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(cargo_consumer|lazyfs)::/))
-| (binary_id(xtask::it_heavy_fixtures) & test(/^(chromium_launch_args|codegen|compat|feature_generators|perf_build|stress|test_tools)::/))
+| (binary_id(xtask::it_gate) & test(/^repeat::/))
+| (binary_id(xtask::it_heavy_fixtures) & test(/^(chromium_launch_args|codegen|compat|feature_generators|gate_hardening|perf_build|stress|test_tools)::/))
 """
 retries = 0
 flaky-result = "fail"
@@ -365,9 +368,9 @@ path = "junit.xml"
 [profile.t2]
 default-filter = """
 kind(lib) | kind(bin) | kind(proc-macro)
-| (binary_id(goodfetch-bench::it) & test(/^(calibrate_baseline|compare_two_axis_pgo|core|extraction|frontier_storage|http_parse|linux_host_backend|macos_host_backend|memory_politeness_ipc|open_loop|publish_results|views_stats_release_gate|windows_host_backend)::/))
+| (binary_id(goodfetch-bench::it) & test(/^(calibrate_baseline|compare_two_axis_pgo|core|extraction|frontier_storage|linux_host_backend|macos_host_backend|memory_politeness_ipc|open_loop|publish_results|views_stats_release_gate|windows_host_backend)::/))
 | (binary_id(goodfetch-clean-up-rules::it) & test(/^(consent|hiding|matching|memory|page_load|removal|versions)::/))
-| (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|invalid_calls|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(attached|call_cancelled|caller_secret_resolution|calls_in_flight|cancellation|cdp_url_errors|closing|connection|cookies_and_storage|daemon|daemon_group|effects|ending_a_run|errors_and_outcomes|events|file_saving|frame_logs|handler_requests|handlerless_starts|identities|limits|logging|navigations|partial_results|plugin_handler_streams|points_in_time|proxy_and_credentials|reconnect|response_recordings|results|run_view_and_copies|scripted_daemon|sdk_handlers_conformance|session_events|sessions|settings|start|start_options|unknown_values|web_socket)::/))
 | (binary_id(goodfetch-confinement::it) & test(/^(launch|macos_launch|macos_probes|probes|windows_launch|windows_probes)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(case_log|cdp_conformance|client_case|gate|harness_failures|journey_document|keep|plugin|read_command|refusals|self_test|write_command)::/))
@@ -379,7 +382,7 @@ kind(lib) | kind(bin) | kind(proc-macro)
 | (binary_id(goodfetch-frontier::it) & test(/^seeds_in_memory::/))
 | (binary_id(goodfetch-identity-profile::it) & test(/^(drawing|narrowing)::/))
 | (binary_id(goodfetch-notification::it) & test(/^(chat|email|email_api|sns|subscriptions|webhook)::/))
-| (binary_id(goodfetch-page::it) & test(/^(hop_page_reuse|lending|page_close|page_events_lost|robots_txt|root_events_lost|session_counts|session_end|url_pattern)::/))
+| (binary_id(goodfetch-page::it) & test(/^(hop_page_reuse|lending|page_close|page_events_lost|robots_txt|root_events_lost|session_end|url_pattern)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(access|actionability|adversarial|agent|body_limits|browserless|cache_host|canaries|clients|connections|crawl_pages|crawler|dns|document_language|encodings|extra_loopback|extraction|extraction_content_modes|extraction_families|extraction_markdown|extraction_references|extraction_structured|facets|fake_model|fetch_edge|fields|files|firefox_profile|forward_proxy|google_hosts|hostile|identity|incidents|languages|limits|links|login|model_recordings|network|observations|oracle|pacing|page_load|pages|parameters|payments|plain_hosts|portal|protection|proving_ground|quotes|raw_clients|reading|relative_times|replay|scale|schedule|scope|search|sensor_solver|serve|service_worker_challenge|site_tools|sitemap_seed|sitemaps|solvers|statuses|stop|task_list|tiers|transport|traps)::/))
 | (binary_id(goodfetch-secret-providers::it) & test(/^(aws_access_keys|azure_access_tokens|gcp_access_tokens|group_secrets|providers|support)::/))
 | (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|conformance|dead_letters|faults|files|model|outlive|plugin_conformance|retries|run_files|schema_drift|throughput|webhook|write_modes)::/))
@@ -387,8 +390,8 @@ kind(lib) | kind(bin) | kind(proc-macro)
 | (binary_id(goodfetch-stub-gateway::it) & test(/^(cloud_readiness|gateway)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(canaries|cli|cli_json|dns_namespace|downloads|endpoints|exercise_record|extra_loopback|hostile_tables|identity_consistency|journey_surfaces|local_model|media_samples|net_log|no_exec|observation_log|probe|proving_ground|pty|recordings|reported|scripted_daemon|scripted_engine|seed|seeded_kill|ssrf_table|strict_stdout|teardown|test_env|test_env_daemon|tools)::/))
 | (binary_id(xtask::it_docs_features) & test(/^(api_check|artifacts|clients|diagnostic|doc_obligations|docs_reference|docs_samples|docs_site|exercise_audit|existing_code|features|features_report|fixture_size|ignored_sources|ingest|integration_docs|journal|journey_selection|journey_variants|journeys|journeys_recipe|journeys_report|live_check|live_run|load_proofs|minute_ceiling|mocking_lockfile|models|older_engine_recipe|package_dependencies|package_readmes|probes|recordings|refusals|scorecard|screenshots|sdk_api|sdk_exports|sdk_manifests|telemetry)::/))
-| (binary_id(xtask::it_gate) & test(/^(advisories|affected|all_green|allure|budgets|child_cargo_guard|clippy_excluded|commit_messages|compiler_cache|containment|counts|dco|deny_products|dependency_direction|evict_caches|floor_guard|head_order|host_env|interrupted_locks|junit_summary|lint|mask_writers|modules|no_retry|order_seed|output_scans|quarantine|received_requests|register|register_coverage|repeat|scan|subblock_resume|sweep_target|t3_triage|test_health|test_recipe|test_seams|tool_versions|wording|workflow_policy|workflow_secrets|workspace_hack)::/))
-| (binary_id(xtask::it_heavy_fixtures) & test(/^(batch_check|egress|egress_canary|egress_hosts|egress_named|egress_rules|flake_check|gate|gate_hardening|gate_worktree|merge_pr|mutants|mutants_typescript|pre_merge|quick|test_tiers)::/))
+| (binary_id(xtask::it_gate) & test(/^(advisories|affected|all_green|allure|budgets|child_cargo_guard|clippy_excluded|commit_messages|compiler_cache|containment|counts|dco|deny_products|dependency_direction|evict_caches|floor_guard|head_order|host_env|interrupted_locks|junit_summary|lint|mask_writers|modules|no_retry|order_seed|output_scans|quarantine|received_requests|register|register_coverage|scan|subblock_resume|sweep_target|t3_triage|test_health|test_recipe|test_seams|tool_versions|wording|workflow_policy|workflow_secrets|workspace_hack)::/))
+| (binary_id(xtask::it_heavy_fixtures) & test(/^(batch_check|egress|egress_canary|egress_hosts|egress_named|egress_rules|flake_check|gate|gate_worktree|merge_pr|mutants|mutants_typescript|pre_merge|quick|test_tiers)::/))
 | (binary_id(xtask::it_release) & test(/^(browser_releases|chromium_expectations|chromium_gate|chromium_package|chromium_protocol|chromium_regenerate|chromium_surfaces|cross_compile|deploy_templates|fuzz_nightly|image_pins|kennel_manifest|lazyfs_build|notices|os_services|perf|perf_ceilings|perf_drift|perf_reference|perf_run|perf_script|pgo|plugin_index_workflows|release|release_assets|release_benchmark|release_build|release_ceilings|release_cloud_run|release_digests|release_line|release_nightly|release_private_fuzz|release_python_index|release_rehearsal|release_signing|release_size_ci|release_suite|release_v8|release_workflow|rss|runtimes|seccomp|semver_checks|size|skew_jobs|skew_script|static_pie|targets|tlc|watchlist)::/))
 """
 retries = 0

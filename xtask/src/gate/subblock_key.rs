@@ -533,6 +533,10 @@ pub(crate) struct SubblockSpec {
     pub(crate) cargo_profile: Option<String>,
     /// Vitest cost-tag filter active in `t2-suite`.
     pub(crate) vitest_t2_tags_filter: Option<String>,
+    /// Whether Pytest `test_*_attached.py` Chromium tests are included in `t2-suite`.
+    pub(crate) pytest_t2_attached: bool,
+    /// Whether `conformance/mcp` TS/Python tests are included in `t2-suite`.
+    pub(crate) mcp_conformance_t2: bool,
     /// `GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS` for `rustdoc:<crate>`.
     pub(crate) docs_samples_expected_products: Option<String>,
     /// `GOODFETCH_DOCS_AXE_SEPARATE` for Playwright `website` sub-blocks.
@@ -1199,6 +1203,16 @@ fn hash_common_envelope(
             hasher,
             "vitest_t2_tags_filter",
             spec.vitest_t2_tags_filter.as_deref(),
+        );
+        hash_field(
+            hasher,
+            "pytest_t2_attached",
+            if spec.pytest_t2_attached { "1" } else { "0" },
+        );
+        hash_field(
+            hasher,
+            "mcp_conformance_t2",
+            if spec.mcp_conformance_t2 { "1" } else { "0" },
         );
     }
     if let Some(tier) = spec.kind.stress_tier() {
@@ -3010,6 +3024,8 @@ edition = "2021"
             nextest_profile: Some("t2".to_owned()),
             cargo_profile: Some("test".to_owned()),
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3366,6 +3382,28 @@ edition = "2021"
         );
     }
 
+    fn assert_t2_selection_flags_separate_keys(ctx: &SubblockKeyContext<'_>, base: &SubblockSpec) {
+        let base_key = compute_subblock_key(ctx, base).unwrap();
+        let skip_mcp = SubblockSpec {
+            mcp_conformance_t2: false,
+            ..base.clone()
+        };
+        assert_ne!(
+            base_key,
+            compute_subblock_key(ctx, &skip_mcp).unwrap(),
+            "mcp_conformance_t2 must separate t2-suite subblock keys"
+        );
+        let skip_attached = SubblockSpec {
+            pytest_t2_attached: false,
+            ..base.clone()
+        };
+        assert_ne!(
+            base_key,
+            compute_subblock_key(ctx, &skip_attached).unwrap(),
+            "pytest_t2_attached must separate t2-suite subblock keys"
+        );
+    }
+
     #[test]
     fn non_rust_order_seed_and_runs_binary_invalidation() {
         let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
@@ -3392,6 +3430,8 @@ edition = "2021"
             nextest_profile: None,
             cargo_profile: None,
             vitest_t2_tags_filter: Some("hermetic".to_owned()),
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3415,6 +3455,7 @@ edition = "2021"
             compute_subblock_key(&ctx_seed2, &vitest_t3).unwrap(),
             "Vitest in Form::All/PreMerge must include GOODFETCH_ORDER_SEED"
         );
+        assert_t2_selection_flags_separate_keys(&ctx1, &vitest_t2);
 
         let py_spec = SubblockSpec {
             step: "t2-suite".to_owned(),
@@ -3426,6 +3467,8 @@ edition = "2021"
             nextest_profile: None,
             cargo_profile: None,
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3522,6 +3565,8 @@ edition = "2021"
             nextest_profile: Some("t2".to_owned()),
             cargo_profile: Some("test".to_owned()),
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3582,6 +3627,8 @@ edition = "2021"
             nextest_profile: Some("t2".to_owned()),
             cargo_profile: Some("test".to_owned()),
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3619,6 +3666,8 @@ edition = "2021"
             nextest_profile: None,
             cargo_profile: None,
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3643,6 +3692,8 @@ edition = "2021"
             nextest_profile: None,
             cargo_profile: None,
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -3795,6 +3846,8 @@ edition = "2021"
             nextest_profile: None,
             cargo_profile: None,
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
@@ -4156,6 +4209,8 @@ edition = "2021"
             nextest_profile: Some(if t3 { "t3" } else { "t2" }.to_owned()),
             cargo_profile: Some("test".to_owned()),
             vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,

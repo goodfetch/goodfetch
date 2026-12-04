@@ -26,9 +26,11 @@ use super::steps::{Kind, Stage, Step};
 
 /// Minimum allocated core budget required before Vitest and/or pytest are
 /// permitted to overlap with Playwright (`S4`, owner decision `P15`, spec
-/// `#4312` / `#4333`). Below this threshold the three non-Rust runners execute
-/// strictly serially at their full per-runner grants.
-pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 20;
+/// `#4312` / `#4333`; adjusted `20 -> 12` in Spec H-C / `H7-T2` so T2 still
+/// overlaps cleanly under co-tenant budgets of 12–19 cores). Below this
+/// threshold the three non-Rust runners execute strictly serially at their full
+/// per-runner grants.
+pub(crate) const NON_RUST_OVERLAP_MIN_CORES: usize = 12;
 
 /// Exclusive lock tokens guarding shared mutable workspaces or whole-host
 /// execution barriers.
@@ -2329,10 +2331,16 @@ smoke-journeys.action=run\n";
     #[test]
     fn non_rust_dag_overlaps_with_playwright_at_twenty_or_more_cores_within_budget() {
         for (cores, mem, expected_pw, expected_vitest, expected_pytest) in [
-            (20usize, 45u64, 5usize, 7usize, 7usize),
+            (12usize, 45u64, 3usize, 4usize, 4usize),
+            (16, 45, 4, 6, 6),
+            (20, 45, 5, 7, 7),
             (24, 64, 6, 9, 9),
             (28, 107, 7, 10, 10),
         ] {
+            assert!(
+                expected_pw + expected_vitest + expected_pytest <= cores,
+                "combined overlap grants exceed {cores} cores"
+            );
             let nodes = super::build_non_rust_dag(
                 "t2",
                 cores,
@@ -2451,9 +2459,13 @@ smoke-journeys.action=run\n";
 
     #[test]
     fn non_rust_dag_serializes_at_full_grants_below_twenty_cores() {
-        for (cores, expected_pw, expected_vitest, expected_pytest) in
-            [(12usize, 6usize, 8usize, 8usize), (19, 9, 12, 12)]
-        {
+        for cores in [8usize, 11] {
+            let full = derive_runner_grants(cores, 45);
+            let (expected_pw, expected_vitest, expected_pytest) = (
+                full.playwright_workers,
+                full.vitest_workers,
+                full.pytest_workers,
+            );
             let nodes = super::build_non_rust_dag(
                 "t2",
                 cores,
@@ -2481,7 +2493,7 @@ smoke-journeys.action=run\n";
             );
             assert!(
                 !fake.playwright_overlap_detected.load(Ordering::SeqCst),
-                "Playwright must never overlap below 20 cores ({cores})"
+                "Playwright must never overlap below NON_RUST_OVERLAP_MIN_CORES ({cores})"
             );
             assert_eq!(
                 *fake.started_order.lock().unwrap(),
@@ -2505,8 +2517,24 @@ smoke-journeys.action=run\n";
     }
 
     #[test]
+    fn non_rust_dag_overlap_boundary_at_twelve_and_eleven_cores() {
+        let overlap_grants = super::derive_non_rust_grants(12, 45);
+        assert!(overlap_grants.overlap, "12 cores must allow overlap");
+        assert!(
+            overlap_grants.playwright_workers
+                + overlap_grants.vitest_workers
+                + overlap_grants.pytest_workers
+                <= 12,
+            "12-core overlap grants must fit within budget: {overlap_grants:?}"
+        );
+
+        let serial_grants = super::derive_non_rust_grants(11, 45);
+        assert!(!serial_grants.overlap, "11 cores must remain serial");
+    }
+
+    #[test]
     fn non_rust_single_unit_failure_is_isolated_with_junit_and_never_masked() {
-        for cores in [12usize, 24] {
+        for cores in [11usize, 12, 24] {
             for (failing, exit_code, expected_junit) in [
                 ("vitest", 1, "target/junit/vitest.xml"),
                 ("playwright", 2, "target/junit/playwright.xml"),
@@ -2950,7 +2978,7 @@ smoke-journeys.action=run\n";
         assert_eq!(empty_nodes[0].depends_on, Vec::<String>::new());
         assert_eq!(empty_nodes[0].skip_if_failed, Vec::<String>::new());
 
-        // TS-only subset below 20 cores: only vitest -> playwright -> docs-samples-check,
+        // TS-only subset below NON_RUST_OVERLAP_MIN_CORES: only vitest -> playwright -> docs-samples-check,
         // without `--shuffled-all` and without pytest.
         let ts_only = super::NonRustScope::Members {
             vitest: vec!["website".to_owned()],
@@ -2958,7 +2986,7 @@ smoke-journeys.action=run\n";
             pytest: Vec::new(),
         };
         assert!(ts_only.has_runners());
-        let serial_nodes = super::build_non_rust_dag("t2", 12, 45, None, false, &ts_only);
+        let serial_nodes = super::build_non_rust_dag("t2", 8, 45, None, false, &ts_only);
         let serial_names: Vec<&str> = serial_nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(
             serial_names,

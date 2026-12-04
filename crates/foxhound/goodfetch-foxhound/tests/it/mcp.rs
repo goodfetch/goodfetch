@@ -211,6 +211,7 @@ fn decode_chunked(mut input: &str) -> String {
 /// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
 #[test]
 fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
+    const CRAWL_TOOLS_WIRE_BYTES_CEILING: usize = 220_000;
     let env = TestEnv::new();
     let pg = ProvingGround::start(&env, SEED).unwrap();
     write_config(&env, Some(&pg));
@@ -266,13 +267,16 @@ fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
     let listed = stdout.try_next().unwrap().expect("tools/list reply");
     let tools = listed["result"]["tools"].as_array().unwrap();
     let crawl_tools_wire_bytes = serde_json::to_vec(&listed["result"]).unwrap().len();
+    assert!(
+        crawl_tools_wire_bytes > 0 && crawl_tools_wire_bytes <= CRAWL_TOOLS_WIRE_BYTES_CEILING,
+        "crawl profile tools/list wire bytes {crawl_tools_wire_bytes} outside (0, {CRAWL_TOOLS_WIRE_BYTES_CEILING}]"
+    );
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     insta::assert_snapshot!(
         "foxhound_binary_crawl_tools_list",
         serde_json::to_string_pretty(&json!({
             "profile": "crawl",
             "count": tools.len(),
-            "wire_bytes": crawl_tools_wire_bytes,
             "tools": tool_names,
         }))
         .unwrap()

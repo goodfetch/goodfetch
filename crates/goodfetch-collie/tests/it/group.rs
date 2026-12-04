@@ -932,7 +932,7 @@ fn wait_for_explained_setting(env: &TestEnv, key: &str, expected: &Value, layer:
 /// on that Group member, and live `config.user_write` updates on the Lead
 /// Daemon propagate to joined Group members (ADR 0055, issue 243).
 ///
-/// Covers: story:3-93, story:3-107
+/// Covers: story:3-93, story:3-107, setting:browser.executable_path
 #[test]
 fn lead_replicates_policy_and_user_configuration_with_group_member_scope() {
     let lead = bare_home();

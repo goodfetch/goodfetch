@@ -14,7 +14,7 @@ fmt:
 codegen:
     pnpm install --frozen-lockfile
     uv sync --frozen
-    cargo run --quiet --bin xtask -- codegen
+    {{ _xtask }} codegen
 
 # What the changed packages declare and miss (ADR 0072): the Features each
 # crate, npm package and Python package `xtask affected` selects declares,
@@ -31,7 +31,7 @@ features *change:
     set -euo pipefail
     change=({{ change }})
     [[ ${#change[@]} -gt 0 ]] || change=(--local)
-    selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
+    selection=$({{ _xtask }} affected "${change[@]}")
     source ci/output-value.sh
     crates=$(output_value crates "$selection")
     vitest=$(output_value vitest-packages "$selection")
@@ -42,10 +42,10 @@ features *change:
       exit 0
     fi
     echo "Declared by ${packages[*]}:"
-    cargo run --quiet --bin xtask -- features scan "${packages[@]/#/--package=}"
+    {{ _xtask }} features scan "${packages[@]/#/--package=}"
     echo "Missing:"
     status=0
-    missing=$(cargo run --quiet --bin xtask -- features check "${packages[@]/#/--package=}") || status=$?
+    missing=$({{ _xtask }} features check "${packages[@]/#/--package=}") || status=$?
     if [[ -n "$missing" ]]; then echo "$missing"; else echo "nothing"; fi
     exit "$status"
 
@@ -115,7 +115,7 @@ mutants-sdks sdk="all":
       {{ just_executable() }} _test-tools
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
       # The arguments that skip the quarantined tests (ADR 0064).
-      exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+      exclusions=$({{ _xtask }} quarantine exclude)
       logs="$PWD/target/mutants-sdks/python"
       mkdir -p "$logs"
       for manifest in sdks/python/*/pyproject.toml; do
@@ -171,7 +171,7 @@ snapshots *arguments:
       [[ ${#pytest[@]} -gt 0 ]] || python=false
     else
       packages=(--workspace)
-      selection=$(cargo run --quiet --bin xtask -- affected --local)
+      selection=$({{ _xtask }} affected --local)
       source ci/output-value.sh
       selected=$(output_value vitest-packages "$selection")
       read -ra vitest <<< "$selected"
@@ -213,7 +213,7 @@ flake-check runner test_id *args:
     shift 2
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
-    exec cargo run --quiet --bin xtask -- flake-check \
+    exec {{ _xtask }} flake-check \
       --runner "$runner" \
       --test "$test_id" \
       --cargo-profile "{{ test_profile }}" \
@@ -231,7 +231,7 @@ t3-triage runner test_id *args:
     runner=$1
     test_id=$2
     shift 2
-    exec cargo run --quiet --bin xtask -- t3-triage \
+    exec {{ _xtask }} t3-triage \
       --runner "$runner" \
       --test "$test_id" \
       "$@"
@@ -246,7 +246,7 @@ quarantine-triage runner test_id issue *args:
     test_id=$2
     issue=$3
     shift 3
-    exec cargo run --quiet --bin xtask -- quarantine triage \
+    exec {{ _xtask }} quarantine triage \
       --runner "$runner" \
       --id "$test_id" \
       --issue "$issue" \
@@ -360,7 +360,7 @@ rosetta-trial:
 existing-code issue: (load-proofs issue)
     git fetch --quiet origin
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- existing-code check {{ issue }}
+      {{ _xtask }} existing-code check {{ issue }}
 
 # Fails when issue <issue>'s acceptance criteria or task-list items ask for a
 # proof under artificial load: `stress-ng`, busy loops, or a count of runs in
@@ -370,12 +370,12 @@ existing-code issue: (load-proofs issue)
 # there.
 load-proofs issue:
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- load-proofs check {{ issue }}
+      {{ _xtask }} load-proofs check {{ issue }}
 
 # The same check over every open issue; it changes nothing in the tracker.
 load-proofs-sweep:
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- load-proofs sweep
+      {{ _xtask }} load-proofs sweep
 
 # The same check over every open `ready-for-agent` issue (ADR 0144), but
 # those of a spec whose run has started (`spec/<n>`). A dry run by default,
@@ -385,7 +385,7 @@ load-proofs-sweep:
 existing-code-sweep *arguments:
     git fetch --quiet origin
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- existing-code sweep {{ arguments }}
+      {{ _xtask }} existing-code sweep {{ arguments }}
 
 # Runs the pinned MCP conformance suite against Collie's executable and the
 # test-only fixture server for `revision` (or every supported revision when

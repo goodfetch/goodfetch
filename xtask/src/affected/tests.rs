@@ -859,8 +859,8 @@ fn shared_crate_change_selects_both_products_tests() {
     jobs=["pre-merge","sinks","perf","visual","kennel"]
     crates=goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier
     vitest-packages=test-support/typescript widgets
-    vitest-t2-tiers=hermetic browser container registry
-    vitest-t2-tags-filter=
+    vitest-t2-tiers=hermetic
+    vitest-t2-tags-filter=!browser && !container && !registry
     pytest-packages=
     sinks=goodfetch-sink-kafka goodfetch-sink-s3
     sinks-touched=
@@ -1327,10 +1327,10 @@ fn t2_affected_selection_covers_each_surface(
     "hermetic registry",
     "!browser && !container"
 )]
-#[case::rust_executable_build_closure_triggers_all_heavy_vitest_tiers(
+#[case::rust_executable_build_closure_triggers_hermetic_only(
     &["crates/goodfetch-engine/src/lib.rs"],
-    "hermetic browser container registry",
-    ""
+    "hermetic",
+    "!browser && !container && !registry"
 )]
 fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
     #[case] paths: &[&str],
@@ -1347,6 +1347,161 @@ fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
         value(&selection, "vitest-t2-tags-filter"),
         expected_filter,
         "{selection}"
+    );
+}
+
+#[rstest]
+#[case::rust_engine_skips_playwright_attached_mcp_sinks_canary(
+    &["crates/goodfetch-engine/src/lib.rs"],
+    false,
+    false,
+    false,
+    false,
+    false
+)]
+#[case::website_triggers_playwright_only(
+    &["website/src/pages/index.tsx"],
+    true,
+    false,
+    false,
+    false,
+    false
+)]
+#[case::goodfetch_page_triggers_attached_and_browser_canary(
+    &["crates/goodfetch-page/src/lib.rs"],
+    false,
+    true,
+    false,
+    false,
+    true
+)]
+#[case::goodfetch_cdp_triggers_attached_and_browser_canary(
+    &["crates/goodfetch-cdp/src/lib.rs"],
+    false,
+    true,
+    false,
+    false,
+    true
+)]
+#[case::engine_hooks_triggers_browser_canary(
+    &["crates/goodfetch-engine/src/plugin_kinds/hook.rs"],
+    false,
+    false,
+    false,
+    false,
+    true
+)]
+#[case::collie_hooks_triggers_browser_canary(
+    &["crates/goodfetch-collie/tests/it/hooks.rs"],
+    false,
+    false,
+    false,
+    false,
+    true
+)]
+#[case::protocol_does_not_trigger_browser_canary_or_docker_sinks(
+    &["crates/goodfetch-protocol/src/lib.rs"],
+    true,
+    true,
+    true,
+    false,
+    false
+)]
+#[case::collie_mcp_triggers_mcp_conformance(
+    &["crates/goodfetch-collie/src/mcp/mod.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
+#[case::goodfetch_mcp_crate_triggers_mcp_conformance(
+    &["crates/goodfetch-mcp/src/lib.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
+#[case::sink_crate_triggers_docker_sinks(
+    &["crates/foxhound/sinks/goodfetch-sink-kafka/src/lib.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_src_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/src/postgres.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_it_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/tests/it/postgres.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+fn t2_path_gating_predicates_match_expected_surfaces(
+    #[case] paths: &[&str],
+    #[case] expects_playwright: bool,
+    #[case] expects_pytest_attached: bool,
+    #[case] expects_mcp_conformance: bool,
+    #[case] expects_docker_sinks: bool,
+    #[case] expects_browser_canary: bool,
+) {
+    let mut ws = fixture();
+    for (name, folder) in [
+        ("goodfetch-page", "crates/goodfetch-page"),
+        ("goodfetch-cdp", "crates/goodfetch-cdp"),
+        ("goodfetch-mcp", "crates/goodfetch-mcp"),
+        ("goodfetch-sink", "crates/foxhound/goodfetch-sink"),
+    ] {
+        ws.crates.push(Crate {
+            name: name.to_owned(),
+            folder: RepoPath::new(folder),
+            executable: false,
+            proc_macro: false,
+            dependencies: BTreeSet::new(),
+            built_from: BTreeSet::new(),
+            runs: BTreeSet::new(),
+            reads: BTreeSet::new(),
+            benches: BTreeSet::new(),
+            examples: BTreeSet::new(),
+            build_scripts: BTreeSet::new(),
+        });
+    }
+    let repo_paths: Vec<RepoPath> = paths.iter().map(|p| RepoPath::new(*p)).collect();
+    let selection = select(&ws, &repo_paths, &ChangedParts::default());
+    assert_eq!(
+        selection.runs_playwright_in_t2(),
+        expects_playwright,
+        "t2-playwright mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_pytest_attached_in_t2(),
+        expects_pytest_attached,
+        "pytest-t2-attached mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_mcp_conformance_in_t2(),
+        expects_mcp_conformance,
+        "mcp-conformance-t2 mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_docker_sinks_in_t2(),
+        expects_docker_sinks,
+        "t2-docker-sinks mismatch for {paths:?}:\n{selection}"
+    );
+    assert_eq!(
+        selection.runs_rust_browser_canary_in_t2(),
+        expects_browser_canary,
+        "rust-browser-canary mismatch for {paths:?}:\n{selection}"
     );
 }
 

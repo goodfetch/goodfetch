@@ -24,9 +24,10 @@ use super::host::{
     worktree,
 };
 use super::plan::{
-    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, gate_input,
-    hosted_fingerprint, is_gate_input_path, narrowed, plan, scoped_ancestor, unit,
+    Action, Earlier, EarnedPasses, GLOBAL_CI_FILES, GateRun, Head, Layer, LintReads, LocalAncestor,
+    MAX_AGE, Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, XTASK,
+    gate_input, hosted_fingerprint, is_gate_input_path, is_global_ci_file, narrowed, plan,
+    scoped_ancestor, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
@@ -1146,6 +1147,357 @@ fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
             "imported domain file {imported} must be registered in the narrowing map"
         );
     }
+}
+
+/// Exhaustiveness guard (`H5`, Spec H-C): every tracked file under `ci/` must
+/// be explicitly classified in `NARROWED`, `gate_narrowed::ZERO_STEP_NARROWED`,
+/// or `GLOBAL_CI_FILES`, and `GLOBAL_CI_FILES` must not overlap the narrowed
+/// maps. Also verifies `ci/fuzz-nightly.sh` is narrowed to `Step::Linux` and
+/// `XTASK` so `it_release::fuzz_nightly` still runs without busting L1.
+#[test]
+fn every_tracked_ci_file_is_classified_in_narrowing_or_global_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "ci/"])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files ci/");
+    assert!(
+        output.status.success(),
+        "git ls-files ci/ failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tracked = String::from_utf8(output.stdout).expect("utf-8 paths");
+
+    let mut unclassified = Vec::new();
+    let mut overlapping = Vec::new();
+    for line in tracked.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let repo_path = RepoPath::new(line);
+        let is_narrowed = narrowed(&repo_path).is_some();
+        let is_global = is_global_ci_file(&repo_path);
+        if !is_narrowed && !is_global {
+            unclassified.push(line.to_owned());
+        }
+        if is_narrowed && is_global {
+            overlapping.push(line.to_owned());
+        }
+    }
+    assert_eq!(
+        unclassified,
+        Vec::<String>::new(),
+        "unclassified ci/ files must be added to NARROWED, ZERO_STEP_NARROWED, or GLOBAL_CI_FILES"
+    );
+
+    for entry in GLOBAL_CI_FILES {
+        if narrowed(&RepoPath::new(*entry)).is_some() {
+            overlapping.push((*entry).to_owned());
+        }
+    }
+    assert_eq!(
+        overlapping,
+        Vec::<String>::new(),
+        "GLOBAL_CI_FILES must be disjoint from NARROWED and ZERO_STEP_NARROWED"
+    );
+
+    let fuzz = narrowed(&RepoPath::new("ci/fuzz-nightly.sh"))
+        .expect("ci/fuzz-nightly.sh must be registered in NARROWED");
+    assert_eq!(fuzz.steps, &[Step::Linux]);
+    assert_eq!(fuzz.member, Some(XTASK));
+}
+
+/// Lint guard (`H11`, Spec H-C): `ci/just/*.just` recipes must use `{{ _xtask }}`
+/// rather than hardcoding `cargo run ... --bin xtask`.
+#[test]
+fn ci_just_recipes_do_not_hardcode_cargo_run_xtask() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let just_dir = root.join("ci/just");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&just_dir).expect("read ci/just") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("just") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read just file");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with("echo ") {
+                continue;
+            }
+            if line.contains("cargo run") && line.contains("--bin xtask") {
+                offenders.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert_eq!(
+        offenders,
+        Vec::<String>::new(),
+        "ci/just/*.just must use `{{{{ _xtask }}}}` instead of hardcoding `cargo run ... --bin xtask`"
+    );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable script");
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just xtask_bin=<stub> audit` and
+/// `just xtask_bin=<stub> docs-site-build` forward `GOODFETCH_XTASK_BIN`.
+#[cfg(unix)]
+#[test]
+fn audit_and_docs_site_recipes_forward_xtask_bin() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+    std::fs::create_dir_all(temp.path().join("ci")).expect("mkdir ci");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(&stub_xtask, "#!/usr/bin/env bash\nexit 0\n");
+
+    let audit_env_log = temp.path().join("audit-env.log");
+    write_executable(
+        &temp.path().join("ci/audit.sh"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            audit_env_log.display()
+        ),
+    );
+
+    let pnpm_env_log = temp.path().join("pnpm-env.log");
+    write_executable(
+        &stub_bin.join("pnpm"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            pnpm_env_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for (recipe, log_path) in [
+        ("audit", &audit_env_log),
+        ("docs-site-build", &pnpm_env_log),
+    ] {
+        let out = std::process::Command::new("just")
+            .args([
+                "--justfile",
+                &root.join("justfile").display().to_string(),
+                "--working-directory",
+                &temp.path().display().to_string(),
+                &format!("xtask_bin={}", stub_xtask.display()),
+                recipe,
+            ])
+            .env("PATH", &path_env)
+            .env_remove("GOODFETCH_XTASK_BIN")
+            .output()
+            .expect("run just recipe");
+        assert!(
+            out.status.success(),
+            "just {recipe} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(log_path)
+                .expect("read forwarded env log")
+                .trim(),
+            stub_xtask.display().to_string(),
+            "just {recipe} must forward xtask_bin as GOODFETCH_XTASK_BIN"
+        );
+    }
+}
+
+/// Behavioral test (`H11`, Spec H-C): `website/package.json`'s `render` script
+/// executes `GOODFETCH_XTASK_BIN` directly without invoking `cargo`.
+#[cfg(unix)]
+#[test]
+fn website_render_script_executes_goodfetch_xtask_bin_without_cargo() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let xtask_log = temp.path().join("xtask.log");
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtask_log.display()
+        ),
+    );
+
+    let cargo_fail_log = temp.path().join("cargo-fail.log");
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
+            cargo_fail_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let pkg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("website/package.json"))
+            .expect("read website/package.json"),
+    )
+    .expect("parse website/package.json");
+    let render_script = pkg_json["scripts"]["render"]
+        .as_str()
+        .expect("website/package.json scripts.render");
+    let render_out = std::process::Command::new("sh")
+        .args(["-c", render_script])
+        .current_dir(root.join("website"))
+        .env("PATH", &path_env)
+        .env("GOODFETCH_XTASK_BIN", &stub_xtask)
+        .output()
+        .expect("run website render script");
+    assert!(
+        render_out.status.success(),
+        "website render script failed: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    let xtask_calls = std::fs::read_to_string(&xtask_log).expect("read xtask.log");
+    assert_eq!(xtask_calls.trim(), "docs-site render");
+    assert!(
+        !cargo_fail_log.exists(),
+        "website render must not invoke cargo when GOODFETCH_XTASK_BIN is set"
+    );
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just codegen-tests` invokes prebuilt
+/// `cargo-nextest nextest run --binaries-metadata ... --cargo-metadata ...`
+/// when both metadata env vars point to existing files, and falls back to
+/// `cargo nextest run --workspace --test it_heavy_fixtures` (never `-p xtask`)
+/// when unset.
+#[cfg(unix)]
+#[test]
+fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        "#!/usr/bin/env bash\nif [[ $1 == affected ]]; then echo 'codegen-tests=true'; fi\n",
+    );
+
+    let nextest_log = temp.path().join("cargo-nextest.log");
+    let cargo_log = temp.path().join("cargo.log");
+    write_executable(
+        &stub_bin.join("cargo-nextest"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            nextest_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            cargo_log.display()
+        ),
+    );
+
+    let bin_meta = temp.path().join("binaries-metadata.json");
+    let cargo_meta = temp.path().join("cargo-metadata.json");
+    std::fs::write(&bin_meta, "{}").expect("write bin_meta");
+    std::fs::write(&cargo_meta, "{}").expect("write cargo_meta");
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let just_args = [
+        "--justfile".to_owned(),
+        root.join("justfile").display().to_string(),
+        "--working-directory".to_owned(),
+        root.display().to_string(),
+        format!("xtask_bin={}", stub_xtask.display()),
+        "codegen-tests".to_owned(),
+        "--local".to_owned(),
+    ];
+
+    // 1. Prebuilt metadata path
+    let prebuilt = std::process::Command::new("just")
+        .args(&just_args)
+        .env("PATH", &path_env)
+        .env(
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+            &bin_meta,
+        )
+        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", &cargo_meta)
+        .output()
+        .expect("run just codegen-tests prebuilt");
+    assert!(
+        prebuilt.status.success(),
+        "prebuilt codegen-tests failed: {}",
+        String::from_utf8_lossy(&prebuilt.stderr)
+    );
+    let nextest_args = std::fs::read_to_string(&nextest_log).expect("read cargo-nextest.log");
+    assert!(
+        nextest_args.contains("--binaries-metadata")
+            && nextest_args.contains("--cargo-metadata")
+            && nextest_args.contains("binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)"),
+        "expected prebuilt cargo-nextest invocation, got: {nextest_args}"
+    );
+    let prebuilt_cargo_args = std::fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        !prebuilt_cargo_args.contains("nextest"),
+        "cargo nextest must not run with prebuilt meta, got: {prebuilt_cargo_args}"
+    );
+
+    // 2. Fallback path (metadata unset)
+    std::fs::remove_file(&nextest_log).expect("clear nextest log");
+    let _ = std::fs::remove_file(&cargo_log);
+    let fallback = std::process::Command::new("just")
+        .args(&just_args)
+        .env("PATH", &path_env)
+        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA")
+        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA")
+        .output()
+        .expect("run just codegen-tests fallback");
+    assert!(
+        fallback.status.success(),
+        "fallback codegen-tests failed: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let cargo_args = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_args.contains("nextest run --workspace --test it_heavy_fixtures")
+            && !cargo_args.contains("-p xtask"),
+        "fallback must keep --workspace --test it_heavy_fixtures, got: {cargo_args}"
+    );
+    assert!(
+        !nextest_log.exists(),
+        "cargo-nextest must not run when metadata is unset"
+    );
 }
 
 /// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):
@@ -3189,6 +3541,7 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
         "tlc",
         "miri",
         "loom",
+        "docs-samples-changed",
         "t2-suite",
         "stress",
         "smoke-journeys",
@@ -4253,8 +4606,9 @@ fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_a
     assert!(t2_names.contains(&"docs-site-build"));
     assert!(t2_names.contains(&"docs-site-links"));
     assert!(t2_names.contains(&"docs-site-axe"));
-    assert!(!t2_names.contains(&"docs-samples-changed"));
+    assert!(t2_names.contains(&"docs-samples-changed"));
     assert!(!t2_names.contains(&"lint-documents"));
+    assert_eq!(Step::T2Suite.covered_by(), Some(Step::PreMerge));
 
     let all_names: Vec<&str> = entries(Form::All).iter().map(|entry| entry.name).collect();
     assert!(all_names.contains(&"docs-site-build"));

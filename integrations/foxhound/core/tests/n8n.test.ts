@@ -66,7 +66,7 @@ function signStandardWebhookV1(
 describe("@goodfetch/n8n-nodes-foxhound", () => {
   test(
     "passes official strict n8n-node lint with zero errors and zero warnings (zero runtime deps, verified-node cloud rules)",
-    { tags: ["story:11-1139"] },
+    { tags: ["hermetic", "story:11-1139"] },
     () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -129,7 +129,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
 
   test(
     "maps every Error code in Foxhound's catalog to a NodeOperationError with code, group, and fix",
-    { tags: ["story:11-1139"] },
+    { tags: ["hermetic", "story:11-1139"] },
     () => {
       const catalog = readJson(
         join(REPO_ROOT, "crates", "goodfetch-protocol", "generated", "foxhound.json"),
@@ -170,7 +170,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
 
   test(
     "parses refused token, protocol version, and range paging helpers without fake HTTP listeners",
-    { tags: ["story:11-1139", "story:11-1145"] },
+    { tags: ["hermetic", "story:11-1139", "story:11-1145"] },
     () => {
       const tokenErr = parseRpcErrorResponse(
         {
@@ -241,7 +241,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
 
   test(
     "notification trigger webhook fails closed without stored secret, verifies HMAC, and deduplicates",
-    { tags: ["story:11-1139", "integration:n8n/notification"] },
+    { tags: ["hermetic", "story:11-1139", "integration:n8n/notification"] },
     async () => {
       const trigger = new GoodfetchFoxhoundTrigger();
       const fakeSecret = `whsec_${Buffer.alloc(32, 0x42).toString("base64")}`;
@@ -319,7 +319,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
 
   test(
     "new-records trigger changes no engine configuration, verifies thin-webhook signatures fail-closed, and deduplicates on (run_id, dataset, from) across resumes",
-    { tags: ["story:11-1140", "integration:n8n/new-records"] },
+    { tags: ["hermetic", "story:11-1140", "integration:n8n/new-records"] },
     async () => {
       const trigger = new GoodfetchFoxhoundNewRecordsTrigger();
       // Static webhook trigger: no remote subscribe/unsubscribe hook methods (changes no engine config).

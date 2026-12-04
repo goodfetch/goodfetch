@@ -46,7 +46,7 @@ use goodfetch_engine::transport::{
 };
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
+use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs, TestEnv};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -226,6 +226,7 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
 /// Covers: operation:cdp_endpoint.close
 #[test]
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
+    let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
@@ -704,6 +705,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
 /// Covers: operation:cdp_endpoint.close
 #[test]
 fn re_lend_immediately_after_websocket_close_succeeds() {
+    let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");

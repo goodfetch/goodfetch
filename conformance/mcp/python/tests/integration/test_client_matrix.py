@@ -82,12 +82,21 @@ def test_python_mcp_matrix_cell(
 ) -> None:
     """Every Python client matrix cell passes against `goodfetch-collie mcp`."""
     # ADR 0070 (#1369): Pre-merge runs the newest revision on TS v2 only; Release
-    # runs every cell on Linux and the stdio cells on every OS. Resolve fixtures
-    # lazily so skipped cells do not spawn TestEnv + ProvingGround subprocesses.
-    if os.environ.get("GOODFETCH_TEST_SUITE") == "pre-merge":
-        return
+    # and T3 (`GOODFETCH_MCP_MATRIX_FULL=1`) run every cell on Linux and the
+    # stdio cells on every OS. Resolve fixtures lazily so skipped cells do not
+    # spawn TestEnv + ProvingGround subprocesses.
+    full_matrix = (
+        os.environ.get("GOODFETCH_TEST_SUITE") == "release"
+        or os.environ.get("GOODFETCH_MCP_MATRIX_FULL") == "1"
+    )
+    if not full_matrix and os.environ.get("GOODFETCH_TEST_SUITE") == "pre-merge":
+        pytest.skip(
+            "Python MCP matrix runs in release or with GOODFETCH_MCP_MATRIX_FULL=1"
+        )
     if sys.platform != "linux" and transport != "stdio":
-        return
+        pytest.skip(
+            f"HTTP MCP client matrix runs on Linux only (platform={sys.platform})"
+        )
     test_env = cast("TestEnv", request.getfixturevalue("test_env"))
     proving_ground = cast("ProvingGround", request.getfixturevalue("proving_ground"))
     cell = MatrixCell(client="python", transport=transport, revision=revision)

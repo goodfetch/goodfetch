@@ -119,7 +119,7 @@ fn accept_question() -> String {
 /// its answers, kept by a no, accepted by a yes, and leaves the list, on the
 /// engine the flags choose.
 ///
-/// Covers: story:12-139, story:12-23, story:12-32, command:needs-you.answer
+/// Covers: story:12-139, story:12-23, story:12-32, command:needs-you.answer, story:12-28
 #[rstest::rstest]
 #[case::attached(On::Attached)]
 #[case::daemon(On::Daemon)]
@@ -329,7 +329,7 @@ fn a_person_raises_the_limit_that_stopped_a_run_from_the_list() {
 /// A Run stopped by storage is listed with the space to free, and leaves
 /// the list when the person dismisses it.
 ///
-/// Covers: story:12-139, story:12-32
+/// Covers: story:12-139, story:12-32, story:12-25
 #[test]
 fn a_person_dismisses_a_run_stopped_by_storage_from_the_list() {
     let env = TestEnv::new();

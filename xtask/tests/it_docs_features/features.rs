@@ -556,16 +556,46 @@ fn check_of_some_packages_reports_their_findings_alone(
 }
 
 #[test]
-fn check_without_listings_notes_a_feature_only_a_runner_listing_declares() {
+fn check_without_listings_fails_on_a_generated_feature_no_file_declares() {
     let workspace = Workspace::from_fixture("features");
 
     let outcome = workspace.xtask(&["features", "check"]);
 
-    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
     assert_eq!(
-        outcome.notes(),
-        vec![finding("untested", "event:sample.crawled")]
+        outcome.findings(),
+        vec![finding("untested", "event:sample.crawled")],
+        "{}",
+        outcome.stdout
     );
+    assert_eq!(outcome.notes(), vec![], "{}", outcome.stdout);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+}
+
+#[test]
+fn check_without_listings_reads_static_ts_playwright_and_pytest_declarations() {
+    let workspace = Workspace::from_fixture("features");
+    workspace.write(
+        "packages/web/tests/crawl.spec.ts",
+        br#"test("crawls", { annotation: { type: "covers", description: "event:sample.crawled" } }, () => {});"#,
+    );
+    workspace.edit(
+        "crates/sample/tests/unit/main.rs",
+        "/// Covers: operation:sample.crawl\n",
+        "",
+    );
+    workspace.write(
+        "packages/web/tests/crawl.test.ts",
+        br#"test("crawls", { tags: ["operation:sample.crawl"] }, () => {});"#,
+    );
+    workspace.write(
+        "python/sample/tests/test_echo.py",
+        b"@pytest.mark.covers(\"event:sample.echoed\")\ndef test_echo(): pass\n",
+    );
+
+    let outcome = workspace.xtask(&["features", "check"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert_eq!(outcome.notes(), vec![], "{}", outcome.stdout);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }
 

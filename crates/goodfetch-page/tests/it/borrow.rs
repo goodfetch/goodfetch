@@ -15,7 +15,7 @@
 //! - Secret placeholders raise `secret_input_refused`, results are marked
 //!   `unguarded`, and `session.save_identity` raises `session_not_savable`.
 //!
-//! Covers: story:5-70, operation:run.borrow, error:borrow_requires_cdp, error:secret_input_refused, error:session_not_savable
+//! Covers: story:5-70, operation:run.borrow
 #![expect(
     clippy::disallowed_methods,
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"

@@ -223,7 +223,7 @@ fn pending_erasure_count(lead: &TestEnv) -> i64 {
 /// Secret canary search over every Group member's cache bodies and index finds
 /// none (ADRs 0046 and 0055, issue 821).
 ///
-/// Covers: story:6-45
+/// Covers: story:6-45, command:cache.stats
 #[test]
 fn three_group_member_erasure_broadcast_clears_every_group_members_cache_and_canaries() {
     let lead = TestEnv::new();

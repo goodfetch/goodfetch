@@ -103,7 +103,7 @@ release-ci cells="all" commit="":
     # none passes unnoticed.
     [[ -n "$commit" ]] || commit=$(gh run view "$run" --json headSha --jq .headSha)
     echo "Commit $commit across its dispatches:"
-    GITHUB_TOKEN=$(gh auth token) cargo run --quiet --bin xtask -- release-suite verdict \
+    GITHUB_TOKEN=$(gh auth token) {{ _xtask }} release-suite verdict \
       --repository "$repository" --commit "$commit" && echo "Every cell is green on $commit." || true
     exit "$status"
 
@@ -141,7 +141,7 @@ musl-toolchain:
 # versions.json: the current build alone while nothing is released (ADR 0066).
 # Downloads before the outbound-traffic deny; a second run uses the kept set.
 artifacts:
-    cargo run --quiet --bin xtask -- artifacts fetch
+    {{ _xtask }} artifacts fetch
 
 # The cache-warming job's build (ADRs 0061 and 0071): the pull-request tier's
 # dependencies, tests and benchmark targets with its profiles, run by nothing:
@@ -157,7 +157,7 @@ warm:
     cargo nextest run --workspace --profile ci --cargo-profile ci-test --no-run
     {{ just_executable() }} _test-tools
     GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json" \
-      cargo run --quiet --bin xtask -- stress listings --cargo-profile ci-test \
+      {{ _xtask }} stress listings --cargo-profile ci-test \
       --out "$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/stress-listings"
     {{ just_executable() }} build ci
     cargo bench --workspace --no-run
@@ -193,13 +193,13 @@ reports store milestone="M1":
     out="$store/reports/$day"
     rm -rf "$out"
     mkdir -p "$out"
-    cargo run --quiet --locked --bin xtask -- journeys listings --out target/journey-listings \
+    {{ _xtask }} journeys listings --out target/journey-listings \
       --cargo-profile {{ test_profile }}
-    cargo run --quiet --locked --bin xtask -- features report --milestone "{{ milestone }}" \
+    {{ _xtask }} features report --milestone "{{ milestone }}" \
       --store "$store" --listings target/journey-listings --out "$out/features" >"$out/features.txt"
-    cargo run --quiet --locked --bin xtask -- journeys report --store "$store" \
+    {{ _xtask }} journeys report --store "$store" \
       --listings target/journey-listings --out "$out/journeys" >"$out/journeys.md"
-    cargo run --quiet --locked --bin xtask -- journeys report --owner-test "{{ milestone }}" \
+    {{ _xtask }} journeys report --owner-test "{{ milestone }}" \
       >"$out/journeys/journeys-to-try.md"
     {{ just_executable() }} leaks "$out"
     cat "$out/features.txt"

@@ -140,3 +140,306 @@ fn fetch_fails_on_a_commit_the_repository_lacks() {
         (1, vec![finding("missing-commit", "rustsec")], None)
     );
 }
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable script");
+}
+
+#[cfg(unix)]
+fn setup_audit_fixture(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    std::fs::create_dir_all(root.join("ci")).expect("mkdir ci");
+    std::fs::copy(repo_root.join("ci/audit.sh"), root.join("ci/audit.sh")).expect("copy audit.sh");
+    std::fs::set_permissions(
+        root.join("ci/audit.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod audit.sh");
+    write_executable(
+        &root.join("ci/tool.sh"),
+        "#!/usr/bin/env bash\nshift\nexec \"$@\"\n",
+    );
+    std::fs::create_dir_all(root.join("target/advisories/osv")).expect("mkdir osv");
+    std::fs::write(root.join("target/advisories/osv/npm.zip"), b"zip").expect("write npm.zip");
+    std::fs::write(root.join("target/advisories/osv/PyPI.zip"), b"zip").expect("write PyPI.zip");
+    std::fs::write(root.join("deny.toml"), b"").expect("write deny.toml");
+}
+
+/// Verifies `ci/audit.sh each` (`H12e`, Spec H-C):
+/// 1. Multiple `rust=...` targets execute sequentially inside one background
+///    subshell so `cargo-deny` never contends on the shared RustSec DB lock.
+/// 2. OSV lockfiles without a sibling `osv-scanner.toml` are batched into a
+///    single `osv-scanner scan source --offline -L ...` invocation.
+/// 3. Any OSV lockfile with a sibling `osv-scanner.toml` runs in its own
+///    isolated `osv-scanner` invocation so its exceptions stay scoped to it.
+#[cfg(unix)]
+#[test]
+fn audit_each_serializes_rust_and_batches_only_osv_without_sibling_config() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    setup_audit_fixture(root);
+
+    for dir in ["pkg-a", "pkg-b", "plain-npm", "plain-py", "scoped-py"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+    }
+    for dir in ["pkg-a", "pkg-b"] {
+        std::fs::write(
+            root.join(dir).join("Cargo.toml"),
+            b"[package]\nname=\"p\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(root.join(dir).join("Cargo.lock"), b"").expect("write Cargo.lock");
+    }
+    let plain_npm = root.join("plain-npm/pnpm-lock.yaml");
+    let plain_py = root.join("plain-py/uv.lock");
+    let scoped_py = root.join("scoped-py/uv.lock");
+    std::fs::write(&plain_npm, b"").expect("write pnpm-lock.yaml");
+    std::fs::write(&plain_py, b"").expect("write plain uv.lock");
+    std::fs::write(&scoped_py, b"").expect("write scoped uv.lock");
+    std::fs::write(root.join("scoped-py/osv-scanner.toml"), b"").expect("write osv-scanner.toml");
+
+    let stub_bin = root.join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+    let rust_lock_dir = root.join("cargo-deny.lockdir");
+    let cargo_log = root.join("cargo.log");
+    let osv_log = root.join("osv.log");
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\n\
+             if [[ $1 == deny ]]; then\n\
+               mkdir \"{lock}\" || {{ echo 'CONCURRENT cargo-deny DETECTED' >&2; exit 99; }}\n\
+               sleep 0.15\n\
+               rmdir \"{lock}\"\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> \"{log}\"\n",
+            lock = rust_lock_dir.display(),
+            log = cargo_log.display(),
+        ),
+    );
+    write_executable(
+        &stub_bin.join("osv-scanner"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            osv_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(root.join("ci/audit.sh"))
+        .args([
+            "each",
+            &format!("rust={}", root.join("pkg-a/Cargo.toml").display()),
+            &format!("rust={}", root.join("pkg-b/Cargo.toml").display()),
+            &format!("npm={}", plain_npm.display()),
+            &format!("python={}", plain_py.display()),
+            &format!("python={}", scoped_py.display()),
+        ])
+        .env("PATH", &path_env)
+        .env("GOODFETCH_ADVISORIES_FETCHED", "1")
+        .output()
+        .expect("run ci/audit.sh each");
+    assert!(
+        output.status.success(),
+        "ci/audit.sh each failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let cargo_calls = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_calls.contains(&root.join("pkg-a/Cargo.toml").display().to_string())
+            && cargo_calls.contains(&root.join("pkg-b/Cargo.toml").display().to_string()),
+        "both rust manifests must be audited sequentially: {cargo_calls}"
+    );
+    let osv_calls: Vec<String> = std::fs::read_to_string(&osv_log)
+        .expect("read osv.log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        osv_calls.len(),
+        2,
+        "expected 1 batch + 1 isolated osv call: {osv_calls:?}"
+    );
+
+    let batch_call = osv_calls
+        .iter()
+        .find(|line| line.contains(&format!("-L {}", plain_npm.display())))
+        .expect("batched osv-scanner call");
+    assert!(batch_call.contains(&format!("-L {}", plain_py.display())));
+    assert!(!batch_call.contains(&scoped_py.display().to_string()));
+
+    let isolated_call = osv_calls
+        .iter()
+        .find(|line| line.contains(&scoped_py.display().to_string()))
+        .expect("isolated osv-scanner call for scoped-py");
+    assert!(!isolated_call.contains(&plain_npm.display().to_string()));
+    assert!(!isolated_call.contains(&plain_py.display().to_string()));
+}
+
+/// Verifies `ci/audit.sh` honors `GOODFETCH_XTASK_BIN` in `fetch()` (`H11`).
+#[cfg(unix)]
+#[test]
+fn audit_fetch_honors_goodfetch_xtask_bin() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    setup_audit_fixture(root);
+    std::fs::write(root.join("pnpm-lock.yaml"), b"").expect("write pnpm-lock.yaml");
+
+    let stub_bin = root.join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+    let xtask_log = root.join("xtask.log");
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtask_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("osv-scanner"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(root.join("ci/audit.sh"))
+        .args(["npm"])
+        .env("PATH", &path_env)
+        .env("GOODFETCH_XTASK_BIN", &stub_xtask)
+        .env_remove("GOODFETCH_ADVISORIES_FETCHED")
+        .output()
+        .expect("run ci/audit.sh npm");
+    assert!(
+        output.status.success(),
+        "ci/audit.sh npm failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let xtask_calls = std::fs::read_to_string(&xtask_log).expect("read xtask.log");
+    assert_eq!(xtask_calls.trim(), "advisories fetch");
+}
+
+/// Verifies `ci/audit.sh each` propagates failures cleanly (`H12e`, Spec H-C):
+/// 1. When one Rust target fails, `each` exits non-zero, names the failed
+///    target, and still runs the sibling Rust target.
+/// 2. When `osv-batch` fails, `each` exits non-zero and names `osv-batch`.
+#[cfg(unix)]
+#[test]
+fn audit_each_propagates_rust_and_osv_batch_failures() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    setup_audit_fixture(root);
+
+    for dir in ["pkg-a", "pkg-b", "plain-npm"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+    }
+    for dir in ["pkg-a", "pkg-b"] {
+        std::fs::write(
+            root.join(dir).join("Cargo.toml"),
+            b"[package]\nname=\"p\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(root.join(dir).join("Cargo.lock"), b"").expect("write Cargo.lock");
+    }
+    let plain_npm = root.join("plain-npm/pnpm-lock.yaml");
+    std::fs::write(&plain_npm, b"").expect("write pnpm-lock.yaml");
+
+    let stub_bin = root.join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+    let cargo_log = root.join("cargo.log");
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             if [[ \"$*\" == *\"pkg-a\"* ]]; then exit 42; fi\n\
+             exit 0\n",
+            log = cargo_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("osv-scanner"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Rust failure: exits non-zero, names pkg-a, still runs pkg-b
+    let rust_fail = Command::new(root.join("ci/audit.sh"))
+        .args([
+            "each",
+            &format!("rust={}", root.join("pkg-a/Cargo.toml").display()),
+            &format!("rust={}", root.join("pkg-b/Cargo.toml").display()),
+            &format!("npm={}", plain_npm.display()),
+        ])
+        .env("PATH", &path_env)
+        .env("GOODFETCH_ADVISORIES_FETCHED", "1")
+        .output()
+        .expect("run ci/audit.sh each with rust failure");
+    assert!(
+        !rust_fail.status.success(),
+        "expected non-zero exit on rust failure"
+    );
+    let rust_stderr = String::from_utf8_lossy(&rust_fail.stderr);
+    assert!(
+        rust_stderr.contains("pkg-a/Cargo.toml"),
+        "expected stderr to name failed rust target, got:\n{rust_stderr}"
+    );
+    let cargo_calls = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_calls.contains(&root.join("pkg-b/Cargo.toml").display().to_string()),
+        "expected sibling rust target pkg-b to still run after pkg-a failed:\n{cargo_calls}"
+    );
+
+    // 2. osv-batch failure: exits non-zero and names osv-batch
+    write_executable(&stub_bin.join("cargo"), "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(
+        &stub_bin.join("osv-scanner"),
+        "#!/usr/bin/env bash\necho 'advisory found'\nexit 17\n",
+    );
+    let osv_fail = Command::new(root.join("ci/audit.sh"))
+        .args([
+            "each",
+            &format!("rust={}", root.join("pkg-b/Cargo.toml").display()),
+            &format!("npm={}", plain_npm.display()),
+        ])
+        .env("PATH", &path_env)
+        .env("GOODFETCH_ADVISORIES_FETCHED", "1")
+        .output()
+        .expect("run ci/audit.sh each with osv-batch failure");
+    assert!(
+        !osv_fail.status.success(),
+        "expected non-zero exit on osv-batch failure"
+    );
+    let osv_stderr = String::from_utf8_lossy(&osv_fail.stderr);
+    assert!(
+        osv_stderr.contains("osv-batch (exit 17)"),
+        "expected stderr to name osv-batch (exit 17), got:\n{osv_stderr}"
+    );
+}

@@ -525,6 +525,8 @@ fn t3_base_spec(kind: SubblockKind, nextest_profile: Option<&str>) -> SubblockSp
         nextest_profile: nextest_profile.map(str::to_owned),
         cargo_profile: None,
         vitest_t2_tags_filter: None,
+        pytest_t2_attached: true,
+        mcp_conformance_t2: true,
         docs_samples_expected_products: None,
         docs_axe_separate: None,
         docs_links_separate: None,

@@ -186,8 +186,6 @@ fn real_engine(handler_pages: impl HandlerPages + 'static) -> Engine {
 /// Covers: operation:page.new_cdp_session
 /// Covers: operation:cdp_session.send
 /// Covers: operation:cdp_session.close
-/// Covers: operation:cdp_session.on
-/// Covers: event:cdp_session.event
 #[test]
 fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blocks_secrets() {
     let env = TestEnv::new();

@@ -248,6 +248,7 @@ fn the_kennels_job_follows_what_its_workspace_builds_on_and_runs(
     assert_eq!(value(&outcome, "jobs").contains(r#""kennel""#), selected);
 }
 
+/// Covers: story:1-64
 #[test]
 fn base_and_head_mode_ignores_what_the_base_changed_since_the_merge_base() {
     let workspace = repository();
@@ -309,6 +310,8 @@ fn local_mode_gives_the_same_selection_as_the_base_and_head_mode() {
 
 /// A ticket's working tree against the integration branch it goes into: what
 /// that branch already holds is not the ticket's change.
+///
+/// Covers: story:1-64
 #[test]
 fn local_mode_since_a_branch_reads_the_working_tree_against_its_merge_base() {
     let workspace = repository();
@@ -324,8 +327,12 @@ fn local_mode_since_a_branch_reads_the_working_tree_against_its_merge_base() {
     let against_main = workspace.xtask(&["affected", "--local"]);
 
     assert_eq!(
-        (value(&since, "crates"), value(&since, "gate")),
-        (String::new(), "docs".to_owned())
+        (
+            value(&since, "crates"),
+            value(&since, "gate"),
+            value(&since, "jobs"),
+        ),
+        (String::new(), "docs".to_owned(), r#"["docs"]"#.to_owned(),)
     );
     assert_eq!(
         (value(&against_main, "crates"), value(&against_main, "gate")),
@@ -708,4 +715,36 @@ fn dev_just_edit_routes_to_quick_unless_read_by_a_test() {
     let formal = formal_ws.xtask(&["affected", "--base", "main", "--head", "change"]);
     assert_eq!(formal.code, 0, "{}", formal.stderr);
     assert_eq!(value(&formal, "gate"), "full", "{}", formal.stdout);
+}
+
+/// A change to shared code depended on by every Sink selects every Sink's
+/// suite and the `sinks` job.
+///
+/// Covers: story:1-53
+#[test]
+fn a_shared_sink_change_selects_every_sink_suite() {
+    let workspace = repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "crates/foxhound/sinks/goodfetch-sink-pg/Cargo.toml",
+        b"[package]\nname = \"goodfetch-sink-pg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ngoodfetch-engine = { path = \"../../../goodfetch-engine\" }\n",
+    );
+    workspace.write(
+        "crates/foxhound/sinks/goodfetch-sink-pg/src/main.rs",
+        b"fn main() {}\n",
+    );
+    commit_all(&workspace, "Add second sink");
+    workspace.git(&["switch", "--quiet", "change"]);
+    workspace.git(&["merge", "--no-edit", "main"]);
+    workspace.write("crates/goodfetch-engine/src/lib.rs", b"//! Shared.\n");
+    commit_all(&workspace, "Change shared crate");
+
+    let outcome = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        value(&outcome, "sinks"),
+        "goodfetch-sink-pg goodfetch-sink-s3",
+        "{}",
+        outcome.stdout
+    );
 }

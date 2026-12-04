@@ -16,6 +16,10 @@
 //! Each crawl's Label samples one request (`fetch.sample.count: 1`) on a
 //! page the tiers serve alike, so its later requests run on `http` under
 //! `auto`, not as samples, whose browser run would hide the move.
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -778,7 +782,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
 /// Frontier nothing: pending pages on the Label are not merged on the
 /// discarded lesson (issue 1775).
 ///
-/// Covers: story:6-216, setting:fetch.tier
+/// Covers: story:6-216, setting:fetch.tier, setting:run_state.batch.per_attempt
 #[test]
 fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     let env = TestEnv::new();
@@ -877,5 +881,62 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
             false,
         ),
         "handled_by={handled_by:?}, rules={rules:?}"
+    );
+}
+
+/// Covers: story:8-240
+#[rstest::rstest]
+#[case::base_trial_due(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+#[case::base_trial_passed(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::base_trial_blocked(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::escalated_trial_passed(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::escalated_trial_blocked(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::trialing_trial_due(
+    goodfetch_session_pool::escalation::State::Trialing,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+fn refused_escalation_transitions_return_internal_error_naming_escalation_state_and_event(
+    #[case] state: goodfetch_session_pool::escalation::State,
+    #[case] event: goodfetch_session_pool::escalation::Event,
+) {
+    use goodfetch_session_pool::escalation::{OBJECT, TierPosition, apply, refusal_error};
+
+    let invalid = apply(
+        state,
+        event,
+        TierPosition {
+            has_higher_kind: true,
+            below_is_lowest: true,
+        },
+    )
+    .unwrap_err();
+    let error = refusal_error(invalid);
+    assert_eq!(error.code(), "internal");
+    let details = error.details().unwrap();
+    assert_eq!(details.get("object"), Some(&json!(OBJECT)), "{details:?}");
+    assert_eq!(
+        details.get("state"),
+        Some(&json!(state.as_str())),
+        "{details:?}"
+    );
+    assert_eq!(
+        details.get("event"),
+        Some(&json!(event.as_str())),
+        "{details:?}"
     );
 }

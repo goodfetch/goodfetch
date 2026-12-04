@@ -103,6 +103,8 @@ impl CleanHeadCache {
                     "GOODFETCH_TEST_SUITE",
                     "GOODFETCH_DOCS_SAMPLES_DIR",
                     "GOODFETCH_DOCS_SAMPLES_FILTER",
+                    "GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS",
+                    "GOODFETCH_T2_SKIP_MCP_CONFORMANCE",
                 ] {
                     let val = resolve_env(options, var);
                     hash_opt_field(&mut hasher, var, val.as_deref());
@@ -449,5 +451,45 @@ mod tests {
             status.trim().is_empty(),
             "writing listing cache must never dirty a synthetic repo without .gitignore:\n{status}"
         );
+    }
+
+    #[test]
+    fn vitest_cache_key_separates_t2_exclusion_env_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_without_gitignore(root);
+        let cache = CleanHeadCache::probe(root).expect("clean repo probes cache");
+
+        let base_opts = ListingOptions {
+            test_suite: Some("pre-merge"),
+            ..ListingOptions::default()
+        };
+        let t2_excl_opts = ListingOptions {
+            test_suite: Some("pre-merge"),
+            extra_env: &[("GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS", "1")],
+            ..ListingOptions::default()
+        };
+        let t2_skip_mcp_opts = ListingOptions {
+            test_suite: Some("pre-merge"),
+            extra_env: &[
+                ("GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS", "1"),
+                ("GOODFETCH_T2_SKIP_MCP_CONFORMANCE", "1"),
+            ],
+            ..ListingOptions::default()
+        };
+
+        let k_base = cache.key(Runner::Vitest, &base_opts);
+        let k_excl = cache.key(Runner::Vitest, &t2_excl_opts);
+        let k_skip_mcp = cache.key(Runner::Vitest, &t2_skip_mcp_opts);
+
+        assert_ne!(
+            k_base, k_excl,
+            "GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS must separate Vitest cache keys"
+        );
+        assert_ne!(
+            k_excl, k_skip_mcp,
+            "GOODFETCH_T2_SKIP_MCP_CONFORMANCE must separate Vitest cache keys"
+        );
+        assert_ne!(k_base, k_skip_mcp);
     }
 }

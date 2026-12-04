@@ -55,9 +55,9 @@ use goodfetch_confinement::windows::broker::{
     pipe_sddl_for_user_sid,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED,
-    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, MAX_PATH,
+    CloseHandle, DuplicateHandle, E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_PIPE_CONNECTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, FALSE, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, MAX_PATH,
 };
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
@@ -176,7 +176,9 @@ impl Win32WfpStore {
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::Wfp`] if `FwpmEngineOpen0` fails.
+    /// Returns [`BackendError::WfpAccessDenied`] when the caller lacks WFP
+    /// permission (`ERROR_ACCESS_DENIED` / `E_ACCESSDENIED`), or
+    /// [`BackendError::Wfp`] for any other `FwpmEngineOpen0` failure.
     pub fn open() -> Result<Self, BackendError> {
         let mut engine: HANDLE = ptr::null_mut();
         // SAFETY: opens local WFP Base Filtering Engine session with default
@@ -191,6 +193,11 @@ impl Win32WfpStore {
             )
         };
         if status != 0 || engine.is_null() {
+            if status == ERROR_ACCESS_DENIED || status == E_ACCESSDENIED.cast_unsigned() {
+                return Err(BackendError::WfpAccessDenied(format!(
+                    "FwpmEngineOpen0 failed: 0x{status:08x}"
+                )));
+            }
             return Err(BackendError::Wfp(format!(
                 "FwpmEngineOpen0 failed: 0x{status:08x}"
             )));

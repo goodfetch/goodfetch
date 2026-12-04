@@ -144,7 +144,7 @@ _gate-run *args:
     if [[ -x "$xtask_bin" ]]; then
       exec "$xtask_bin" gate run "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate run "$@"
+    exec {{ _xtask }} gate run "$@"
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
@@ -234,7 +234,7 @@ _gate-docs-axe *args:
     if [[ -n "$xtask_bin" ]]; then
       exec "$xtask_bin" gate docs-axe "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate docs-axe "$@"
+    exec {{ _xtask }} gate docs-axe "$@"
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in
@@ -262,7 +262,7 @@ _quick-record by head base form status:
     set -euo pipefail
     variables=$(ci/gate-variables.sh)
     zizmor_token="${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}"
-    cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
+    {{ _xtask }} gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 
@@ -298,7 +298,7 @@ test-health run ref="origin/main":
 # counted earned passes, on whichever tree. The full run's record is in the
 # gate's records (ci/gate-records.sh), which the backstop names its own.
 _gate-compare full runs since="":
-    cargo run --quiet --locked --bin xtask -- gate compare --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate compare --records "$(ci/gate-records.sh)" \
       --runs "{{ runs }}" --full {{ full }} {{ if since == "" { "" } else { "--since " + since } }}
 
 # The duplicate-run check (ADR 0135's amendment of 2026-11-22): fails, naming
@@ -308,7 +308,7 @@ _gate-compare full runs since="":
 # downloaded, adds their runs, so a unit the gate ran after a
 # hosted job had run it green is found too (spec #3373).
 duplicate-runs hosted="":
-    cargo run --quiet --locked --bin xtask -- gate duplicates --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate duplicates --records "$(ci/gate-records.sh)" \
       {{ if hosted == "" { "" } else { "--hosted-records " + quote(hosted) } }}
 
 # Starts and checks the real OS services the tests use (ci/os-services.sh),

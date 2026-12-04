@@ -221,7 +221,7 @@ fn config_explain_site_preferences_shows_the_layer_that_set_purpose() {
 /// `politeness_weakened` Audit log entry, a `weakened` item in its Run report,
 /// and one warning; `shared` writes none (positive control; ticket 643).
 ///
-/// Covers: story:4-79, setting:politeness.sharing
+/// Covers: story:4-79, setting:politeness.sharing, story:3-92
 #[rstest]
 #[case::per_daemon("per_daemon")]
 #[case::run("run")]

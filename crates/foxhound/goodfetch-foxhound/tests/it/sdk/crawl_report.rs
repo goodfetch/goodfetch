@@ -240,7 +240,7 @@ fn a_crawl_whose_cap_refused_a_url_is_unverified_naming_the_setting() {
 /// idle; `stop` then stops it with a Checkpoint, its report `stopped`,
 /// and its serve returns. The start carries its own tags and Limits.
 ///
-/// Covers: story:11-1080, story:11-1082, operation:run.stop, operation:run.progress, setting:crawl.keep_alive
+/// Covers: story:11-1080, story:11-1082, story:3-153, operation:run.stop, operation:run.progress, setting:crawl.keep_alive
 #[test]
 fn stop_stops_an_idle_keep_alive_crawl_with_a_checkpoint() {
     let env = TestEnv::new();
@@ -318,7 +318,7 @@ fn stop_stops_an_idle_keep_alive_crawl_with_a_checkpoint() {
 /// fails `deadline_exceeded` and ends only its own wait: the crawl goes
 /// on, and a `finish` after the handler returns answers it `finished`.
 ///
-/// Covers: story:11-1082, operation:run.finish
+/// Covers: story:11-1082, story:3-153, operation:run.finish
 #[test]
 fn a_finish_whose_timeout_passes_ends_only_its_wait() {
     let env = TestEnv::new();
@@ -363,7 +363,7 @@ fn a_finish_whose_timeout_passes_ends_only_its_wait() {
 /// A crawl whose Run failed: its `finish` and its `stop` fail with the
 /// error that failed it.
 ///
-/// Covers: story:11-1082, operation:run.finish, operation:run.stop
+/// Covers: story:11-1082, story:3-153, operation:run.finish, operation:run.stop
 #[test]
 fn a_failed_crawl_makes_finish_and_stop_fail_with_its_error() {
     let env = TestEnv::new();

@@ -314,7 +314,7 @@ mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz"
 # `cmin` its new corpus; what it writes there stays the job user's to read
 # and remove. Inherited ACLs reach what each night adds below them.
 if [[ -n $fuzz_user ]]; then
-  grants=("$night" "$logs/corpus" "$worktree/target/fuzz")
+  grants=("$night" "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz")
   while IFS= read -r manifest; do grants+=("$(dirname "$manifest")"); done < <(
     git ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml'
   )

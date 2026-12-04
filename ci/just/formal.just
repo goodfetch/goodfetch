@@ -173,46 +173,59 @@ simulation:
     nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
     echo "Running ${#seeds[@]} simulation seeds (${sim_jobs} concurrent, ${per_seed_threads} test threads/seed)"
     total=${#seeds[@]}
-    for ((offset = 0; offset < total; offset += sim_jobs)); do
-      batch_pids=()
-      batch_seeds=()
-      batch_logs=()
-      for ((slot = 0; slot < sim_jobs && offset + slot < total; slot++)); do
-        idx=$((offset + slot + 1))
-        seed="${seeds[$((offset + slot))]}"
-        seed_traces="$traces/seed-$seed"
-        seed_log="$sim_logs_dir/seed-$seed.log"
-        seed_nextest_cfg="$sim_meta_dir/nextest-seed-$seed.toml"
-        mkdir -p "$seed_traces"
-        cp .config/nextest.toml "$seed_nextest_cfg"
-        printf '\n[profile.simulation-seed-%s.junit]\npath = "junit.xml"\n' "$seed" >> "$seed_nextest_cfg"
-        (
-          echo "The Simulation from seed $seed ($idx of $total):"
-          GOODFETCH_TEST_SEED="$seed" \
-            GOODFETCH_TEST_SUITE=pre-merge \
-            GOODFETCH_MODEL_TRACES="$seed_traces" \
-            NEXTEST_TEST_THREADS="$per_seed_threads" \
-            "$nextest_bin" nextest run \
-              --config-file "$seed_nextest_cfg" \
-              --profile "simulation-seed-$seed" \
-              --binaries-metadata "$sim_bin_meta" \
-              --cargo-metadata "$sim_cargo_meta" \
-              -E "$sim_filter"
-        ) >"$seed_log" 2>&1 &
-        batch_pids+=("$!")
-        batch_seeds+=("$seed")
-        batch_logs+=("$seed_log")
-      done
-      for ((slot = 0; slot < ${#batch_pids[@]}; slot++)); do
-        seed="${batch_seeds[$slot]}"
-        seed_log="${batch_logs[$slot]}"
-        rc=0
-        wait "${batch_pids[$slot]}" || rc=$?
+    sim_queue_dir="$sim_meta_dir/queue"
+    sim_rc_dir="$sim_meta_dir/rc"
+    rm -rf "$sim_queue_dir" "$sim_rc_dir"
+    mkdir -p "$sim_queue_dir" "$sim_rc_dir"
+    worker_pids=()
+    for ((worker = 0; worker < sim_jobs; worker++)); do
+      (
+        for ((slot = 0; slot < total; slot++)); do
+          if mkdir "$sim_queue_dir/$slot" 2>/dev/null; then
+            idx=$((slot + 1))
+            seed="${seeds[$slot]}"
+            seed_traces="$traces/seed-$seed"
+            seed_log="$sim_logs_dir/seed-$seed.log"
+            seed_nextest_cfg="$sim_meta_dir/nextest-seed-$seed.toml"
+            mkdir -p "$seed_traces"
+            cp .config/nextest.toml "$seed_nextest_cfg"
+            printf '\n[profile.simulation-seed-%s.junit]\npath = "junit.xml"\n' "$seed" >> "$seed_nextest_cfg"
+            rc=0
+            (
+              echo "The Simulation from seed $seed ($idx of $total):"
+              GOODFETCH_TEST_SEED="$seed" \
+                GOODFETCH_TEST_SUITE=pre-merge \
+                GOODFETCH_MODEL_TRACES="$seed_traces" \
+                NEXTEST_TEST_THREADS="$per_seed_threads" \
+                "$nextest_bin" nextest run \
+                  --config-file "$seed_nextest_cfg" \
+                  --profile "simulation-seed-$seed" \
+                  --binaries-metadata "$sim_bin_meta" \
+                  --cargo-metadata "$sim_cargo_meta" \
+                  -E "$sim_filter"
+            ) >"$seed_log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" > "$sim_rc_dir/$slot"
+          fi
+        done
+      ) &
+      worker_pids+=("$!")
+    done
+    for pid in "${worker_pids[@]}"; do
+      wait "$pid" || true
+    done
+    for ((slot = 0; slot < total; slot++)); do
+      seed="${seeds[$slot]}"
+      seed_log="$sim_logs_dir/seed-$seed.log"
+      if [[ -f "$seed_log" ]]; then
         cat "$seed_log"
-        if ((rc != 0)); then
-          red+=("$seed")
-        fi
-      done
+      fi
+      rc=1
+      if [[ -f "$sim_rc_dir/$slot" ]]; then
+        rc=$(cat "$sim_rc_dir/$slot")
+      fi
+      if ((rc != 0)); then
+        red+=("$seed")
+      fi
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()

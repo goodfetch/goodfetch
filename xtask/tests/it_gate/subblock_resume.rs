@@ -1790,7 +1790,14 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
     );
 
     let rows = parse_timings_jsonl(&fx.timings);
-    assert_eq!(rows.len(), 15, "expected 15 quiet-window phases");
+    assert_eq!(
+        rows.len(),
+        17,
+        "expected 2 startup entries (_test-nextest-prepare, _test-tools) + 15 quiet-window phases"
+    );
+    assert_eq!(rows[0]["phase"], "_test-nextest-prepare");
+    assert_eq!(rows[1]["phase"], "_test-tools");
+    let commit = rows[0]["commit"].as_str().expect("commit string");
     for row in &rows {
         for key in [
             "phase",
@@ -1800,10 +1807,29 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
             "duration_s",
             "exit_code",
             "reused",
+            "log_file",
+            "cgroup",
+            "memory_stat",
         ] {
             assert!(row.get(key).is_some(), "missing {key} in {row}");
         }
         assert_eq!(row["exit_code"], 0, "unexpected failure in {row}");
+        let phase = row["phase"].as_str().expect("phase string");
+        let expected_log = fx
+            .records
+            .join("t3-logs")
+            .join(commit)
+            .join(format!("{phase}.log"));
+        assert_eq!(
+            row["log_file"].as_str(),
+            Some(expected_log.to_string_lossy().as_ref()),
+            "unexpected log_file for {phase}"
+        );
+        assert!(
+            expected_log.is_file(),
+            "missing per-phase log file {}",
+            expected_log.display()
+        );
     }
 
     let snapshotted = fx.root.join("target/t3-junit/nextest-t3/nextest-t3.xml");
@@ -1853,4 +1879,182 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
         .expect("nextest-t3 row");
     assert_eq!(nextest_row["exit_code"], 124, "got {nextest_row}");
     assert!(snapshotted.is_file(), "JUnit XML must be preserved");
+}
+
+#[test]
+fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_workers() {
+    let fx = setup_t3_harness_fixture();
+    let cg_dir = fx.root.join("fake-cgroup");
+    std::fs::create_dir_all(&cg_dir).unwrap();
+    std::fs::write(
+        cg_dir.join("cpu.stat"),
+        "usage_usec 120000\nuser_usec 90000\nsystem_usec 30000\nnr_throttled 1\nthrottled_usec 500\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("memory.stat"),
+        "anon 52428800\nfile 104857600\nkernel 4096\n",
+    )
+    .unwrap();
+    std::fs::write(cg_dir.join("memory.current"), "157286400\n").unwrap();
+    std::fs::write(cg_dir.join("memory.peak"), "209715200\n").unwrap();
+    std::fs::write(
+        cg_dir.join("memory.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=420\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("io.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=900\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=34\n",
+    )
+    .unwrap();
+
+    let cg_dir_str = cg_dir.to_string_lossy().into_owned();
+    let out = run_real_t3_script(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", &cg_dir_str),
+            ("GOODFETCH_T3_CORES", "32"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rows = parse_timings_jsonl(&fx.timings);
+    let ts_row = rows
+        .iter()
+        .find(|row| row["phase"] == "ts-python")
+        .expect("ts-python row");
+    assert_eq!(ts_row["cgroup"]["memory_peak_bytes"], 209_715_200);
+    assert_eq!(ts_row["cgroup"]["cpu_usage_delta_usec"], 0);
+    assert_eq!(ts_row["cgroup"]["memory_pressure_some_delta_usec"], 0);
+    assert_eq!(ts_row["cgroup"]["io_pressure_some_delta_usec"], 0);
+    assert_eq!(ts_row["memory_stat"]["before"]["anon_bytes"], 52_428_800);
+    assert_eq!(ts_row["memory_stat"]["before"]["file_bytes"], 104_857_600);
+    assert_eq!(ts_row["memory_stat"]["anon_delta_bytes"], 0);
+    assert_eq!(ts_row["memory_stat"]["file_delta_bytes"], 0);
+
+    let ts_log = std::fs::read_to_string(ts_row["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_log.contains("vitest=8 playwright=16 pytest=8 (cores=32)"),
+        "expected 16/8/8 split at C=32, got:\n{ts_log}"
+    );
+
+    // Small core count C=5 -> floor >= 1 each, sum <= C (pw=2, vt=1, py=1).
+    let out_small = run_real_t3_script(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", ""),
+            ("GOODFETCH_T3_CORES", "5"),
+        ],
+    );
+    assert!(out_small.status.success());
+    let small_rows = parse_timings_jsonl(&fx.timings);
+    let ts_small = small_rows
+        .iter()
+        .find(|row| row["phase"] == "ts-python")
+        .expect("ts-python row");
+    assert!(ts_small["cgroup"].is_null());
+    assert!(ts_small["memory_stat"].is_null());
+    let ts_small_log = std::fs::read_to_string(ts_small["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_small_log.contains("vitest=1 playwright=2 pytest=1 (cores=5)"),
+        "expected 2/1/1 split at C=5, got:\n{ts_small_log}"
+    );
+
+    // Explicit GOODFETCH_GATE_RUNTIME_GRANT_* overrides are preserved.
+    let out_override = run_real_t3_script(
+        &fx,
+        &[
+            ("GOODFETCH_T3_CORES", "32"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "12"),
+        ],
+    );
+    assert!(out_override.status.success());
+    let override_rows = parse_timings_jsonl(&fx.timings);
+    let ts_override = override_rows
+        .iter()
+        .find(|row| row["phase"] == "ts-python")
+        .expect("ts-python row");
+    let ts_override_log =
+        std::fs::read_to_string(ts_override["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_override_log.contains("vitest=8 playwright=12 pytest=8 (cores=32)"),
+        "expected playwright override=12, got:\n{ts_override_log}"
+    );
+}
+
+#[test]
+fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    // 1. `.config/nextest.toml`: every `threads-required = "num-test-threads"`
+    // override has the highest priority (100), strictly above the LPT group (90).
+    let nextest_raw = std::fs::read_to_string(repo_root.join(".config/nextest.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&nextest_raw).unwrap();
+    let overrides = parsed["profile"]["default"]["overrides"]
+        .as_array()
+        .expect("profile.default.overrides");
+    let mut exclusive_priorities = Vec::new();
+    let mut non_exclusive_priorities = Vec::new();
+    for ov in overrides {
+        let is_exclusive = ov
+            .get("threads-required")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|v| v == "num-test-threads");
+        let prio = ov.get("priority").and_then(toml::Value::as_integer);
+        if is_exclusive {
+            exclusive_priorities.push(prio.expect("exclusive override must set priority"));
+        } else if let Some(p) = prio {
+            non_exclusive_priorities.push(p);
+        }
+    }
+    assert_eq!(
+        exclusive_priorities.len(),
+        4,
+        "expected 4 exclusive num-test-threads overrides"
+    );
+    let min_exclusive = *exclusive_priorities.iter().min().unwrap();
+    let max_non_exclusive = *non_exclusive_priorities.iter().max().unwrap();
+    assert!(
+        min_exclusive > max_non_exclusive,
+        "exclusive priority ({min_exclusive}) must exceed long-pole priority ({max_non_exclusive})"
+    );
+
+    // 2. Bash 3.2 portability (no `wait -n`) and continuous simulation seed pool.
+    let t3_script = std::fs::read_to_string(repo_root.join("ci/t3-run.sh")).unwrap();
+    let formal_just = std::fs::read_to_string(repo_root.join("ci/just/formal.just")).unwrap();
+    assert!(
+        !t3_script.contains("wait -n"),
+        "ci/t3-run.sh must remain bash 3.2 portable (no wait -n)"
+    );
+    assert!(
+        !formal_just.contains("wait -n"),
+        "ci/just/formal.just must remain bash 3.2 portable (no wait -n)"
+    );
+    assert!(
+        formal_just.contains("sim_queue_dir=") && formal_just.contains("worker_pids=()"),
+        "ci/just/formal.just must drain simulation seeds via a continuous bounded worker pool"
+    );
+
+    // 3. Timeout headroom (`perf` > 4800s, `fuzz-32` > 7200s) and `fuzz-32`
+    // `--kill-after` > 300s filing grace.
+    assert!(
+        t3_script.contains("perf) printf '6000\\n' ;;"),
+        "perf timeout must have headroom above 4800s"
+    );
+    assert!(
+        t3_script.contains("fuzz-32) printf '9000\\n' ;;"),
+        "fuzz-32 timeout must have headroom above 7200s"
+    );
+    assert!(
+        t3_script.contains("fuzz-32) printf '360\\n' ;;"),
+        "fuzz-32 --kill-after must exceed 300s filing grace"
+    );
 }

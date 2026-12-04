@@ -291,7 +291,7 @@ timing_durations=()
 timing_codes=()
 timing_reused=()
 
-# Per-phase command timeout budgets in seconds (`H13`), overrideable globally
+# Per-phase command timeout budgets in seconds (`H13`), overridable globally
 # via `GOODFETCH_T3_PHASE_TIMEOUT_S` or per phase via `GOODFETCH_T3_TIMEOUT_<PHASE>_S`.
 phase_timeout_seconds() {
   local phase=$1

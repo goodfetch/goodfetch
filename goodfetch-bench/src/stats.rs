@@ -1428,17 +1428,17 @@ mod tests {
             }
         }
 
-        let fpr = f64::from(h0_false_positives) / f64::from(replicates);
-        let wilcoxon_fpr = f64::from(h0_wilcoxon_fp) / f64::from(replicates);
+        let false_positive_rate = f64::from(h0_false_positives) / f64::from(replicates);
+        let wilcoxon_fp_rate = f64::from(h0_wilcoxon_fp) / f64::from(replicates);
         let power = f64::from(h1_detections) / f64::from(replicates);
 
         assert!(
-            fpr <= 0.05,
-            "{label}: Standing FPR under H0 exceeded 0.05: {fpr:.3} ({h0_false_positives}/{replicates})"
+            false_positive_rate <= 0.05,
+            "{label}: Standing false-positive rate under H0 exceeded 0.05: {false_positive_rate:.3} ({h0_false_positives}/{replicates})"
         );
         assert!(
-            wilcoxon_fpr <= 0.08,
-            "{label}: Wilcoxon FPR under H0 drifted above 0.08: {wilcoxon_fpr:.3} ({h0_wilcoxon_fp}/{replicates})"
+            wilcoxon_fp_rate <= 0.08,
+            "{label}: Wilcoxon false-positive rate under H0 drifted above 0.08: {wilcoxon_fp_rate:.3} ({h0_wilcoxon_fp}/{replicates})"
         );
         assert!(
             power >= min_power,
@@ -1458,7 +1458,7 @@ mod tests {
             scale in 0.01_f64..1_000.0_f64,
         ) {
             let diffs_ab: Vec<f64> = pairs.iter().map(|&(a, b)| (a / b).ln()).collect();
-            let diffs_ba: Vec<f64> = pairs.iter().map(|&(a, b)| (b / a).ln()).collect();
+            let diffs_rev: Vec<f64> = pairs.iter().map(|&(a, b)| (b / a).ln()).collect();
             let diffs_scaled: Vec<f64> = pairs
                 .iter()
                 .map(|&(a, b)| ((scale * a) / (scale * b)).ln())
@@ -1466,9 +1466,9 @@ mod tests {
 
             // 1. Hodges-Lehmann antisymmetry, scale invariance, and range bounds.
             let hl_ab = paired_hodges_lehmann(&diffs_ab).expect("non-empty hl_ab");
-            let hl_ba = paired_hodges_lehmann(&diffs_ba).expect("non-empty hl_ba");
+            let hl_rev = paired_hodges_lehmann(&diffs_rev).expect("non-empty hl_rev");
             let hl_scaled = paired_hodges_lehmann(&diffs_scaled).expect("non-empty hl_scaled");
-            prop_assert!((hl_ab + hl_ba).abs() < 1e-12, "HL antisymmetry violated: {hl_ab} vs {hl_ba}");
+            prop_assert!((hl_ab + hl_rev).abs() < 1e-12, "HL antisymmetry violated: {hl_ab} vs {hl_rev}");
             prop_assert!((hl_ab - hl_scaled).abs() < 1e-11, "HL scale invariance violated: {hl_ab} vs {hl_scaled}");
             let min_d = diffs_ab.iter().copied().fold(f64::INFINITY, f64::min);
             let max_d = diffs_ab.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1476,10 +1476,10 @@ mod tests {
 
             // 2. Wilcoxon signed-rank symmetry, scale invariance, and p in [0, 1].
             let p_ab = exact_wilcoxon_signed_rank_p(&diffs_ab).expect("p_ab");
-            let p_ba = exact_wilcoxon_signed_rank_p(&diffs_ba).expect("p_ba");
+            let p_rev = exact_wilcoxon_signed_rank_p(&diffs_rev).expect("p_rev");
             let p_scaled = exact_wilcoxon_signed_rank_p(&diffs_scaled).expect("p_scaled");
             prop_assert!(p_ab.is_finite() && (0.0..=1.0).contains(&p_ab));
-            prop_assert!((p_ab - p_ba).abs() < 1e-12, "Wilcoxon symmetry violated: {p_ab} vs {p_ba}");
+            prop_assert!((p_ab - p_rev).abs() < 1e-12, "Wilcoxon symmetry violated: {p_ab} vs {p_rev}");
             prop_assert!((p_ab - p_scaled).abs() < 1e-11, "Wilcoxon scale invariance violated: {p_ab} vs {p_scaled}");
 
             // 3. End-to-end public `compare_paired_blocks` CI ordering, p-value bounds, and

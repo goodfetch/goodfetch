@@ -129,9 +129,8 @@ impl Crawl {
         let handler = Arc::new(handler);
         self.inner
             .handle(label, move |inner: crate::CrawlContext<P>| async move {
-                let connection = inner.connection().clone();
-                match connection
-                    .run_blocking(move || Ok(handler(CrawlContext::new(inner))))
+                match inner
+                    .run_blocking(move |inner| Ok(handler(CrawlContext::new(inner))))
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -517,7 +516,7 @@ impl<P> CrawlContext<P> {
     /// The attempt's connection, blocking, whose runtime the calls run on
     /// while the handler's thread waits.
     fn blocking_connection(&self) -> blocking::ClientConnection {
-        blocking::ClientConnection::from(self.inner.connection().clone())
+        self.inner.blocking_connection()
     }
 }
 

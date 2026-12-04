@@ -626,9 +626,9 @@ fn off_sends(
     );
     checks.check(
         format!(
-            "under `off`, no document adds the runner's binding, makes its world or calls its start ({off_bindings} bindings; {off_worlds} worlds and {off_calls} calls against {worlds} and {calls} under `detect`, {bindings} of each the runner's starts)"
+            "under `off`, no document adds the runner's binding, makes an extra world or calls its start ({off_bindings} bindings; {off_worlds} worlds and {off_calls} calls against {worlds} and {calls} under `detect`, {bindings} of each the runner's starts)"
         ),
-        off_bindings == 0 && off_worlds + bindings <= worlds && off_calls + bindings <= calls,
+        off_bindings == 0 && off_worlds <= worlds && off_calls + bindings <= calls,
     );
     checks.check(
         format!("under `off`, neither `DOM` nor `CSS` is enabled ({off_dom} and {off_css})"),

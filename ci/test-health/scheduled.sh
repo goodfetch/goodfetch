@@ -81,7 +81,7 @@ unset GOODFETCH_GATE_SCRIPTS GOODFETCH_GATE_SCRIPTS_OF
 gate_worktree_name="gate-backstop"
 # shellcheck source=ci/gate-worktree.sh
 source "$(dirname "$0")/../gate-worktree.sh"
-# The backstop's floor (ci/gate-backstop.sh): the host keeps 60 GB free, and
+# The `gate-backstop` worktree's floor: the host keeps 60 GB free, and
 # the worktree's first build takes about 25 GB, a later one 5 GB
 # (GOODFETCH_TEST_HEALTH_MIN_FREE_GB sets the floor itself). The space is
 # read on the file system the build goes to (#2619: a run read the

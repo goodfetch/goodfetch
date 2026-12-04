@@ -1,24 +1,57 @@
-//! Single consolidated integration test harness for `goodfetch-bench` Layer 1
-//! atomic microbenchmarks (`TESTING.md`, one harness per crate).
+//! Single consolidated integration test harness for `goodfetch-bench`
+//! (`TESTING.md`, one harness per crate).
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration tests spawn the goodfetch-bench CLI and read emitted JSON artifacts synchronously"
+    reason = "integration tests spawn the goodfetch-bench CLI, inspect fixtures, and read emitted JSON artifacts synchronously"
 )]
 
 mod ablation;
 mod browser_cdp;
+mod calibrate_baseline;
+mod compare_two_axis_pgo;
 mod core;
 mod extraction;
 mod frontier_storage;
 mod http_parse;
+#[cfg(target_os = "linux")]
+mod linux_host_backend;
+#[cfg(target_os = "macos")]
+mod macos_host_backend;
 mod memory_politeness_ipc;
 mod open_loop;
+mod publish_results;
+mod validate_core_competitors;
+mod validate_scaffolds;
+mod views_stats_release_gate;
+#[cfg(target_os = "windows")]
+mod windows_host_backend;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use goodfetch_bench::schema::TrialArtifact;
 use tempfile::TempDir;
+
+pub(crate) fn require_all_scaffolds() -> bool {
+    std::env::var("GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+pub(crate) fn skip_or_fail_missing_tool(context: &str, detail: &str) {
+    assert!(
+        !require_all_scaffolds(),
+        "GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1: {context}: {detail}"
+    );
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped test says why in its own output, which the test harness keeps"
+    )]
+    {
+        eprintln!(
+            "skipping {context}: {detail} (set GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1 to fail closed)"
+        );
+    }
+}
 
 pub(crate) fn bench_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_goodfetch-bench"))

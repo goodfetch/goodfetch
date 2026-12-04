@@ -52,14 +52,16 @@ mod targets;
 pub(crate) mod world;
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
-    browser, emulation as cdp_emulation, fetch, network, page, storage, target,
+    browser, emulation as cdp_emulation, fetch, network, page, runtime, storage, target,
 };
 use goodfetch_cdp::{
-    Command, Connection, Failure, SessionId as TargetSession, Subscription, SubscriptionEnd,
+    Command, Connection, Failure, RawEvent, SessionId as TargetSession, Subscription,
+    SubscriptionEnd,
 };
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
@@ -70,6 +72,7 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::sync::{AtomicU64, Ordering};
 use goodfetch_engine::tasks::{self, TaskOwner, TaskStarter};
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::BrowserExit;
@@ -88,8 +91,7 @@ use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, browser_id, hop_id};
 use self::page_reader::PageReader;
 use self::permit_waits::PermitWaits;
-pub(crate) use self::popups::{OnPopup, PopupHandler};
-pub(crate) use self::service_workers::{OnWorker, ServiceWorkers};
+use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl};
 use super::failures::call_error;
@@ -103,7 +105,122 @@ use crate::errors::Call;
 use crate::page_value::{self, PageValue};
 use crate::page_worlds::PageWorlds;
 use crate::proxy::{ProxyPermit, SessionProxy};
-use identity::Identity;
+use identity::{Emulated, Identity};
+
+/// Unique identifier of a connected [`Browser`], used to route attached worker
+/// targets back to the browser that owns them without storing a [`Browser`]
+/// inside [`AttachedTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BrowserId(u64);
+
+static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+
+impl BrowserId {
+    fn next() -> Self {
+        Self(NEXT_BROWSER_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A page or worker target attached by the browser, carrying its browser's ID,
+/// CDP session, browser context, and target ID so a Session or interception
+/// handler can wrap it in a [`PageDriver`] without creating a callback cycle
+/// back into [`Browser`] or [`PageDriver`].
+pub(crate) struct AttachedTarget {
+    browser_id: BrowserId,
+    session: TargetSession,
+    context: browser::BrowserContextID,
+    target_id: target::TargetID,
+}
+
+impl AttachedTarget {
+    fn new(
+        browser_id: BrowserId,
+        session: TargetSession,
+        context: browser::BrowserContextID,
+        target_id: target::TargetID,
+    ) -> Self {
+        Self {
+            browser_id,
+            session,
+            context,
+            target_id,
+        }
+    }
+
+    /// The browser that attached this target.
+    pub(crate) fn browser_id(&self) -> BrowserId {
+        self.browser_id
+    }
+
+    /// Unwraps the target's CDP session, browser context, and target ID.
+    pub(super) fn into_parts(self) -> (TargetSession, browser::BrowserContextID, target::TargetID) {
+        (self.session, self.context, self.target_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn played(
+        browser_id: BrowserId,
+        session: TargetSession,
+        context: browser::BrowserContextID,
+        target_id: target::TargetID,
+    ) -> Self {
+        Self::new(browser_id, session, context, target_id)
+    }
+}
+
+/// What a browser context's Session does with a page target one of the
+/// context's pages opened, before it runs.
+pub(crate) trait PopupHandler: Send + Sync {
+    /// Whether the page whose target is `opener` is, or was, one of the
+    /// Session's: only such a page's popups are the Session's.
+    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Takes the popup `target`, which the page whose target is `opener`
+    /// opened, in as a page of the Session: whether it did.
+    fn take_in(
+        &self,
+        target: AttachedTarget,
+        opener: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Takes a library-created tab (`Target.createTarget` on a Lent page)
+    /// into the Session under its `Fetch` interception, domain policy, Filter
+    /// lists, and `NavigationGate` before letting it run, without publishing a
+    /// `page.popup` event (ADR 0089).
+    fn take_in_lent(
+        &self,
+        target: AttachedTarget,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
+}
+
+/// A browser context's handler of its popups.
+pub(crate) type OnPopup = Arc<dyn PopupHandler>;
+
+/// What one service or shared worker's Session does once the browser
+/// attached the engine to it, before it runs: given the attached worker
+/// target and the token cancelled once the worker's target goes, it answers
+/// whether the interception now holds the worker's requests, whose tasks start
+/// on the identity it is given, its browser's owner's (ADR 0146). A worker it
+/// does not hold never runs: the domain policy fails closed (ADR 0014).
+pub(crate) type OnWorker = Arc<
+    dyn Fn(
+            AttachedTarget,
+            CancellationToken,
+            RunIdentity,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What becomes of a browser context's service workers.
+#[derive(Clone)]
+pub(crate) enum ServiceWorkers {
+    /// They run, each first handed to its Session's interception.
+    Allow(OnWorker),
+    /// None runs: the fetch of each one's script fails.
+    Block,
+}
 
 /// No bound of a command's own: its call's deadline bounds it, such as a
 /// navigation's, or none, as Playwright's `evaluate` has none, and then
@@ -187,9 +304,10 @@ pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 /// page script can read, as the Proving ground's CDP probe checks.
 const GUARD_MARKER: &str = "globalThis.__goodfetch_guard__ = true;";
 
-/// A browser's CDP connection as the driver uses it.
-#[derive(Clone)]
-pub(crate) struct Browser {
+/// Immutable per-browser state shared by every [`Browser`] handle and
+/// referenced weakly by [`WeakBrowser`].
+pub(crate) struct BrowserShared {
+    id: BrowserId,
     connection: Connection,
     exit: watch::Receiver<Option<BrowserExit>>,
     executable: String,
@@ -223,19 +341,51 @@ pub(crate) struct Browser {
     /// meanwhile may wait for the engine forever, so its pool takes it out
     /// of service (spec #2256, #3261).
     root_fell_behind: CancellationToken,
-    /// The request value of the page this connection drives, whose lease
-    /// check, when it has one, is asked before each command it sends; none
-    /// on the browser's own connection (ADR 0087).
-    request: Option<RequestValue>,
     /// Its Run's deadlines, which its commands wait under.
     deadlines: Arc<Deadlines>,
     /// Its Run's Counted work, where its commands and its pages' reads
     /// count (ADR 0140's C2, C3 and C7).
     work: CountedWork,
+}
+
+/// Weak reference to a connected [`Browser`]'s shared state, held by a
+/// Session's interception so attached workers can be wrapped without retaining
+/// evicted or stopped browsers or forming a reference cycle.
+#[derive(Clone)]
+pub(crate) struct WeakBrowser(Weak<BrowserShared>);
+
+impl WeakBrowser {
+    /// Whether the underlying browser is still live.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Upgrades to the browser's shared state if the browser is still live.
+    pub(super) fn upgrade_shared(&self) -> Option<Arc<BrowserShared>> {
+        self.0.upgrade()
+    }
+}
+
+/// A browser's CDP connection as the driver uses it.
+#[derive(Clone)]
+pub(crate) struct Browser {
+    shared: Arc<BrowserShared>,
+    /// The request value of the page this connection drives, whose lease
+    /// check, when it has one, is asked before each command it sends; none
+    /// on the browser's own connection (ADR 0087).
+    request: Option<RequestValue>,
     /// The row each command it sends counts on as well: a guarded action's
     /// attempt, by its kind (ADR 0140's C3), or a guard's check; none on
     /// every other handle.
     counting: Option<Row>,
+}
+
+impl std::ops::Deref for Browser {
+    type Target = BrowserShared;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
 }
 
 tokio::task_local! {
@@ -283,9 +433,9 @@ pub(crate) async fn counted_as_hop<F: Future>(hop: F) -> F::Output {
 #[derive(Default)]
 struct BrowserState {
     /// Its service workers, which it attaches the engine to (ADR 0121).
-    service_workers: service_workers::ServiceWorkerChoices,
+    service_workers: service_workers::ServiceWorkerChoices<ServiceWorkers, OnWorker>,
     /// What each browser context does with the popups its pages open.
-    popups: popups::Popups,
+    popups: popups::Popups<OnPopup>,
     /// Each browser context's Session emulation settings, for popups.
     emulations: self::emulation::ContextEmulations,
     /// Its hidden pages still open, by their browser context.
@@ -320,7 +470,8 @@ impl Browser {
     /// As [`Self::played`], sharing `work` with the played connection so
     /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
     fn played_on(connection: Connection, work: CountedWork) -> Self {
-        Self {
+        Self::new(BrowserShared {
+            id: BrowserId::next(),
             connection,
             exit: watch::channel(None).1,
             executable: "played".to_owned(),
@@ -333,8 +484,6 @@ impl Browser {
             local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
-            request: None,
-            counting: None,
             deadlines: Arc::new(Deadlines {
                 launch: Deadline::declared(&TIMEOUT_LAUNCH),
                 navigation: Deadline::declared(&TIMEOUT_NAVIGATION),
@@ -342,7 +491,7 @@ impl Browser {
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
             work,
-        }
+        })
     }
 }
 
@@ -371,6 +520,73 @@ impl PageDriver {
 }
 
 impl Browser {
+    /// Wraps immutable per-browser state in a fresh [`Browser`] handle with no
+    /// page-specific request value or command counting.
+    fn new(shared: BrowserShared) -> Self {
+        Self::from_shared(Arc::new(shared))
+    }
+
+    /// Reconstructs a [`Browser`] handle from shared per-browser state with no
+    /// page-specific request value or command counting.
+    fn from_shared(shared: Arc<BrowserShared>) -> Self {
+        Self {
+            shared,
+            request: None,
+            counting: None,
+        }
+    }
+
+    /// This browser's unique identifier.
+    fn id(&self) -> BrowserId {
+        self.shared.id
+    }
+
+    /// A clone of this browser handle stripped of page-specific request value
+    /// and command counting.
+    fn detached(&self) -> Self {
+        Self::from_shared(Arc::clone(&self.shared))
+    }
+
+    /// Weak reference to this browser's shared state.
+    fn downgrade(&self) -> WeakBrowser {
+        WeakBrowser(Arc::downgrade(&self.shared))
+    }
+
+    /// Returns this browser handle carrying `request`, whose lease check is
+    /// asked before each command it sends.
+    fn with_request(self, request: RequestValue) -> Self {
+        Self {
+            shared: self.shared,
+            request: Some(request),
+            counting: self.counting,
+        }
+    }
+
+    /// Returns this browser handle with each command also counted on `row`.
+    fn with_counting(self, row: Row) -> Self {
+        Self {
+            shared: self.shared,
+            request: self.request,
+            counting: Some(row),
+        }
+    }
+
+    /// Sets the headless window identity during connect, before the browser
+    /// handle is shared with watchers or pages.
+    fn set_identity(&mut self, identity: Identity) {
+        Arc::get_mut(&mut self.shared)
+            .expect("invariant: browser identity is set before the handle is shared")
+            .identity = Some(identity);
+    }
+
+    /// Sets the reported CDP product string during connect, before the browser
+    /// handle is shared with watchers or pages.
+    fn set_product(&mut self, product: Arc<str>) {
+        Arc::get_mut(&mut self.shared)
+            .expect("invariant: browser product is set before the handle is shared")
+            .product = Some(product);
+    }
+
     /// Sends `params` on `session` within the deadline of `call`; a failure
     /// raises the code of `call`.
     async fn send<C: Command>(
@@ -699,6 +915,458 @@ impl Browser {
         )
         .await?;
         self.grant_permissions(context, emulation, call).await
+    }
+
+    /// Attaches the engine to the page target `target_id` itself, a
+    /// session it drives the page through, which is never let go of; a
+    /// failure raises the code of `call`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future decrements its in-flight attach entry so no
+    /// target stays recorded in `popups.own.attaching`.
+    pub(super) async fn attach_own(
+        &self,
+        target_id: &target::TargetID,
+        call: &Call,
+    ) -> Result<TargetSession, CallError> {
+        let guard = self.state.popups.begin_attaching(target_id);
+        let attached = self
+            .send(
+                None,
+                &target::AttachToTargetParams {
+                    target_id: target_id.clone(),
+                    flatten: Some(true),
+                },
+                call,
+            )
+            .await;
+        guard.finish(
+            attached
+                .as_ref()
+                .ok()
+                .map(|attached| attached.session_id.as_str()),
+        );
+        attached.map(|attached| TargetSession(attached.session_id))
+    }
+
+    /// Marks `context` as creating a page target initiated by the engine so
+    /// popup attachment lets `SessionDriver::new_page_in` prepare it.
+    fn creating_own_target(&self, context: &browser::BrowserContextID) -> EngineCreatingGuard {
+        self.state.popups.begin_engine_creating(context)
+    }
+
+    /// Turns on, once per browser, the browser's own interception of workers'
+    /// scripts (`Other` requests at request stage), so a worker's script fetch
+    /// can fail when blocked or send its context's identity instead of the
+    /// headless browser's own.
+    async fn enable_worker_scripts(&self, call: &Call) -> Result<(), CallError> {
+        self.state
+            .service_workers
+            .init_scripts(|| async {
+                self.send_browser_setup(None, &service_workers::script_fetch_enable_params(), call)
+                    .await
+                    .map(drop)
+            })
+            .await
+    }
+
+    /// Starts following this browser's service workers, shared workers, and
+    /// new pages on `tasks`, its owner's (ADR 0121, ADR 0085, ADR 0146): its
+    /// browser events are read from now, then the browser attaches the engine
+    /// to each worker and each page before it runs. A headless browser (whose
+    /// pages show a non-headless window identity) also turns on worker-script
+    /// interception here at launch, once per browser rather than on its first
+    /// page's opening (C7, ADR 0140).
+    async fn start_target_watchers(&self, tasks: &RunIdentity) -> Result<(), CallError> {
+        let events = self.connection.subscribe(None);
+        tasks.spawn(self.clone().follow_root_events(events, tasks.clone()));
+        self.send(
+            None,
+            &service_workers::auto_attach_params(popups::PAGE),
+            &self.launching(),
+        )
+        .await
+        .map(drop)?;
+        if self.identity.is_some() {
+            self.enable_worker_scripts(&self.launching()).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the browser's own events until its connection ends: each worker
+    /// or page attached is handed on as its context chose, each detached
+    /// session is forgotten, and each paused worker script fetch is answered.
+    /// A reader that fell 4,096 events behind marks the browser so and
+    /// resubscribes (spec #2256, #3261).
+    async fn follow_root_events(self, mut events: Subscription, tasks: RunIdentity) {
+        loop {
+            while let Some(event) = events.next().await {
+                self.handle_root_event(&event, &tasks);
+            }
+            if events.ended() != Some(SubscriptionEnd::FellBehind) {
+                return;
+            }
+            tracing::warn!(
+                executable = %self.executable,
+                "the reader of a browser's own events fell behind and lost some: it reads them again, and what the browser attached meanwhile may never run"
+            );
+            self.root_fell_behind.cancel();
+            events = self.connection.subscribe(None);
+        }
+    }
+
+    /// Acts on one browser-level event, spawning what it calls for on `tasks`.
+    fn handle_root_event(&self, event: &RawEvent, tasks: &RunIdentity) {
+        if let Some(attached) = event.read::<target::AttachedToTargetEvent>() {
+            if attached.target_info.r#type == service_workers::SERVICE_WORKER {
+                let choice = self
+                    .state
+                    .service_workers
+                    .of(attached.target_info.browser_context_id.as_ref());
+                tasks.spawn(
+                    self.clone()
+                        .handle_worker_attach(attached, tasks.clone(), choice),
+                );
+            } else if attached.target_info.r#type == service_workers::SHARED_WORKER {
+                let choice = self
+                    .state
+                    .service_workers
+                    .shared_of(attached.target_info.browser_context_id.as_ref())
+                    .map(ServiceWorkers::Allow);
+                tasks.spawn(
+                    self.clone()
+                        .handle_worker_attach(attached, tasks.clone(), choice),
+                );
+            } else if attached.target_info.r#type == popups::PAGE {
+                tasks.spawn(self.clone().handle_popup_attach(attached));
+            }
+        } else if let Some(detached) = event.read::<target::DetachedFromTargetEvent>() {
+            let detached = TargetSession(detached.session_id);
+            self.state.popups.forget(&detached);
+            self.state.service_workers.detach_worker(&detached);
+        } else if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
+            tasks.spawn(self.clone().handle_script_fetch(paused));
+        }
+    }
+
+    /// Handles a newly attached page target: hands a Session's popup (or lent
+    /// tab) to its Session before letting it run, closes it if not taken in,
+    /// leaves engine-attached targets untouched, and lets any other page target
+    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
+    async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
+        let session = TargetSession(attached.session_id);
+        let waiting = attached.waiting_for_debugger;
+        let info = attached.target_info;
+        let (opener, handler, context, is_lent_created) =
+            match self.state.popups.classify_attach(&info, &session, waiting) {
+                AttachDisposition::OwnTarget => return,
+                AttachDisposition::LetGo => {
+                    self.let_go_target(&session, waiting).await;
+                    return;
+                }
+                AttachDisposition::Popup {
+                    opener,
+                    handler,
+                    context,
+                } => (opener, handler, context, false),
+                AttachDisposition::LentTab {
+                    opener,
+                    handler,
+                    context,
+                } => (opener, handler, context, true),
+            };
+        if !is_lent_created && !handler.holds(opener.clone()).await {
+            self.let_go_target(&session, waiting).await;
+            return;
+        }
+        let target = info.target_id.clone();
+        let emulation = if self.launched {
+            self.state.emulations.of(&context)
+        } else {
+            SessionEmulation::borrowed()
+        };
+        let taken = match self.prepare_page(&session, &emulation).await {
+            Ok(()) => {
+                let attached_target =
+                    AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
+                if is_lent_created {
+                    handler.take_in_lent(attached_target, opener).await
+                } else {
+                    handler.take_in(attached_target, opener).await
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a popup went before it was prepared");
+                false
+            }
+        };
+        if taken {
+            self.resume_target(&session, waiting).await;
+            return;
+        }
+        tracing::warn!(
+            "a popup of a Session's page was not taken in, so it is closed before it runs"
+        );
+        if let Err(failure) = self
+            .try_send(None, &target::CloseTargetParams { target_id: target })
+            .await
+        {
+            tracing::debug!(%failure, "a popup not taken in went before it was closed");
+        }
+    }
+
+    /// Handles a newly attached service or shared worker: hands a site's
+    /// worker to its Session's interception under `choice`'s `allow`, closes
+    /// it when interception cannot hold it or `choice` blocks it, then applies
+    /// identity and fingerprint overrides before letting it run.
+    async fn handle_worker_attach(
+        self,
+        attached: target::AttachedToTargetEvent,
+        tasks: RunIdentity,
+        choice: Option<ServiceWorkers>,
+    ) {
+        let session = TargetSession(attached.session_id);
+        let info = attached.target_info;
+        let of_a_site = info.url.starts_with("http://") || info.url.starts_with("https://");
+        let choice = choice.filter(|_| of_a_site);
+        let held = match (choice, info.browser_context_id.clone()) {
+            (Some(ServiceWorkers::Allow(handle)), Some(context)) => {
+                let gone = tasks.owner().child_token();
+                self.state
+                    .service_workers
+                    .attach_worker(session.clone(), gone.clone());
+                let attached_target = AttachedTarget::new(
+                    self.id(),
+                    session.clone(),
+                    context,
+                    info.target_id.clone(),
+                );
+                handle(attached_target, gone, tasks).await
+            }
+            // A worker of a context that blocks them, whose script fetch went
+            // through all the same, never runs.
+            (Some(ServiceWorkers::Block), _) => false,
+            (None | Some(ServiceWorkers::Allow(_)), _) => true,
+        };
+        if !held {
+            let closed = self
+                .try_send(
+                    None,
+                    &target::CloseTargetParams {
+                        target_id: info.target_id,
+                    },
+                )
+                .await;
+            if let Err(failure) = closed {
+                tracing::debug!(%failure, "a worker that may not run went first");
+            }
+            return;
+        }
+        if let Some(identity) = &self.identity
+            && let Err(failure) = self
+                .try_send(Some(&session), &identity.worker_command())
+                .await
+        {
+            tracing::debug!(%failure, "a service worker went before it took its browser's identity");
+        }
+        let context = info.browser_context_id;
+        if let Some(mask) = self.state.service_workers.mask_of(context.as_ref())
+            && context.is_some()
+            && let Err(error) = self.emulate_worker_opening(&session, &mask).await
+        {
+            tracing::debug!(%error, "a worker went before it took its Session's Fingerprint method's values");
+        }
+        if attached.waiting_for_debugger
+            && let Err(failure) = self
+                .try_send(Some(&session), &runtime::RunIfWaitingForDebuggerParams {})
+                .await
+        {
+            tracing::debug!(%failure, "a worker went before it was let run");
+        }
+    }
+
+    /// Prepares the page target attached on `session` for the engine, before
+    /// it runs anything of its own: it reports itself focused, shows its
+    /// browser's identity, reports its frames' lifecycle and its network, and
+    /// holds the guard's world's marker.
+    async fn prepare_page(
+        &self,
+        session: &TargetSession,
+        emulation: &SessionEmulation,
+    ) -> Result<(), CallError> {
+        let opening = self.opening();
+        self.send(
+            Some(session),
+            &cdp_emulation::SetFocusEmulationEnabledParams { enabled: true },
+            &opening,
+        )
+        .await?;
+        self.apply_identity_locale(session, emulation, &opening, false)
+            .await?;
+        self.send(Some(session), &page::EnableParams::default(), &opening)
+            .await?;
+        self.send(
+            Some(session),
+            &page::SetLifecycleEventsEnabledParams { enabled: true },
+            &opening,
+        )
+        .await?;
+        self.send(Some(session), &network::EnableParams::default(), &opening)
+            .await?;
+        self.apply_emulation(session, emulation, &opening, false)
+            .await?;
+        self.send(
+            Some(session),
+            &page::AddScriptToEvaluateOnNewDocumentParams {
+                source: GUARD_MARKER.to_owned(),
+                world_name: Some(GUARD_WORLD.to_owned()),
+                include_command_line_api: None,
+                run_immediately: Some(true),
+            },
+            &opening,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Has the worker attached on `session` show those of `values` a worker
+    /// reads (its user agent, time zone and core count) within a deadline of
+    /// opening a page.
+    async fn emulate_worker_opening(
+        &self,
+        session: &TargetSession,
+        values: &Emulated,
+    ) -> Result<(), CallError> {
+        let opening = self.opening();
+        if let Some(params) = values.worker_user_agent_command() {
+            self.send(Some(session), &params, &opening).await?;
+        }
+        if let Some(zone) = &values.time_zone {
+            self.send(
+                Some(session),
+                &cdp_emulation::SetTimezoneOverrideParams {
+                    timezone_id: zone.clone(),
+                },
+                &opening,
+            )
+            .await?;
+        }
+        if let Some(cores) = values.core_count {
+            self.send(
+                Some(session),
+                &cdp_emulation::SetHardwareConcurrencyOverrideParams {
+                    hardware_concurrency: i64::from(cores),
+                },
+                &opening,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Answers a browser-level paused request: fails a worker script fetch in
+    /// a context that blocks service workers (or whose context cannot be
+    /// resolved, ADR 0014), and otherwise continues it with the context's
+    /// shown user agent and client hints.
+    async fn handle_script_fetch(self, paused: fetch::RequestPausedEvent) {
+        let worker = if service_workers::is_script_fetch(&paused.request.headers) {
+            Some(self.context_of_worker(&paused.frame_id).await)
+        } else {
+            None
+        };
+        // A worker the browser cannot name a context for is held as blocking,
+        // so a failed lookup lets no worker run (ADR 0014: the policy fails
+        // closed).
+        let blocked = match &worker {
+            None => false,
+            Some(Err(_)) => true,
+            Some(Ok(context)) => matches!(
+                self.state.service_workers.of(context.as_ref()),
+                Some(ServiceWorkers::Block)
+            ),
+        };
+        let headers = match worker {
+            Some(Ok(context)) => self
+                .state
+                .service_workers
+                .shown(self.identity.as_ref(), context.as_ref())
+                .map(|identity| service_workers::with_identity(&paused.request.headers, &identity)),
+            None | Some(Err(_)) => None,
+        };
+        let answered = if blocked {
+            self.try_send(
+                None,
+                &fetch::FailRequestParams {
+                    request_id: paused.request_id,
+                    error_reason: network::ErrorReason::Failed,
+                },
+            )
+            .await
+            .map(drop)
+        } else {
+            self.try_send(
+                None,
+                &fetch::ContinueRequestParams {
+                    request_id: paused.request_id,
+                    url: None,
+                    method: None,
+                    post_data: None,
+                    headers,
+                    intercept_response: None,
+                },
+            )
+            .await
+            .map(drop)
+        };
+        if let Err(failure) = answered {
+            tracing::debug!(%failure, "a request went before the browser's interception answered it");
+        }
+    }
+
+    /// The browser context of the worker whose target is `worker`, which a
+    /// script fetch names as its frame, as the browser names it.
+    async fn context_of_worker(
+        &self,
+        worker: &str,
+    ) -> Result<Option<browser::BrowserContextID>, Failure> {
+        self.try_send(
+            None,
+            &target::GetTargetInfoParams {
+                target_id: Some(worker.to_owned()),
+            },
+        )
+        .await
+        .map(|found| found.target_info.browser_context_id)
+    }
+
+    /// Lets the target attached on `session` run, when it waits for the engine.
+    async fn resume_target(&self, session: &TargetSession, waiting: bool) {
+        if waiting
+            && let Err(failure) = self
+                .try_send(Some(session), &runtime::RunIfWaitingForDebuggerParams {})
+                .await
+        {
+            tracing::debug!(%failure, "a page target went before it was let run");
+        }
+    }
+
+    /// Lets the target attached on `session` run, then detaches the engine
+    /// from it: the engine keeps no session on a page it does not drive there.
+    async fn let_go_target(&self, session: &TargetSession, waiting: bool) {
+        self.resume_target(session, waiting).await;
+        if let Err(failure) = self
+            .try_send(
+                None,
+                &target::DetachFromTargetParams {
+                    session_id: Some(session.0.clone()),
+                    target_id: None,
+                },
+            )
+            .await
+        {
+            tracing::debug!(%failure, "a page target went before it was let go of");
+        }
     }
 }
 
@@ -1039,7 +1707,8 @@ impl Connect for BorrowedBrowser {
                         ws_url.clone(),
                     ),
                 };
-                let mut browser = Browser {
+                let mut browser = Browser::new(BrowserShared {
+                    id: BrowserId::next(),
                     connection,
                     exit: self.exit.clone(),
                     executable: address,
@@ -1052,23 +1721,22 @@ impl Connect for BorrowedBrowser {
                     local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
-                    request: None,
-                    counting: None,
                     deadlines: Deadlines::of(&self.run.identity),
                     work: self.run.identity.metrics().counted_work().clone(),
-                };
+                });
                 // The first answer says a browser speaks CDP there.
                 let version = browser
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
                     .await
                     .map_err(|error| self.map_open_failure(error))?;
-                browser.product = Some(Arc::from(version.product));
+                browser.set_product(Arc::from(version.product));
                 // Local WebSocket endpoints (Lightpanda, issue 1653) do not
                 // host service workers and ignore `Target.setAutoAttach`'s
                 // target filter, which would auto-attach an extra session to
                 // every page target and siphon `Page.*`/`Network.*` events.
                 if self.is_borrowed() {
-                    service_workers::start(&browser, &tasks)
+                    browser
+                        .start_target_watchers(&tasks)
                         .await
                         .map_err(|error| self.map_open_failure(error))?;
                 }
@@ -1305,7 +1973,8 @@ impl Connect for LocalBrowser {
                 .await?;
                 *self.released.lock().await = Some(launched.released.clone());
                 let coming_up = Attempt(Some(attempt.clone().drop_guard()));
-                let mut browser = Browser {
+                let mut browser = Browser::new(BrowserShared {
+                    id: BrowserId::next(),
                     connection: launched.connection,
                     exit: launched.exit,
                     executable: launched.executable.display().to_string(),
@@ -1318,11 +1987,9 @@ impl Connect for LocalBrowser {
                     local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
-                    request: None,
-                    counting: None,
                     deadlines: Deadlines::of(&self.run.identity),
                     work: self.run.identity.metrics().counted_work().clone(),
-                };
+                });
                 // The first answer says the browser is up.
                 let version = browser
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
@@ -1337,7 +2004,8 @@ impl Connect for LocalBrowser {
                         .await?;
                 }
                 if launched.headless {
-                    browser.identity = Some(identity::read(&browser, &version.user_agent).await?);
+                    let identity = identity::read(&browser, &version.user_agent).await?;
+                    browser.set_identity(identity);
                 }
                 crate::version_check::check(
                     &self.run.identity,
@@ -1345,8 +2013,8 @@ impl Connect for LocalBrowser {
                     &version.product,
                 )
                 .await;
-                browser.product = Some(Arc::from(version.product));
-                service_workers::start(&browser, &tasks).await?;
+                browser.set_product(Arc::from(version.product));
+                browser.start_target_watchers(&tasks).await?;
                 coming_up.up();
                 Ok(browser)
             })
@@ -1832,7 +2500,7 @@ impl<B: Connect> SessionDriver<B> {
         let session = match browser.attach_own(&created.target_id, &opening).await {
             Ok(session) => {
                 target.attached(&session);
-                match prepare(&browser, &session, &self.emulation).await {
+                match browser.prepare_page(&session, &self.emulation).await {
                     Ok(()) => {
                         target.disarm();
                         session
@@ -1868,7 +2536,7 @@ impl<B: Connect> SessionDriver<B> {
         let opening = browser.opening();
         let context = self.context_in(&browser).await?;
         let session = browser.attach_own(&target_id, &opening).await?;
-        prepare(&browser, &session, &self.emulation).await?;
+        browser.prepare_page(&session, &self.emulation).await?;
         Ok(PageDriver::new(
             browser,
             session,
@@ -1877,57 +2545,6 @@ impl<B: Connect> SessionDriver<B> {
             target_id,
         ))
     }
-}
-
-/// Prepares the page target `browser` attached on `session` for the
-/// engine, before it runs anything of its own: it reports itself focused,
-/// shows its browser's identity, reports its frames' lifecycle and its
-/// network, and holds the guard's world's marker.
-async fn prepare(
-    browser: &Browser,
-    session: &TargetSession,
-    emulation: &SessionEmulation,
-) -> Result<(), CallError> {
-    let opening = browser.opening();
-    browser
-        .send(
-            Some(session),
-            &cdp_emulation::SetFocusEmulationEnabledParams { enabled: true },
-            &opening,
-        )
-        .await?;
-    browser
-        .apply_identity_locale(session, emulation, &opening, false)
-        .await?;
-    browser
-        .send(Some(session), &page::EnableParams::default(), &opening)
-        .await?;
-    browser
-        .send(
-            Some(session),
-            &page::SetLifecycleEventsEnabledParams { enabled: true },
-            &opening,
-        )
-        .await?;
-    browser
-        .send(Some(session), &network::EnableParams::default(), &opening)
-        .await?;
-    browser
-        .apply_emulation(session, emulation, &opening, false)
-        .await?;
-    browser
-        .send(
-            Some(session),
-            &page::AddScriptToEvaluateOnNewDocumentParams {
-                source: GUARD_MARKER.to_owned(),
-                world_name: Some(GUARD_WORLD.to_owned()),
-                include_command_line_api: None,
-                run_immediately: Some(true),
-            },
-            &opening,
-        )
-        .await?;
-    Ok(())
 }
 
 /// Shared per-page fields of [`PageDriver`], held behind one `Arc` so
@@ -2322,79 +2939,102 @@ impl PageDriver {
                 opening,
             )
             .await?;
-        let navigated = browser
-            .send(
-                Some(&session),
-                &page::NavigateParams {
-                    url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
-                    referrer: None,
-                    transition_type: None,
-                    frame_id: None,
-                    referrer_policy: None,
-                },
-                opening,
-            )
-            .await?;
-        if let Some(error_text) = navigated.error_text {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("relay auth priming navigation failed: {error_text}"),
-            ));
-        }
         let deadline = browser.deadlines.navigation.duration();
-        let probe = async {
-            let mut auth_answered = false;
-            while let Some(event) = events.next().await {
-                if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
-                    browser
-                        .send(
-                            Some(&session),
-                            &fetch::ContinueRequestParams {
-                                request_id: paused.request_id,
-                                url: None,
-                                method: None,
-                                post_data: None,
-                                headers: None,
-                                intercept_response: None,
-                            },
-                            opening,
-                        )
-                        .await?;
-                } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
-                    browser
-                        .send(
-                            Some(&session),
-                            &fetch::ContinueWithAuthParams {
-                                request_id: required.request_id,
-                                auth_challenge_response: fetch::AuthChallengeResponse {
-                                    response:
-                                        fetch::AuthChallengeResponseResponse::ProvideCredentials,
-                                    username: Some(username.to_owned()),
-                                    password: Some(password.to_owned()),
-                                },
-                            },
-                            opening,
-                        )
-                        .await?;
-                    auth_answered = true;
-                } else if auth_answered
-                    && (event.read::<page::LoadEventFiredEvent>().is_some()
-                        || event.read::<page::FrameStoppedLoadingEvent>().is_some())
-                {
-                    return Ok(());
-                }
+        let navigate = async {
+            let navigated = browser
+                .send(
+                    Some(&session),
+                    &page::NavigateParams {
+                        url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
+                        referrer: None,
+                        transition_type: None,
+                        frame_id: None,
+                        referrer_policy: None,
+                    },
+                    opening,
+                )
+                .await?;
+            if let Some(error_text) = navigated.error_text {
+                return Err(CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("relay auth priming navigation failed: {error_text}"),
+                ));
             }
-            Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                "relay auth priming event stream ended before authentication completed",
-            ))
+            Ok(())
         };
-        tokio::time::timeout(deadline, probe).await.map_err(|_| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                "relay auth priming timed out waiting for authentication",
-            )
-        })?
+        let probe = Self::handle_relay_auth_probe_events(
+            browser,
+            &session,
+            &mut events,
+            username,
+            password,
+            opening,
+        );
+        let ((), ()) = tokio::time::timeout(deadline, async { tokio::try_join!(navigate, probe) })
+            .await
+            .map_err(|_| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    "relay auth priming timed out waiting for authentication",
+                )
+            })??;
+        Ok(())
+    }
+
+    /// Drives the `Fetch` pause/auth events of [`Self::run_relay_auth_probe`]
+    /// until credentials are provided and the probe navigation stops loading.
+    async fn handle_relay_auth_probe_events(
+        browser: &Browser,
+        session: &TargetSession,
+        events: &mut Subscription,
+        username: &str,
+        password: &str,
+        opening: &Call,
+    ) -> Result<(), CallError> {
+        let mut auth_answered = false;
+        while let Some(event) = events.next().await {
+            if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
+                browser
+                    .send(
+                        Some(session),
+                        &fetch::ContinueRequestParams {
+                            request_id: paused.request_id,
+                            url: None,
+                            method: None,
+                            post_data: None,
+                            headers: None,
+                            intercept_response: None,
+                        },
+                        opening,
+                    )
+                    .await?;
+            } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
+                browser
+                    .send(
+                        Some(session),
+                        &fetch::ContinueWithAuthParams {
+                            request_id: required.request_id,
+                            auth_challenge_response: fetch::AuthChallengeResponse {
+                                response: fetch::AuthChallengeResponseResponse::ProvideCredentials,
+                                username: Some(username.to_owned()),
+                                password: Some(password.to_owned()),
+                            },
+                        },
+                        opening,
+                    )
+                    .await?;
+                auth_answered = true;
+            } else if auth_answered
+                && (event.read::<page::LoadEventFiredEvent>().is_some()
+                    || event.read::<page::FrameStoppedLoadingEvent>().is_some())
+            {
+                return Ok(());
+            }
+        }
+        Err(CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            "relay auth priming event stream ended before authentication completed",
+        ))
     }
 
     /// The credentials the engine answers the browser's proxy's 407 with:
@@ -2427,7 +3067,7 @@ impl PageDriver {
     /// as that page's request part is replaced; its Run reads time from
     /// `clock`, as [`Self::with_value`] says.
     pub(crate) fn carrying(mut self, carried: RequestValue, clock: Clock) -> Self {
-        self.browser.request = Some(carried.clone());
+        self.browser = self.browser.with_request(carried.clone());
         // Whether or not the value now has a gate: a later request part's
         // value, which every handle follows, may have one.
         let shared = Arc::make_mut(&mut self.shared);
@@ -2815,7 +3455,7 @@ impl PageDriver {
     /// and a guard's check its own (ADR 0140's C3).
     pub(crate) fn counting(&self, row: Row) -> Self {
         let mut page = self.clone();
-        page.browser.counting = Some(row);
+        page.browser = page.browser.with_counting(row);
         page
     }
 
@@ -2874,6 +3514,140 @@ impl PageDriver {
             child_worlds,
             ..self.clone()
         }
+    }
+
+    /// Registers this Lent page's context so any tab the library creates via
+    /// `Target.createTarget` is taken under the Session's `Fetch` interception
+    /// and `NavigationGate` before it runs (ADR 0089).
+    pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
+        self.browser
+            .state
+            .popups
+            .begin_lent(&self.context, TargetId(self.frame.clone()))
+    }
+
+    /// Hands the popups of the page's browser context to `handler`, once for
+    /// the context: a later handler for the same context changes nothing.
+    pub(crate) fn follow_popups(&self, handler: OnPopup) {
+        self.browser.state.popups.follow(&self.context, handler);
+    }
+
+    /// The driver of a prepared popup or lent tab target on this page's
+    /// browser; its Session's proxy is the one [`Self::with_egress`] gives it.
+    pub(crate) fn attach_popup(&self, attached: AttachedTarget) -> Self {
+        let (session, context, target_id) = attached.into_parts();
+        Self::new(
+            self.browser.detached(),
+            session,
+            SessionEgress::default(),
+            context,
+            target_id,
+        )
+    }
+
+    /// The browser's ID and weak handle, kept by a Session's interception to
+    /// wrap attached workers without retaining evicted or stopped browsers.
+    pub(crate) fn worker_browser(&self) -> (BrowserId, WeakBrowser) {
+        (self.browser.id(), self.browser.downgrade())
+    }
+
+    /// The driver of a service or shared worker attached on `browser`: only
+    /// its Session's interception sends commands on it, and no navigation,
+    /// gesture or document is its. Its Session's proxy and relay are the ones
+    /// [`Self::with_egress`] gives it. Returns `None` if `browser` has been
+    /// dropped or does not match `attached`.
+    pub(crate) fn service_worker(browser: &WeakBrowser, attached: AttachedTarget) -> Option<Self> {
+        let shared = browser.upgrade_shared()?;
+        if shared.id != attached.browser_id() {
+            return None;
+        }
+        let (session, context, target_id) = attached.into_parts();
+        Some(Self::new(
+            Browser::from_shared(shared),
+            session,
+            SessionEgress::default(),
+            context,
+            target_id,
+        ))
+    }
+
+    /// Its Session's proxy and egress relay, shared.
+    pub(crate) fn egress_handle(&self) -> SessionEgress {
+        self.egress.clone()
+    }
+
+    /// This driver with its Session's `egress`, whose challenges it
+    /// answers: a service worker's requests reach the proxy, or the relay,
+    /// of the context its pages are in.
+    pub(crate) fn with_egress(mut self, egress: SessionEgress) -> Self {
+        Arc::make_mut(&mut self.shared).egress = egress;
+        self
+    }
+
+    /// Chooses, once for the page's browser context, what becomes of the
+    /// service workers of its sites (ADR 0121); a later choice for the same
+    /// context changes nothing. `block`, or a context that shows another
+    /// user agent than the browser's own, turns on the browser's own
+    /// interception of workers' scripts first, so their fetch can fail or
+    /// send the context's.
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses that
+    /// interception.
+    pub(crate) async fn service_workers(&self, choice: ServiceWorkers) -> Result<(), CallError> {
+        let browser = &self.browser;
+        if matches!(choice, ServiceWorkers::Block)
+            || browser
+                .state
+                .service_workers
+                .shown(browser.identity.as_ref(), Some(&self.context))
+                .is_some()
+        {
+            browser.enable_worker_scripts(&browser.opening()).await?;
+        }
+        browser
+            .state
+            .service_workers
+            .record_context(&self.context, choice);
+        Ok(())
+    }
+
+    /// Hands, once for the page's browser context, the shared workers of
+    /// its sites to `handler` before they run; a later handler for the same
+    /// context changes nothing.
+    pub(crate) fn shared_workers(&self, handler: OnWorker) {
+        self.browser
+            .state
+            .service_workers
+            .record_shared(&self.context, handler);
+    }
+
+    /// Has, once for the page's browser context, each of its service and
+    /// shared workers show those of `values` a worker reads before it runs;
+    /// later values for the same context change nothing.
+    pub(crate) fn emulate_in_context_workers(&self, values: Emulated) {
+        self.browser
+            .state
+            .service_workers
+            .record_mask(&self.context, values);
+    }
+
+    /// Has the worker this driver drives show those of `values` a worker reads,
+    /// its user agent, time zone and core count, from now on, within a deadline
+    /// of opening a page.
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave some of the values set.
+    pub(crate) async fn emulate_worker_opening(&self, values: &Emulated) -> Result<(), CallError> {
+        self.browser
+            .emulate_worker_opening(&self.session, values)
+            .await
     }
 }
 

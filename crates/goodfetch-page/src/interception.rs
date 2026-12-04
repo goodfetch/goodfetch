@@ -144,7 +144,7 @@ use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{OnWorker, PageDriver, ServiceWorkers};
+use crate::cdp::driver::{AttachedTarget, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
     CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
 };
@@ -178,6 +178,7 @@ pub(crate) struct RunPowers {
     pub(crate) secrets: RunSecrets,
     pub(crate) governor: RunGovernor,
     pub(crate) charging: Option<goodfetch_engine::ledger::RunCharging>,
+    pub(crate) blocking_off: Option<goodfetch_engine::blocking_off::BlockingOffSync>,
 }
 
 impl RunPowers {
@@ -202,6 +203,7 @@ impl RunPowers {
             secrets,
             governor,
             charging: None,
+            blocking_off: None,
         }
     }
 
@@ -209,6 +211,17 @@ impl RunPowers {
     /// through `ledger::charging` from held Slices (ADR 0046, issue 803).
     pub(crate) fn with_charging(mut self, charging: goodfetch_engine::ledger::RunCharging) -> Self {
         self.charging = Some(charging);
+        self
+    }
+
+    /// Attaches the engine's cross-host [`BlockingOffSync`] table so learned
+    /// blocking-off domains stay synchronized across sibling Browser hosts
+    /// (ADR 0047; issue 753).
+    pub(crate) fn with_blocking_off(
+        mut self,
+        blocking_off: goodfetch_engine::blocking_off::BlockingOffSync,
+    ) -> Self {
+        self.blocking_off = Some(blocking_off);
         self
     }
 
@@ -408,22 +421,33 @@ impl Shared {
     }
 
     /// The domains `run` learned blocking off for, which its pages share.
-    fn learned(&self, run: &RunId) -> Arc<Learned> {
+    fn learned(&self, run: &RunPowers) -> Arc<Learned> {
+        let run_id = run.identity().id();
         let mut learned = lock(&self.learned);
-        if let Some(held) = learned.get(run).and_then(Weak::upgrade) {
+        if let Some(held) = learned.get(run_id).and_then(Weak::upgrade) {
             return held;
         }
         learned.retain(|_, held| held.strong_count() > 0);
-        let held = Arc::new(Learned::default());
-        learned.insert(run.clone(), Arc::downgrade(&held));
+        let held = Arc::new(Learned {
+            local: Mutex::default(),
+            sync: run
+                .blocking_off
+                .as_ref()
+                .map(|sync| (run_id.clone(), sync.clone())),
+        });
+        learned.insert(run_id.clone(), Arc::downgrade(&held));
         held
     }
 }
 
 /// The domains a Run learned blocking off for (ADR 0047), each keyed as
-/// ADR 0004 keys a domain.
+/// ADR 0004 keys a domain, with optional cross-host sync across sibling
+/// Browser hosts.
 #[derive(Default)]
-struct Learned(Mutex<BTreeSet<String>>);
+struct Learned {
+    local: Mutex<BTreeSet<String>>,
+    sync: Option<(RunId, goodfetch_engine::blocking_off::BlockingOffSync)>,
+}
 
 impl Learned {
     /// Whether blocking was learned off for the domain of `url`.
@@ -435,12 +459,23 @@ impl Learned {
     /// off for it, without parsing the URL when no domain is learned off
     /// (ADR 0140's C4, case C4-5).
     fn domain_of(&self, url: &str) -> Option<String> {
-        let learned = lock(&self.0);
-        if learned.is_empty() {
+        let sync_has = self
+            .sync
+            .as_ref()
+            .is_some_and(|(run_id, sync)| sync.any_learned(run_id));
+        let learned = lock(&self.local);
+        if learned.is_empty() && !sync_has {
             return None;
         }
         let domain = domain_key(url)?;
-        learned.contains(&domain).then_some(domain)
+        if learned.contains(&domain) {
+            return Some(domain);
+        }
+        drop(learned);
+        self.sync
+            .as_ref()
+            .is_some_and(|(run_id, sync)| sync.is_learned(run_id, &domain))
+            .then_some(domain)
     }
 }
 
@@ -524,6 +559,10 @@ pub(crate) struct SessionInterception {
     /// service and shared workers so pooled Sessions reused across crawl
     /// attempts never hold a prior attempt's ended lease.
     worker_value: crate::cdp::driver::RequestValue,
+    /// Whether this Session suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (headless, non-stealth,
+    /// engine-launched Foxhound pool Sessions; #2100).
+    suppress_favicon: bool,
 }
 
 impl SessionInterception {
@@ -559,6 +598,7 @@ impl SessionInterception {
             worker_value: crate::cdp::driver::RequestValue::new(
                 crate::page_value::PageValue::empty(),
             ),
+            suppress_favicon: false,
         }
     }
 
@@ -594,6 +634,15 @@ impl SessionInterception {
     pub(crate) fn with_replay_script(self, replay_script: Option<String>) -> Self {
         Self {
             replay_script: replay_script.map(Arc::from),
+            ..self
+        }
+    }
+
+    /// The same, suppressing Chromium's implicit `/favicon.ico` subresource
+    /// probes on this Session's pages when `suppress_favicon` is true (#2100).
+    pub(crate) fn with_suppress_favicon(self, suppress_favicon: bool) -> Self {
+        Self {
+            suppress_favicon,
             ..self
         }
     }
@@ -760,6 +809,13 @@ pub(super) struct PageState {
     /// `children_of` and `ensure_fetch` hand off atomically without dropping
     /// any concurrent child frame (#1895).
     deferred_frames: Mutex<DeferredFrames>,
+    /// Whether this page suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (#2100); always false for workers.
+    pub(super) suppress_favicon: bool,
+    /// Cancelled when this page closes (`PageInterception::close` or
+    /// `clear_on_close`) so any in-flight `route.fetch` ends promptly with
+    /// `closed`.
+    pub(super) closed: tokio_util::sync::CancellationToken,
 }
 
 /// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
@@ -845,7 +901,7 @@ fn worker_page_state(
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: AtomicU16::new(0),
-        learned: shared.learned(run.identity().id()),
+        learned: shared.learned(run),
         cosmetic: None,
         engine_requests: EngineRequests {
             policy: policy.clone(),
@@ -877,6 +933,8 @@ fn worker_page_state(
             },
             owner,
         ),
+        suppress_favicon: false,
+        closed: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -1885,6 +1943,9 @@ impl Interception {
         blocking: steps::Blocking,
     ) -> Result<(), CallError> {
         session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
+        session
+            .pending
+            .record_worker_browser(driver.worker_browser());
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
@@ -1955,7 +2016,7 @@ impl Interception {
             lists_blocked: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: AtomicU16::new(0),
-            learned: self.shared.learned(run.identity().id()),
+            learned: self.shared.learned(run),
             cosmetic,
             engine_requests: EngineRequests {
                 policy: policy.clone(),
@@ -1987,6 +2048,8 @@ impl Interception {
                 },
                 owner,
             ),
+            suppress_favicon: session.suppress_favicon,
+            closed: tokio_util::sync::CancellationToken::new(),
         });
         (state, session.lookups.clone())
     }
@@ -2095,7 +2158,7 @@ impl Interception {
         let value = session.worker_value.clone();
         let (session, egress, run) = (Arc::downgrade(session), page.egress_handle(), run.clone());
         Arc::new(
-            move |driver: PageDriver, gone: CancellationToken, browser: RunIdentity| {
+            move |attached: AttachedTarget, gone: CancellationToken, browser: RunIdentity| {
                 let (shared, session, egress, run, value) = (
                     Arc::clone(&shared),
                     Weak::clone(&session),
@@ -2109,6 +2172,10 @@ impl Interception {
                     let Some(session) = session.upgrade().filter(|s| !s.routes.is_closed()) else {
                         return false;
                     };
+                    let Some(driver) = session.pending.worker_driver(attached) else {
+                        return false;
+                    };
+                    browser.spawn(driver.reading(None));
                     let log = Arc::new(RequestLog::new(&run.lists.trace));
                     let driver = driver
                         .with_egress(egress)
@@ -2473,7 +2540,10 @@ impl PageInterception {
     pub(crate) fn learn_off(&self, url: &str) -> Option<String> {
         let domain = domain_key(url)?;
         let state = self.held()?;
-        lock(&state.learned.0).insert(domain.clone());
+        lock(&state.learned.local).insert(domain.clone());
+        if let Some((run_id, sync)) = &state.learned.sync {
+            sync.record_learned(run_id, &domain);
+        }
         Some(domain)
     }
 
@@ -2628,6 +2698,7 @@ impl PageInterception {
     /// Session's routes stay with its other pages.
     pub(crate) fn close(&self) {
         if self.held().is_some() {
+            self.state.closed.cancel();
             self.state.routes.close();
             self.state.navigation.ended();
             lock(&self.state.deferred_driver).take();

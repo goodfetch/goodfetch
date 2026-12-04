@@ -55,11 +55,12 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 
-use goodfetch_engine::admission::Waiting;
+use goodfetch_engine::admission::{Admission, Journal, Waiting};
 use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
+use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::{
     AttemptBytes, Choosing, HeldPlace, HttpFrom, PendingBytes, PooledSession, RunTier, TierChoice,
 };
@@ -67,17 +68,21 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_session_pool::{
-    Effect, LabelPools, PoolKey, PoolSettings, SendsFrom, SessionPool, Wanted,
+    Changes, Effect, PoolKey, PoolNotices, PoolSettings, SendsFrom, SessionPool, SettleOutcome,
+    Wanted,
 };
 use rusqlite::Connection;
 
+use crate::attempt_outcome::{self, Ended, Ending, Outcome};
 use crate::hooks::Hooks;
 use crate::labels;
 use crate::tier_choice::{
     AttemptPlan, ForcedOutcome, ForcedWallTest, Sampled, TierChoices, Unit, Weighed,
 };
 use crate::tier_race::Latencies;
-use crate::work_items::{Again, Changed, Claiming, Leased};
+use crate::work_items::{
+    self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
+};
 use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
@@ -429,6 +434,63 @@ pub(crate) struct RunState {
     analysis_budget: AnalysisBudget,
 }
 
+/// The Sessions an ended attempt held, passed to [`RunState::settle_sessions`].
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptSessions<'a> {
+    pub(crate) session: &'a ServingSession,
+    pub(crate) escalated: Option<&'a ServingSession>,
+    pub(crate) transport: Option<&'a ServingSession>,
+    pub(crate) site_files: Option<&'a ServingSession>,
+    pub(crate) transport_answered: bool,
+}
+
+/// Cloneable handle for queueing attempt outcomes and lost-outcome fallbacks
+/// from detached settlement futures without exposing [`Stored`].
+#[derive(Clone)]
+pub(crate) struct OutcomeWriter(Stored);
+
+impl OutcomeWriter {
+    /// Builds a [`attempt_outcome::DiscoveredFeeds`] bundle when feeds were
+    /// discovered on a committed page.
+    pub(crate) fn discovered_feeds(
+        &self,
+        feeds: Vec<String>,
+        label: String,
+    ) -> Option<attempt_outcome::DiscoveredFeeds> {
+        self.0.discovered_feeds(feeds, label)
+    }
+
+    /// Builds an [`Ending::Source`] for a completed sitemap or syndication read.
+    pub(crate) fn source_read(
+        &self,
+        attempt: AttemptKey<String>,
+        document: attempt_outcome::SourceDocument,
+        options: attempt_outcome::SourceReadOptions,
+    ) -> Ending {
+        self.0.source_read(attempt, document, options)
+    }
+
+    /// Queues an ended attempt's [`Outcome`] on the run-state writer.
+    pub(crate) async fn end(&self, outcome: Outcome) -> QueuedEnd {
+        self.0.end(outcome).await
+    }
+
+    /// Ends an attempt whose primary outcome job failed.
+    pub(crate) async fn end_lost(
+        &self,
+        attempt: AttemptKey<String>,
+        unsuccessful: Unsuccessful,
+        ended_at: SystemTime,
+    ) -> Result<Ran<(Ended, Changed)>, StateError> {
+        self.0.end_lost(attempt, unsuccessful, ended_at).await
+    }
+
+    /// Commits acknowledged by the run-state writer so far.
+    pub(crate) fn commits(&self) -> u64 {
+        self.0.commits()
+    }
+}
+
 /// A claim queued with the run-state writer: answers the IDs it did not
 /// lease.
 pub(crate) type Claim = Pin<Box<dyn Future<Output = Result<Vec<String>, ChargeError>> + Send>>;
@@ -592,23 +654,130 @@ impl RunState {
 
     /// How many proxy-tier escalations or rotations `work_item` has used
     /// so far in this Run.
-    pub(crate) fn escalations_used(&self, work_item: &str) -> usize {
+    fn escalations_used(&self, work_item: &str) -> usize {
         self.escalations.get(work_item).copied().unwrap_or_default()
     }
 
     /// Records one proxy-tier escalation or rotation for `work_item`.
-    pub(crate) fn record_escalation(&mut self, work_item: &str) {
+    fn record_escalation(&mut self, work_item: &str) {
         *self.escalations.entry(work_item.to_owned()).or_default() += 1;
     }
 
     /// Drops the escalation counter for `work_item` once it ends.
-    pub(crate) fn clear_escalations(&mut self, work_item: &str) {
+    fn clear_escalations(&mut self, work_item: &str) {
         self.escalations.remove(work_item);
     }
 
-    /// What is still the run file's, as the loop reads and writes it.
-    pub(crate) fn stored(&self) -> &Stored {
-        &self.stored
+    /// Returns a cloneable [`OutcomeWriter`] handle for detached settlement
+    /// futures.
+    pub(crate) fn outcome_writer(&self) -> OutcomeWriter {
+        OutcomeWriter(self.stored.clone())
+    }
+
+    /// Where the delivery loop hears what the end of a batch moved of the
+    /// crawl's pending requests.
+    pub(crate) fn taught(&self) -> Arc<teacher::Taught> {
+        self.stored.taught()
+    }
+
+    /// The Frontier's invariants, where the crawl's pages note what they
+    /// teach.
+    pub(crate) fn frontier(&self) -> Arc<goodfetch_frontier::Invariants> {
+        self.stored.frontier()
+    }
+
+    /// Removes forgotten `identities` from the Frontier's unwritten visit
+    /// cache, if active.
+    pub(crate) fn forget_unwritten_visits(&self, identities: &[String]) {
+        if let Some(unwritten) = self.stored.frontier().unwritten() {
+            unwritten.forget(identities);
+        }
+    }
+
+    /// The crawl's `revisit.forget_after` window in milliseconds, if enabled.
+    pub(crate) fn forget_after_ms(&self) -> Option<u64> {
+        self.stored.frontier().forget_after_ms()
+    }
+
+    /// Commits acknowledged by the run-state writer so far.
+    pub(crate) fn commits(&self) -> u64 {
+        self.stored.commits()
+    }
+
+    /// The [`PartitionRouter`] attached to this crawl's invariants, if this Run
+    /// is a Partition of a Partitioned crawl (ADR 0054).
+    pub(crate) fn partition_router(&self) -> Option<&Arc<dyn crate::partition::PartitionRouter>> {
+        self.stored.partition_router()
+    }
+
+    /// Exports and removes moving `domains` from the sealed run file and
+    /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
+    pub(crate) async fn export_and_remove_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
+        self.stored.export_and_remove_domains(domains).await
+    }
+
+    /// Installs a handed-off domain's snapshot into this Partition's run file
+    /// (ADR 0054).
+    pub(crate) async fn install_domain_handoff(
+        &self,
+        snapshot: crate::partition::DomainHandoffSnapshot,
+    ) -> Result<stored::Given, StateError> {
+        self.stored.install_domain_handoff(snapshot).await
+    }
+
+    /// Lists every distinct domain key persisted in the sealed run file
+    /// (ADR 0054 and ADR 0142).
+    pub(crate) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
+        self.stored.distinct_domains().await
+    }
+
+    /// Flushes any accumulated tier-choice counts to the run file.
+    pub(crate) async fn flush_counted(&self, counted: Counted) -> Result<(), StateError> {
+        self.stored.count(counted).await
+    }
+
+    /// Closes the crawl's intake when no work item is pending or leased.
+    pub(crate) async fn close_if_drained(
+        &self,
+        counted: Counted,
+        unwritten: (Failure, u32),
+        ended_at: SystemTime,
+    ) -> Result<(Option<Vec<CompletenessReason>>, Changed), StateError> {
+        self.stored
+            .close_if_drained(counted, unwritten, ended_at)
+            .await
+    }
+
+    /// Returns leased work items to pending without counting them.
+    pub(crate) async fn release(&self) -> Result<(), StateError> {
+        self.stored.release().await
+    }
+
+    /// Writes `journal`, what the per-domain queues changed.
+    pub(crate) async fn journal(&self, journal: Journal) -> Result<(), StateError> {
+        self.stored.journal(journal).await
+    }
+
+    /// Keys any unkeyed pending work items, offering each to `admission` and
+    /// sealing keyed rounds.
+    pub(crate) async fn key_unkeyed(
+        &self,
+        admission: &mut Admission,
+        found: Unkeyed,
+    ) -> Result<bool, StateError> {
+        self.stored.key_unkeyed(admission, found).await
+    }
+
+    /// Leases and fails each unsent work item whose site refused it.
+    pub(crate) async fn end_unsent(
+        &self,
+        unsent: Vec<(String, Failure)>,
+        ended_at: SystemTime,
+    ) -> Result<Ran<Changed>, StateError> {
+        self.stored.end_unsent(unsent, ended_at).await
     }
 
     /// The pending work items of `key`, or of every key when `None`, at
@@ -634,8 +803,7 @@ impl RunState {
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.waiting(key.as_deref(), read)
         } else {
-            self.stored.lease_read();
-            self.stored.waiting(key.clone(), read).await?
+            self.stored.waiting(key.clone(), read, true).await?
         };
         waiting.retain(|waiting| !self.kept.holds(&waiting.id));
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
@@ -664,7 +832,6 @@ impl RunState {
         let pending = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.pending(read)
         } else {
-            self.stored.lease_read();
             self.stored.pending(read).await?
         };
         Ok(pending.iter().any(|id| !self.kept.holds(id)))
@@ -937,7 +1104,7 @@ impl RunState {
             )
             .expect("invariant: a draw that holds a place always draws a Session");
         self.drawn_session(
-            (&escalated.labels.pools, &escalated.pool),
+            (&escalated.labels, &escalated.pool),
             session,
             (SendsFrom::Browser, escalated.place.clone()),
         )
@@ -972,16 +1139,12 @@ impl RunState {
         drawing: &Drawing<'_>,
     ) -> Result<Vec<Drawn>, StateError> {
         let leased = self.leasable(asked).await?;
-        let claim = charging.queue_charged(charges, self.claim(&leased)).await?;
-        if self.stored.claims_first() {
-            // Each claim is in the file before its fetch, as each attempt's
-            // own batch promises: one page wait (`F2.page_waits.full`).
-            self.stored.waited(leased.len());
-            let answered = claim.await;
-            self.claiming(Box::pin(std::future::ready(answered)), &leased);
-        } else {
-            self.claiming(Box::pin(claim), &leased);
-        }
+        let job = self.claim(&leased);
+        let claim = self
+            .stored
+            .queue_claim(charging, charges, leased.len(), job)
+            .await?;
+        self.claiming(claim, &leased);
         let mut drawn = Vec::with_capacity(leased.len());
         for leased in leased {
             let planned = self.plan(drawing, leased);
@@ -1134,7 +1297,6 @@ impl RunState {
         } else if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.leasable(&unread)
         } else {
-            self.stored.lease_read();
             self.stored
                 .leasable(unread)
                 .await?
@@ -1178,14 +1340,22 @@ impl RunState {
         &mut self,
         leased: &[Leased],
     ) -> impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static {
-        let claims = leased
+        let claims: Vec<Claiming> = leased
             .iter()
             .map(|leased| Claiming {
                 key: leased.attempt_key().owned(),
                 revisit: leased.is_revisit,
             })
             .collect();
-        Stored::claim(claims, (self.pool.changes(), self.learned.counted()))
+        let changes = self.pool.changes();
+        let counted = self.learned.counted();
+        move |connection| {
+            if !changes.is_empty() {
+                changes.write(connection)?;
+            }
+            counted.write(&BatchWriter::over(connection))?;
+            work_items::claim(connection, &claims)
+        }
     }
 
     /// Takes `claim`, the queued [`claim`](Self::claim) of `leased`, which
@@ -1198,9 +1368,75 @@ impl RunState {
         }
     }
 
-    /// The Session pool.
-    pub(crate) fn pool(&mut self) -> &mut SessionPool {
-        &mut self.pool
+    /// Drains session-rotation warnings and retired closable session IDs from
+    /// the Session pool.
+    pub(crate) fn drain_pool_notices(&mut self) -> PoolNotices {
+        self.pool.drain_notices()
+    }
+
+    /// Marks `domain_key` as moved to the browser tier in the Session pool
+    /// (ADR 0021).
+    pub(crate) fn moved_to_browser(&mut self, domain_key: &str) {
+        self.pool.moved_to_browser(domain_key);
+    }
+
+    /// Settles every Session an attempt held and answers the pool's changes and
+    /// whether the request should be re-admitted on the replacement Session
+    /// without spending `crawl.retry.max` (ADR 0021; spec #600).
+    pub(crate) fn settle_sessions(
+        &mut self,
+        sessions: AttemptSessions<'_>,
+        waiting: &Waiting,
+        effect: Effect,
+        pool_settings: &PoolSettings,
+        now: SystemTime,
+    ) -> (Changes, bool) {
+        let (escalated_outcome, on_session, on_transport) = match sessions.escalated {
+            Some(escalated) => (
+                Some(
+                    self.pool
+                        .settle(escalated, &waiting.key, effect, pool_settings, now),
+                ),
+                Effect::Neutral,
+                Effect::Neutral,
+            ),
+            None if sessions.transport_answered => (None, Effect::Neutral, effect),
+            None => (None, effect, Effect::Neutral),
+        };
+        let session_outcome = self.pool.settle(
+            sessions.session,
+            &waiting.key,
+            on_session,
+            pool_settings,
+            now,
+        );
+        let transport_outcome = sessions
+            .transport
+            .map_or(SettleOutcome::Unchanged, |transport| {
+                self.pool
+                    .settle(transport, &waiting.key, on_transport, pool_settings, now)
+            });
+        // The Session drawn only to read the attempt's site files: what they
+        // answer says nothing of how its client fares (#2422).
+        if let Some(reader) = sessions.site_files {
+            let _ = self
+                .pool
+                .settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
+        }
+        let changes = self.pool.changes();
+        let settle_outcome = match escalated_outcome {
+            Some(outcome) => outcome,
+            None if session_outcome == SettleOutcome::Unchanged => transport_outcome,
+            None => session_outcome,
+        };
+        let escalate_retry = if settle_outcome.should_re_admit(self.escalations_used(&waiting.id)) {
+            self.record_escalation(&waiting.id);
+            true
+        } else {
+            self.clear_escalations(&waiting.id);
+            false
+        };
+        (changes, escalate_retry)
     }
 
     /// Chooses how the tier of `leased` is chosen, and so the client its
@@ -1217,19 +1453,16 @@ impl RunState {
     fn plan(&mut self, drawing: &Drawing<'_>, leased: Leased) -> Planned {
         let request = &leased.crawl_request;
         let labels = drawing.labels;
-        let key = labels.pools.pool(&request.label);
+        let key = labels.pool(&request.label);
         let to_browser = self.pool.browser(&leased.waiting.key);
         // A sitemap or syndication feed's fetch runs no handler and takes no
         // tier choice: its attempt fetches it on the Run's HTTP tier.
-        let choosing = (!leased.is_source()).then(|| {
-            labels
-                .settings
-                .choose(&request.label, drawing.run_tier.clone())
-        });
+        let choosing =
+            (!leased.is_source()).then(|| labels.choose(&request.label, drawing.run_tier.clone()));
         // A request keeping its URL's fragment is served only by a tier
         // that runs the page's scripts, which the engine's choice is then
         // (ADR 0120); the start refused it on any forced tier but those.
-        let keeps_fragment = !leased.is_source() && labels.fragments.keeps(&request.label);
+        let keeps_fragment = !leased.is_source() && labels.keeps_fragment(&request.label);
         let browser = AttemptPlan::On(TierChoice {
             tier: FetchTier::Browser,
             forced: None,
@@ -1344,18 +1577,14 @@ impl RunState {
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
-        let session = self.drawn_session((&labels.pools, key), session, (sends_from, place));
+        let session = self.drawn_session((labels, key), session, (sends_from, place));
         let transport_wanted = Wanted {
             sends_from: SendsFrom::Transport,
             ..wanted
         };
         let transport = planned.from_transport.then(|| {
             let transport = self.transport(key, &transport_wanted, drawing);
-            self.drawn_session(
-                (&labels.pools, key),
-                transport,
-                untaken(SendsFrom::Transport),
-            )
+            self.drawn_session((labels, key), transport, untaken(SendsFrom::Transport))
         });
         // A site file is never read from a browser page, nor from a client
         // other than a Session's own transport (#2422). A pool that holds a
@@ -1381,11 +1610,7 @@ impl RunState {
                 })
                 .flatten()
                 .map(|reader| {
-                    self.drawn_session(
-                        (&labels.pools, &reading),
-                        reader,
-                        untaken(SendsFrom::Transport),
-                    )
+                    self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
                 });
         let Planned { leased, chosen, .. } = planned;
         Ok(Drawn {
@@ -1416,13 +1641,13 @@ impl RunState {
     /// first page, with its local addresses.
     fn drawn_session(
         &self,
-        (pools, key): (&LabelPools, &PoolKey),
+        (labels, key): (&crate::labels::Declared, &PoolKey),
         session: ServingSession,
         (sends_from, place): (SendsFrom, HeldPlace),
     ) -> DrawnSession {
         let in_browser = PooledSession {
             id: session.id.clone(),
-            source: pools.source(key),
+            source: labels.pool_source(key),
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,

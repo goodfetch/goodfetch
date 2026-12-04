@@ -1243,11 +1243,13 @@ fn a_secret_typed_into_a_form_is_masked_in_every_request_body_and_url_the_engine
     env.user_configuration(&format!(
         "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
     ));
-    let mut settings = Map::new();
-    settings.insert(
-        "egress".to_owned(),
-        json!({ "allowed_domains": ["access.test"] }),
-    );
+    // Returning to `/page-events/forms` after typing into its password field
+    // would otherwise trigger the built-in login-expired detector (Human pause).
+    let settings: Map<String, Value> = serde_json::from_value(json!({
+        "egress": { "allowed_domains": ["access.test"] },
+        "session": { "page_check": { "off": true } },
+    }))
+    .unwrap();
     let (mut exchange, page) =
         page_started(&env, &proving_ground, "masked", &settings, |command| {
             command.env(KEY_VARIABLE, &value);

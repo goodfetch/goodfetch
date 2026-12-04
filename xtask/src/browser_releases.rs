@@ -88,7 +88,8 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
 
 fn fetch(host: &str, path: &str) -> Result<Vec<u8>> {
     let url = format!("{}{path}", host.trim_end_matches('/'));
-    ureq::get(&url)
+    crate::http::shared_agent()
+        .get(&url)
         .call()
         .with_context(|| format!("downloading {url}"))?
         .body_mut()

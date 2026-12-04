@@ -109,7 +109,7 @@ fn the_cli_skills_example_commands_carry_out_their_task_on_the_proving_ground() 
     let cache = browser_cache(&env).unwrap();
     let env = env.with_variable(BROWSERS_PATH_VARIABLE, &cache.to_string_lossy());
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let resolve = &proving_ground.description().resolve;
+    let resolve = proving_ground.description().resolve;
     let hosts = resolve
         .keys()
         .map(|host| serde_json::to_string(host).unwrap())

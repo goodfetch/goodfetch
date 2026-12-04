@@ -237,7 +237,7 @@ async fn deliver_to(
 /// delivery keeps the exact same delivery ID, and batches never exceed 256 KB
 /// (ADRs 0008, 0017 and 0026).
 ///
-/// Covers: story:6-296, sink:webhook
+/// Covers: story:6-296, sink:webhook, story:3-91
 #[tokio::test]
 async fn signed_batch_verifies_replay_preserves_id_and_256kb_cap_holds() {
     let clock = Clock::system();

@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
@@ -16,6 +17,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::check::Finding;
 use crate::github::Api;
+use crate::http;
+
+/// Pause before the single retry on a transient transport or timeout error.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// One pinned download.
 #[derive(Deserialize)]
@@ -130,8 +135,39 @@ fn kept_as_pinned(path: &Path, pin: &str) -> Result<bool> {
     }
 }
 
-fn download(url: &str, maximum: u64) -> Result<Vec<u8>> {
-    ureq::get(url)
+fn is_transient_transport_error(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Json(err) => err.is_io(),
+        _ => false,
+    }
+}
+
+fn has_transient_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ureq::Error>()
+            .is_some_and(is_transient_transport_error)
+    })
+}
+
+fn retry_transient_get<T>(
+    retry_backoff: Duration,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    match operation() {
+        Ok(value) => Ok(value),
+        Err(error) if has_transient_transport_error(&error) => {
+            std::thread::sleep(retry_backoff);
+            operation()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn download(agent: &ureq::Agent, url: &str, maximum: u64) -> Result<Vec<u8>> {
+    agent
+        .get(url)
         .call()
         .with_context(|| format!("downloading {url}"))?
         .body_mut()
@@ -162,9 +198,15 @@ enum Downloaded<'a> {
     NoAsset,
 }
 
-fn download_source<'a>(source: &'a Source, api: Api<'_>, maximum: u64) -> Result<Downloaded<'a>> {
-    match source {
-        Source::Url(url) => download(url, maximum).map(Downloaded::Bytes),
+fn download_source<'a>(
+    source: &'a Source,
+    api: Api<'_>,
+    agent: &ureq::Agent,
+    maximum: u64,
+    retry_backoff: Duration,
+) -> Result<Downloaded<'a>> {
+    retry_transient_get(retry_backoff, || match source {
+        Source::Url(url) => download(agent, url, maximum).map(Downloaded::Bytes),
         Source::Release(release) => {
             let Some(listing) = api.find::<Release>(&format!(
                 "/repos/{}/releases/tags/{}",
@@ -186,7 +228,7 @@ fn download_source<'a>(source: &'a Source, api: Api<'_>, maximum: u64) -> Result
             )
             .map(Downloaded::Bytes)
         }
-    }
+    })
 }
 
 impl Source {
@@ -214,6 +256,26 @@ pub(crate) fn fetch(
     maximum: u64,
     api: Api<'_>,
 ) -> Result<Vec<Finding>> {
+    fetch_with(
+        folder,
+        pins,
+        pins_file,
+        maximum,
+        api,
+        http::shared_agent(),
+        RETRY_BACKOFF,
+    )
+}
+
+fn fetch_with(
+    folder: &Path,
+    pins: &[Pin],
+    pins_file: &str,
+    maximum: u64,
+    api: Api<'_>,
+    agent: &ureq::Agent,
+    retry_backoff: Duration,
+) -> Result<Vec<Finding>> {
     std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
     let mut findings = Vec::new();
     for pin in pins {
@@ -221,7 +283,7 @@ pub(crate) fn fetch(
         if kept_as_pinned(&path, &pin.sha256)? {
             continue;
         }
-        let finding = match download_source(&pin.source, api, maximum)? {
+        let finding = match download_source(&pin.source, api, agent, maximum, retry_backoff)? {
             Downloaded::Bytes(bytes) if sha256(&bytes) == pin.sha256 => {
                 keep(folder, &pin.name, &bytes)?;
                 continue;
@@ -302,4 +364,273 @@ pub(crate) fn kept(
     } else {
         Err(findings)
     })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds a local loopback TcpListener and tracks connections with atomics in synchronous xtask"
+)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::github;
+    use crate::http::HttpTimeouts;
+
+    use super::*;
+
+    fn test_agent() -> ureq::Agent {
+        let two_secs = Duration::from_secs(2);
+        http::agent_with_timeouts(HttpTimeouts {
+            resolve: two_secs,
+            connect: two_secs,
+            send_request: two_secs,
+            send_body: two_secs,
+            recv_response: two_secs,
+            recv_body: two_secs,
+        })
+    }
+
+    #[test]
+    fn fetch_retries_once_on_transient_transport_error_and_succeeds() {
+        let payload = b"pinned-archive-bytes";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        let addr = listener.local_addr().expect("read local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = thread::spawn(move || {
+            // Attempt 1: accept and drop immediately without writing a response
+            // (triggers a transient EOF/transport error).
+            if let Ok((stream, _)) = listener.accept() {
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            // Attempt 2: read request headers and return 200 OK with the payload.
+            if let Ok((mut stream, _)) = listener.accept() {
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(payload);
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let pin = Pin {
+            name: "sample.bin".to_owned(),
+            source: Source::Url(format!("http://{addr}/sample.bin")),
+            sha256: sha256(payload),
+        };
+        let agent = test_agent();
+        let api = Api {
+            url: github::API_URL,
+            token: None,
+        };
+
+        let findings = fetch_with(
+            dir.path(),
+            &[pin],
+            "test-pins.toml",
+            1024,
+            api,
+            &agent,
+            Duration::from_millis(10),
+        )
+        .expect("second attempt should succeed");
+
+        server.join().expect("server thread finishes cleanly");
+
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {}",
+            findings.len()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read(dir.path().join("sample.bin")).expect("read fetched file"),
+            payload
+        );
+    }
+
+    #[test]
+    fn fetch_caps_retries_at_one_on_consecutive_transient_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("read local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        server_attempts.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let pin = Pin {
+            name: "sample.bin".to_owned(),
+            source: Source::Url(format!("http://{addr}/sample.bin")),
+            sha256: sha256(b"anything"),
+        };
+        let agent = test_agent();
+        let api = Api {
+            url: github::API_URL,
+            token: None,
+        };
+
+        let result = fetch_with(
+            dir.path(),
+            &[pin],
+            "test-pins.toml",
+            1024,
+            api,
+            &agent,
+            Duration::from_millis(10),
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("server thread finishes cleanly");
+
+        assert!(
+            result.is_err(),
+            "two consecutive transient errors must fail"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "transient transport error must be retried at most once"
+        );
+    }
+
+    #[test]
+    fn fetch_does_not_retry_http_status_errors() {
+        let payload = b"anything";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("read local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let attempt = server_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        if attempt == 1 {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(payload);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let pin = Pin {
+            name: "sample.bin".to_owned(),
+            source: Source::Url(format!("http://{addr}/sample.bin")),
+            sha256: sha256(payload),
+        };
+        let agent = test_agent();
+        let api = Api {
+            url: github::API_URL,
+            token: None,
+        };
+
+        let result = fetch_with(
+            dir.path(),
+            &[pin],
+            "test-pins.toml",
+            1024,
+            api,
+            &agent,
+            Duration::from_millis(10),
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("server thread finishes cleanly");
+
+        let Err(error) = result else {
+            panic!("HTTP 500 should fail");
+        };
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::StatusCode(500))
+            )),
+            "expected ureq::Error::StatusCode(500) in error chain, got: {error:#}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "HTTP status error must not be retried"
+        );
+    }
+
+    #[test]
+    fn transient_error_classifier_matches_json_io_errors_only() {
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "chunked body reset mid-stream",
+                ))
+            }
+        }
+
+        let io_json_err = serde_json::from_reader::<_, serde_json::Value>(FailingReader)
+            .expect_err("failing reader produces json io error");
+        assert!(is_transient_transport_error(&ureq::Error::Json(
+            io_json_err
+        )));
+
+        let syntax_json_err = serde_json::from_str::<serde_json::Value>("{not json")
+            .expect_err("invalid json produces syntax error");
+        assert!(!is_transient_transport_error(&ureq::Error::Json(
+            syntax_json_err
+        )));
+    }
 }

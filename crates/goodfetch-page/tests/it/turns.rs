@@ -11,10 +11,6 @@
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -131,7 +127,7 @@ impl RpcClient {
     }
 }
 
-/// Covers: story:5-107, error:page_navigated_during_call
+/// Covers: story:5-107
 #[test]
 fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigation() {
     let env = TestEnv::new();

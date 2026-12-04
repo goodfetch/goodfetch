@@ -25,10 +25,9 @@ use goodfetch_collie_client::{
     Answer, BoxError, ClientConnection, Error, EventStream, HandlerCall, Run,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlRequestHandled,
-    CrawlStartParams, HANDLER_FAILED, HandlerFailedDetails, HandlerSkip, LABEL_DUPLICATE,
-    LABEL_UNHANDLED, LABEL_UNKNOWN, LabelDeclaration as WireLabel, LabelUnknownDetails,
-    Seed as SeedRequest, Seeds, SitemapSeed,
+    CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlStartParams,
+    HANDLER_FAILED, HandlerFailedDetails, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN,
+    LabelDeclaration as WireLabel, LabelUnknownDetails, Seed as SeedRequest, Seeds, SitemapSeed,
 };
 use goodfetch_protocol::foxhound::dataset::{
     DATASET_DUPLICATE, DatasetDeclaration as WireDataset, DatasetDuplicateDetails,
@@ -38,7 +37,7 @@ use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RunId, RunParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::Foxhound;
 use crate::crawl_requests::CrawlRequests;
@@ -57,7 +56,7 @@ mod start;
 pub(crate) mod tests;
 mod view;
 
-use context::{Attempt, Ending, retry_requested};
+use context::Delivered;
 pub use context::{AttemptRun, CrawlContext, Enqueue, EnqueueLinks, KeptResponse, LinkPayload};
 pub use declaration::{DatasetDeclaration, LabelDeclaration};
 pub use export::{Export, ExportDataset};
@@ -94,13 +93,6 @@ type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Sen
 /// attempt's Payload, then returns the handler's future. Shared, so a
 /// blocking serve hands the connection's runtime a crawl of its own.
 type Handler<'a> = Arc<dyn Fn(Delivered) -> Result<HandlerFuture<'a>, Error> + Send + Sync + 'a>;
-
-/// One attempt the engine delivered, and its request's Payload, taken out
-/// of its params so it is read without a copy.
-struct Delivered {
-    attempt: Arc<Attempt>,
-    payload: Value,
-}
 
 /// A crawl the program declares (ADRs 0093 and 0112): its Labels, the
 /// handler of each, and its Datasets. Declaring needs no connection, and a
@@ -273,10 +265,10 @@ impl<'a> Crawl<'a> {
                 &json!({ "label": &*label.name }),
             ));
         }
-        *slot = Some(Arc::new(move |Delivered { attempt, payload }| {
-            let payload = P::deserialize(payload).map_err(payload_invalid)?;
+        *slot = Some(Arc::new(move |delivered: Delivered| {
+            let context = delivered.decode_context::<P>()?;
             let handler = handler.clone();
-            let future: HandlerFuture<'a> = Box::pin(handler(CrawlContext::new(attempt, payload)));
+            let future: HandlerFuture<'a> = Box::pin(handler(context));
             Ok(future)
         }));
         Ok(())
@@ -423,24 +415,18 @@ impl<'a> Crawl<'a> {
         run: &Run,
         declared: &Arc<[String]>,
     ) {
-        let (outcome, ending) = match self.handler_of(&call, connection, run, declared) {
+        match self.handler_of(&call, connection, run, declared) {
             Ok((label, handler, delivered)) => {
-                let held = Arc::clone(&delivered.attempt);
+                let finisher = delivered.finisher();
                 let outcome = AssertUnwindSafe(async move { handler(delivered)?.await })
                     .catch_unwind()
                     .await;
                 let outcome = outcome
                     .unwrap_or_else(|panic| Err(Box::new(panicked(&label, &*panic)) as BoxError));
-                held.finish(if outcome.is_ok() {
-                    "returned"
-                } else {
-                    "handler_failed"
-                });
-                (outcome, held.ending())
+                sent(finisher.answer(call, outcome));
             }
-            Err(error) => (Err(Box::new(error) as BoxError), None),
-        };
-        sent(answer(call, ending, outcome));
+            Err(error) => sent(call.fail(Box::new(error), error_code::HANDLER_FAILED)),
+        }
     }
 
     /// The Label of `call`, its handler and the attempt it is handed, which
@@ -455,7 +441,7 @@ impl<'a> Crawl<'a> {
     ) -> Result<(Arc<str>, &Handler<'a>, Delivered), Error> {
         let delivered = delivered(call, connection, run, self.id, declared)
             .map_err(|error| params_unread(&error))?;
-        let label = delivered.attempt.params.crawl_request.label.as_str();
+        let label = delivered.label();
         let Some(Declared {
             name,
             handler: Some(handler),
@@ -774,16 +760,14 @@ fn delivered(
     crawl: CrawlId,
     declared: &Arc<[String]>,
 ) -> Result<Delivered, serde_json::Error> {
-    let mut params: CrawlRequestHandleParams = call.deserialize_params()?;
-    let payload = params.crawl_request.payload.take().unwrap_or(Value::Null);
-    let attempt = Arc::new(Attempt::new(
+    let params: CrawlRequestHandleParams = call.deserialize_params()?;
+    Ok(Delivered::new(
         connection.clone(),
         run,
         params,
         crawl,
         Arc::clone(declared),
-    ));
-    Ok(Delivered { attempt, payload })
+    ))
 }
 
 /// Logs an answer to a Crawl request that did not reach the engine, whose
@@ -806,38 +790,6 @@ fn params_unread(error: &serde_json::Error) -> Error {
         &format!("its params do not read as this SDK's: {error}"),
         "Use an engine of this SDK's own version.",
     )
-}
-
-/// Answers the engine's `call` of an attempt that ended as `ending`, if
-/// the program ended it itself, with `outcome`: a `ctx.skip` or
-/// `ctx.retry` ends the attempt as it asked, whatever `outcome` is (ADR
-/// 0109).
-///
-/// # Errors
-///
-/// `closed` once the connection has ended.
-fn answer(
-    call: HandlerCall,
-    ending: Option<Ending>,
-    outcome: Result<(), BoxError>,
-) -> Result<(), Error> {
-    match (ending, outcome) {
-        (Some(Ending::Skipped(message)), _) => call.answer(
-            serde_json::to_value(CrawlRequestHandled {
-                skipped: Some(HandlerSkip { message }),
-                expected_records: None,
-            })
-            .expect("invariant: a skip's answer serializes"),
-        ),
-        (Some(Ending::RetryRequested(message)), _) => {
-            call.fail(retry_requested(&message), error_code::HANDLER_FAILED)
-        }
-        (None, Ok(())) => call.answer(
-            serde_json::to_value(CrawlRequestHandled::default())
-                .expect("invariant: an empty answer serializes"),
-        ),
-        (None, Err(error)) => call.fail(error, error_code::HANDLER_FAILED),
-    }
 }
 
 /// Gives back, once the serve of a Run or its stream of Crawl requests

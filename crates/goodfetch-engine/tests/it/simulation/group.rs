@@ -56,6 +56,15 @@ const OPERATOR: &str = "operator";
 const PORT: u16 = 9443;
 /// When the operator promotes `member-b` to epoch 2.
 const PROMOTE_AT: Duration = Duration::from_millis(450);
+/// Drain window after stopping the former Lead Daemon so any `group.lead_epoch`
+/// segment already written onto the wire arrives before epoch 2 starts or is
+/// confirmed by operator. Strictly exceeds turmoil's default 100 ms
+/// `max_message_latency`.
+const IN_FLIGHT_DRAIN: Duration = Duration::from_millis(120);
+/// When the operator confirms `member-a` stopped before promoting `member-b`
+/// at [`PROMOTE_AT`] (ADR 0055: `group promote` runs only once the former Lead
+/// Daemon is confirmed stopped).
+const STOP_OLD_LEAD_AT: Duration = Duration::from_millis(330);
 /// When the operator falls back to `group lead --confirm` if `member-b` still
 /// cannot reach a majority under partitions or crashes.
 const OPERATOR_CONFIRM_AT: Duration = Duration::from_millis(1200);
@@ -349,6 +358,18 @@ impl MemberLoop {
                         by_operator: snapshot.confirmed_by_operator,
                     },
                 );
+                if !snapshot.confirmed_by_operator && snapshot.lead_epoch == LeadEpoch::new(2) {
+                    // Once epoch 2 is confirmed on a strict majority, ADR 0055
+                    // guarantees that a former Lead Daemon returning with its
+                    // stale epoch-1 lead configuration cannot confirm and is
+                    // fenced off.
+                    self.world
+                        .disks
+                        .borrow_mut()
+                        .get_mut(MEMBERS[0])
+                        .unwrap()
+                        .configured_lead = Some(LeadEpoch::new(1));
+                }
             }
             if snapshot.confirmed_by_operator {
                 self.world
@@ -361,7 +382,9 @@ impl MemberLoop {
                     if self.leadership.borrow().can_act().is_err() {
                         break;
                     }
-                    if let Some(reply) = send_lead_epoch(peer, snapshot.lead_epoch).await {
+                    if let Some(reply) =
+                        send_lead_epoch(peer, snapshot.lead_epoch, &self.leadership).await
+                    {
                         handle_peer_reply(
                             self.clock,
                             self.name,
@@ -526,11 +549,16 @@ async fn send_hello(peer: &str, lead_epoch: LeadEpoch) -> Option<Value> {
             "lead_epoch": lead_epoch.get(),
         },
     });
-    send_one_round(peer, &[request]).await
+    send_one_round(peer, &[request], None).await
 }
 
-/// Opens a peer link with `hello`, then sends one `group.lead_epoch` line.
-async fn send_lead_epoch(peer: &str, lead_epoch: LeadEpoch) -> Option<Value> {
+/// Opens a peer link with `hello`, then sends one `group.lead_epoch` line
+/// only while `leadership` can still act at `lead_epoch`.
+async fn send_lead_epoch(
+    peer: &str,
+    lead_epoch: LeadEpoch,
+    leadership: &Rc<RefCell<Leadership>>,
+) -> Option<Value> {
     let hello = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -550,16 +578,25 @@ async fn send_lead_epoch(peer: &str, lead_epoch: LeadEpoch) -> Option<Value> {
             "lead_epoch": lead_epoch.get(),
         },
     });
-    send_one_round(peer, &[hello, action]).await
+    send_one_round(peer, &[hello, action], Some((leadership, lead_epoch))).await
 }
 
-async fn send_one_round(peer: &str, requests: &[Value]) -> Option<Value> {
+async fn send_one_round(
+    peer: &str,
+    requests: &[Value],
+    require_lead: Option<(&Rc<RefCell<Leadership>>, LeadEpoch)>,
+) -> Option<Value> {
     tokio::time::timeout(RPC_TIMEOUT, async move {
         let stream = turmoil::net::TcpStream::connect((peer, PORT)).await.ok()?;
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
         let mut last_reply = None;
         for request in requests {
+            if let Some((leadership, epoch)) = require_lead
+                && leadership.borrow().can_act() != Ok(epoch)
+            {
+                return last_reply;
+            }
             let mut bytes = serde_json::to_vec(request).ok()?;
             bytes.push(b'\n');
             write_half.write_all(&bytes).await.ok()?;
@@ -581,14 +618,33 @@ async fn send_one_round(peer: &str, requests: &[Value]) -> Option<Value> {
     .ok()?
 }
 
-/// The operator: promotes `member-b` to epoch 2 mid-run, falls back to
-/// `group lead --confirm` (after stopping `member-a`) if partitions block
-/// majority confirmation, and waits until the group settles.
+/// Stops `member` from leading (both its durable lead configuration and any
+/// live [`Leadership`] handle) so no further single-writer RPCs are sent.
+fn stop_lead(world: &World, member: &'static str) {
+    world
+        .disks
+        .borrow_mut()
+        .get_mut(member)
+        .unwrap()
+        .configured_lead = None;
+    if let Some(old_lead) = world.live.borrow().get(member).cloned() {
+        *old_lead.borrow_mut() = Leadership::not_lead(member);
+    }
+}
+
+/// The operator: confirms `member-a` stopped before promoting `member-b` to
+/// epoch 2 mid-run (ADR 0055), falls back to `group lead --confirm` if
+/// partitions block majority confirmation, and waits until the group settles.
 async fn operate(host: Host, world: World) -> turmoil::Result {
-    tokio::time::sleep(PROMOTE_AT).await;
-    // Promote member-b to epoch 2. member-a keeps its stale epoch-1 lead config
-    // so majority confirmation + peer-link fencing are exercised under partitions
-    // and restarts!
+    tokio::time::sleep(STOP_OLD_LEAD_AT).await;
+    // ADR 0055: `group promote` runs only once the former Lead Daemon is
+    // confirmed stopped. Drain any epoch-1 `group.lead_epoch` already on the
+    // wire before promoting `member-b` to epoch 2. Once `member-b` confirms
+    // epoch 2 by majority, `member-a`'s stale epoch-1 lead configuration is
+    // restored so majority confirmation + peer-link fencing are exercised
+    // against a returning former Lead Daemon under partitions and restarts.
+    stop_lead(&world, MEMBERS[0]);
+    tokio::time::sleep(PROMOTE_AT.saturating_sub(STOP_OLD_LEAD_AT)).await;
     world
         .disks
         .borrow_mut()
@@ -598,27 +654,16 @@ async fn operate(host: Host, world: World) -> turmoil::Result {
 
     tokio::time::sleep(OPERATOR_CONFIRM_AT.saturating_sub(PROMOTE_AT)).await;
     // If member-b is alive and still unconfirmed (e.g. partitioned from both
-    // peers), stop member-a per ADR 0055's `--confirm` contract and confirm
-    // member-b by operator.
+    // peers), keep member-a stopped per ADR 0055's `--confirm` contract, drain
+    // any in-flight RPCs, and confirm member-b by operator.
     let needs_operator_confirm = world
         .live
         .borrow()
         .get(MEMBERS[1])
         .is_some_and(|lead| lead.borrow().is_unconfirmed());
-    if needs_operator_confirm {
-        world
-            .disks
-            .borrow_mut()
-            .get_mut(MEMBERS[0])
-            .unwrap()
-            .configured_lead = None;
-        if let Some(old_lead) = world.live.borrow().get(MEMBERS[0]).cloned() {
-            *old_lead.borrow_mut() = Leadership::not_lead(MEMBERS[0]);
-        }
-        // Let any in-flight epoch-1 RPC from member-a finish before the
-        // operator confirms member-b (ADR 0055: confirm only once the former
-        // Lead Daemon has stopped).
-        tokio::time::sleep(RPC_TIMEOUT + Duration::from_millis(20)).await;
+    let remaining = if needs_operator_confirm {
+        stop_lead(&world, MEMBERS[0]);
+        tokio::time::sleep(IN_FLIGHT_DRAIN).await;
         if let Some(new_lead) = world.live.borrow().get(MEMBERS[1]).cloned()
             && let Ok(snapshot) = new_lead.borrow_mut().confirm_by_operator()
         {
@@ -631,15 +676,14 @@ async fn operate(host: Host, world: World) -> turmoil::Result {
                 },
             );
         }
-    }
-
-    tokio::time::sleep(
         SETTLED
             .saturating_sub(OPERATOR_CONFIRM_AT)
-            .saturating_sub(RPC_TIMEOUT)
-            .saturating_sub(Duration::from_millis(20)),
-    )
-    .await;
+            .saturating_sub(IN_FLIGHT_DRAIN)
+    } else {
+        SETTLED.saturating_sub(OPERATOR_CONFIRM_AT)
+    };
+
+    tokio::time::sleep(remaining).await;
     Ok(())
 }
 

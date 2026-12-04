@@ -144,7 +144,7 @@ fn blocking_work_never_takes_more_threads_than_the_cap(#[case] settings: &str, #
 #[test]
 fn a_daemon_launched_or_in_the_foreground_has_the_workers_the_setting_says() {
     let launched = TestEnv::new();
-    launched.user_configuration("governor.worker_threads = 3\n");
+    launched.user_configuration("governor.worker_threads = 3\ndaemon.address = \"127.0.0.1:0\"\n");
     let _stops = StopsTheDaemon::of(&launched, COLLIE);
     let started = cli(&launched, COLLIE)
         .args(["daemon", "start", "--json"])
@@ -157,7 +157,8 @@ fn a_daemon_launched_or_in_the_foreground_has_the_workers_the_setting_says() {
     ))
     .unwrap();
     let foreground = TestEnv::new();
-    foreground.user_configuration("governor.worker_threads = 3\n");
+    foreground
+        .user_configuration("governor.worker_threads = 3\ndaemon.address = \"127.0.0.1:0\"\n");
     let mut daemon = Foreground::start(&foreground, COLLIE, &[]);
     daemon.serving();
 

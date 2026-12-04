@@ -148,7 +148,7 @@ async fn run_handler(
         .await
         .map_err(|error| settings_error(&error, &context))?;
 
-    let work = context.runs().metrics().counted_work().clone();
+    let work = context.runs().counted_work();
     let label_settings = LabelSettings::of(&params.labels)?;
     FetchTiers::check(settings.resolved(), &label_settings, &context)?;
     let dataset_list: Vec<_> = params.datasets.values().cloned().collect();
@@ -395,7 +395,7 @@ async fn execute_attempt(
     ),
     (attempt_num, depth): (u32, u32),
 ) -> Result<CrawlRunHandlerResult, CallError> {
-    let run_id = run.browser.identity.id().clone();
+    let run_id = run.identity().id().clone();
     let label = params.label.as_str();
     let session_id = SessionId("run-handler-session".to_owned());
     let session = ServingSession {
@@ -414,8 +414,8 @@ async fn execute_attempt(
         body: None,
     };
 
-    let http_tier = tiers
-        .built(&run.browser, context, settings.resolved(), None)
+    let http_tier = run
+        .build_http_tier(&tiers, context, settings.resolved(), None)
         .await
         .map_err(|error| {
             CallError::protocol(
@@ -458,7 +458,7 @@ async fn execute_attempt(
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         run_id: run_id.clone(),
     });
-    let work = run.browser.identity.metrics().counted_work();
+    let work = run.identity().metrics().counted_work();
 
     let hand_over = Arc::new(HandOver {
         of_run: Arc::clone(&of_run),
@@ -502,10 +502,10 @@ async fn execute_attempt(
             .await?;
         (page_id, navigated.response, true)
     } else {
-        let page_id = match tiers
+        let page_id = match run
             .serve_saved(
+                &tiers,
                 &http_tier,
-                &run.browser,
                 &choice,
                 &hand_over,
                 parsed_url,
@@ -620,7 +620,7 @@ async fn execute_attempt(
         .iter()
         .map(convert_staged_write)
         .collect();
-    let effects = read_attempt_effects(&run.browser.state, SYNTHETIC_REQUEST_ID).await;
+    let effects = read_attempt_effects(run.state(), SYNTHETIC_REQUEST_ID).await;
 
     Ok(CrawlRunHandlerResult {
         ended,
@@ -678,7 +678,7 @@ async fn check_document_before_handler(
                 cause: BlockCause::RateLimit,
             });
         }
-        let wall = run.browser.identity.clock().wall();
+        let wall = run.identity().clock().wall();
         if let Some(failure) = delivery::status_failure(response, false, handle_statuses, wall) {
             return Some(AttemptEnd::Failed {
                 error: AttemptEndError {
@@ -731,8 +731,8 @@ async fn handle_ask(
     let Message::Question(Question::Stored(ask)) = message else {
         return;
     };
-    let state = &run.browser.state;
-    let work = run.browser.identity.metrics().counted_work().clone();
+    let state = run.state();
+    let work = run.identity().metrics().counted_work().clone();
     let egress = Arc::clone(&opened.egress);
     let invariants = opened.invariants.clone();
     let staging = opened.staging.clone();

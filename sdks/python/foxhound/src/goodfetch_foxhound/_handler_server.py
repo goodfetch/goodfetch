@@ -50,6 +50,32 @@ _TFetch = TypeVar("_TFetch")
 _TSink = TypeVar("_TSink")
 
 
+def merge_declared_handlers(
+    collie_declared: Mapping[str, list[str]] | None,
+    foxhound_declared: Mapping[str, list[str]] | None,
+) -> dict[str, list[str]] | None:
+    """Combines Collie Plugin-kind handlers with Foxhound's `fetch`/`sink` handlers."""
+    merged: dict[str, list[str]] = {}
+    if collie_declared:
+        merged.update(collie_declared)
+    if foxhound_declared:
+        merged.update(foxhound_declared)
+    return merged or None
+
+
+def merge_served_handlers(
+    collie_served: Mapping[str, Callable[[ServedRequest], None]] | None,
+    foxhound_served: Mapping[str, Callable[[ServedRequest], None]] | None,
+) -> dict[str, Callable[[ServedRequest], None]] | None:
+    """Combines Collie and Foxhound `ClientConnection.serve` handler maps."""
+    merged: dict[str, Callable[[ServedRequest], None]] = {}
+    if collie_served:
+        merged.update(collie_served)
+    if foxhound_served:
+        merged.update(foxhound_served)
+    return merged or None
+
+
 def declared_foxhound_handlers(
     fetch_backends: Mapping[str, object] | None,
     sinks: Mapping[str, object] | None,

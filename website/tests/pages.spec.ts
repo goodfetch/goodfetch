@@ -6,7 +6,9 @@
 import { expect, test } from "@goodfetch/test-support/playwright";
 import type { Locator, Page } from "@playwright/test";
 import { keptVersions, serveSite, sitemapPages, type Site } from "./site.ts";
-import { openHydratedPage, sweepSitemapPages } from "./sitemap-sweep.ts";
+import { openHydratedPage, shardSitemapPages, sweepSitemapPages } from "./sitemap-sweep.ts";
+
+const PAGE_SHARDS = 8;
 
 let site: Site;
 
@@ -23,22 +25,26 @@ async function open(page: Page, path: string): Promise<void> {
   await openHydratedPage(page, site, path);
 }
 
-test(
-  "every page of every kept version loads cleanly and links the accessibility statement",
-  {
-    annotation: [
-      { type: "covers", description: "story:1-48" },
-      { type: "covers", description: "story:1-116" },
-    ],
-  },
-  async ({ context, page }) => {
-    await open(page, "accessibility");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Accessibility statement");
-    const pages = sitemapPages();
-    expect(pages).toContain("collie/install");
-    await sweepSitemapPages(context, site, pages);
-  },
-);
+for (let shard = 0; shard < PAGE_SHARDS; shard++) {
+  test(
+    `every page of every kept version loads cleanly and links the accessibility statement (shard ${shard + 1}/${PAGE_SHARDS})`,
+    {
+      annotation: [
+        { type: "covers", description: "story:1-48" },
+        { type: "covers", description: "story:1-116" },
+      ],
+    },
+    async ({ context, page }) => {
+      if (shard === 0) {
+        await open(page, "accessibility");
+        await expect(page.getByRole("heading", { level: 1 })).toHaveText("Accessibility statement");
+      }
+      const pages = sitemapPages();
+      expect(pages).toContain("collie/install");
+      await sweepSitemapPages(context, site, shardSitemapPages(pages, shard, PAGE_SHARDS));
+    },
+  );
+}
 
 test.describe(
   "the header's switcher between the Products",

@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use super::{Origins, commit};
 use crate::cdp::driver::page_reader::PageReader;
 use crate::cdp::driver::replay::{self, FRAME, SESSION};
-use crate::cdp::driver::{Browser, Connect, SessionDriver, SessionEgress};
+use crate::cdp::driver::{Browser, Connect, PageDriver, SessionDriver, SessionEgress};
 
 /// The origin whose storage the page carries.
 const ORIGIN: &str = "https://site.test";
@@ -561,6 +561,143 @@ fn restore_distinguishes_captured_and_playwright_indexed_db_encodings() {
         assert_eq!(
             import_calls[0].1,
             json!({ "encoded": false, "dbs": playwright_dbs })
+        );
+    });
+}
+
+/// Serves `Page.createIsolatedWorld` and `Runtime.callFunctionOn` commands for
+/// [`read_origin_storage_reuses_guard_world_and_retries_once_on_context_gone`],
+/// returning the ordered `(method, executionContextId)` trace.
+async fn serve_origin_storage_reads(
+    mut played: replay::Played,
+    done: &Notify,
+    stopped: &Notify,
+) -> Vec<(String, Option<i64>)> {
+    let mut log = Vec::new();
+    let mut next_context: i64 = 7;
+    let mut call_step = 0usize;
+    loop {
+        let command = tokio::select! {
+            biased;
+            () = done.notified() => break,
+            command = played.command() => command,
+        };
+        let method = command["method"].as_str().unwrap_or("").to_owned();
+        let reply = match method.as_str() {
+            "Page.createIsolatedWorld" => {
+                let id = next_context;
+                next_context += 4;
+                log.push((method, Some(id)));
+                replay::answer(&command, json!({ "executionContextId": id }))
+            }
+            "Runtime.callFunctionOn" => {
+                let ctx = command["params"]["executionContextId"].as_i64();
+                log.push((method, ctx));
+                call_step += 1;
+                match call_step {
+                    1 => storage_reply(&command, "v1"),
+                    2 => storage_reply(&command, "v2"),
+                    4 => storage_reply(&command, "v3"),
+                    3 | 5 | 6 => json!({
+                        "id": command["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "Cannot find context with specified id",
+                        },
+                    }),
+                    other => panic!("unexpected Runtime.callFunctionOn #{other}"),
+                }
+            }
+            other => panic!("unexpected CDP command during read_origin_storage: {other}"),
+        };
+        assert!(played.send(&[reply]).await, "the client left");
+    }
+    stopped.notify_one();
+    drop(played);
+    log
+}
+
+fn storage_reply(command: &Value, value: &str) -> Value {
+    replay::answer(
+        command,
+        json!({
+            "result": {
+                "type": "object",
+                "value": {
+                    "origin": ORIGIN,
+                    "items": [["k", value]],
+                },
+            },
+        }),
+    )
+}
+
+/// `PageDriver::read_origin_storage` reuses the page's cached guard isolated
+/// world across repeated calls (1 `Page.createIsolatedWorld` across 2 reads),
+/// forgets and recreates the world once on `ContextGone`, and stops retrying
+/// if the replacement context is also gone (ADR 0140 `C4-2`).
+#[test]
+fn read_origin_storage_reuses_guard_world_and_retries_once_on_context_gone() {
+    runtime().block_on(async {
+        let ((connection, driver), played) = replay::connected();
+        let page = PageDriver::played(connection);
+        let call = page.browser.opening();
+        let done = Notify::new();
+        let stopped = Notify::new();
+        let (_, outcomes, log) = tokio::join!(
+            driver.run(),
+            async {
+                let first = page
+                    .read_origin_storage(&call)
+                    .await
+                    .expect("first read succeeds");
+                let second = page
+                    .read_origin_storage(&call)
+                    .await
+                    .expect("second read reuses cached guard world");
+                let recovered = page
+                    .read_origin_storage(&call)
+                    .await
+                    .expect("third read recovers after ContextGone");
+                let both_gone = page.read_origin_storage(&call).await;
+                done.notify_one();
+                stopped.notified().await;
+                drop(page);
+                (first, second, recovered, both_gone)
+            },
+            serve_origin_storage_reads(played, &done, &stopped),
+        );
+
+        let (first, second, recovered, both_gone) = outcomes;
+        assert_eq!(
+            first,
+            Some((ORIGIN.to_owned(), vec![("k".to_owned(), "v1".to_owned())]))
+        );
+        assert_eq!(
+            second,
+            Some((ORIGIN.to_owned(), vec![("k".to_owned(), "v2".to_owned())]))
+        );
+        assert_eq!(
+            recovered,
+            Some((ORIGIN.to_owned(), vec![("k".to_owned(), "v3".to_owned())]))
+        );
+        assert!(
+            both_gone.is_err(),
+            "two consecutive ContextGone must return Err"
+        );
+        assert_eq!(
+            log,
+            vec![
+                ("Page.createIsolatedWorld".to_owned(), Some(7)),
+                ("Runtime.callFunctionOn".to_owned(), Some(7)),
+                ("Runtime.callFunctionOn".to_owned(), Some(7)),
+                ("Runtime.callFunctionOn".to_owned(), Some(7)),
+                ("Page.createIsolatedWorld".to_owned(), Some(11)),
+                ("Runtime.callFunctionOn".to_owned(), Some(11)),
+                ("Runtime.callFunctionOn".to_owned(), Some(11)),
+                ("Page.createIsolatedWorld".to_owned(), Some(15)),
+                ("Runtime.callFunctionOn".to_owned(), Some(15)),
+            ]
         );
     });
 }

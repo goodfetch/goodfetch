@@ -27,8 +27,35 @@ use crate::runners::{self, Runner, TestId};
 /// Default number of isolated repetitions for `just flake-check`.
 pub(crate) const DEFAULT_REPETITIONS: u32 = 5;
 
-/// Vitest's JS `Number` shuffle seed mask (`2^53 - 1`, matching `vitest.config.ts`).
-const VITEST_SEED_MASK: u64 = (1_u64 << 53) - 1;
+/// Largest seed every language reads exactly (`2^53 - 1 = 9_007_199_254_740_991`,
+/// matching `goodfetch_test_support::MAX_SEED` and `vitest.config.ts`).
+pub(crate) const MAX_SAFE_SEED: u64 = (1_u64 << 53) - 1;
+
+/// Derived `GOODFETCH_ORDER_SEED` and `GOODFETCH_TEST_SEED` pair for one
+/// replay iteration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IterationSeeds {
+    pub(crate) order_seed: u64,
+    pub(crate) entropy_seed: u64,
+}
+
+/// Derives the `IterationSeeds` pair for one replay iteration.
+///
+/// `entropy_seed` is masked to `0..=MAX_SAFE_SEED` so `goodfetch-test-env`
+/// (`GOODFETCH_TEST_SEED`) accepts every generated seed across all `base_seed`
+/// inputs.
+pub(crate) fn iteration_seeds(base_seed: u64, iteration: u32) -> IterationSeeds {
+    let step = u64::from(iteration);
+    let order_seed = base_seed.wrapping_add(step);
+    let entropy_seed = base_seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(step)
+        & MAX_SAFE_SEED;
+    IterationSeeds {
+        order_seed,
+        entropy_seed,
+    }
+}
 
 /// CLI arguments for `xtask flake-check`.
 #[derive(clap::Args)]
@@ -113,10 +140,10 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
 
     let mut repetitions = Vec::with_capacity(usize::try_from(count).unwrap_or(5));
     for iteration in 1..=count {
-        let order_seed = base_seed.wrapping_add(u64::from(iteration));
-        let entropy_seed = base_seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(u64::from(iteration));
+        let IterationSeeds {
+            order_seed,
+            entropy_seed,
+        } = iteration_seeds(base_seed, iteration);
         let started = Instant::now();
         let exit_code = run_once(
             runner,
@@ -268,7 +295,7 @@ fn build_command(
         }
         Runner::Vitest => {
             let pattern = runners::vitest_pattern(&[test]);
-            let vitest_seed = order_seed & VITEST_SEED_MASK;
+            let vitest_seed = order_seed & MAX_SAFE_SEED;
             let mut cmd = Command::new("pnpm");
             cmd.args([
                 "exec",
@@ -339,4 +366,50 @@ fn render_text(report: &Report) -> String {
         );
     }
     out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use rstest::rstest;
+
+    use super::{IterationSeeds, MAX_SAFE_SEED, iteration_seeds};
+
+    #[test]
+    fn max_safe_seed_matches_test_support_max_seed() {
+        assert_eq!(MAX_SAFE_SEED, goodfetch_test_support::MAX_SEED);
+        assert_eq!(MAX_SAFE_SEED, 9_007_199_254_740_991);
+    }
+
+    #[rstest]
+    #[case::zero(0_u64)]
+    #[case::one(1_u64)]
+    #[case::timestamp_ms(1_796_400_000_000_u64)]
+    #[case::max_safe_seed(MAX_SAFE_SEED)]
+    #[case::u64_max(u64::MAX)]
+    fn iteration_seeds_keep_entropy_within_max_safe_seed_and_vary_per_iteration(
+        #[case] base_seed: u64,
+    ) {
+        let mut order_seeds = BTreeSet::new();
+        let mut entropy_seeds = BTreeSet::new();
+        for iteration in 1..=5 {
+            let IterationSeeds {
+                order_seed,
+                entropy_seed,
+            } = iteration_seeds(base_seed, iteration);
+            assert!(
+                entropy_seed <= MAX_SAFE_SEED,
+                "base_seed={base_seed} iteration={iteration} produced entropy_seed={entropy_seed} > {MAX_SAFE_SEED}"
+            );
+            assert!(
+                order_seeds.insert(order_seed),
+                "duplicate order_seed={order_seed} for base_seed={base_seed}"
+            );
+            assert!(
+                entropy_seeds.insert(entropy_seed),
+                "duplicate entropy_seed={entropy_seed} for base_seed={base_seed}"
+            );
+        }
+    }
 }

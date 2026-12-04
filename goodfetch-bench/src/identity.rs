@@ -79,7 +79,7 @@ pub struct HostIdentity {
     /// Linker symbol-ordering status.
     pub symbol_ordering: OptimizationFlag,
     /// Pinned tool, runtime, and competitor versions (sorted deterministically).
-    pub pinned_versions: BTreeMap<String, String>,
+    pinned_versions: BTreeMap<String, String>,
     /// Execution class (`strict-exclusive` or `dev-isolated`).
     pub execution_class: ExecutionClass,
     /// Whether this report is eligible for publication (`false` for `dev-isolated` or invalidated runs).
@@ -97,7 +97,7 @@ pub struct HostIdentity {
     /// Active network shaper mode.
     pub network_shaper_mode: NetworkShaperMode,
     /// Exact command line that reproduces this run.
-    pub reproduction_command: String,
+    reproduction_command: String,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +243,38 @@ impl HostIdentity {
     #[must_use]
     pub const fn is_publishable(&self) -> bool {
         self.execution_class.publishable() && self.host_status.is_none()
+    }
+
+    /// Returns the pinned version recorded for `name`, if present.
+    #[must_use]
+    pub fn pinned_version(&self, name: &str) -> Option<&str> {
+        self.pinned_versions.get(name).map(String::as_str)
+    }
+
+    /// Returns the exact command line recorded to reproduce this run.
+    #[must_use]
+    pub fn reproduction_command(&self) -> &str {
+        &self.reproduction_command
+    }
+
+    /// Returns the list of required named-machine provenance fields that are
+    /// blank or placeholder values (`unknown`, `unnamed`, `n/a`, `none`, `-`).
+    #[must_use]
+    pub fn missing_named_machine_fields(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if is_unnamed_field(&self.hardware) {
+            missing.push("hardware".to_owned());
+        }
+        if is_unnamed_field(&self.cpu_model) {
+            missing.push("cpu_model".to_owned());
+        }
+        if is_unnamed_field(&self.os) {
+            missing.push("os".to_owned());
+        }
+        if self.reproduction_command.trim().is_empty() {
+            missing.push("reproduction_command".to_owned());
+        }
+        missing
     }
 
     /// Verifies that the stored `publishable` flag agrees with `execution_class`
@@ -449,6 +481,11 @@ fn format_gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB_BYTES)
 }
 
+fn is_unnamed_field(value: &str) -> bool {
+    let norm = value.trim().to_ascii_lowercase();
+    norm.is_empty() || matches!(norm.as_str(), "unknown" | "unnamed" | "n/a" | "none" | "-")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -605,5 +642,30 @@ mod tests {
         mutated.execution_class = ExecutionClass::DevIsolated;
         assert!(!mutated.is_publishable());
         assert!(mutated.to_json_pretty().is_err());
+    }
+
+    #[test]
+    fn named_machine_validation_and_pinned_version_lookup() {
+        let identity = sample_identity();
+        assert_eq!(
+            identity.missing_named_machine_fields(),
+            Vec::<String>::new()
+        );
+        assert_eq!(identity.pinned_version("spider"), Some("2.53.9"));
+        assert_eq!(identity.pinned_version("absent"), None);
+        assert_eq!(
+            identity.reproduction_command(),
+            "goodfetch-bench run --class strict-exclusive --page-cache cold"
+        );
+
+        let mut unnamed = sample_identity();
+        unnamed.hardware = "unknown".to_owned();
+        unnamed.cpu_model = "   ".to_owned();
+        unnamed.os = "N/A".to_owned();
+        unnamed.reproduction_command = "  ".to_owned();
+        assert_eq!(
+            unnamed.missing_named_machine_fields(),
+            vec!["hardware", "cpu_model", "os", "reproduction_command"]
+        );
     }
 }

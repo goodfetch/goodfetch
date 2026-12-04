@@ -82,12 +82,34 @@ async function runTrial(spec) {
           });
         }
         if (items.length < targetPages) {
+          if (respectRobots) {
+            const candidateHosts = new Set();
+            $("a[href]").each((_, el) => {
+              const href = $(el).attr("href");
+              if (!href) return;
+              try {
+                const resolved = new URL(href, url);
+                if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+                  candidateHosts.add(`${resolved.protocol}//${resolved.host}`);
+                }
+              } catch {
+                // ignore malformed hrefs
+              }
+            });
+            for (const origin of candidateHosts) {
+              await allowedByRobots(`${origin}/`);
+            }
+          }
           const strategy = spec.scenario === "polite" ? "all" : "same-hostname";
           await enqueueLinks({
             strategy,
-            transformRequestFunction: async (req) => {
+            transformRequestFunction: (req) => {
               if (seen.has(req.url)) return false;
-              if (!(await allowedByRobots(req.url))) return false;
+              if (respectRobots) {
+                const parsed = new URL(req.url);
+                const rules = robotsCache.get(parsed.host) ?? [];
+                if (isDisallowed(parsed.pathname, rules)) return false;
+              }
               return req;
             },
           });

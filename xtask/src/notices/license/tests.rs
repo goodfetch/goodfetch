@@ -11,7 +11,7 @@ use super::{Allowlist, Refusal, Verdict};
 use crate::notices::entry::{Ecosystem, Entry, Usage};
 
 fn allowlist() -> Allowlist {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/notices");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/notices");
     Allowlist::read(&root).unwrap()
 }
 

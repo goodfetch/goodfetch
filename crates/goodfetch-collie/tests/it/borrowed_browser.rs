@@ -1217,32 +1217,54 @@ fn mapping_of(case: &SsrfCase) -> Mapping {
     names
 }
 
-/// The page of the Run whose mapping is `names`, started with a Session on
-/// the browser at `cdp_url` the first time.
-fn borrowed_page(
-    program: &mut Program,
-    cdp_url: &str,
-    sessions: &mut Vec<(Mapping, String)>,
-    names: Mapping,
-) -> String {
-    if let Some((_, page)) = sessions.iter().find(|(mapped, _)| *mapped == names) {
-        return page.clone();
+/// Keeps at most one live Run borrowing `cdp_url` at a time (ADR 0056's
+/// `browser_borrowed` refuses a second live Run borrowing the same browser,
+/// ticket #742): consecutive SSRF cases with the same `network.resolve`
+/// mapping reuse the live Run and its page; a new mapping finishes the
+/// previous Run before starting and borrowing the next.
+#[derive(Default)]
+struct BorrowedTableRun {
+    next_run: usize,
+    current: Option<(Mapping, String, String)>,
+}
+
+impl BorrowedTableRun {
+    fn page(&mut self, program: &mut Program, cdp_url: &str, names: Mapping) -> String {
+        if let Some((mapped, _, page)) = &self.current
+            && *mapped == names
+        {
+            return page.clone();
+        }
+        if let Some((_, prev_run, _)) = self.current.take() {
+            let finished = program.call("run.finish", &json!({ "run_id": prev_run }));
+            assert!(finished.get("result").is_some(), "{finished}");
+        }
+        let run_id = format!("table-{}", self.next_run);
+        self.next_run += 1;
+        let answers: Vec<Vec<&str>> = names
+            .iter()
+            .map(|(_, answers)| answers.iter().map(String::as_str).collect())
+            .collect();
+        let resolve: Vec<(&str, &[&str])> = names
+            .iter()
+            .zip(&answers)
+            .map(|((name, _), answers)| (name.as_str(), answers.as_slice()))
+            .collect();
+        program.run(&run_id, &resolve);
+        let borrowed = program.borrow(&run_id, cdp_url);
+        assert!(borrowed.get("result").is_some(), "{borrowed}");
+        let page = program.new_page(&borrowed["result"]["session_id"]);
+        self.current = Some((names, run_id, page.clone()));
+        page
     }
-    let run_id = format!("table-{}", sessions.len());
-    let answers: Vec<Vec<&str>> = names
-        .iter()
-        .map(|(_, answers)| answers.iter().map(String::as_str).collect())
-        .collect();
-    let resolve: Vec<(&str, &[&str])> = names
-        .iter()
-        .zip(&answers)
-        .map(|((name, _), answers)| (name.as_str(), answers.as_slice()))
-        .collect();
-    program.run(&run_id, &resolve);
-    let session = program.borrow(&run_id, cdp_url)["result"]["session_id"].clone();
-    let page = program.new_page(&session);
-    sessions.push((names, page.clone()));
-    page
+
+    fn finish(self, program: Program) {
+        if let Some((_, run_id, _)) = self.current {
+            program.finish(&run_id);
+        } else {
+            let _ = program.engine.finish();
+        }
+    }
 }
 
 /// The SSRF table's thin runner on a Borrowed browser (ADR 0067), for its
@@ -1279,11 +1301,11 @@ fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
     .unwrap();
     let mut program = Program::start(&env, &cache, Surface::SdkPython);
     let public = PUBLIC.parse().unwrap();
-    // One Run per mapping, each with its Session on the lent browser.
-    let mut sessions: Vec<(Mapping, String)> = Vec::new();
+    // One live Run at a time borrowing the lent browser (ADR 0056).
+    let mut borrowed = BorrowedTableRun::default();
 
     let result = runner.run(&controls.cases, public, |case| {
-        let page = borrowed_page(&mut program, &lent.cdp_url, &mut sessions, mapping_of(case));
+        let page = borrowed.page(&mut program, &lent.cdp_url, mapping_of(case));
         let url = match url::Url::parse(&case.url) {
             Ok(mut url) => {
                 let _ = url.set_port(Some(site.port));
@@ -1324,10 +1346,7 @@ fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
             },
         }
     });
-    for run in 1..sessions.len() {
-        let _ = program.call("run.finish", &json!({ "run_id": format!("table-{run}") }));
-    }
-    program.finish("table-0");
+    borrowed.finish(program);
     lent.stop();
 
     assert_eq!(result, Ok(()), "{}", result.clone().unwrap_err());
@@ -1402,7 +1421,10 @@ fn a_borrowed_browsers_built_in_detector_raises_on_redirect_and_password_field()
         "run.start",
         &json!({
             "run_id": "borrowed-login-detector",
-            "settings": { "network": { "resolve": { SITE: [PUBLIC] } } },
+            "settings": {
+                "network": { "resolve": { SITE: [PUBLIC] } },
+                "session": { "recovery": { "human_pause": false } },
+            },
         }),
     );
     assert!(started.get("result").is_some(), "{started}");
@@ -1801,10 +1823,10 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
     .unwrap();
     let mut program = Program::start(&env, &cache, Surface::SdkPython);
     let public = PUBLIC.parse().unwrap();
-    let mut sessions: Vec<(Mapping, String)> = Vec::new();
+    let mut borrowed = BorrowedTableRun::default();
 
     let result = runner.run(&controls.cases, public, |case| {
-        let page = borrowed_page(&mut program, &lent.cdp_url, &mut sessions, mapping_of(case));
+        let page = borrowed.page(&mut program, &lent.cdp_url, mapping_of(case));
         let path = format!("/hop/{}", case.name);
         let Some(redirect) = &case.redirect else {
             return Outcome::connected(Vec::new());
@@ -1859,10 +1881,7 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
         }
         outcome(None, reached())
     });
-    for run in 1..sessions.len() {
-        let _ = program.call("run.finish", &json!({ "run_id": format!("table-{run}") }));
-    }
-    program.finish("table-0");
+    borrowed.finish(program);
     lent.stop();
 
     assert_eq!(result, Ok(()), "{}", result.clone().unwrap_err());

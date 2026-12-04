@@ -718,6 +718,10 @@ pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunRepo
     }
 }
 
+/// JSON-RPC notification method carrying one Run warning from a Browser host
+/// back to its driving engine's Run report (ticket #753).
+pub const RUN_WARNING_NOTIFICATION: &str = "$/run_warning";
+
 /// A live Run's warnings for its report, and the record of why it did
 /// nothing (ADR 0102), each written to its run state: a value a function
 /// takes in place of the Run's handle (ADR 0145). Clones share it.
@@ -726,13 +730,24 @@ pub struct ReportWarnings {
     state: RunState,
     /// The Run's mask, which every warning's message is masked by first.
     mask: Mask,
+    /// Optional Browser-host mirror forwarding warnings back to the driving engine.
+    mirror: Option<crate::run_trace::TraceMirror>,
 }
 
 impl ReportWarnings {
     /// The warnings of the Run whose run state `state` writes, masked by
-    /// its `mask`.
-    pub(super) fn new(state: RunState, mask: Mask) -> Self {
-        Self { state, mask }
+    /// its `mask`, optionally mirroring warnings over a Browser host's
+    /// connection.
+    pub(super) fn new(
+        state: RunState,
+        mask: Mask,
+        mirror: Option<crate::run_trace::TraceMirror>,
+    ) -> Self {
+        Self {
+            state,
+            mask,
+            mirror,
+        }
     }
 
     /// Hands `warning` over to the Run's report (ADR 0102): kept in its run
@@ -748,9 +763,19 @@ impl ReportWarnings {
     /// Dropping the future after the write was queued still writes it.
     pub async fn warn(&self, warning: RunWarning) -> Result<(), RunStateError> {
         let warning = self.masked(warning);
+        let mirrored = self.mirror.is_some().then(|| warning.clone());
         self.state
             .write(move |connection| warn(connection, &warning))
-            .await
+            .await?;
+        if let (Some(mirror), Some(warning)) = (&self.mirror, mirrored) {
+            mirror
+                .send_notification(
+                    RUN_WARNING_NOTIFICATION,
+                    &serde_json::json!({ "warning": warning, "once": false }),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// `warning` with every value a Run resolved masked, as what the engine
@@ -813,14 +838,7 @@ impl ReportWarnings {
         if let Cow::Owned(message) = masked {
             warning.message = message;
         }
-        self.state
-            .write_with(Syncing::Required, move |connection| {
-                if warned(connection, &warning.code, warning.folder.as_deref())? {
-                    return Ok(());
-                }
-                warn(connection, &warning)
-            })
-            .await
+        self.write_once_masked(Syncing::Required, warning).await
     }
 
     async fn warn_once_with(
@@ -829,14 +847,34 @@ impl ReportWarnings {
         warning: RunWarning,
     ) -> Result<(), RunStateError> {
         let warning = self.masked(warning);
-        self.state
+        self.write_once_masked(syncing, warning).await
+    }
+
+    async fn write_once_masked(
+        &self,
+        syncing: Syncing,
+        warning: RunWarning,
+    ) -> Result<(), RunStateError> {
+        let mirrored = self.mirror.is_some().then(|| warning.clone());
+        let inserted = self
+            .state
             .write_with(syncing, move |connection| {
                 if warned(connection, &warning.code, warning.folder.as_deref())? {
-                    return Ok(());
+                    return Ok(false);
                 }
-                warn(connection, &warning)
+                warn(connection, &warning)?;
+                Ok(true)
             })
-            .await
+            .await?;
+        if inserted && let (Some(mirror), Some(warning)) = (&self.mirror, mirrored) {
+            mirror
+                .send_notification(
+                    RUN_WARNING_NOTIFICATION,
+                    &serde_json::json!({ "warning": warning, "once": true }),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// Records why the Run did nothing (ADR 0102), as its driver found it:

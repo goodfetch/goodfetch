@@ -17,6 +17,17 @@ const PROMPT_FOLDERS: [&str; 2] = ["skills", CATALOG_CRATE];
 /// The crate whose types are the catalog, from which the docs' reference and
 /// samples are generated too.
 pub(super) const CATALOG_CRATE: &str = "crates/goodfetch-protocol";
+
+pub(crate) use crate::tree::UNPUBLISHED_DOCS_FOLDERS;
+
+/// Whether `path` (repository-relative, forward slashes) lives under `docs/`
+/// and feeds the Docusaurus docs site.
+pub(crate) fn is_published_docs_path(path: &str) -> bool {
+    path.starts_with("docs/")
+        && !UNPUBLISHED_DOCS_FOLDERS
+            .iter()
+            .any(|folder| path.starts_with(folder))
+}
 const PROMPT_SEGMENTS: [&str; 2] = ["prompts", "request-snapshots"];
 
 /// What the visual job reads besides its tests and the code they exercise:
@@ -69,13 +80,14 @@ const CODEGEN_TEST_INPUTS: [&str; 20] = [
     "crates/goodfetch-protocol/src/settings/deployment.rs",
     "crates/goodfetch-protocol/src/formats.rs",
     "crates/goodfetch-protocol/src/refusals.rs",
-    "xtask/tests/it/codegen.rs",
-    "xtask/tests/it/fixtures/codegen",
-    "xtask/tests/it/workspace.rs",
+    "xtask/tests/it_heavy_fixtures/codegen.rs",
+    "xtask/tests/fixtures/codegen",
+    "xtask/tests/common",
 ];
 
 /// The file-name prefix of the codegen tests' insta snapshots.
-const CODEGEN_TEST_SNAPSHOTS: &str = "xtask/tests/it/snapshots/it__codegen__";
+const CODEGEN_TEST_SNAPSHOTS: &str =
+    "xtask/tests/it_heavy_fixtures/snapshots/it_heavy_fixtures__codegen__";
 
 /// Whether a change to the path can turn xtask's codegen tests red.
 pub(super) fn is_codegen_test_input(path: &RepoPath) -> bool {

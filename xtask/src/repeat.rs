@@ -67,7 +67,7 @@ impl Limits {
     /// process's environment, whose variables take `environment` bytes. The
     /// other halves cover the command's own words and the variables that
     /// Cargo, pnpm and uv add before the runner starts.
-    fn of_host(environment: usize) -> Result<Self> {
+    pub(crate) fn of_host(environment: usize) -> Result<Self> {
         let output = Command::new("getconf")
             .arg("ARG_MAX")
             .output()
@@ -90,7 +90,7 @@ impl Limits {
 
 /// The bytes `argument` takes in the area `execve` copies: its text, its
 /// terminating NUL and its pointer.
-fn footprint(argument: &str) -> usize {
+pub(crate) fn footprint(argument: &str) -> usize {
     argument.len() + 1 + size_of::<usize>()
 }
 

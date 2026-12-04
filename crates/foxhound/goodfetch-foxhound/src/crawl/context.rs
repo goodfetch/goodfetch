@@ -2,27 +2,38 @@
 //! and 0109): the attempt, how the handler ended it itself, and the
 //! context whose calls push Records and enqueue requests under its lease.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_collie_client::{BoxError, ClientConnection, Error, Locator, Page, Response, Run};
+use goodfetch_collie_client::{
+    BoxError, ClientConnection, Error, HandlerCall, Locator, Page, Response, Run,
+};
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_KEPT_RESPONSES, CrawlRequestHandleParams,
-    CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, RETRY_REQUESTED,
+    ATTEMPT_ENDED, CRAWL_REQUEST_KEPT_RESPONSE, CRAWL_REQUEST_KEPT_RESPONSES,
+    CrawlRequestHandleParams, CrawlRequestHandled, CrawlRequestKeptResponseParams,
+    CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, HandlerSkip, RETRY_REQUESTED,
 };
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
+use goodfetch_protocol::foxhound::error_code;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::foxhound::frontier::{
+    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_ENQUEUE_LINKS, CRAWL_REQUEST_LINKS,
+    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks,
+    CrawlRequestLinksParams, Enqueued, EnqueuedLinks, HttpMethod,
+};
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{PageAttempt, PageResponse};
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{CrawlId, Dataset, Label};
+use super::{CrawlId, Dataset, Label, label_unknown, payload_invalid};
 use crate::sync::Mutex;
 
 mod attempt_run;
@@ -34,7 +45,7 @@ pub use enqueue::{Enqueue, EnqueueLinks, LinkPayload};
 pub use kept_response::KeptResponse;
 
 /// The `retry_requested` of a handler's `ctx.retry(message)` (ADR 0093).
-pub(super) fn retry_requested(message: &str) -> Error {
+fn retry_requested(message: &str) -> Error {
     Error::of_sdk(
         &RETRY_REQUESTED,
         &format!("the handler asked to retry its attempt: {message}"),
@@ -43,26 +54,10 @@ pub(super) fn retry_requested(message: &str) -> Error {
     )
 }
 
-/// The `attempt_ended` of a call on an attempt that already ended.
-fn attempt_ended(attempt: &Attempt, reason: &'static str) -> Error {
-    Error::of_sdk(
-        &ATTEMPT_ENDED,
-        &format!(
-            "the attempt {} of the crawl request `{}` already ended ({reason})",
-            attempt.params.attempt, attempt.params.crawl_request.id
-        ),
-        "Make the call before the handler skips, retries or returns.",
-        &json!({
-            "crawl_request_id": &attempt.params.crawl_request.id,
-            "reason": reason,
-        }),
-    )
-}
-
 /// How a handler ended its attempt itself, which the serve answers
 /// whatever the handler then returned.
 #[derive(Clone, Debug)]
-pub(super) enum Ending {
+enum Ending {
     /// `ctx.skip(message)`: the request ends `skipped` with the reason
     /// `handler`.
     Skipped(String),
@@ -88,35 +83,40 @@ impl AttemptState {
     }
 }
 
-/// One attempt of a Crawl request, which its handler's context reads.
+/// Immutable per-attempt delivery data owned by [`Attempt`].
 #[derive(Debug)]
-pub(super) struct Attempt {
+struct AttemptData {
     connection: ClientConnection,
-    /// The crawl's Run, bound to the attempt.
-    run: AttemptRun,
     /// The page `params` names, served from the request's document.
     page: Page,
     /// The main document's final response, after redirects.
     response: Response,
-    pub(super) params: CrawlRequestHandleParams,
+    params: CrawlRequestHandleParams,
     crawl: CrawlId,
     /// The names of the Labels the crawl declares, in order, which the
     /// serve reads once for every attempt.
     declared: Arc<[String]>,
+}
+
+/// One attempt of a Crawl request, which its handler's context reads.
+#[derive(Debug)]
+struct Attempt {
+    data: AttemptData,
     /// Terminal state of the attempt once ended explicitly or by return/failure.
     ended: Mutex<Option<AttemptState>>,
 }
 
 impl Attempt {
-    /// The attempt `params` names, of the Run `run`'s crawl `crawl` whose
-    /// Labels are `declared`, on `connection`.
-    pub(super) fn new(
+    /// Builds the attempt `params` names, of the Run `run`'s crawl `crawl`
+    /// whose Labels are `declared`, on `connection`, together with the
+    /// attempt-bound [`AttemptRun`] owned by its context.
+    fn new(
         connection: ClientConnection,
         run: &Run,
         params: CrawlRequestHandleParams,
         crawl: CrawlId,
         declared: Arc<[String]>,
-    ) -> Self {
+    ) -> (Self, AttemptRun) {
         let page = run.page_of(
             params.page_id.clone(),
             params.session.id.clone(),
@@ -135,26 +135,90 @@ impl Attempt {
             from_service_worker: false,
             redirect_chain: Vec::new(),
         }));
-        Self {
-            run: AttemptRun::new(
-                run,
-                connection.clone(),
-                &params,
-                crawl,
-                Arc::clone(&declared),
-            ),
-            connection,
-            page,
-            response,
-            params,
+        let attempt_run = AttemptRun::new(
+            run,
+            connection.clone(),
+            &params,
             crawl,
-            declared,
+            Arc::clone(&declared),
+        );
+        let attempt = Self {
+            data: AttemptData {
+                connection,
+                page,
+                response,
+                params,
+                crawl,
+                declared,
+            },
             ended: Mutex::new(None),
+        };
+        (attempt, attempt_run)
+    }
+
+    /// The attempt's served page.
+    fn page(&self) -> &Page {
+        &self.data.page
+    }
+
+    /// The request's URL.
+    fn url(&self) -> &str {
+        &self.data.params.crawl_request.url
+    }
+
+    /// The crawl request's ID within its Run.
+    fn id(&self) -> &str {
+        &self.data.params.crawl_request.id
+    }
+
+    /// The request's Label.
+    fn label(&self) -> &str {
+        &self.data.params.crawl_request.label
+    }
+
+    /// The extra request headers carried from the request's seed or enqueue.
+    fn headers(&self) -> &BTreeMap<String, String> {
+        &self.data.params.crawl_request.headers
+    }
+
+    /// The attempt's number, 1 for the first.
+    fn number(&self) -> u32 {
+        self.data.params.attempt
+    }
+
+    /// The Run's ID.
+    fn run_id(&self) -> &RunId {
+        &self.data.params.run_id
+    }
+
+    /// `label`'s name when it belongs to this attempt's crawl, or its
+    /// `label_unknown`.
+    fn own_label<Q>(&self, label: &Label<Q>) -> Result<String, Error> {
+        if label.crawl == self.data.crawl {
+            Ok(label.name.to_string())
+        } else {
+            Err(label_unknown(&label.name, self.data.declared.to_vec()))
         }
     }
 
+    /// The `attempt_ended` of a call on an attempt that already ended.
+    fn ended_error(&self, reason: &'static str) -> Error {
+        Error::of_sdk(
+            &ATTEMPT_ENDED,
+            &format!(
+                "the attempt {} of the crawl request `{}` already ended ({reason})",
+                self.data.params.attempt, self.data.params.crawl_request.id
+            ),
+            "Make the call before the handler skips, retries or returns.",
+            &json!({
+                "crawl_request_id": &self.data.params.crawl_request.id,
+                "reason": reason,
+            }),
+        )
+    }
+
     /// How the handler ended the attempt itself, if it did.
-    pub(super) fn ending(&self) -> Option<Ending> {
+    fn ending(&self) -> Option<Ending> {
         match self.ended.lock().as_ref() {
             Some(AttemptState::Explicit(ending)) => Some(ending.clone()),
             _ => None,
@@ -164,10 +228,37 @@ impl Attempt {
     /// Marks the attempt finished once the handler returned or failed, if not
     /// already ended by `ctx.skip` or `ctx.retry`, so any stored context or
     /// un-awaited call fails with `attempt_ended` naming `reason` (ADR 0093).
-    pub(super) fn finish(&self, reason: &'static str) {
+    fn finish(&self, reason: &'static str) {
         self.ended
             .lock()
             .get_or_insert(AttemptState::Finished(reason));
+    }
+
+    /// Answers the engine's `call` with `outcome`, honouring any `ctx.skip`
+    /// or `ctx.retry` recorded on this attempt (ADR 0109).
+    fn answer(&self, call: HandlerCall, outcome: Result<(), BoxError>) -> Result<(), Error> {
+        self.finish(if outcome.is_ok() {
+            "returned"
+        } else {
+            "handler_failed"
+        });
+        match (self.ending(), outcome) {
+            (Some(Ending::Skipped(message)), _) => call.answer(
+                serde_json::to_value(CrawlRequestHandled {
+                    skipped: Some(HandlerSkip { message }),
+                    expected_records: None,
+                })
+                .expect("invariant: a skip's answer serializes"),
+            ),
+            (Some(Ending::RetryRequested(message)), _) => {
+                call.fail(retry_requested(&message), error_code::HANDLER_FAILED)
+            }
+            (None, Ok(())) => call.answer(
+                serde_json::to_value(CrawlRequestHandled::default())
+                    .expect("invariant: an empty answer serializes"),
+            ),
+            (None, Err(error)) => call.fail(error, error_code::HANDLER_FAILED),
+        }
     }
 
     /// Ends the attempt as `ending` and returns the error the handler
@@ -178,8 +269,8 @@ impl Attempt {
         let mut ended = self.ended.lock();
         let error = match (&*ended, &ending) {
             (None, Ending::RetryRequested(message)) => retry_requested(message),
-            (None, Ending::Skipped(_)) => attempt_ended(self, "skipped"),
-            (Some(existing), _) => attempt_ended(self, existing.reason()),
+            (None, Ending::Skipped(_)) => self.ended_error("skipped"),
+            (Some(existing), _) => self.ended_error(existing.reason()),
         };
         ended.get_or_insert(AttemptState::Explicit(ending));
         Box::new(error)
@@ -188,9 +279,22 @@ impl Attempt {
     /// `attempt_ended` once the attempt ended.
     fn ensure_running(&self) -> Result<(), Error> {
         match self.ended.lock().as_ref() {
-            Some(state) => Err(attempt_ended(self, state.reason())),
+            Some(state) => Err(self.ended_error(state.reason())),
             None => Ok(()),
         }
+    }
+
+    /// Runs `work` on one of this attempt's connection's tracked blocking threads.
+    async fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.data.connection.run_blocking(work).await
+    }
+
+    /// A blocking handle to the connection this attempt came on.
+    fn blocking_connection(&self) -> goodfetch_collie_client::blocking::ClientConnection {
+        goodfetch_collie_client::blocking::ClientConnection::from(self.data.connection.clone())
     }
 
     /// The call of `method` with `params`, sent while the attempt runs,
@@ -208,7 +312,7 @@ impl Attempt {
     {
         let params = params?;
         self.ensure_running()?;
-        self.connection.call::<T>(method, &params).await
+        self.data.connection.call::<T>(method, &params).await
     }
 
     /// As [`Attempt::call`], forwarding the operation's own `timeout` under
@@ -228,6 +332,7 @@ impl Attempt {
         let params = params?;
         self.ensure_running()?;
         let mut call = self
+            .data
             .connection
             .call::<T>(method, &params)
             .wire_timeout(setting);
@@ -237,6 +342,229 @@ impl Attempt {
             WireTimeout::After(duration) => call.timeout(duration),
         };
         call.await
+    }
+
+    /// Stages `record` in `dataset` under this attempt's lease.
+    fn push<I: Serialize>(
+        self: Arc<Self>,
+        dataset: &Dataset<I>,
+        record: &I,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
+        // The connection encodes a call's params as a `Value`, which sorts
+        // the Record's fields: the order `record` writes them is not kept
+        // yet (issue 2394's follow-up).
+        let params = dataset.encode(record).map(|record| CrawlRequestPushParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            dataset: dataset.name.to_string(),
+            records: vec![record],
+        });
+        let pushed = self.call::<CrawlRequestPushed, _>(CRAWL_REQUEST_PUSH.name, params);
+        async move { pushed.await.map(drop) }
+    }
+
+    /// Assembles the default `crawl_request.enqueue` parameters for this attempt.
+    fn enqueue_params<Q: Serialize + DeserializeOwned>(
+        &self,
+        url: String,
+        label: &Label<Q>,
+        payload: &Q,
+    ) -> Result<CrawlRequestEnqueueParams, Error> {
+        let name = self.own_label(label)?;
+        Ok(CrawlRequestEnqueueParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            url,
+            label: name,
+            payload: Some(label.encode(payload)?),
+            priority: 0,
+            forefront: false,
+            method: HttpMethod::default(),
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            body: None,
+            key: None,
+            page_id: Some(self.data.params.page_id.clone()),
+        })
+    }
+
+    /// Sends a prepared `crawl_request.enqueue` call under this attempt's lease.
+    async fn enqueue(
+        self: Arc<Self>,
+        params: Result<CrawlRequestEnqueueParams, Error>,
+    ) -> Result<Enqueued, Error> {
+        self.call(CRAWL_REQUEST_ENQUEUE.name, params).await
+    }
+
+    /// Assembles the default `crawl_request.enqueue_links` parameters for this
+    /// attempt, resolving `payload` only after confirming `label` belongs to
+    /// the crawl.
+    fn enqueue_links_params<Q: Serialize + DeserializeOwned>(
+        &self,
+        locator: &goodfetch_protocol::page::Locator,
+        label: &Label<Q>,
+        encode_payload: impl FnOnce() -> Result<Option<Value>, Error>,
+    ) -> Result<CrawlRequestEnqueueLinksParams, Error> {
+        let name = self.own_label(label)?;
+        let payload = encode_payload()?;
+        Ok(CrawlRequestEnqueueLinksParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            locator: locator.clone(),
+            label: name,
+            payload,
+            payloads: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            limit: None,
+            priority: 0,
+        })
+    }
+
+    /// Reads matched link elements for `locator` under this attempt's lease.
+    async fn read_links(
+        self: Arc<Self>,
+        locator: goodfetch_protocol::page::Locator,
+    ) -> Result<CrawlRequestLinks, Error> {
+        let read = CrawlRequestLinksParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            locator,
+        };
+        self.call(CRAWL_REQUEST_LINKS.name, Ok(read)).await
+    }
+
+    /// Sends a prepared `crawl_request.enqueue_links` call under this attempt's lease.
+    async fn enqueue_links(
+        self: Arc<Self>,
+        params: CrawlRequestEnqueueLinksParams,
+    ) -> Result<EnqueuedLinks, Error> {
+        self.call(CRAWL_REQUEST_ENQUEUE_LINKS.name, Ok(params))
+            .await
+    }
+
+    /// Assembles `crawl_request.kept_response` parameters for this attempt.
+    fn kept_response_params(&self, url: UrlMatcher) -> CrawlRequestKeptResponseParams {
+        CrawlRequestKeptResponseParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            url,
+            timeout: None,
+        }
+    }
+
+    /// Waits for one kept response and binds the answer to this attempt's page.
+    fn kept_response(
+        self: Arc<Self>,
+        params: CrawlRequestKeptResponseParams,
+        timeout: WireTimeout,
+    ) -> impl Future<Output = Result<Response, Error>> + Send + 'static {
+        let page = self.data.page.clone();
+        let call = self.call_with_wire_timeout::<PageResponse, _>(
+            CRAWL_REQUEST_KEPT_RESPONSE.name,
+            TIMEOUT_WAIT.name,
+            timeout,
+            Ok(params),
+        );
+        async move {
+            let response = call.await?;
+            Ok(page.response_of(response))
+        }
+    }
+
+    /// Lists kept responses so far and binds each answer to this attempt's page.
+    fn kept_responses(
+        self: Arc<Self>,
+        url: Option<UrlMatcher>,
+    ) -> impl Future<Output = Result<Vec<Response>, Error>> + Send + 'static {
+        let params = CrawlRequestKeptResponsesParams {
+            run_id: self.data.params.run_id.clone(),
+            crawl_request_id: self.data.params.crawl_request.id.clone(),
+            lease_epoch: self.data.params.lease_epoch,
+            url,
+        };
+        let page = self.data.page.clone();
+        let call = self
+            .call::<CrawlRequestKeptResponses, _>(CRAWL_REQUEST_KEPT_RESPONSES.name, Ok(params));
+        async move {
+            let listed = call.await?;
+            Ok(listed
+                .responses
+                .into_iter()
+                .map(|response| page.response_of(response))
+                .collect())
+        }
+    }
+}
+
+/// One attempt the engine delivered, and its request's Payload, taken out
+/// of its params so it is read without a copy.
+pub(super) struct Delivered {
+    attempt: Arc<Attempt>,
+    run: AttemptRun,
+    payload: Value,
+}
+
+/// Handle held across a handler's execution to answer the engine's call with
+/// any `ctx.skip` or `ctx.retry` recorded on the attempt.
+pub(super) struct AttemptFinisher(Arc<Attempt>);
+
+impl AttemptFinisher {
+    /// Answers `call` with `outcome`, honouring any `ctx.skip` or `ctx.retry`
+    /// recorded on the attempt (ADR 0109).
+    pub(super) fn answer(
+        self,
+        call: HandlerCall,
+        outcome: Result<(), BoxError>,
+    ) -> Result<(), Error> {
+        self.0.answer(call, outcome)
+    }
+}
+
+impl Delivered {
+    /// Builds a delivered attempt from its wire `params` on `connection` and `run`.
+    pub(super) fn new(
+        connection: ClientConnection,
+        run: &Run,
+        mut params: CrawlRequestHandleParams,
+        crawl: CrawlId,
+        declared: Arc<[String]>,
+    ) -> Self {
+        let payload = params.crawl_request.payload.take().unwrap_or(Value::Null);
+        let (attempt, attempt_run) = Attempt::new(connection, run, params, crawl, declared);
+        Self {
+            attempt: Arc::new(attempt),
+            run: attempt_run,
+            payload,
+        }
+    }
+
+    /// The delivered request's Label name.
+    pub(super) fn label(&self) -> &str {
+        self.attempt.label()
+    }
+
+    /// A handle that answers the engine's call once the handler finishes.
+    pub(super) fn finisher(&self) -> AttemptFinisher {
+        AttemptFinisher(Arc::clone(&self.attempt))
+    }
+
+    /// Converts this delivered attempt into a typed [`CrawlContext`], decoding
+    /// its Payload as `P`.
+    pub(super) fn decode_context<P: DeserializeOwned>(self) -> Result<CrawlContext<P>, Error> {
+        let payload = P::deserialize(self.payload).map_err(payload_invalid)?;
+        Ok(CrawlContext::new(self.attempt, self.run, payload))
+    }
+
+    /// Converts this delivered attempt into a [`CrawlContext`] carrying its raw
+    /// JSON Payload.
+    pub(super) fn into_json_context(self) -> CrawlContext<Value> {
+        CrawlContext::new(self.attempt, self.run, self.payload)
     }
 }
 
@@ -257,20 +585,49 @@ pub(super) enum WireTimeout {
 /// push Records and enqueue requests under the attempt's lease.
 #[derive(Debug)]
 pub struct CrawlContext<P> {
-    pub(super) attempt: Arc<Attempt>,
+    attempt: Arc<Attempt>,
+    run: AttemptRun,
     payload: P,
 }
 
 impl<P> CrawlContext<P> {
     /// The context of `attempt`, whose Payload reads as `payload`.
-    pub(super) fn new(attempt: Arc<Attempt>, payload: P) -> Self {
-        Self { attempt, payload }
+    fn new(attempt: Arc<Attempt>, run: AttemptRun, payload: P) -> Self {
+        Self {
+            attempt,
+            run,
+            payload,
+        }
     }
 
-    /// The connection the attempt came on, which a blocking handler's
-    /// calls wait on.
-    pub(crate) fn connection(&self) -> &ClientConnection {
-        &self.attempt.connection
+    /// Answers `call` with `outcome`, honouring any `ctx.skip` or `ctx.retry`
+    /// recorded on this context's attempt (ADR 0109).
+    pub(super) fn answer(
+        self,
+        call: HandlerCall,
+        outcome: Result<(), BoxError>,
+    ) -> Result<(), Error> {
+        self.attempt.answer(call, outcome)
+    }
+
+    /// Runs `work` with this context on one of the connection's tracked
+    /// blocking threads.
+    pub(crate) async fn run_blocking<T: Send + 'static>(
+        self,
+        work: impl FnOnce(Self) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error>
+    where
+        P: Send + 'static,
+    {
+        let attempt = Arc::clone(&self.attempt);
+        attempt.run_blocking(move || work(self)).await
+    }
+
+    /// A blocking handle to the connection this attempt came on.
+    pub(crate) fn blocking_connection(
+        &self,
+    ) -> goodfetch_collie_client::blocking::ClientConnection {
+        self.attempt.blocking_connection()
     }
 
     /// The request's Payload.
@@ -280,49 +637,49 @@ impl<P> CrawlContext<P> {
 
     /// The request's URL.
     pub fn url(&self) -> &str {
-        &self.attempt.params.crawl_request.url
+        self.attempt.url()
     }
 
     /// The crawl request's ID within its Run.
     pub fn id(&self) -> &str {
-        &self.attempt.params.crawl_request.id
+        self.attempt.id()
     }
 
     /// The request's Label.
     pub fn label(&self) -> &str {
-        &self.attempt.params.crawl_request.label
+        self.attempt.label()
     }
 
     /// The extra request headers carried from the request's seed or enqueue.
-    pub fn headers(&self) -> &std::collections::BTreeMap<String, String> {
-        &self.attempt.params.crawl_request.headers
+    pub fn headers(&self) -> &BTreeMap<String, String> {
+        self.attempt.headers()
     }
 
     /// The attempt's number, 1 for the first.
     pub fn attempt(&self) -> u32 {
-        self.attempt.params.attempt
+        self.attempt.number()
     }
 
     /// The request's depth in the crawl: 0 for a seed, `parent + 1` for an
     /// enqueued child request (ADR 0093).
     pub fn depth(&self) -> u32 {
-        self.attempt.params.crawl_request.depth
+        self.attempt.data.params.crawl_request.depth
     }
 
     /// The fetch tier serving this attempt, as an open value (ADR 0093).
     pub fn tier(&self) -> &FetchTier {
-        &self.attempt.params.tier
+        &self.attempt.data.params.tier
     }
 
     /// The main document's final response, after redirects, with its status,
     /// headers, redirect chain and body (ADRs 0093, 0118 and 0119).
     pub fn response(&self) -> &Response {
-        &self.attempt.response
+        &self.attempt.data.response
     }
 
     /// The Run's ID.
     pub fn run_id(&self) -> &RunId {
-        &self.attempt.params.run_id
+        self.attempt.run_id()
     }
 
     /// The crawl's Run, bound to this attempt: a Key-value write through it
@@ -330,7 +687,7 @@ impl<P> CrawlContext<P> {
     /// with them, while one through the program's own Run value, captured
     /// by the handler, commits at once on every attempt that runs it.
     pub fn run(&self) -> &AttemptRun {
-        &self.attempt.run
+        &self.run
     }
 
     /// Already navigated. The handler runs once the request's navigation
@@ -362,7 +719,7 @@ impl<P> CrawlContext<P> {
     /// [`Page`] fail with `response_not_document` when the page holds no
     /// document (ADR 0119).
     pub fn page(&self) -> Result<&Page, Error> {
-        Ok(&self.attempt.page)
+        Ok(self.attempt.page())
     }
 
     /// Skips the request: it ends `skipped`, with the reason `handler` and
@@ -427,19 +784,7 @@ impl<P> CrawlContext<P> {
         dataset: &Dataset<I>,
         record: &I,
     ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
-        // The connection encodes a call's params as a `Value`, which sorts
-        // the Record's fields: the order `record` writes them is not kept
-        // yet (issue 2394's follow-up).
-        let params = dataset.encode(record).map(|record| CrawlRequestPushParams {
-            run_id: self.attempt.params.run_id.clone(),
-            crawl_request_id: self.attempt.params.crawl_request.id.clone(),
-            lease_epoch: self.attempt.params.lease_epoch,
-            dataset: dataset.name.to_string(),
-            records: vec![record],
-        });
-        let pushed = Arc::clone(&self.attempt)
-            .call::<CrawlRequestPushed, _>(CRAWL_REQUEST_PUSH.name, params);
-        async move { pushed.await.map(drop) }
+        Arc::clone(&self.attempt).push(dataset, record)
     }
 
     /// Adds one request to a crawl from inside a handler's attempt, a
@@ -613,22 +958,6 @@ impl<P> CrawlContext<P> {
         &self,
         url: Option<UrlMatcher>,
     ) -> impl Future<Output = Result<Vec<Response>, Error>> + Send + 'static {
-        let params = CrawlRequestKeptResponsesParams {
-            run_id: self.attempt.params.run_id.clone(),
-            crawl_request_id: self.attempt.params.crawl_request.id.clone(),
-            lease_epoch: self.attempt.params.lease_epoch,
-            url,
-        };
-        let page = self.attempt.page.clone();
-        let call = Arc::clone(&self.attempt)
-            .call::<CrawlRequestKeptResponses, _>(CRAWL_REQUEST_KEPT_RESPONSES.name, Ok(params));
-        async move {
-            let listed = call.await?;
-            Ok(listed
-                .responses
-                .into_iter()
-                .map(|response| page.response_of(response))
-                .collect())
-        }
+        Arc::clone(&self.attempt).kept_responses(url)
     }
 }

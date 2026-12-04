@@ -58,7 +58,7 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"crawl_start\":\n    {\
           "committed_at": "<timestamp>",
           "number": 1,
           "provenance": {
-            "clean_up_rules": "sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9",
+            "clean_up_rules": "sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca",
             "encoding": {
               "encoding": "UTF-8",
               "source": "header"

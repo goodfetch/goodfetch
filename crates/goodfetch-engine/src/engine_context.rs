@@ -31,6 +31,7 @@ use goodfetch_protocol::events::EventsSubscribeParams;
 use goodfetch_protocol::group::{ErasureTarget, LeadEpoch, MemberRoute, PlacementRequest};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::LiveViewScreen;
+use goodfetch_protocol::needs_you::{NeedsYouList, NeedsYouListParams};
 use goodfetch_protocol::notifications::NotificationEvent;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
@@ -55,7 +56,7 @@ use crate::known_certificates::KnownCertificates;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::metrics::Metrics;
-use crate::needs_you::NeedsYou;
+use crate::needs_you::{NeedsYou, NeedsYouError};
 use crate::plugin_provenance::AttestationTrustRoot;
 use crate::plugin_shim::PluginShim;
 use crate::response_cache::{Bounds, ResponseCache, ResponseSource};
@@ -259,15 +260,12 @@ pub(crate) fn has_display(environment: &BTreeMap<OsString, OsString>) -> bool {
     })
 }
 
-/// The host's time zone as an IANA name, read once from the engine's
-/// environment map as the C library reads `TZ` (with or without a leading
-/// `:`, UTC when empty), the system's when `TZ` is unset; UTC, with a
-/// warning, when neither names an IANA zone, such as a POSIX rule.
-pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
-    let zone = match environment
-        .get(OsStr::new("TZ"))
-        .map(|value| value.to_str())
-    {
+/// Resolves the host's time zone as an IANA name from a captured `TZ` value
+/// (with or without a leading `:`, UTC when empty), the system's when `TZ`
+/// is unset; UTC, with a warning, when neither names an IANA zone, such as
+/// a POSIX rule.
+fn resolve_host_zone(tz: Option<&OsStr>) -> String {
+    let zone = match tz.map(OsStr::to_str) {
         None => TimeZone::try_system().ok(),
         Some(Some(value)) => match value.strip_prefix(':').unwrap_or(value) {
             "" => Some(TimeZone::UTC),
@@ -280,6 +278,31 @@ pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
     }
     tracing::warn!("the host's time zone has no IANA name; schedules default to UTC");
     "UTC".to_owned()
+}
+
+/// The host's time zone as an IANA name, resolved lazily on first read from
+/// the `TZ` variable captured at engine startup so engines that never need a
+/// time zone skip probing the host's time zone database.
+pub(crate) struct HostZone {
+    tz: Option<OsString>,
+    resolved: OnceLock<String>,
+}
+
+impl HostZone {
+    /// Captures `TZ` from `environment` without probing the host's time zone
+    /// database until [`Self::get`] is first called.
+    pub(crate) fn from_environment(environment: &BTreeMap<OsString, OsString>) -> Self {
+        Self {
+            tz: environment.get(OsStr::new("TZ")).cloned(),
+            resolved: OnceLock::new(),
+        }
+    }
+
+    /// Resolves (once) and returns the host's IANA time zone name.
+    pub(crate) fn get(&self) -> &str {
+        self.resolved
+            .get_or_init(|| resolve_host_zone(self.tz.as_deref()))
+    }
 }
 
 /// The host's `LANG` environment variable as read once from the engine's
@@ -579,8 +602,8 @@ pub trait GroupPeer: Send + Sync {
 pub(crate) struct Host {
     /// The OS user's name ([`os_user`]).
     pub(crate) person: String,
-    /// The host's time zone ([`host_zone`]).
-    pub(crate) zone: String,
+    /// The host's time zone ([`HostZone`]).
+    pub(crate) zone: HostZone,
     /// The host's `LANG` environment variable ([`host_lang`]).
     pub(crate) lang: Option<String>,
     /// Whether the host names a display server ([`has_display`]).
@@ -639,6 +662,7 @@ pub(crate) struct Stores {
     saved_identities: SavedIdentityStore,
     response_cache: ResponseCache,
     recordings: Recordings,
+    blocking_off: crate::blocking_off::BlockingOffSync,
     /// The contributions' own stores.
     contributed: Vec<UserStore>,
 }
@@ -690,6 +714,7 @@ impl Stores {
             .with_response_cache(response_cache.clone(), CALLER),
             response_cache,
             recordings: Recordings::owned(owner.state_owner()),
+            blocking_off: crate::blocking_off::BlockingOffSync::default(),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
@@ -718,12 +743,8 @@ impl Stores {
 /// and every future holding a Run carries its size.
 #[derive(Clone)]
 pub struct EngineContext {
-    home: Home,
     clock: Clock,
-    settings: Settings,
-    audit: Arc<AuditLog>,
     stores: Arc<Stores>,
-    needs_you: NeedsYou,
     sandbox_probe: SandboxProbe,
     refusals: Refusals,
     held: Arc<Held>,
@@ -745,8 +766,12 @@ struct HeldPeerLink {
 /// future that holds a context small (clippy's `large_futures`): its host,
 /// and the owner of its Daemon group's peer link while it is in a group.
 struct Held {
+    home: Home,
+    settings: Settings,
+    audit: Arc<AuditLog>,
+    needs_you: NeedsYou,
     person: String,
-    zone: String,
+    zone: HostZone,
     lang: Option<String>,
     display: bool,
     entropy: Mutex<Entropy>,
@@ -784,7 +809,7 @@ impl std::fmt::Debug for EngineContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EngineContext")
-            .field("home", &self.home)
+            .field("home", &self.held.home)
             .finish_non_exhaustive()
     }
 }
@@ -835,14 +860,14 @@ impl EngineContext {
         let engine_owner = stores.owner.state_owner();
         Self {
             stores: Arc::new(stores),
-            home,
             clock,
-            settings,
-            audit,
-            needs_you,
             sandbox_probe,
             refusals,
             held: Arc::new(Held {
+                home,
+                settings,
+                audit,
+                needs_you,
                 person,
                 zone,
                 lang,
@@ -916,7 +941,7 @@ impl EngineContext {
 
     /// The Goodfetch home the engine runs in.
     pub fn home(&self) -> &Home {
-        &self.home
+        &self.held.home
     }
 
     /// The engine's clock, which a call's wait reads.
@@ -931,7 +956,7 @@ impl EngineContext {
 
     /// The engine's settings, which each Run resolves its own under.
     pub fn settings(&self) -> &Settings {
-        &self.settings
+        &self.held.settings
     }
 
     /// The engine's Secret-provider driver slot, for resolving machine-level
@@ -959,7 +984,7 @@ impl EngineContext {
     /// The user's Audit log, to which the engine records its security
     /// events.
     pub fn audit(&self) -> &AuditLog {
-        &self.audit
+        &self.held.audit
     }
 
     /// The user's known-certificates store (ADR 0042).
@@ -989,6 +1014,11 @@ impl EngineContext {
     /// discard and `run.erase` count, clear, purge and verify.
     pub fn response_cache(&self) -> &ResponseCache {
         &self.stores.response_cache
+    }
+
+    /// Cross-host learned blocking-off domain synchronization handle (ADR 0047).
+    pub fn blocking_off(&self) -> &crate::blocking_off::BlockingOffSync {
+        &self.stores.blocking_off
     }
 
     /// Where the responses of a Run whose settings are `settings` come
@@ -1128,9 +1158,17 @@ impl EngineContext {
         &self.stores.owner
     }
 
-    /// The engine's "Needs you" (spec #592).
-    pub(crate) fn needs_you(&self) -> &NeedsYou {
-        &self.needs_you
+    /// Reads a page of "Needs you" items (spec #592).
+    pub(crate) async fn list_needs_you(
+        &self,
+        params: NeedsYouListParams,
+    ) -> Result<NeedsYouList, NeedsYouError> {
+        self.held.needs_you.list(params).await
+    }
+
+    /// Dismisses a "Needs you" item when its source allows it (spec #592).
+    pub(crate) async fn dismiss_needs_you(&self, item: String) -> Result<bool, NeedsYouError> {
+        self.held.needs_you.dismiss(item).await
     }
 
     /// The engine's sandbox probe, whose answer each browser launch reads.
@@ -1144,10 +1182,10 @@ impl EngineContext {
         &self.held.person
     }
 
-    /// The host's time zone, an IANA name read once from the engine's
-    /// environment map ([`host_zone`]).
+    /// The host's time zone, an IANA name resolved lazily on first read from
+    /// the engine's environment map ([`HostZone`]).
     pub fn host_zone(&self) -> &str {
-        &self.held.zone
+        self.held.zone.get()
     }
 
     /// Whether the engine's environment map names a display server
@@ -1313,7 +1351,7 @@ impl EngineContext {
         let has_peer = peer.is_some();
         *self.held.group_peer.lock() = peer;
         self.held.in_group.store(
-            has_peer || self.settings.group_member().is_some(),
+            has_peer || self.held.settings.group_member().is_some(),
             Ordering::Release,
         );
     }
@@ -1322,8 +1360,8 @@ impl EngineContext {
     /// whether this engine belongs to a Daemon group (ADR 0055).
     pub(crate) fn set_group_member(&self, member: Option<String>) {
         let has_member = member.is_some();
-        self.settings.set_group_member(member.clone());
-        self.audit.set_group_member(member);
+        self.held.settings.set_group_member(member.clone());
+        self.held.audit.set_group_member(member);
         self.held.in_group.store(
             has_member || self.held.group_peer.lock().is_some(),
             Ordering::Release,

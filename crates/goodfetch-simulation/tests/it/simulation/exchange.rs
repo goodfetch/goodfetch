@@ -214,7 +214,6 @@ fn two_hosts_exchange_messages_through_the_adapter() {
 
     let seen: Vec<_> = run
         .log
-        .records()
         .iter()
         .map(|record| match &record.operation {
             Operation::Other(seen) => seen.clone(),

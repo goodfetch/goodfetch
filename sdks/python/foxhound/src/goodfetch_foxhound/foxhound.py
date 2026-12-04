@@ -18,8 +18,13 @@ from __future__ import annotations
 import functools
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING, Unpack, overload
 
+from goodfetch_collie_client._sdk_handlers import (
+    declared_handlers,
+    serve_async_handlers,
+    serve_sync_handlers,
+)
 from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
@@ -48,9 +53,16 @@ from goodfetch_collie_client.raw_call import raw_params
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
+from goodfetch_collie_client.secrets import sync_secret_resolver
 
 from goodfetch_foxhound._handler_server import (
     declared_foxhound_handlers as _declared_foxhound_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    merge_declared_handlers as _merge_declared_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    merge_served_handlers as _merge_served_handlers,
 )
 from goodfetch_foxhound._handler_server import (
     serve_async_foxhound_handlers as _serve_async_foxhound_handlers,
@@ -93,10 +105,15 @@ if TYPE_CHECKING:
         Recording,
         SettingsExplanation,
     )
+    from goodfetch_collie_client.generated.plugins import (
+        AsyncSdkHandlerOptions,
+        SdkHandlerOptions,
+    )
     from goodfetch_collie_client.generated.settings import RunSettings
     from goodfetch_collie_client.handlerless import CatalogTarget
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.run_view import AsyncRunView
+    from goodfetch_collie_client.secrets import AsyncSecretResolver, SecretResolver
     from pydantic import JsonValue
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
@@ -199,11 +216,14 @@ class AsyncFoxhound(AsyncConnection):
         project: str | os.PathLike[str] | NotGiven | None = not_given,
         fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None = None,
         sinks: Mapping[str, AsyncSinkHandler] | None = None,
+        resolve_secret: AsyncSecretResolver | None = None,
+        **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
     ) -> Connecting:
         """Reaches Foxhound's engine and finishes `hello`, naming Foxhound.
 
         Await it, or open it with `async with`, which closes it. It takes
-        `AsyncCollie.connect()`'s arguments and raises as it does, reading
+        `AsyncCollie.connect()`'s arguments (`resolve_secret` and Plugin-kind
+        SDK handlers included) and raises as it does, reading
         `GOODFETCH_FOXHOUND_ENGINE_PATH` where Collie reads its own variable
         and starting the executable `goodfetch-foxhound`'s platform wheel
         holds. A Collie engine, which lacks Foxhound, refuses `hello` with
@@ -222,6 +242,10 @@ class AsyncFoxhound(AsyncConnection):
         settings choose it by (ADR 0104). Importing the package or
         connecting installs no signal handler (ADR 0078).
         """
+        serve_handlers = _merge_served_handlers(
+            serve_async_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
+            _serve_async_foxhound_handlers(fetch_backends, sinks),
+        )
         return Connecting(
             functools.partial(
                 open_engine,
@@ -233,8 +257,12 @@ class AsyncFoxhound(AsyncConnection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
-                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
-                serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
+                handlers=_merge_declared_handlers(
+                    declared_handlers(sdk_handlers),
+                    _declared_foxhound_handlers(fetch_backends, sinks),
+                ),
+                serve_handlers=serve_handlers,
+                resolve_secret=resolve_secret,
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -650,14 +678,21 @@ class Foxhound(Connection):
         project: str | os.PathLike[str] | NotGiven | None = not_given,
         fetch_backends: Mapping[str, FetchBackendHandler] | None = None,
         sinks: Mapping[str, SinkHandler] | None = None,
+        resolve_secret: SecretResolver | None = None,
+        **sdk_handlers: Unpack[SdkHandlerOptions],
     ) -> Foxhound:
         """Reaches Foxhound's engine and finishes `hello`, naming Foxhound.
 
         Open it with `with`, which closes it. It takes and raises what
         `AsyncFoxhound.connect()` does, `not_in_product` from a Collie
         engine included, leaving neither Attached engine nor thread behind;
-        its `fetch_backends` and `sinks` are plain functions.
+        its `fetch_backends`, `sinks`, `resolve_secret` and Plugin-kind SDK
+        handlers are plain functions.
         """
+        serve_handlers = _merge_served_handlers(
+            serve_sync_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
+            _serve_sync_foxhound_handlers(fetch_backends, sinks),
+        )
         return _open_sync(
             functools.partial(
                 open_engine,
@@ -669,8 +704,16 @@ class Foxhound(Connection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
-                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
-                serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
+                handlers=_merge_declared_handlers(
+                    declared_handlers(sdk_handlers),
+                    _declared_foxhound_handlers(fetch_backends, sinks),
+                ),
+                serve_handlers=serve_handlers,
+                resolve_secret=(
+                    None
+                    if resolve_secret is None
+                    else sync_secret_resolver(resolve_secret)
+                ),
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -1034,12 +1077,18 @@ def async_connect_over(
     settings: FoxhoundSettings | None = None,
     fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None = None,
     sinks: Mapping[str, AsyncSinkHandler] | None = None,
+    resolve_secret: AsyncSecretResolver | None = None,
+    **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
 ) -> Connecting:
     """Opens an `AsyncFoxhound` over `transport`, with no process behind it.
 
-    `max_listener_queue`, `settings`, `fetch_backends` and `sinks` are
-    `connect()`'s.
+    `max_listener_queue`, `settings`, `fetch_backends`, `sinks`,
+    `resolve_secret` and the Plugin-kind SDK handlers are `connect()`'s.
     """
+    serve_handlers = _merge_served_handlers(
+        serve_async_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
+        _serve_async_foxhound_handlers(fetch_backends, sinks),
+    )
     return Connecting(
         functools.partial(
             open_over,
@@ -1047,8 +1096,12 @@ def async_connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
-            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
-            serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
+            handlers=_merge_declared_handlers(
+                declared_handlers(sdk_handlers),
+                _declared_foxhound_handlers(fetch_backends, sinks),
+            ),
+            serve_handlers=serve_handlers,
+            resolve_secret=resolve_secret,
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,
@@ -1062,13 +1115,20 @@ def connect_over(
     settings: FoxhoundSettings | None = None,
     fetch_backends: Mapping[str, FetchBackendHandler] | None = None,
     sinks: Mapping[str, SinkHandler] | None = None,
+    resolve_secret: SecretResolver | None = None,
+    **sdk_handlers: Unpack[SdkHandlerOptions],
 ) -> Foxhound:
     """Opens a sync `Foxhound` over `transport`, with no process behind it.
 
     Its private loop drives `transport`, so a transport bound to another
     event loop does not fit. `max_listener_queue`, `settings`,
-    `fetch_backends` and `sinks` are `connect()`'s.
+    `fetch_backends`, `sinks`, `resolve_secret` and the Plugin-kind SDK
+    handlers are `connect()`'s.
     """
+    serve_handlers = _merge_served_handlers(
+        serve_sync_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
+        _serve_sync_foxhound_handlers(fetch_backends, sinks),
+    )
     return _open_sync(
         functools.partial(
             open_over,
@@ -1076,8 +1136,14 @@ def connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
-            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
-            serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
+            handlers=_merge_declared_handlers(
+                declared_handlers(sdk_handlers),
+                _declared_foxhound_handlers(fetch_backends, sinks),
+            ),
+            serve_handlers=serve_handlers,
+            resolve_secret=(
+                None if resolve_secret is None else sync_secret_resolver(resolve_secret)
+            ),
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,

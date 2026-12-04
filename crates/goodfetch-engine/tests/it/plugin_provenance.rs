@@ -264,7 +264,7 @@ fn empty_policy() -> Resolved {
     resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap()
 }
 
-fn run_add_checked(
+async fn run_add_checked(
     env: &TestEnv,
     stand_in: &StandIn,
     raw_reference: &str,
@@ -284,7 +284,7 @@ fn run_add_checked(
         trust,
     };
     let now = Timestamp::from_second(1_764_200_000).unwrap();
-    goodfetch_test_support::runtime().block_on(plugin_add::add_checked(
+    plugin_add::add_checked(
         raw_reference,
         &provenance,
         &fetching,
@@ -294,7 +294,8 @@ fn run_add_checked(
         &cache,
         &catalog,
         now,
-    ))
+    )
+    .await
 }
 
 /// A toy Plugin with a matching provenance attestation installs without an
@@ -316,28 +317,30 @@ fn toy_plugin_with_matching_attestation_installs_and_records_signer_in_lockfile(
         })
         .unwrap();
     let artifact = base.with_attestation(&attestation);
-
-    let stand_in =
-        goodfetch_test_support::runtime().block_on(StandIn::serve_with(artifact.handler()));
-    let index = index_listing(&stand_in.authority(), "kettle", &digest, signer.clone());
     let lockfile = env.home().join("project").join(LOCKFILE_NAME);
-    let reference = format!(
-        "{}/{}@{digest}",
-        stand_in.authority(),
-        artifact.repository()
-    );
     let policy = empty_policy();
 
-    let added = run_add_checked(
-        &env,
-        &stand_in,
-        &reference,
-        Some(&index),
-        Some(&policy),
-        &trust,
-        &lockfile,
-    )
-    .unwrap();
+    let added = goodfetch_test_support::runtime()
+        .block_on(async {
+            let stand_in = StandIn::serve_with(artifact.handler()).await;
+            let index = index_listing(&stand_in.authority(), "kettle", &digest, signer.clone());
+            let reference = format!(
+                "{}/{}@{digest}",
+                stand_in.authority(),
+                artifact.repository()
+            );
+            run_add_checked(
+                &env,
+                &stand_in,
+                &reference,
+                Some(&index),
+                Some(&policy),
+                &trust,
+                &lockfile,
+            )
+            .await
+        })
+        .unwrap();
 
     assert_eq!(added.name, "kettle");
     assert_eq!(added.digest, digest);
@@ -353,7 +356,7 @@ fn toy_plugin_with_matching_attestation_installs_and_records_signer_in_lockfile(
 /// with `plugin_attestation_invalid` (leaving the store and lockfile
 /// untouched), unless Operator policy allows its exact digest.
 ///
-/// Covers: story:7-7
+/// Covers: story:7-7, error:plugin_attestation_invalid
 #[test]
 fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_digest() {
     let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
@@ -372,46 +375,50 @@ fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_
             })
             .unwrap();
         let artifact = base.with_attestation(&bad_att);
-        let stand_in =
-            goodfetch_test_support::runtime().block_on(StandIn::serve_with(artifact.handler()));
-        let index = index_listing(&stand_in.authority(), "kettle", &digest, expected.clone());
         let lockfile = env.home().join("project").join(LOCKFILE_NAME);
-        let reference = format!(
-            "{}/{}@{digest}",
-            stand_in.authority(),
-            artifact.repository()
-        );
-
-        let err = run_add_checked(
-            &env,
-            &stand_in,
-            &reference,
-            Some(&index),
-            Some(&policy_none),
-            &trust,
-            &lockfile,
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "plugin_attestation_invalid");
-        assert_eq!(err.details().unwrap()["reason"], json!("signer_mismatch"));
-        assert!(!lockfile.exists());
-        assert!(!store(&env).join("kettle").exists());
-
-        // Allowing its exact digest in Operator policy lets it install.
         let policy_allow = policy_allowing("kettle", &digest);
-        let added = run_add_checked(
-            &env,
-            &stand_in,
-            &reference,
-            Some(&index),
-            Some(&policy_allow),
-            &trust,
-            &lockfile,
-        )
-        .unwrap();
-        assert_eq!(added.name, "kettle");
-        assert_eq!(added.digest, digest);
-        assert_eq!(added.signer, None);
+
+        goodfetch_test_support::runtime().block_on(async {
+            let stand_in = StandIn::serve_with(artifact.handler()).await;
+            let index = index_listing(&stand_in.authority(), "kettle", &digest, expected.clone());
+            let reference = format!(
+                "{}/{}@{digest}",
+                stand_in.authority(),
+                artifact.repository()
+            );
+
+            let err = run_add_checked(
+                &env,
+                &stand_in,
+                &reference,
+                Some(&index),
+                Some(&policy_none),
+                &trust,
+                &lockfile,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "plugin_attestation_invalid");
+            assert_eq!(err.details().unwrap()["reason"], json!("signer_mismatch"));
+            assert!(!lockfile.exists());
+            assert!(!store(&env).join("kettle").exists());
+
+            // Allowing its exact digest in Operator policy lets it install.
+            let added = run_add_checked(
+                &env,
+                &stand_in,
+                &reference,
+                Some(&index),
+                Some(&policy_allow),
+                &trust,
+                &lockfile,
+            )
+            .await
+            .unwrap();
+            assert_eq!(added.name, "kettle");
+            assert_eq!(added.digest, digest);
+            assert_eq!(added.signer, None);
+        });
     }
 
     // 2. Attestation covering a different digest -> refused (digest_mismatch).
@@ -426,10 +433,55 @@ fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_
             })
             .unwrap();
         let artifact = base.with_attestation(&wrong_digest_att);
-        let stand_in =
-            goodfetch_test_support::runtime().block_on(StandIn::serve_with(artifact.handler()));
-        let index = index_listing(&stand_in.authority(), "kettle", &digest, expected);
         let lockfile = env.home().join("project").join(LOCKFILE_NAME);
+
+        let err = goodfetch_test_support::runtime()
+            .block_on(async {
+                let stand_in = StandIn::serve_with(artifact.handler()).await;
+                let index = index_listing(&stand_in.authority(), "kettle", &digest, expected);
+                let reference = format!(
+                    "{}/{}@{digest}",
+                    stand_in.authority(),
+                    artifact.repository()
+                );
+                run_add_checked(
+                    &env,
+                    &stand_in,
+                    &reference,
+                    Some(&index),
+                    Some(&policy_none),
+                    &trust,
+                    &lockfile,
+                )
+                .await
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "plugin_attestation_invalid");
+        assert_eq!(err.details().unwrap()["reason"], json!("digest_mismatch"));
+    }
+}
+
+/// An unattested toy Plugin is refused with `plugin_attestation_invalid`
+/// (`missing`) even when Operator policy allows a different digest, and
+/// installs once Operator policy allows its exact digest.
+///
+/// Covers: story:7-7, error:plugin_attestation_invalid
+#[test]
+fn unattested_plugin_refused_unless_operator_policy_allows_exact_digest() {
+    let (_, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let expected = expected_signer();
+    let policy_none = empty_policy();
+
+    let env = TestEnv::new();
+    let artifact = AttestedArtifact::new("kettle");
+    let digest = artifact.digest();
+    let lockfile = env.home().join("project").join(LOCKFILE_NAME);
+    let policy_other = policy_allowing("kettle", OTHER_DIGEST);
+    let policy_exact = policy_allowing("kettle", &digest);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let stand_in = StandIn::serve_with(artifact.handler()).await;
+        let index = index_listing(&stand_in.authority(), "kettle", &digest, expected);
         let reference = format!(
             "{}/{}@{digest}",
             stand_in.authority(),
@@ -445,78 +497,41 @@ fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_
             &trust,
             &lockfile,
         )
+        .await
         .unwrap_err();
         assert_eq!(err.code(), "plugin_attestation_invalid");
-        assert_eq!(err.details().unwrap()["reason"], json!("digest_mismatch"));
-    }
-}
+        assert_eq!(err.details().unwrap()["reason"], json!("missing"));
+        assert!(!lockfile.exists());
 
-/// An unattested toy Plugin is refused with `plugin_attestation_invalid`
-/// (`missing`) even when Operator policy allows a different digest, and
-/// installs once Operator policy allows its exact digest.
-///
-/// Covers: story:7-7
-#[test]
-fn unattested_plugin_refused_unless_operator_policy_allows_exact_digest() {
-    let (_, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
-    let expected = expected_signer();
-    let policy_none = empty_policy();
+        // Policy allowing a different digest still refuses.
+        let err = run_add_checked(
+            &env,
+            &stand_in,
+            &reference,
+            Some(&index),
+            Some(&policy_other),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "plugin_attestation_invalid");
 
-    let env = TestEnv::new();
-    let artifact = AttestedArtifact::new("kettle");
-    let digest = artifact.digest();
-    let stand_in =
-        goodfetch_test_support::runtime().block_on(StandIn::serve_with(artifact.handler()));
-    let index = index_listing(&stand_in.authority(), "kettle", &digest, expected);
-    let lockfile = env.home().join("project").join(LOCKFILE_NAME);
-    let reference = format!(
-        "{}/{}@{digest}",
-        stand_in.authority(),
-        artifact.repository()
-    );
-
-    let err = run_add_checked(
-        &env,
-        &stand_in,
-        &reference,
-        Some(&index),
-        Some(&policy_none),
-        &trust,
-        &lockfile,
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "plugin_attestation_invalid");
-    assert_eq!(err.details().unwrap()["reason"], json!("missing"));
-    assert!(!lockfile.exists());
-
-    // Policy allowing a different digest still refuses.
-    let policy_other = policy_allowing("kettle", OTHER_DIGEST);
-    let err = run_add_checked(
-        &env,
-        &stand_in,
-        &reference,
-        Some(&index),
-        Some(&policy_other),
-        &trust,
-        &lockfile,
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "plugin_attestation_invalid");
-
-    // Policy allowing the exact digest installs.
-    let policy_exact = policy_allowing("kettle", &digest);
-    let added = run_add_checked(
-        &env,
-        &stand_in,
-        &reference,
-        Some(&index),
-        Some(&policy_exact),
-        &trust,
-        &lockfile,
-    )
-    .unwrap();
-    assert_eq!(added.digest, digest);
-    assert_eq!(added.signer, None);
+        // Policy allowing the exact digest installs.
+        let added = run_add_checked(
+            &env,
+            &stand_in,
+            &reference,
+            Some(&index),
+            Some(&policy_exact),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added.digest, digest);
+        assert_eq!(added.signer, None);
+    });
 }
 
 /// A one-letter look-alike of an index entry (`ketle` for `kettle`) is
@@ -525,7 +540,7 @@ fn unattested_plugin_refused_unless_operator_policy_allows_exact_digest() {
 /// given with an exact digest; an exact bare index name resolves from the
 /// index and installs with its signer recorded.
 ///
-/// Covers: story:7-6
+/// Covers: story:7-6, error:plugin_name_ambiguous
 #[test]
 fn one_letter_look_alike_refused_without_exact_digest_and_installs_with_one() {
     let env = TestEnv::new();
@@ -548,88 +563,96 @@ fn one_letter_look_alike_refused_without_exact_digest_and_installs_with_one() {
 
     let typo_handler = typo_artifact.handler();
     let listed_handler = listed_artifact.handler();
-    let mut stand_in =
-        goodfetch_test_support::runtime().block_on(StandIn::serve_with(move |path, headers| {
+    let lockfile = env.home().join("project").join(LOCKFILE_NAME);
+    let policy_none = empty_policy();
+    let policy_typo = policy_allowing("ketle", &typo_digest);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let mut stand_in = StandIn::serve_with(move |path, headers| {
             let (status, body) = listed_handler(path, headers);
             if status != StatusCode::NOT_FOUND {
                 return (status, body);
             }
             typo_handler(path, headers)
-        }));
+        })
+        .await;
 
-    let index = index_listing(
-        &stand_in.authority(),
-        "kettle",
-        &listed_digest,
-        signer.clone(),
-    );
-    let lockfile = env.home().join("project").join(LOCKFILE_NAME);
-    let policy_none = empty_policy();
+        let index = index_listing(
+            &stand_in.authority(),
+            "kettle",
+            &listed_digest,
+            signer.clone(),
+        );
 
-    // Bare one-letter look-alike `ketle` is refused with `plugin_name_ambiguous`.
-    let err = run_add_checked(
-        &env,
-        &stand_in,
-        "ketle",
-        Some(&index),
-        Some(&policy_none),
-        &trust,
-        &lockfile,
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "plugin_name_ambiguous");
-    assert_eq!(err.details().unwrap()["similar"], json!(["kettle"]));
-    assert_eq!(stand_in.requests(), []);
+        // Bare one-letter look-alike `ketle` is refused with `plugin_name_ambiguous`.
+        let err = run_add_checked(
+            &env,
+            &stand_in,
+            "ketle",
+            Some(&index),
+            Some(&policy_none),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "plugin_name_ambiguous");
+        assert_eq!(err.details().unwrap()["similar"], json!(["kettle"]));
+        assert_eq!(stand_in.requests(), []);
 
-    // Unpinned registry path for look-alike `ketle` is also refused.
-    let unpinned = format!("{}/goodfetch-plugin-ketle", stand_in.authority());
-    let err = run_add_checked(
-        &env,
-        &stand_in,
-        &unpinned,
-        Some(&index),
-        Some(&policy_none),
-        &trust,
-        &lockfile,
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "plugin_name_ambiguous");
-    assert_eq!(stand_in.requests(), []);
+        // Unpinned registry path for look-alike `ketle` is also refused.
+        let unpinned = format!("{}/goodfetch-plugin-ketle", stand_in.authority());
+        let err = run_add_checked(
+            &env,
+            &stand_in,
+            &unpinned,
+            Some(&index),
+            Some(&policy_none),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "plugin_name_ambiguous");
+        assert_eq!(stand_in.requests(), []);
 
-    // Giving the exact digest installs `ketle` (when Operator policy allows that exact digest).
-    let exact_typo = format!(
-        "{}/goodfetch-plugin-ketle@{typo_digest}",
-        stand_in.authority()
-    );
-    let policy_typo = policy_allowing("ketle", &typo_digest);
-    let added_typo = run_add_checked(
-        &env,
-        &stand_in,
-        &exact_typo,
-        Some(&index),
-        Some(&policy_typo),
-        &trust,
-        &lockfile,
-    )
-    .unwrap();
-    assert_eq!(added_typo.name, "ketle");
-    assert_eq!(added_typo.digest, typo_digest);
+        // Giving the exact digest installs `ketle` (when Operator policy allows that exact digest).
+        let exact_typo = format!(
+            "{}/goodfetch-plugin-ketle@{typo_digest}",
+            stand_in.authority()
+        );
+        let added_typo = run_add_checked(
+            &env,
+            &stand_in,
+            &exact_typo,
+            Some(&index),
+            Some(&policy_typo),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_typo.name, "ketle");
+        assert_eq!(added_typo.digest, typo_digest);
 
-    // Exact bare index name `kettle` resolves from the index, verifies attestation,
-    // and records its signer in the lockfile.
-    let added_listed = run_add_checked(
-        &env,
-        &stand_in,
-        "kettle",
-        Some(&index),
-        Some(&policy_none),
-        &trust,
-        &lockfile,
-    )
-    .unwrap();
-    assert_eq!(added_listed.name, "kettle");
-    assert_eq!(added_listed.digest, listed_digest);
-    assert_eq!(added_listed.signer, Some(signer.clone()));
+        // Exact bare index name `kettle` resolves from the index, verifies attestation,
+        // and records its signer in the lockfile.
+        let added_listed = run_add_checked(
+            &env,
+            &stand_in,
+            "kettle",
+            Some(&index),
+            Some(&policy_none),
+            &trust,
+            &lockfile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_listed.name, "kettle");
+        assert_eq!(added_listed.digest, listed_digest);
+        assert_eq!(added_listed.signer, Some(signer.clone()));
+    });
+
     let pins = plugin_lockfile::read(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
     assert_eq!(
         pins.locked("kettle").unwrap().signer.as_deref(),

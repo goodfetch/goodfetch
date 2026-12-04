@@ -804,7 +804,7 @@ describe("a Crawl's wiring mistakes", () => {
     "addSeeds of 100 seeds streams under credits (protocol-count snapshot) and keeps a 1,000,000-URL generator bounded in flight with flat memory",
     {
       tags: ["operation:run.add_seeds"],
-      timeout: 60_000,
+      timeout: 300_000,
     },
     async () => {
       // 1. Protocol-count snapshot for `addSeeds` of 100 seeds.

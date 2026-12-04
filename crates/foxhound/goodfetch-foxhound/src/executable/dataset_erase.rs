@@ -63,7 +63,7 @@ impl OwnCall for Erase {
     ) -> ExitCode {
         let asked = ERASE
             .person_present(call.json(), human)
-            .and_then(|()| ERASE.ask(&question(call.params()), Some(WARNING), human));
+            .and_then(|()| ERASE.ask(&question(call), Some(WARNING), human));
         match asked {
             Ok(true) => {}
             Ok(false) => {
@@ -74,7 +74,7 @@ impl OwnCall for Erase {
         }
         let command_call = CommandCall {
             method: call.operation().name,
-            params: Value::Object(call.params().clone()),
+            params: call.params_value(),
             cancellable: call.operation().cancellable,
             follower: None,
             pager: None,
@@ -99,8 +99,8 @@ impl OwnCall for Erase {
 const WARNING: &str = "Erasing deletes every committed and rejected Record of the Dataset from the run, and every Export kept of the run, and cannot be undone.";
 
 /// The question the prompt asks: which Dataset of which run.
-fn question(params: &Map<String, Value>) -> String {
-    let named = |name: &str| params.get(name).and_then(Value::as_str).unwrap_or_default();
+fn question(call: &Call) -> String {
+    let named = |name: &str| call.param_str(name).unwrap_or_default();
     format!(
         "Erase the Dataset `{}` of the run `{}`?",
         named("dataset"),

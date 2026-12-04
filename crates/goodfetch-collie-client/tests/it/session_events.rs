@@ -203,7 +203,7 @@ fn a_sessions_events_iterate_its_own_pages_through_blocking() {
 /// publishes only once 16 credits came back, reaches its own stream while
 /// the first is still unread. Read at last, the first hands the two pages it
 /// held, then ends with `listener_events_lost` naming the fourteen it lost.
-/// Covers: story:11-63, error:listener_events_lost
+/// Covers: story:11-63, error:listener_events_lost, setting:connection.max_listener_queue
 #[test]
 fn an_unread_session_stream_loses_only_its_own_events_past_its_listener_queue() {
     let env = TestEnv::new();
@@ -334,4 +334,18 @@ fn a_stream_that_lost_events_names_them_when_its_subscription_ends() {
             true,
         )
     );
+}
+
+/// Covers: setting:connection.max_listener_queue
+#[test]
+fn max_listener_queue_zero_is_refused_with_setting_invalid() {
+    use goodfetch_protocol::settings::SettingInvalidDetails;
+
+    let error = ListenerQueue::new(0).unwrap_err();
+    let details = error.details::<SettingInvalidDetails>().unwrap();
+    assert_eq!(
+        (error.code(), details.key.as_str()),
+        (ErrorCode::SETTING_INVALID, "max_listener_queue")
+    );
+    assert_eq!(ListenerQueue::new(16).unwrap().get(), 16);
 }

@@ -453,7 +453,8 @@ fn fetch_and_verify(
         let mut source = File::open(path).with_context(|| format!("opening {path}"))?;
         copy_and_hash(&mut source, &mut sink, &mut hasher)?;
     } else {
-        let response = ureq::get(url)
+        let response = crate::http::shared_agent()
+            .get(url)
             .call()
             .with_context(|| format!("fetching {url}"))?;
         let mut reader = response.into_body().into_reader();

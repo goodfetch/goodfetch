@@ -35,14 +35,14 @@ pub(super) async fn share_robots_txt(
     copies: &RobotsTxtCopies,
     settings: &Resolved,
 ) -> Option<Politeness> {
-    match run.browser.politeness.open(settings).await {
+    match run.politeness().open(settings).await {
         Ok((politeness, _)) => {
             let shared = politeness.clone();
-            copies.share(|| Arc::new(SharedRobotsTxt::new(shared, run.browser.identity.clock())));
+            copies.share(|| Arc::new(SharedRobotsTxt::new(shared, run.identity().clock())));
             Some(politeness)
         }
         Err(error) => {
-            tracing::warn!(%error, run_id = %run.browser.identity.id(), "the shared robots.txt copy is out of reach; the crawl reads its own");
+            tracing::warn!(%error, run_id = %run.identity().id(), "the shared robots.txt copy is out of reach; the crawl reads its own");
             None
         }
     }
@@ -80,7 +80,7 @@ impl On<'_> {
         if robots_seed
             && !reads
             && !of_run.replaying()
-            && let Some(settings) = run.browser.identity.settings()
+            && let Some(settings) = run.identity().settings()
         {
             // A crawl that reads no robots.txt for its requests did not
             // share the copy as it started (ADR 0086).
@@ -88,37 +88,23 @@ impl On<'_> {
         }
         let reading = if reads || robots_seed {
             preferences
-                .read_robots_txt(&of_run.robots_txt, &run.browser.trace, url, |location| {
+                .read_robots_txt(&of_run.robots_txt, run.trace(), url, |location| {
                     self.hand_over.site_file(location)
                 })
                 .await
         } else {
             None
         };
-        if let (Some(reading), Some(crawl_delays)) = (&reading, &of_run.crawl_delays)
-            && preferences.respects_robots_txt()
-            && let Err(error) = crawl_delays
-                .read(
-                    key,
-                    reading.location().as_str(),
-                    reading.shared_copy(),
-                    preferences.crawl_delay_asked(reading),
-                )
-                .await
-        {
-            tracing::warn!(%error, run_id = %run.browser.identity.id(), "a host's Crawl-delay was not recorded for its domain");
-        }
+        of_run.record_crawl_delay(key, reading.as_ref()).await;
         let allowed = preferences
             .judged(request, url, reading.as_ref(), |location| {
                 self.hand_over.site_file(location)
             })
             .await
             .map_err(|not_allowed| match not_allowed {
-                NotAllowed::Refused(refusal) => answer(
-                    &run.browser.identity,
-                    leased.crawl_request.id.as_str(),
-                    refusal,
-                ),
+                NotAllowed::Refused(refusal) => {
+                    answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
+                }
                 NotAllowed::PastALimit(limit) => failed(&limit.error()),
             })?;
         if allowed.ignored {
@@ -130,17 +116,12 @@ impl On<'_> {
         if !of_run.replaying()
             && let Some(read) = &reading
             && let AfterRobotsTxt::At(start) = read
-                .start_after(
-                    of_run.politeness.as_ref(),
-                    &run.browser.identity,
-                    key,
-                    spacing,
-                )
+                .start_after(of_run.politeness.as_ref(), run.identity(), key, spacing)
                 .await
-            && let Ok(wait) = start.duration_since(run.browser.identity.clock().wall())
+            && let Ok(wait) = start.duration_since(run.identity().clock().wall())
         {
             let _waiting = self.hand_over.lease.permit_wait(&leased.crawl_request.url);
-            run.browser.identity.clock().sleep(wait).await;
+            run.identity().clock().sleep(wait).await;
         }
         Ok(reading)
     }
@@ -161,13 +142,7 @@ impl On<'_> {
             })
             .await
             .err()
-            .map(|refusal| {
-                answer(
-                    &run.browser.identity,
-                    leased.crawl_request.id.as_str(),
-                    refusal,
-                )
-            })
+            .map(|refusal| answer(run.identity(), leased.crawl_request.id.as_str(), refusal))
     }
 }
 

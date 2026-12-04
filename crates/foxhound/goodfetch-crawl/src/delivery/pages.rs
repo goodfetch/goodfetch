@@ -195,8 +195,7 @@ async fn page(
             attempt: ended,
             next,
         });
-        run.browser
-            .identity
+        run.identity()
             .metrics()
             .counted_work()
             .count(Row::ActorRoundTrips);

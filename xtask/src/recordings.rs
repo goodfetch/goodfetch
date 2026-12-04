@@ -818,7 +818,7 @@ fn record(
         .parse()
         .with_context(|| format!("parsing {} for edit", matrix_path.display()))?;
 
-    let agent = ureq::Agent::config_builder()
+    let agent = crate::http::config_builder(crate::http::HttpTimeouts::DEFAULT)
         .http_status_as_error(false)
         .build()
         .new_agent();

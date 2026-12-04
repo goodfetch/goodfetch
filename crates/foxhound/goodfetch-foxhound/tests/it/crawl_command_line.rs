@@ -743,7 +743,7 @@ fn run_export_refuses_a_path_it_cannot_write_whole(
 /// layer that set it, the built-in default, user configuration or a flag,
 /// before any crawl starts, in either mode.
 ///
-/// Covers: story:11-1132, command:config.explain
+/// Covers: story:11-1132, command:config.explain, setting:politeness.ip.concurrency
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -986,5 +986,36 @@ fn crawl_start_recording_replays_a_recorded_crawl_offline() {
             .is_none_or(Vec::is_empty),
         "expected zero misses: {}",
         report.output
+    );
+}
+
+/// `crawl-request kept-responses` reaches the Foxhound CLI and reports a
+/// structured error when no matching Run exists.
+///
+/// Covers: command:crawl-request.kept-responses
+#[test]
+fn crawl_request_kept_responses_cli_refuses_unknown_run() {
+    let env = TestEnv::new();
+
+    let failed = cli(&env, FOXHOUND)
+        .args([
+            "crawl-request",
+            "kept-responses",
+            "--run-id",
+            "missing-run",
+            "--lease-epoch",
+            "1",
+            "req-1",
+            "--attached",
+            "--json",
+        ])
+        .json("CommandFailed")
+        .unwrap();
+    assert_eq!(failed.output.exit, Some(3), "{}", failed.output);
+    assert_eq!(
+        failed.documents[0]["error"]["code"],
+        json!("attempt_ended"),
+        "{}",
+        failed.output
     );
 }

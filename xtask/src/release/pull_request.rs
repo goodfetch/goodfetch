@@ -61,14 +61,14 @@ impl Releaser<'_> {
         if git::succeeds(root, &["rev-parse", "--verify", "--quiet", &reference])? {
             bail!("{head} exists already");
         }
-        if let Some(found) = git::text(root, &["ls-remote", REMOTE, &reference])?
+        if let Some(found) = git::network_text(root, &["ls-remote", REMOTE, &reference])?
             .lines()
             .next()
         {
             bail!("{REMOTE} holds {found} already");
         }
         let parent = git::commit(root, "HEAD")?;
-        git::text(
+        git::network_text(
             root,
             &["fetch", "--quiet", REMOTE, &format!("refs/heads/{base}")],
         )?;
@@ -137,7 +137,7 @@ impl Releaser<'_> {
             root,
             &["commit", "--quiet", "--signoff", "--message", title],
         )?;
-        git::text(
+        git::network_text(
             root,
             &["push", "--quiet", REMOTE, &format!("HEAD:{reference}")],
         )?;

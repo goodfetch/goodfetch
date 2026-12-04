@@ -337,6 +337,27 @@ impl RunnerGrants {
     }
 }
 
+/// Derives docs-site page and axe tab concurrency from a Playwright worker
+/// grant and available `memory_high_gib` headroom so wide hosts accelerate
+/// while low-RAM containers never OOM (`S2`, spec `#4312` / `#4329`).
+pub(super) fn derive_docs_browser_concurrency(
+    playwright_workers: usize,
+    memory_high_gib: u64,
+) -> (usize, usize) {
+    let pw = playwright_workers.max(1);
+    let mem_gib = memory_high_gib.max(1);
+    let pw_u64 = u64::try_from(pw).unwrap_or(u64::MAX);
+    let page_from_grant = ((pw * 2) / 3).clamp(2, 6);
+    let page_mem_cap = usize::try_from((mem_gib / pw_u64).clamp(1, 6)).unwrap_or(6);
+    let docs_page_concurrency = page_from_grant.min(page_mem_cap).max(1);
+
+    let axe_from_pages = (docs_page_concurrency / 2).clamp(1, 3);
+    let axe_mem_cap =
+        usize::try_from((mem_gib / (pw_u64.saturating_mul(2))).clamp(1, 3)).unwrap_or(3);
+    let docs_axe_concurrency = axe_from_pages.min(axe_mem_cap).max(1);
+    (docs_page_concurrency, docs_axe_concurrency)
+}
+
 /// Derives bounded per-runner worker and memory grants from the gate's
 /// allocated CPU cores and `memory_high_gib` (`S2`, spec `#4312` / `#4329`).
 pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) -> RunnerGrants {
@@ -345,19 +366,8 @@ pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) 
 
     // Playwright: `clamp(budget_cores / 2, 2, 16)`.
     let playwright_workers = (cores / 2).clamp(2, 16);
-
-    // Docs-site page concurrency and axe concurrency scale from Playwright's
-    // worker grant and per-worker memory headroom so wide hosts accelerate
-    // while low-RAM containers never OOM.
-    let pw_u64 = u64::try_from(playwright_workers).unwrap_or(u64::MAX);
-    let page_from_grant = ((playwright_workers * 2) / 3).clamp(2, 6);
-    let page_mem_cap = usize::try_from((mem_gib / pw_u64).clamp(1, 6)).unwrap_or(6);
-    let docs_page_concurrency = page_from_grant.min(page_mem_cap).max(1);
-
-    let axe_from_pages = (docs_page_concurrency / 2).clamp(1, 3);
-    let axe_mem_cap =
-        usize::try_from((mem_gib / (pw_u64.saturating_mul(2))).clamp(1, 3)).unwrap_or(3);
-    let docs_axe_concurrency = axe_from_pages.min(axe_mem_cap).max(1);
+    let (docs_page_concurrency, docs_axe_concurrency) =
+        derive_docs_browser_concurrency(playwright_workers, mem_gib);
 
     // Vitest & pytest: `clamp(round(budget_cores * 0.65), 2, 12)` using exact
     // integer half-up rounding for shell parity.
@@ -368,9 +378,12 @@ pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) 
     let tlc_workers = (cores / 2).clamp(1, 12);
     let tlc_heap_mb = mem_gib.saturating_mul(256).clamp(512, 16_384);
 
-    // Miri & Loom: bounded build jobs and libtest threads within CPU & RAM caps.
+    // Miri & Loom: bounded build jobs and libtest threads within CPU & RAM caps,
+    // capped at `cores / 4` (clamped 1..=8) so both fit concurrently beside a
+    // `cores / 2` heavy host step (`t2-suite`: e.g. `6 + 6 + 12 = 24` on a
+    // 24-core budget) without starving it (`#4379`).
     let ram_cap = usize::try_from((mem_gib / 2).max(1)).unwrap_or(usize::MAX);
-    let formal_cap = (cores / 2).clamp(1, 8).min(ram_cap).max(1);
+    let formal_cap = (cores / 4).clamp(1, 8).min(ram_cap).max(1);
 
     RunnerGrants {
         playwright_workers,
@@ -1477,10 +1490,10 @@ mod tests {
         assert_eq!(g4.pytest_workers, 3);
         assert_eq!(g4.tlc_workers, 2);
         assert_eq!(g4.tlc_heap_mb, 4096);
-        assert_eq!(g4.miri_jobs, 2);
-        assert_eq!(g4.miri_threads, 2);
-        assert_eq!(g4.loom_jobs, 2);
-        assert_eq!(g4.loom_threads, 2);
+        assert_eq!(g4.miri_jobs, 1);
+        assert_eq!(g4.miri_threads, 1);
+        assert_eq!(g4.loom_jobs, 1);
+        assert_eq!(g4.loom_threads, 1);
 
         // 12 cores / 45 GiB (CCX53 shared gate sweet spot)
         let g12 = derive_runner_grants(12, 45);
@@ -1491,10 +1504,10 @@ mod tests {
         assert_eq!(g12.pytest_workers, 8);
         assert_eq!(g12.tlc_workers, 6);
         assert_eq!(g12.tlc_heap_mb, 11_520);
-        assert_eq!(g12.miri_jobs, 6);
-        assert_eq!(g12.miri_threads, 6);
-        assert_eq!(g12.loom_jobs, 6);
-        assert_eq!(g12.loom_threads, 6);
+        assert_eq!(g12.miri_jobs, 3);
+        assert_eq!(g12.miri_threads, 3);
+        assert_eq!(g12.loom_jobs, 3);
+        assert_eq!(g12.loom_threads, 3);
 
         // 20 cores / 76 GiB (overlap threshold)
         let g20 = derive_runner_grants(20, 76);
@@ -1505,10 +1518,17 @@ mod tests {
         assert_eq!(g20.pytest_workers, 12);
         assert_eq!(g20.tlc_workers, 10);
         assert_eq!(g20.tlc_heap_mb, 16_384);
-        assert_eq!(g20.miri_jobs, 8);
-        assert_eq!(g20.miri_threads, 8);
-        assert_eq!(g20.loom_jobs, 8);
-        assert_eq!(g20.loom_threads, 8);
+        assert_eq!(g20.miri_jobs, 5);
+        assert_eq!(g20.miri_threads, 5);
+        assert_eq!(g20.loom_jobs, 5);
+        assert_eq!(g20.loom_threads, 5);
+
+        // 24 cores / 90 GiB (6 + 6 + 12 = 24 so miri + loom never starve t2-suite)
+        let g24 = derive_runner_grants(24, 90);
+        assert_eq!(g24.miri_jobs, 6);
+        assert_eq!(g24.miri_threads, 6);
+        assert_eq!(g24.loom_jobs, 6);
+        assert_eq!(g24.loom_threads, 6);
 
         // 28 cores / 106 GiB (idle CCX53 elastic budget)
         let g28 = derive_runner_grants(28, 106);
@@ -1519,10 +1539,10 @@ mod tests {
         assert_eq!(g28.pytest_workers, 12);
         assert_eq!(g28.tlc_workers, 12);
         assert_eq!(g28.tlc_heap_mb, 16_384);
-        assert_eq!(g28.miri_jobs, 8);
-        assert_eq!(g28.miri_threads, 8);
-        assert_eq!(g28.loom_jobs, 8);
-        assert_eq!(g28.loom_threads, 8);
+        assert_eq!(g28.miri_jobs, 7);
+        assert_eq!(g28.miri_threads, 7);
+        assert_eq!(g28.loom_jobs, 7);
+        assert_eq!(g28.loom_threads, 7);
 
         // Tight RAM (12 cores / 12 GiB) clamps docs page/axe concurrency safely.
         let tight = derive_runner_grants(12, 12);

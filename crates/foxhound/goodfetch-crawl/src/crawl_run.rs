@@ -7,29 +7,55 @@
 //! interfaces take.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
-use goodfetch_engine::runs::{CleanUpRefresher, Ending, RunEnd, RunParts, Switched};
+use goodfetch_engine::admission::{Admission, AdmissionError};
+use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::governor::RunGovernor;
+use goodfetch_engine::home::Home;
+use goodfetch_engine::ledger::RunCharging;
+use goodfetch_engine::politeness::{Politeness, RunPoliteness};
+use goodfetch_engine::response_recording::Recorder;
+use goodfetch_engine::robots_txt::OwnCopies;
+use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::run_state::RunState;
+use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::runs::{
+    CleanUpRefresher, Ending, Progress, ReportWarnings, RunEnd, RunKeys, RunParts, Switched,
+};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
-use goodfetch_fetch_tier::BrowserRun;
+use goodfetch_fetch_tier::{
+    BrowserRun, BuiltError, FetchTiers, HandOver, HopChecks, HttpTier, LocalSource, PooledSession,
+    Requester, RobotsTxtCopies, RunHandOver, SitePreferences, TierChoice, Unfollowed,
+};
+use goodfetch_frontier::DomainKeys;
+use goodfetch_protocol::browser_cache::PinnedBy;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES, CrawlRequest,
+};
+use goodfetch_protocol::foxhound::settings::{
+    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
+};
+use goodfetch_protocol::page::{Navigated, PageId};
+use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::run::{EndingError, RunKind};
 use goodfetch_sink::{Delivery, Sinks};
 
 /// A crawl's record of its live Run, which its delivery, its attempts and
 /// the calls that reach the live crawl share.
 ///
-/// Shared Run powers live on [`Self::browser`] (`BrowserRun`); this struct
-/// holds only the powers specific to a crawl.
+/// Shared Run powers live on the private `browser` (`BrowserRun`); this struct
+/// exposes only the powers and delegated fetch-tier operations a crawl needs.
 pub(crate) struct CrawlRun {
     /// Its end, with whether `run.finish` let it finish.
-    pub(crate) end: RunEnd,
-    /// The gate in admission the composition passes in, if any.
-    gates: Option<Arc<dyn Gates>>,
+    end: RunEnd,
     /// The page crate's record of the Run, which holds the shared Run powers
     /// and which the fetch tier's interfaces take.
-    pub(crate) browser: Arc<BrowserRun>,
+    browser: Arc<BrowserRun>,
     /// Handle to adopt newer Clean-up rules versions at Safe points under
     /// `clean_up.follow_latest` (ADRs 0047 and 0139).
     clean_up_refresher: Option<CleanUpRefresher>,
@@ -167,7 +193,6 @@ impl CrawlRun {
                 own_sinks,
             ),
             end: parts.end.clone(),
-            gates: context.runs().admission_gates().cloned(),
             browser: BrowserRun::of(parts, context.engine()),
             clean_up_refresher: context.runs().clean_up_refresher(parts, RunKind::Crawl),
             warc: crate::warc::WarcSettings::from_resolved(settings, parts.identity.folder()),
@@ -268,6 +293,247 @@ impl CrawlRun {
         self.sinks.failed().await
     }
 
+    /// Whether `run.finish` has let this crawl Run finish.
+    pub(crate) fn is_let_finish(&self) -> bool {
+        self.end.is_let_finish()
+    }
+
+    /// Resolves once `run.finish` lets this crawl Run finish.
+    pub(crate) async fn let_finish(&self) {
+        self.end.let_finish().await;
+    }
+
+    /// Whether the Run's ending has already been decided.
+    pub(crate) fn is_decided(&self) -> bool {
+        self.end.is_decided()
+    }
+
+    /// The Run's identity.
+    pub(crate) fn identity(&self) -> &RunIdentity {
+        &self.browser.identity
+    }
+
+    /// The Run's run-state writer.
+    pub(crate) fn state(&self) -> &RunState {
+        &self.browser.state
+    }
+
+    /// The Run's trace.
+    pub(crate) fn trace(&self) -> &RunTrace {
+        &self.browser.trace
+    }
+
+    /// The Run's Resource governor slice.
+    pub(crate) fn governor(&self) -> &RunGovernor {
+        &self.browser.governor
+    }
+
+    /// The Run report's warnings sink.
+    pub(crate) fn warnings(&self) -> &ReportWarnings {
+        &self.browser.warnings
+    }
+
+    /// The Run's charging handle.
+    pub(crate) fn charging(&self) -> &RunCharging {
+        &self.browser.charging
+    }
+
+    /// The Run's Secrets and data key handle.
+    pub(crate) fn keys(&self) -> &RunKeys {
+        &self.browser.keys
+    }
+
+    /// The Run's live progress reporter.
+    pub(crate) fn progress(&self) -> &Progress {
+        &self.browser.progress
+    }
+
+    /// Forks a fresh [`Entropy`] stream for this Run.
+    pub(crate) async fn fork_entropy(&self) -> Entropy {
+        self.browser.entropy.fork().await
+    }
+
+    /// The Run's Politeness handle.
+    pub(crate) fn politeness(&self) -> &RunPoliteness {
+        &self.browser.politeness
+    }
+
+    /// The Run's own robots.txt copies.
+    pub(crate) fn own_robots_txt(&self) -> &OwnCopies {
+        &self.browser.own_robots_txt
+    }
+
+    /// Whether this Run is replaying a recording (ADR 0105).
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.browser
+            .engine
+            .recordings()
+            .is_replaying(self.browser.identity.id())
+    }
+
+    /// The Run's response recorder when recording is active (ADR 0105).
+    pub(crate) fn recorder(&self) -> Option<Arc<Recorder>> {
+        self.browser
+            .engine
+            .recordings()
+            .recorder(self.browser.identity.id())
+    }
+
+    /// Builds this Run's shared HTTP tier on `tiers`.
+    pub(crate) fn build_http_tier<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        context: &'a CallContext,
+        settings: &'a Resolved,
+        local: Option<LocalSource>,
+    ) -> impl Future<Output = Result<HttpTier, BuiltError>> + 'a {
+        tiers.built(&self.browser, context, settings, local)
+    }
+
+    /// Starts preparing served-page formats on `tiers` for this Run.
+    pub(crate) fn prepare_served_formats(&self, tiers: &FetchTiers) {
+        tiers.prepare_served_formats(&self.browser);
+    }
+
+    /// Whether a browser is available for this Run on `tiers` without
+    /// downloading a missing build.
+    pub(crate) fn browser_available<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        context: &'a CallContext,
+    ) -> impl Future<Output = bool> + 'a {
+        tiers.browser_available(&self.browser, context)
+    }
+
+    /// Builds the shared [`RunHandOver`] carried into each attempt of this Run
+    /// (ADR 0138).
+    pub(crate) fn hand_over(
+        &self,
+        settings: &Resolved,
+        http: Option<&HttpTier>,
+        (egress, hops): (&Arc<Policy>, Arc<dyn HopChecks>),
+        (site_preferences, robots_txt): (SitePreferences, RobotsTxtCopies),
+        shared: Option<Politeness>,
+        (replaying, paces): (bool, bool),
+    ) -> Arc<RunHandOver> {
+        Arc::new(RunHandOver {
+            run: Arc::clone(&self.browser),
+            keys: DomainKeys::of(settings),
+            politeness: shared.clone().filter(|_| paces),
+            crawl_delays: shared.map(goodfetch_frontier::CrawlDelays::new),
+            domain_delay: if replaying {
+                Duration::ZERO
+            } else {
+                settings
+                    .get::<Option<Duration>>(&POLITENESS_DOMAIN_DELAY)
+                    .unwrap_or_default()
+            },
+            adaptive_delay: !replaying && settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
+            domain_concurrency: settings.get(&POLITENESS_DOMAIN_CONCURRENCY),
+            pace: goodfetch_frontier::Pace::of(settings),
+            site_preferences,
+            robots_txt,
+            egress: Arc::clone(egress),
+            hops,
+            addresses: http.map(HttpTier::address_check),
+            following: goodfetch_fetch_tier::Following::of(settings),
+            pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run_with(
+                self.browser.identity.metrics(),
+                goodfetch_fetch_tier::BudgetScope::parse(
+                    settings.get::<&str>(&CRAWL_ANALYSIS_BUDGET_SCOPE),
+                )
+                .expect("invariant: crawl.analysis.budget_scope is resolved from the catalog enum"),
+                settings.get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+                settings.get(&NETWORK_MAX_BODY_SIZE),
+            ),
+        })
+    }
+
+    /// Serves a light-browser in-memory request on `tiers` for this Run.
+    pub(crate) fn light_in_memory<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        tier: &'a HttpTier,
+        request: &'a CrawlRequest,
+        requester: &'a Requester<'a>,
+        choice: &'a TierChoice,
+        hand_over: &'a Arc<HandOver>,
+    ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
+        tiers.light_in_memory(tier, &self.browser, request, requester, choice, hand_over)
+    }
+
+    /// Serves an HTTP or browser-fetch request on `tiers` for this Run.
+    pub(crate) fn serve<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        tier: &'a HttpTier,
+        request: &'a CrawlRequest,
+        requester: &'a Requester<'a>,
+        choice: &'a TierChoice,
+        hand_over: &'a Arc<HandOver>,
+    ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
+        tiers.serve(tier, &self.browser, request, requester, choice, hand_over)
+    }
+
+    /// Opens a light-browser page on `tiers` for this Run.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FetchTiers::open_light while keeping BrowserRun encapsulated"
+    )]
+    pub(crate) fn open_light<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        tier: &'a HttpTier,
+        pooled: &'a PooledSession,
+        request: &'a CrawlRequest,
+        choice: &'a TierChoice,
+        hand_over: &'a Arc<HandOver>,
+        pinned: (&'a Home, &'a PinnedBy),
+        context: &'a CallContext,
+    ) -> impl Future<Output = Result<(PageId, Navigated), CallError>> + 'a {
+        tiers.open_light(
+            tier,
+            &self.browser,
+            pooled,
+            request,
+            choice,
+            hand_over,
+            pinned,
+            context,
+        )
+    }
+
+    /// Serves a saved document on `tiers` for this Run (used by
+    /// `crawl.run_handler`, ADR 0105).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FetchTiers::serve_saved while keeping BrowserRun encapsulated"
+    )]
+    pub(crate) fn serve_saved<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        tier: &'a HttpTier,
+        choice: &'a TierChoice,
+        hand_over: &'a Arc<HandOver>,
+        url: goodfetch_frontier::Url,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: bytes::Bytes,
+        origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    ) -> impl Future<Output = Result<PageId, goodfetch_fetch_tier::Stop>> + 'a {
+        tiers.serve_saved(
+            tier,
+            &self.browser,
+            choice,
+            hand_over,
+            url,
+            status,
+            headers,
+            body,
+            origin,
+        )
+    }
+
     /// Ends the Run as `ending` says, once its Sinks hold what its run
     /// file committed (ADR 0026): [`RunEnd::end`] after
     /// [`Delivery::finish`], which swaps a `replace` Sink's Records in
@@ -283,34 +549,30 @@ impl CrawlRun {
         self.end.end(ending).await;
     }
 
-    /// The Run's admission under `settings`: [`admission::of_run`] over its
-    /// run file's writer, its clock, its entropy and the Politeness it
+    /// The Run's admission under `settings`: [`goodfetch_engine::admission::of_run`]
+    /// over its run file's writer, its clock, its entropy and the Politeness it
     /// shares, through the composition's gate.
     ///
     /// # Errors
     ///
-    /// As [`admission::of_run`].
+    /// As [`goodfetch_engine::admission::of_run`].
     ///
     /// # Cancel safety
     ///
-    /// As [`admission::of_run`]'s.
+    /// As [`goodfetch_engine::admission::of_run`]'s.
     pub(crate) async fn admission(
         &self,
         settings: &Resolved,
     ) -> Result<Option<Admission>, AdmissionError> {
-        let replaying = self
-            .browser
-            .engine
-            .recordings()
-            .is_replaying(self.browser.identity.id());
-        admission::of_run(
-            self.gates.as_ref(),
-            (&self.browser.state, self.browser.identity.clock()),
-            &self.browser.entropy,
-            &self.browser.politeness,
-            settings,
-            replaying,
-        )
-        .await
+        let replaying = self.is_replaying();
+        self.runs
+            .open_admission(
+                (&self.browser.state, self.browser.identity.clock()),
+                &self.browser.entropy,
+                &self.browser.politeness,
+                settings,
+                replaying,
+            )
+            .await
     }
 }

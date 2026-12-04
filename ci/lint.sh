@@ -7,8 +7,14 @@
 # as skipped, and exits non-zero.
 set -euo pipefail
 
-profile=${1:?usage: ci/lint.sh <all|documents|drift|types|fmt> [cargo-profile]}
-cargo_profile=${2:-}
+profile=${1:?usage: ci/lint.sh <all|documents|drift|types|fmt> [cargo-profile] [extra-args...]}
+shift
+cargo_profile=""
+if [[ $# -gt 0 && $1 != --* ]]; then
+  cargo_profile=$1
+  shift
+fi
+extra_args=("$@")
 if [[ -z $cargo_profile ]]; then
   if [[ -n ${CI:-} ]]; then
     cargo_profile='ci-test'
@@ -31,13 +37,13 @@ esac
 
 if [[ ${GOODFETCH_STEPS_LIST:-} == 1 ]]; then
   if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x $GOODFETCH_XTASK_BIN ]]; then
-    exec "$GOODFETCH_XTASK_BIN" lint --profile "$profile" --cargo-profile "$cargo_profile" --list
+    exec "$GOODFETCH_XTASK_BIN" lint --profile "$profile" --cargo-profile "$cargo_profile" --list ${extra_args[@]+"${extra_args[@]}"}
   fi
-  exec cargo run --quiet --bin xtask -- lint --profile "$profile" --cargo-profile "$cargo_profile" --list
+  exec cargo run --quiet --bin xtask -- lint --profile "$profile" --cargo-profile "$cargo_profile" --list ${extra_args[@]+"${extra_args[@]}"}
 fi
 
 if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x $GOODFETCH_XTASK_BIN ]]; then
-  exec "$GOODFETCH_XTASK_BIN" lint --profile "$profile" --cargo-profile "$cargo_profile"
+  exec "$GOODFETCH_XTASK_BIN" lint --profile "$profile" --cargo-profile "$cargo_profile" ${extra_args[@]+"${extra_args[@]}"}
 fi
 
 target_dir=${CARGO_TARGET_DIR:-target}
@@ -49,7 +55,7 @@ xtask_bin="$target_dir/debug/xtask"
 # does not compile (e.g. `.githooks/pre-commit`).
 if [[ $profile == fmt || $profile == types ]]; then
   if [[ -x $xtask_bin ]]; then
-    exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile"
+    exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile" ${extra_args[@]+"${extra_args[@]}"}
   fi
   _lint_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   # shellcheck source=ci/keep-going.sh
@@ -85,9 +91,9 @@ if ((_xtask_rc == 0)); then
   rm -f "$build_log"
   trap - EXIT
   if [[ -x $xtask_bin ]]; then
-    exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile"
+    exec "$xtask_bin" lint --profile "$profile" --cargo-profile "$cargo_profile" ${extra_args[@]+"${extra_args[@]}"}
   fi
-  exec cargo run --quiet --bin xtask -- lint --profile "$profile" --cargo-profile "$cargo_profile"
+  exec cargo run --quiet --bin xtask -- lint --profile "$profile" --cargo-profile "$cargo_profile" ${extra_args[@]+"${extra_args[@]}"}
 fi
 
 # Fallback lane: `xtask` failed to compile. Run formatting and non-Cargo lint

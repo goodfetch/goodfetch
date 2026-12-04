@@ -486,7 +486,7 @@ fn assert_v2_diff(diff: &goodfetch_protocol::plugin::update::PermissionDiff) {
 /// release is refused with `plugin_signer_changed` (leaving store and lockfile
 /// untouched) and accepted once the operator approves the signer change.
 ///
-/// Covers: story:7-12
+/// Covers: story:7-12, error:plugin_signer_changed
 #[test]
 fn plugin_update_refuses_changed_signer_and_accepts_after_approval() {
     let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);

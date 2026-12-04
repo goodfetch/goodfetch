@@ -291,7 +291,14 @@ fn session_source_is_refused_in_a_sessions_own_settings_and_the_runs_is_the_defa
     let mut settings = serde_json::Map::new();
     settings.insert(
         "session".to_owned(),
-        json!({ "source": { "kind": "running_browser", "browser": "chrome", "domains": ["scope.test"] } }),
+        json!({
+            "source": {
+                "kind": "cdp_url",
+                "url": "http://127.0.0.1:9222",
+                "headers": { "X-Auth": "env:TOKEN" },
+                "domains": ["scope.test"],
+            }
+        }),
     );
     let mut engine =
         crate::page::started_with(&env, &cache, &proving_ground, "sourced", &settings, |_| {});
@@ -343,16 +350,8 @@ fn session_source_is_refused_in_a_sessions_own_settings_and_the_runs_is_the_defa
         (
             refused("setting_not_applicable", "session.source", Value::Null),
             refused("setting_not_applicable", "browser.headless", Value::Null),
-            refused(
-                "capability_unavailable",
-                "session.source",
-                json!("running_browser")
-            ),
-            refused(
-                "capability_unavailable",
-                "session.source",
-                json!("running_browser")
-            ),
+            refused("capability_unavailable", "session.source", json!("cdp_url")),
+            refused("capability_unavailable", "session.source", json!("cdp_url")),
             refused(
                 "capability_unavailable",
                 "session.source",

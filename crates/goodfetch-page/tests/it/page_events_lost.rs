@@ -15,7 +15,8 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
 use goodfetch_test_support::{
-    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, capturing,
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, TestEnv,
+    capturing_with_exercise,
 };
 use serde_json::{Map, Value, json};
 
@@ -105,7 +106,8 @@ fn flooded() -> Flooded {
     .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let engine = engine(Metrics::none(), launcher);
-    let (subscriber, captured) = capturing(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    let (subscriber, captured) =
+        capturing_with_exercise(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
     let rt = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
@@ -185,6 +187,7 @@ fn flooded() -> Flooded {
 /// Covers: error:page_events_lost
 #[test]
 fn a_page_that_fell_behind_is_closed_with_page_events_lost() {
+    let _env = TestEnv::new();
     let Flooded {
         navigation,
         later,

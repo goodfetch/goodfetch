@@ -42,7 +42,7 @@ pub use open::{open_dataset, open_run};
 pub use pipeline::{PartColumns, PartRecord, WriteExportError, write_export};
 pub use records::{
     Checked, Committing, Query, RECORD_COLUMNS, acknowledge_sink, commit, dataset_record,
-    prune_acknowledged, read, register_sink,
+    prune_acknowledged, read, register_sink, warm_search_index,
 };
 pub use rejections::{Rejection, RequestUrl, fuzz_rejection};
 pub use resume::Began;

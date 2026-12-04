@@ -101,10 +101,12 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
     for ((unit, tree), mut runs) in ran {
         runs.sort_by_key(|run| run.outcome.at);
         for (index, run) in runs.iter().enumerate() {
-            let read = runs[..index]
-                .iter()
-                .rev()
-                .find(|earlier| run.reads(unit, earlier));
+            let read = runs[..index].iter().rev().find(|earlier| {
+                run.reads(unit, earlier)
+                    // A full unscoped run after a scoped T1/T2 run on the same
+                    // tree (for instance when T3 or Release runs) is not a duplicate.
+                    && !(run.outcome.scoped_from.is_none() && earlier.outcome.scoped_from.is_some())
+            });
             if let Some(green) = read.filter(|earlier| earlier.outcome.status.is_pass())
                 && !past_max_age(run.outcome.at, green.outcome.at)
             {
@@ -176,6 +178,7 @@ mod tests {
             by,
             earned_on: None,
             content_key: None,
+            scoped_from: None,
         };
         let mut units: BTreeMap<String, Outcome> = ran
             .iter()

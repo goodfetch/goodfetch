@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import traceback
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
@@ -292,6 +293,37 @@ async def _cmd_j081_follow(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "followed_numbers": followed_numbers}
 
 
+def _cmd_unit_batch() -> dict[str, Any]:
+    """Run all five LlamaIndex unit cases in a single isolated Python process."""
+    cases: list[tuple[str, Any]] = [
+        ("unit-lazy-sync", _cmd_unit_lazy_sync),
+        (
+            "unit-lazy-async:asyncio",
+            lambda: anyio.run(_run_unit_lazy_async, backend="asyncio"),
+        ),
+        (
+            "unit-lazy-async:trio",
+            lambda: anyio.run(_run_unit_lazy_async, backend="trio"),
+        ),
+        (
+            "unit-offload:asyncio",
+            lambda: anyio.run(_run_unit_offload, backend="asyncio"),
+        ),
+        (
+            "unit-offload:trio",
+            lambda: anyio.run(_run_unit_offload, backend="trio"),
+        ),
+    ]
+    results: dict[str, dict[str, Any]] = {}
+    for key, fn in cases:
+        try:
+            fn()
+            results[key] = {"ok": True}
+        except Exception:
+            results[key] = {"ok": False, "error": traceback.format_exc()}
+    return {"ok": True, "results": results}
+
+
 def main() -> None:
     """Dispatch one JSON command over stdin/stdout."""
     if len(sys.argv) < 2:
@@ -301,7 +333,9 @@ def main() -> None:
     payload: dict[str, Any] = json.loads(raw_in) if raw_in else {}
     backend = str(payload.get("backend", "asyncio"))
 
-    if cmd == "unit-lazy-sync":
+    if cmd == "unit-batch":
+        result = _cmd_unit_batch()
+    elif cmd == "unit-lazy-sync":
         result = _cmd_unit_lazy_sync()
     elif cmd == "unit-lazy-async":
         anyio.run(_run_unit_lazy_async, backend=backend)

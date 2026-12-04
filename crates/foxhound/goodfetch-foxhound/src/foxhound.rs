@@ -15,7 +15,7 @@ use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::{Composed, ProductConnection};
 use goodfetch_collie_client::{
     ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Identities,
-    Query, RawCall, RunView, Schedules, Start, UsageKind,
+    Query, RawCall, RunView, Schedules, SecretRequest, Start, UsageKind,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
@@ -141,6 +141,14 @@ impl ConnectOptions {
     #[must_use]
     pub fn max_listener_queue(self, bound: usize) -> Self {
         self.collie(|collie| collie.max_listener_queue(bound))
+    }
+
+    /// Declares that this connection answers `secrets.resolve` requests for
+    /// `caller:<name>` Secret references opened by Runs on this connection
+    /// through [`Foxhound::secret_requests`] (ADRs 0092 and 0104).
+    #[must_use]
+    pub fn resolve_secret(self) -> Self {
+        self.collie(goodfetch_collie::ConnectOptions::resolve_secret)
     }
 
     /// Registers the program's own Fetch backend under `name`, the name
@@ -499,6 +507,18 @@ impl Foxhound {
     #[must_use]
     pub fn identities(&self) -> Identities {
         self.linked.connection().identities()
+    }
+
+    /// The engine's `secrets.resolve` requests for `caller:<name>` Secret
+    /// references opened by Runs on this connection (ADRs 0092 and 0104).
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when [`ConnectOptions::resolve_secret`] was not
+    /// declared or when another `secret_requests()` stream is already active,
+    /// and `closed` once the connection is closed.
+    pub fn secret_requests(&self) -> Result<EventStream<SecretRequest>, Error> {
+        self.linked.connection().secret_requests()
     }
 
     /// Shows each setting's effective value, the layer that set it and the

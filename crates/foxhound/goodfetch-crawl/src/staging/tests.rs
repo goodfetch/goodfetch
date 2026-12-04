@@ -462,7 +462,7 @@ fn separate_enqueues_of_one_attempt_run_one_admission_each() {
     for url in urls {
         answer(staging.admit(&connection, "1", 1, counted(url)));
         let entries = staging.entries();
-        let entry = &entries[&AttemptKey::of("1", 1)];
+        let entry = &entries[&AttemptKey::new("1".to_owned(), 1)];
         places.insert(std::sync::Arc::as_ptr(&entry.staged) as usize);
     }
     let staged = admissions.swap(0, std::sync::atomic::Ordering::Relaxed);

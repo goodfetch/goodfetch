@@ -103,8 +103,10 @@ export {
   type StartedActivepieces,
 } from "./integrations.ts";
 export {
+  REPLAY_WARC,
   productEnv,
   projectScript,
+  replayWarcScript,
   scriptedEngineClientMethods,
   scriptedEngineEnv,
   scriptedEngineEnvironment,

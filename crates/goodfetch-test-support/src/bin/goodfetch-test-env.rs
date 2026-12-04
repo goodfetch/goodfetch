@@ -385,7 +385,7 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
             } else {
                 ProvingGround::start_program(&env, program, seed, PROVING_GROUND_DEADLINE)?
             };
-            description = description.with_proving_ground(started.description().clone());
+            description = description.with_proving_ground(started.description());
             Some(started)
         }
         None => None,

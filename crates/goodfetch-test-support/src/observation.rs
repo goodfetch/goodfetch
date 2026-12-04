@@ -58,9 +58,24 @@ impl<R: Serialize> ObservationLog<R> {
         self.records.push(record);
     }
 
-    /// The records, in order.
-    pub fn records(&self) -> &[Record<R>] {
-        &self.records
+    /// Iterates over the records, in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Record<R>> {
+        self.records.iter()
+    }
+
+    /// The record at `index`, if within bounds.
+    pub fn get(&self, index: usize) -> Option<&Record<R>> {
+        self.records.get(index)
+    }
+
+    /// How many records the log holds.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether the log holds no records.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 
     /// Writes one JSON object per record, one per line.
@@ -76,6 +91,15 @@ impl<R: Serialize> ObservationLog<R> {
 impl<R: Serialize> Default for ObservationLog<R> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<'a, R: Serialize> IntoIterator for &'a ObservationLog<R> {
+    type Item = &'a Record<R>;
+    type IntoIter = std::slice::Iter<'a, Record<R>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 

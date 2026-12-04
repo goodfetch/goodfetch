@@ -11,7 +11,7 @@
 )]
 
 use std::path::Path;
-use std::process::{ExitCode, Output};
+use std::process::{Command as ProcessCommand, ExitCode, Output};
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
@@ -163,21 +163,29 @@ fn checked_out_unchanged(checkout: &Path, commit: &str) -> Result<bool> {
     Ok(status.status.success() && status.stdout.is_empty())
 }
 
-/// Runs `git <args>` in `folder`, with no user or system configuration, so
-/// a host's settings never change what is checked out.
-fn git(folder: &Path, args: &[&str]) -> Result<Output> {
-    crate::git::command(folder)
+/// Builds `git <args>` in `folder`, with no user or system configuration, so
+/// a host's settings never change what is checked out, and with low-speed
+/// timeouts so a stalled `git fetch` fails in 30s instead of hanging forever.
+fn git_command(folder: &Path, args: &[&str]) -> ProcessCommand {
+    let mut command = crate::git::command(folder);
+    command
         .args([
             "-c",
             "init.defaultBranch=pinned",
             "-c",
             "advice.detachedHead=false",
         ])
+        .args(crate::git::HTTP_LOW_SPEED_ARGS)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .context("running git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
+/// Runs `git <args>` in `folder`, with no user or system configuration, so
+/// a host's settings never change what is checked out.
+fn git(folder: &Path, args: &[&str]) -> Result<Output> {
+    git_command(folder, args).output().context("running git")
 }
 
 fn succeeded(output: &Output, what: &str) -> Result<()> {
@@ -188,5 +196,30 @@ fn succeeded(output: &Output, what: &str) -> Result<()> {
             "{what} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn git_command_sets_low_speed_timeout() {
+        let command = git_command(Path::new("."), &["fetch", "--quiet"]);
+        let args: Vec<&OsStr> = command.get_args().collect();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("-c"), OsStr::new("http.lowSpeedLimit=1000")]),
+            "expected -c http.lowSpeedLimit=1000 in git args: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("-c"), OsStr::new("http.lowSpeedTime=30")]),
+            "expected -c http.lowSpeedTime=30 in git args: {args:?}"
+        );
     }
 }

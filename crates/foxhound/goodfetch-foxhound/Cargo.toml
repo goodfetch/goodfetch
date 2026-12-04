@@ -184,6 +184,12 @@ required-features = ["executable"]
 name = "command-lines"
 required-features = ["executable"]
 
+# ADR 0140: B1's counts benchmark, uniquely named so all `--profile bench`
+# counts examples compile in one Cargo invocation.
+[[example]]
+name = "counts-foxhound"
+path = "examples/counts.rs"
+
 # ADR 0071: the startup benchmarks of Foxhound's executable.
 [[bench]]
 name = "startup"

@@ -333,6 +333,32 @@ fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     );
 }
 
+/// Covers: story:3-19
+#[test]
+fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnects() {
+    let env = TestEnv::new();
+    short_idle(&env, 300);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+
+    json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let before = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    let client = crate::daemon_client(&found);
+
+    // Hold the Connection open past `daemon.idle_timeout` (300 ms).
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let during = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    assert_eq!(during["pid"], before["pid"], "{during}");
+
+    drop(client);
+    wait_until_stopped(&env);
+    let after = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    assert_eq!(
+        (after["pid"].clone(), runtime_file(&env).exists()),
+        (Value::Null, false)
+    );
+}
+
 /// `daemon launched`, which a start and the major's service run, serves as
 /// the Daemon: once it listens it prints the runtime file that `daemon
 /// status` reads, and it exits `0` when `daemon stop` stops it.

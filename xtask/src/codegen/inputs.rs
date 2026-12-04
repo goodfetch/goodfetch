@@ -104,7 +104,7 @@ const CATALOG_AND_COMPAT_INPUTS: [&str; 9] = [
 
 /// Whether `path` (relative to the repository root) is an input of
 /// `xtask codegen`.
-fn is_input(path: &str) -> bool {
+pub(crate) fn is_input(path: &str) -> bool {
     // Git C-quotes paths containing `"`, `\`, or control characters even under
     // `core.quotePath=false`; treat any C-quoted path as a conservative match
     // so the gate fails open rather than skipping `just codegen`.

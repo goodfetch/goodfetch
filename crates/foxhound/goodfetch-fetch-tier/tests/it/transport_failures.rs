@@ -72,7 +72,7 @@ fn a_fetch_its_proxy_failed_ends_with_the_proxy_s_error_code(
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let proxy_address = &proving_ground.description().fixtures.proxies[proxy];
+    let proxy_address = proving_ground.description().fixtures.proxies[proxy].clone();
     let proxy_url = Url::parse(&format!("http://user:secret@{proxy_address}")).unwrap();
     let transport = transport(stack, &proving_ground, Some(proxy_url));
     let url = format!(

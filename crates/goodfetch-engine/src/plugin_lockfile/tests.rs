@@ -1,3 +1,8 @@
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
+
 use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use rstest::rstest;
 
@@ -43,8 +48,11 @@ fn a_written_lockfile_reads_back_as_it_was() {
     "format_version_unsupported"
 )]
 #[case::newer_major("version = \"1.0\"\n", "format_version_unsupported")]
+/// Covers: error:plugin_lockfile_invalid
 #[case::not_toml("version = \n", "plugin_lockfile_invalid")]
+/// Covers: error:plugin_lockfile_invalid
 #[case::no_version("[[plugin]]\nname = \"kettle\"\n", "plugin_lockfile_invalid")]
+/// Covers: error:plugin_lockfile_invalid
 #[case::unknown_field("version = \"0.1\"\nmirror = \"x\"\n", "plugin_lockfile_invalid")]
 fn a_lockfile_this_engine_does_not_read_is_refused(#[case] text: &str, #[case] code: &str) {
     assert_eq!(read(text).unwrap_err().code(), code);

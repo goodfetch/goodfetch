@@ -25,11 +25,11 @@ use crate::session_counts::session::{Client, RUN, dependencies, engine};
 /// past the 4,096 a reader may hold, so the reader of the browser's own
 /// events, which takes a share of them each turn while the connection reads
 /// many more, falls behind.
-const FLOOD: usize = 20_000;
+const FLOOD: usize = 40_000;
 
 /// Longer than a lost browser's end takes to be known, so a loss the flood
 /// made would have reached the Session.
-const SETTLED: Duration = Duration::from_millis(250);
+const SETTLED: Duration = Duration::from_millis(500);
 
 /// What the browsers saw of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,7 +42,7 @@ struct Seen {
     closed_first: bool,
 }
 
-/// The root-event flood (20,000 session-less events) followed by `reply`.
+/// The root-event flood ([`FLOOD`] session-less events) followed by `reply`.
 fn flood_with_reply(reply: Value) -> Vec<Value> {
     let event = json!({
         "method": "Animation.animationCanceled",

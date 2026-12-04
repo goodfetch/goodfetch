@@ -10,12 +10,15 @@
 // another Plan file or Response recording is `run_conflict` naming each.
 // The Rust client crate's `start_options.rs` and Python's
 // `test_start_options.py` are its twins.
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { Collie, RunConflictError, SettingInvalidError } from "@goodfetch/collie";
 import {
+  REPLAY_WARC,
   failure,
   recordingLogger,
+  replayWarcScript,
   scriptedEngineClientMethods,
   scriptedEngineEnv,
   test,
@@ -48,7 +51,14 @@ describe(
         ],
       },
       async ({ testEnv, clientCase }) => {
-        const env = scriptedEngineEnv(testEnv, "collie", "run/start-takes-every-option.json");
+        const replayPath = path.resolve(path.join(testEnv.folder, "nightly.warc"));
+        writeFileSync(replayPath, REPLAY_WARC);
+        const scriptPath = replayWarcScript(
+          testEnv,
+          "run/start-takes-every-option.json",
+          replayPath,
+        );
+        const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
         const { logger, warned } = recordingLogger();
         // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
@@ -57,7 +67,7 @@ describe(
           settings: { timeout: { wait: 5_000 } },
           timeout: 3_600_000,
           plan: "plans/nightly.json",
-          recording: { mode: "replay", path: "recordings/nightly.warc" },
+          recording: { mode: "replay", path: replayPath },
           acceptPluginChange: ["shop-prices"],
         });
         await resumed.close();

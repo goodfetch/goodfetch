@@ -59,6 +59,29 @@ impl CacheRequest {
         }
     }
 
+    pub(super) fn from_wire(
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Self {
+        Self {
+            method,
+            url,
+            headers,
+            body,
+            replay_key: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn headers_raw(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    pub(super) fn body_raw(&self) -> &[u8] {
+        &self.body
+    }
+
     /// The SHA-256 of its canonical body, as lower-case hex, which `replay`
     /// keys it by: hashed on the first call only.
     pub(crate) fn replay_key(&self) -> &str {

@@ -322,6 +322,59 @@ def project_script(test_env: TestEnv, script: str, project: Path) -> str:
     return str(file)
 
 
+REPLAY_WARC = b"WARC/1.1\r\n"
+"""Minimal WARC header bytes written to a temp replay file and sent as Base64."""
+
+_REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg=="
+_REPLAY_STEP_INDEX = 2
+
+
+def replay_warc_script(test_env: TestEnv, script: str, replay_path: Path) -> str:
+    """The corpus's `script` with `steps[2]` recording pointed at `replay_path`.
+
+    Patches `steps[2].expect.params.recording.path` and `recording_bytes` to
+    match `replay_path` containing `REPLAY_WARC`, writes the script under the
+    test's folder, and returns its absolute path for `scripted_engine_env` or
+    `start_scripted_daemon`. TypeScript's `replayWarcScript` is its twin.
+    """
+    parsed: object = json.loads((CORPUS / script).read_text("utf-8"))
+    if not isinstance(parsed, dict):
+        msg = f"unexpected script structure in {script}"
+        raise TypeError(msg)
+    root = cast("dict[str, object]", parsed)
+    steps = root.get("steps")
+    if not isinstance(steps, list):
+        msg = f"unexpected script structure in {script}"
+        raise TypeError(msg)
+    step_list = cast("list[object]", steps)
+    if len(step_list) <= _REPLAY_STEP_INDEX:
+        msg = f"unexpected script structure in {script}"
+        raise TypeError(msg)
+    step = step_list[_REPLAY_STEP_INDEX]
+    if not isinstance(step, dict):
+        msg = f"expected replay recording at steps[2] in {script}"
+        raise TypeError(msg)
+    expect = cast("dict[str, object]", step).get("expect")
+    if not isinstance(expect, dict):
+        msg = f"expected replay recording at steps[2] in {script}"
+        raise TypeError(msg)
+    params = cast("dict[str, object]", expect).get("params")
+    if not isinstance(params, dict):
+        msg = f"expected replay recording at steps[2] in {script}"
+        raise TypeError(msg)
+    params_dict = cast("dict[str, object]", params)
+    recording = params_dict.get("recording")
+    if not isinstance(recording, dict):
+        msg = f"expected replay recording at steps[2] in {script}"
+        raise TypeError(msg)
+    cast("dict[str, object]", recording)["path"] = str(replay_path)
+    params_dict["recording_bytes"] = _REPLAY_WARC_BASE64
+    target = test_env.folder / "recording-scripts" / replay_path.stem / script
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(root), "utf-8")
+    return str(target)
+
+
 def scripted_engine_record(home: Path) -> Path:
     """The record `goodfetch-scripted-engine` writes under `home`.
 

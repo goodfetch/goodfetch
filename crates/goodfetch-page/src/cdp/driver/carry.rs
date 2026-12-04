@@ -21,7 +21,7 @@ use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target, web_authn};
-use goodfetch_cdp::{Failure, SessionId as TargetSession};
+use goodfetch_cdp::{Failure, Refusal, SessionId as TargetSession};
 use goodfetch_cdp::{RawEvent, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -990,37 +990,55 @@ impl PageDriver {
             origin: String,
             items: Vec<(String, String)>,
         }
-        let world = self
-            .browser
-            .send(
-                Some(&self.session),
-                &isolated_world(self.frame.clone()),
-                call,
-            )
-            .await?;
-        let called = match self
-            .browser
-            .try_send(
-                Some(&self.session),
-                &world::call_typed::<_, OriginStorage>(
-                    READ_PAGE_STORAGE,
-                    (),
-                    world.execution_context_id,
-                ),
-            )
-            .await
-        {
-            Ok(called) => called,
-            Err(goodfetch_cdp::Failure::Unreadable { .. }) => return Ok(None),
-            Err(failure) => return Err(self.browser.failed(call, &failure).await),
-        };
-        let Some(parsed) = called.result.value else {
-            return Ok(None);
-        };
-        if !(parsed.origin.starts_with("http://") || parsed.origin.starts_with("https://")) {
-            return Ok(None);
+        let mut last_gone = None;
+        for _ in 0..2 {
+            let (context, _) = self
+                .worlds()
+                .get_or_create_main_guard(&self.frame, || async {
+                    self.browser
+                        .send(
+                            Some(&self.session),
+                            &isolated_world(self.frame.clone()),
+                            call,
+                        )
+                        .await
+                        .map(|world| world.execution_context_id)
+                })
+                .await?;
+            match self
+                .browser
+                .try_send(
+                    Some(&self.session),
+                    &world::call_typed::<_, OriginStorage>(READ_PAGE_STORAGE, (), context),
+                )
+                .await
+            {
+                Ok(called) => {
+                    let Some(parsed) = called.result.value else {
+                        return Ok(None);
+                    };
+                    if !(parsed.origin.starts_with("http://")
+                        || parsed.origin.starts_with("https://"))
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some((parsed.origin, parsed.items)));
+                }
+                Err(Failure::Unreadable { .. }) => return Ok(None),
+                Err(
+                    failure @ Failure::Refused {
+                        refusal: Refusal::ContextGone,
+                        ..
+                    },
+                ) => {
+                    self.worlds().forget_main_guard(&self.frame, context);
+                    last_gone = Some(failure);
+                }
+                Err(failure) => return Err(self.browser.failed(call, &failure).await),
+            }
         }
-        Ok(Some((parsed.origin, parsed.items)))
+        let failure = last_gone.expect("invariant: loop exits only after recording ContextGone");
+        Err(self.browser.failed(call, &failure).await)
     }
 }
 

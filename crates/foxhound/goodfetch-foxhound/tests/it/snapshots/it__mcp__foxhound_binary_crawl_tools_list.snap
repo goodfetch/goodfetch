@@ -1,12 +1,13 @@
 ---
 source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
-expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"wire_bytes\":\n    crawl_tools_wire_bytes, \"tools\": tool_names,\n})).unwrap()"
+expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"tools\": tool_names,\n})).unwrap()"
 ---
 {
-  "count": 27,
+  "count": 41,
   "profile": "crawl",
   "tools": [
     "crawl_start",
+    "identity_list",
     "locator_click",
     "locator_fill",
     "locator_press",
@@ -15,8 +16,21 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", 
     "page_go_back",
     "page_go_forward",
     "page_goto",
+    "page_keyboard_down",
+    "page_keyboard_insert_text",
+    "page_keyboard_press",
+    "page_keyboard_type",
+    "page_keyboard_up",
+    "page_mouse_click",
+    "page_mouse_dblclick",
+    "page_mouse_down",
+    "page_mouse_move",
+    "page_mouse_up",
+    "page_mouse_wheel",
+    "page_pause",
     "page_read",
     "page_reload",
+    "page_touchscreen_tap",
     "run_add_seed",
     "run_export",
     "run_failed_requests",
@@ -33,6 +47,5 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", 
     "session_close",
     "session_new_page",
     "session_pages"
-  ],
-  "wire_bytes": 124509
+  ]
 }

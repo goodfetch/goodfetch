@@ -98,6 +98,14 @@ pub fn run_micro_with_backend(
     request: &MicroRunRequest,
     backend: &dyn HostBackend,
 ) -> Result<TrialArtifact, MicroError> {
+    run_micro_with_backend_locked(request, backend, false)
+}
+
+pub(crate) fn run_micro_with_backend_locked(
+    request: &MicroRunRequest,
+    backend: &dyn HostBackend,
+    lock_already_held: bool,
+) -> Result<TrialArtifact, MicroError> {
     let bricks = resolve_target(&request.target)?;
     let execution_class = if request.allow_dev_slot {
         ExecutionClass::DevIsolated
@@ -117,7 +125,7 @@ pub fn run_micro_with_backend(
     // Per `docs/testing/benchmarking-host-contract.md`, the exclusive host lock is
     // required for timed wall runs in BOTH `strict-exclusive` and `dev-isolated`,
     // and skipped on deterministic counted-only runs.
-    let _host_lock = if needs_wall {
+    let _host_lock = if needs_wall && !lock_already_held {
         let lock_path = request
             .lock_path
             .clone()

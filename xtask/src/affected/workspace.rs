@@ -69,8 +69,18 @@ pub(crate) struct Crate {
     pub(crate) built_from: BTreeSet<String>,
     /// Its bench targets' names.
     pub(crate) benches: BTreeSet<String>,
+    /// Its example targets' names (used by `compile_scope` for
+    /// `include_benches_examples` and dynamic `compat-writer` / `compat-*`
+    /// closure discovery).
+    pub(crate) examples: BTreeSet<String>,
     /// Whether it builds an executable (a `bin` target).
     pub(crate) executable: bool,
+    /// Whether any target declares Cargo kind `"proc-macro"` (dynamic
+    /// detection for fail-closed `compile_scope`, `#4364`).
+    pub(crate) proc_macro: bool,
+    /// Repository-relative paths of `custom-build` targets (`build.rs` or
+    /// custom `package.build` scripts), dynamically read from `cargo metadata`.
+    pub(crate) build_scripts: BTreeSet<RepoPath>,
     /// The crates whose executables its tests run through the test tool
     /// manifest, from `[package.metadata.goodfetch] runs`: a change to one
     /// reaches its tests, not its bench targets or its dependants (issue
@@ -116,7 +126,10 @@ pub(crate) struct Package {
     pub(crate) loaded_by_every_run: bool,
 }
 
-pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
+pub(crate) fn read_with_packages(
+    cargo: &OsStr,
+    root: &Path,
+) -> Result<(Workspace, Vec<metadata::Package>)> {
     // cargo metadata reports canonical paths; folders are named from the root.
     let root = &root
         .canonicalize()
@@ -126,31 +139,35 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     let mut visual_tests = Vec::new();
     find_visual_tests(root, root, &mut visual_tests)?;
     visual_tests.sort();
-    let crates = crates(cargo, root, &packages)?;
+    let cargo_packages = metadata::packages(cargo, root)?;
+    let crates = crates(root, &cargo_packages, &packages)?;
     let kennel = kennel(cargo, root, &crates)?;
     let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
     let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
-    Ok(Workspace {
-        crates,
-        packages,
-        visual_tests,
-        models: tlc::models(root)?
-            .into_iter()
-            .map(|model| Model {
-                name: model.name,
-                folder: RepoPath::new(model.folder),
-                traces: model
-                    .traces
-                    .into_iter()
-                    .chain(model.trace_files)
-                    .map(RepoPath::new)
-                    .collect(),
-            })
-            .collect(),
-        miri_crates,
-        loom_crates,
-        kennel,
-    })
+    Ok((
+        Workspace {
+            crates,
+            packages,
+            visual_tests,
+            models: tlc::models(root)?
+                .into_iter()
+                .map(|model| Model {
+                    name: model.name,
+                    folder: RepoPath::new(model.folder),
+                    traces: model
+                        .traces
+                        .into_iter()
+                        .chain(model.trace_files)
+                        .map(RepoPath::new)
+                        .collect(),
+                })
+                .collect(),
+            miri_crates,
+            loom_crates,
+            kennel,
+        },
+        cargo_packages,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -276,8 +293,7 @@ fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
     Ok(RepoPath::new(segments.join("/")))
 }
 
-fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>> {
-    let packages = metadata::packages(cargo, root)?;
+fn crates(root: &Path, packages: &[metadata::Package], non_rust: &[Package]) -> Result<Vec<Crate>> {
     let members: BTreeSet<&str> = packages
         .iter()
         .map(|package| package.name.as_str())
@@ -325,10 +341,26 @@ fn crates(cargo: &OsStr, root: &Path, non_rust: &[Package]) -> Result<Vec<Crate>
                     .filter(|target| target.kind.iter().any(|kind| kind == "bench"))
                     .map(|target| target.name.clone())
                     .collect(),
+                examples: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "example"))
+                    .map(|target| target.name.clone())
+                    .collect(),
                 executable: package
                     .targets
                     .iter()
                     .any(|target| target.kind.iter().any(|kind| kind == "bin")),
+                proc_macro: package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.iter().any(|kind| kind == "proc-macro")),
+                build_scripts: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+                    .filter_map(|target| relative(root, &target.src_path).ok())
+                    .collect(),
                 runs: package.runs().into_iter().collect(),
                 reads,
             })

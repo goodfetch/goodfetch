@@ -1,11 +1,12 @@
 //! The page crate's benchmark scenarios (ADR 0071), shared by its Callgrind
 //! and DHAT targets. The guard's check-and-arm round trip as the engine
-//! does it, a fixed number of times. Each round trip builds the guard's
-//! very command (its script, its argument and the call into its world, the
-//! crate's own modules compiled in here), sends it over a real CDP
-//! connection to a browser end in the same process, which answers every
-//! command with a ready target, and reads the answer as the guard reads
-//! it. Only the browser's own work is left out. And the interception's
+//! does it, a fixed number of times: installs the kept guard bundle once via
+//! `Runtime.evaluate`, then each round trip invokes the 37-byte check stub on
+//! that kept handle with its argument (the crate's own modules compiled in
+//! here), sends it over a real CDP connection to a browser end in the same
+//! process, which answers the install with a handle and every check command
+//! with a ready target, and reads the answer as the guard reads it. Only the
+//! browser's own work is left out. And the interception's
 //! per-request pipeline: a browser end in the same process pauses a fixed
 //! list of requests, and each is read as the pipeline reads it, matched
 //! against a page's routes, none of which answers it, judged by steps 3 to
@@ -92,7 +93,7 @@ pub(crate) mod terminate;
 #[path = "../src/cdp/driver/world.rs"]
 #[expect(
     dead_code,
-    reason = "the scenario uses call_typed as the guard does, never the untyped call or guard-bundle handle helpers"
+    reason = "the scenario uses evaluate_handle and call_handle_typed as the guard does, never call, call_typed, or call_handle_no_args_typed"
 )]
 mod world;
 
@@ -116,6 +117,18 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 /// How long the guard's check may wait in the page.
 const SLICE: Duration = Duration::from_secs(1);
 
+/// What the browser end answers the one-time guard bundle install with:
+/// a kept remote-object handle (`objectId`).
+fn installed_handle(id: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&json!({
+        "id": id,
+        "result": { "result": { "type": "object", "objectId": "guard-bundle-1" } },
+    }))
+    .expect("invariant: an answer encodes");
+    bytes.push(0);
+    bytes
+}
+
 /// What the browser end answers each check with: a ready, armed target.
 fn ready(id: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(&json!({
@@ -127,8 +140,8 @@ fn ready(id: &Value) -> Vec<u8> {
     bytes
 }
 
-/// A browser end that answers every command it reads with [`ready`],
-/// until the client closes its end.
+/// A browser end that answers `Runtime.evaluate` with [`installed_handle`] and
+/// every check command with [`ready`], until the client closes its end.
 async fn browser(mut stream: DuplexStream) {
     let mut framer = Framer::default();
     let mut buffer = vec![0; 1 << 16];
@@ -136,7 +149,12 @@ async fn browser(mut stream: DuplexStream) {
         while let Some(frame) = framer.next_frame().expect("invariant: the client frames") {
             let command: Value =
                 serde_json::from_slice(&frame).expect("invariant: a command is JSON");
-            if stream.write_all(&ready(&command["id"])).await.is_err() {
+            let answer = if command["method"] == "Runtime.evaluate" {
+                installed_handle(&command["id"])
+            } else {
+                ready(&command["id"])
+            };
+            if stream.write_all(&answer).await.is_err() {
                 return;
             }
         }
@@ -157,18 +175,27 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
         let (_, ready, ()) = tokio::join!(
             driver.run(),
             async {
-                let check_script = goodfetch_page::locator::wrap_call_function(check::CHECK);
+                let install = world::evaluate_handle(&check::GUARD_BUNDLE, 1);
+                let installed = connection
+                    .send(None, &install, Duration::from_secs(30))
+                    .await
+                    .expect("invariant: the browser end installs the guard bundle");
+                let bundle_id = installed
+                    .result
+                    .object_id
+                    .expect("invariant: the browser end answers a kept bundle handle");
                 let mut ready = 0;
                 for _ in 0..count {
-                    let command = world::call_typed::<_, check::Seen>(
-                        &check_script,
+                    let command = world::call_handle_typed::<_, check::Seen>(
+                        &bundle_id,
+                        check::CALL_CHECK,
                         check::argument(
                             check::Target::Locator("#target", &[]),
                             "pointer",
                             SLICE,
                             false,
                         ),
-                        1,
+                        true,
                     );
                     let returned = connection
                         .send(None, &command, Duration::from_secs(30))

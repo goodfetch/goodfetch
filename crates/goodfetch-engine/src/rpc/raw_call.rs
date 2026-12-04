@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::cancelled_by_client;
 use crate::call_error::CallError;
-use crate::composition::{Answered, ConnectionContext, GuardAnswer, RunOfCall};
+use crate::composition::{Answered, Closing, ConnectionContext, GuardAnswer, RunOfCall};
 use crate::run_trace::RawCallLine;
 use crate::runs;
 use crate::trace::{self, RawMark};
@@ -49,6 +49,8 @@ pub(super) struct RawCall {
     /// Its cancellation, when its operation is cancellable: a cancelled
     /// raw call is written as one.
     pub(super) cancelled: Option<CancellationToken>,
+    /// Connection-closing error resolver when the call is cancelled by shutdown.
+    pub(super) closing: Option<Closing>,
 }
 
 impl RawCall {
@@ -87,12 +89,17 @@ impl RawCall {
                 Some(token) => tokio::select! {
                     biased;
                     answered = handler => answered,
-                    () = token.cancelled() => Err(cancelled_by_client()),
+                    () = token.cancelled() => Err(self
+                        .closing
+                        .as_ref()
+                        .and_then(Closing::error)
+                        .unwrap_or_else(cancelled_by_client)),
                 },
                 None => handler.await,
             };
             if let Some(line) = line {
-                line.write(answered.as_ref().map(drop).map_err(CallError::code));
+                line.write_flushed(answered.as_ref().map(drop).map_err(CallError::code))
+                    .await;
             } else if let Ok(ref ok) = answered {
                 self.record_started(ok).await;
             }
@@ -117,7 +124,10 @@ impl RawCall {
             return;
         };
         match run.trace.calls().await {
-            Ok(log) => log.raw_call(self.operation, self.arrived_at, Ok(())),
+            Ok(log) => {
+                log.write_flushed(self.operation, self.arrived_at, Ok(()))
+                    .await;
+            }
             Err(error) => tracing::warn!(
                 %error,
                 operation = self.operation,
@@ -154,11 +164,14 @@ pub(super) async fn record_refused(
         return;
     };
     match run.trace.calls().await {
-        Ok(log) => log.raw_call(
-            operation,
-            connection.engine.clock().timestamp(),
-            Err(error_code),
-        ),
+        Ok(log) => {
+            log.write_flushed(
+                operation,
+                connection.engine.clock().timestamp(),
+                Err(error_code),
+            )
+            .await;
+        }
         Err(error) => tracing::warn!(
             %error,
             operation,

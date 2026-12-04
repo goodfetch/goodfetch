@@ -991,6 +991,9 @@ fn a_prerendered_page_passes_wait_for_url_page_check_and_the_gate() {
         json!({
             "page_check": {
                 "login_page": { "kind": "css", "selector": "#arrived" }
+            },
+            "recovery": {
+                "human_pause": false
             }
         }),
     )]);

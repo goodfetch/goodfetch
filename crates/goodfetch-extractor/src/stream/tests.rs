@@ -110,11 +110,16 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<noscript><a href=/x>x</a></noscript>")),
         refused(page("", "<template><a href=/x>x</a></template>")),
         refused(page("", "<select><option>a<a href=/x>x</a></select>")),
-        // Quirks mode, an implied `<head>` or `<body>`, text in the head.
+        // Quirks mode, an implied `<head>` or `<body>`, text in the head, and
+        // documents ending before `<body>` where EOF implies missing elements.
         refused("<html><head></head><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><a href=/x>x</a>".to_owned()),
         refused("<!doctype html><html><head><title>t</title><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><html><head>text</head><body></body></html>".to_owned()),
+        refused("<!doctype html>\n".to_owned()),
+        refused("<!doctype html><html>".to_owned()),
+        refused("<!doctype html><html><head><title>t</title>".to_owned()),
+        refused("<!doctype html><html><head></head>".to_owned()),
         // An element after `</body>`, and HTML or a link inside SVG.
         refused("<!doctype html><html><head></head><body></body><a href=/x>x</a></html>".to_owned()),
         refused(page("", "<svg><a href=/x>x</a></svg>")),

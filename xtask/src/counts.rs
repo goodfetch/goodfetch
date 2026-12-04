@@ -36,7 +36,7 @@
 
 mod strace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,7 @@ use serde::Deserialize;
 use crate::check::{self, Finding};
 use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
+use crate::perf::BENCH_FEATURE_UNIFIER_PACKAGE;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
 use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, RunsAt, Tier};
@@ -85,7 +86,7 @@ struct ValgrindBenchmark {
 const B1: Family = Family {
     name: "B1",
     package: products::FOXHOUND.package,
-    target: "counts",
+    target: "counts-foxhound",
     valgrind: None,
     bypasses: &[strace::OPEN, strace::DIRECTORY, strace::SYNC],
 };
@@ -93,7 +94,7 @@ const B1: Family = Family {
 const B3: Family = Family {
     name: "B3",
     package: "goodfetch-engine",
-    target: "counts",
+    target: "counts-engine",
     valgrind: Some(ValgrindBenchmark {
         function: "dispatch_messages",
         empty: "no_messages",
@@ -110,7 +111,7 @@ const B3: Family = Family {
 const B2: Family = Family {
     name: "B2",
     package: "goodfetch-page",
-    target: "counts",
+    target: "counts-page",
     valgrind: None,
     bypasses: &[strace::OPEN, strace::DIRECTORY],
 };
@@ -145,23 +146,6 @@ const EXECUTABLES_OUT: &str = "target/counts/executables";
 /// inlined there, so that Callgrind names them in
 /// `E1.handled_page_wire_share` (ADR 0140).
 const CALLGRIND_NAMES_VARIABLE: &str = "GOODFETCH_CALLGRIND_NAMES";
-
-/// Companion workspace package selected alongside every `--profile bench`
-/// build in `xtask counts` (example builds in `Bench` / `BenchCallgrindNames`
-/// and B3's gungraun `cargo bench` targets) so Cargo resolver 3 unifies
-/// features identically across all of them and `sccache` serves the second
-/// compile (#3411).
-///
-/// `goodfetch-dev-workspace-hack` unifies every registry crate except the
-/// vendored `reqwest` fork (excluded in `.config/hakari.toml` so
-/// `cargo fmt --all` does not traverse `vendor/reqwest`). Selecting
-/// `goodfetch-crawl` (which depends on `goodfetch-fetch-tier` -> `reqwest`
-/// with `http2` and `rustls-no-provider`, and declares no `counts` example or
-/// `instructions`/`heap` bench of its own) unifies `reqwest` and its
-/// transitive dependents (`rmcp`, `goodfetch-dev-workspace-hack`,
-/// `goodfetch-test-support`) with zero extra compiled targets and zero
-/// changes to `goodfetch-engine`'s library features.
-const BENCH_FEATURE_UNIFIER_PACKAGE: &str = "goodfetch-crawl";
 
 /// The folder, in the workspace's target folder, that the build setting
 /// [`CALLGRIND_NAMES_VARIABLE`] builds in, named after the `cfg`.
@@ -2327,8 +2311,10 @@ impl Arguments {
 
     /// Each family's executable that this run runs: the one `--executable`
     /// names, else its built target. In `--deep` (and for `B4`'s Callgrind
-    /// rows), examples compile under the unified `--profile bench` profile;
-    /// `E1.handled_page_wire_share` uses `BenchCallgrindNames`.
+    /// rows), all `BuildProfile::Bench` examples compile together in one
+    /// `cargo build --profile bench` invocation so Cargo unifies features once
+    /// across all families; `E1.handled_page_wire_share` uses
+    /// `BenchCallgrindNames`.
     fn executables(
         &self,
         environment: &Environment,
@@ -2337,7 +2323,8 @@ impl Arguments {
         register: &QualityRegister,
     ) -> Result<BTreeMap<ExecutableKey, PathBuf>> {
         let mut executables = BTreeMap::new();
-        for family in FAMILIES {
+        let mut bench_families = Vec::new();
+        for family in &FAMILIES {
             let needs_example = rows
                 .iter()
                 .any(|row| row.family == family.name && row.valgrind.is_none());
@@ -2356,25 +2343,52 @@ impl Arguments {
                 } else {
                     BuildProfile::Dev
                 };
-                let executable = self.executable_for(&family, profile, environment)?;
-                executables.insert(
-                    ExecutableKey {
-                        family: family.name,
-                        valgrind_example: false,
-                    },
-                    executable,
-                );
+                if let Some(named) = self
+                    .executable
+                    .iter()
+                    .find(|named| named.family == family.name)
+                {
+                    executables.insert(
+                        ExecutableKey {
+                            family: family.name,
+                            valgrind_example: false,
+                        },
+                        environment.path(&named.path),
+                    );
+                } else if profile == BuildProfile::Bench {
+                    bench_families.push(family);
+                } else {
+                    let executable = build(family, profile, environment)?;
+                    executables.insert(
+                        ExecutableKey {
+                            family: family.name,
+                            valgrind_example: false,
+                        },
+                        executable,
+                    );
+                }
             }
             let needs_valgrind_example = rows.iter().any(|row| {
                 row.family == family.name && matches!(row.valgrind, Some(UnderValgrind::Example))
             });
             if needs_valgrind_example {
                 let executable =
-                    self.executable_for(&family, BuildProfile::BenchCallgrindNames, environment)?;
+                    self.executable_for(family, BuildProfile::BenchCallgrindNames, environment)?;
                 executables.insert(
                     ExecutableKey {
                         family: family.name,
                         valgrind_example: true,
+                    },
+                    executable,
+                );
+            }
+        }
+        if !bench_families.is_empty() {
+            for (family_name, executable) in build_bench_batch(&bench_families, environment)? {
+                executables.insert(
+                    ExecutableKey {
+                        family: family_name,
+                        valgrind_example: false,
                     },
                     executable,
                 );
@@ -2447,8 +2461,17 @@ fn build(family: &Family, profile: BuildProfile, environment: &Environment) -> R
         .into_iter()
         .find_map(|message| message.executable)
         .with_context(|| format!("cargo build reported no executable for {}", family.name))?;
-    // Every family's example is `counts`, which Cargo leaves at one path, so
-    // the next family's build would replace this one before it runs.
+    copy_built_executable(family, profile, &built, environment)
+}
+
+/// Copies a Cargo-built example executable to its stable per-family path under
+/// [`EXECUTABLES_OUT`].
+fn copy_built_executable(
+    family: &Family,
+    profile: BuildProfile,
+    built: &Path,
+    environment: &Environment,
+) -> Result<PathBuf> {
     let suffix = match profile {
         BuildProfile::Dev => "",
         BuildProfile::Bench => "-bench",
@@ -2462,9 +2485,81 @@ fn build(family: &Family, profile: BuildProfile, environment: &Environment) -> R
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
     }
-    std::fs::copy(&built, &own)
+    std::fs::copy(built, &own)
         .with_context(|| format!("copying {} to {}", built.display(), own.display()))?;
     Ok(own)
+}
+
+/// Builds every `BuildProfile::Bench` family in `families` in one unified
+/// `cargo build --profile bench` invocation so Cargo resolves features once
+/// across all families and links their distinct example targets in parallel.
+fn build_bench_batch(
+    families: &[&'static Family],
+    environment: &Environment,
+) -> Result<Vec<(&'static str, PathBuf)>> {
+    let names: Vec<&str> = families.iter().map(|family| family.name).collect();
+    let label = names.join(", ");
+    let output = build_bench_batch_command(families, &environment.cargo)
+        .current_dir(&environment.root)
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("building bench benchmarks ({label})"))?;
+    if !output.status.success() {
+        bail!("cargo build of bench benchmarks ({label}) failed");
+    }
+    let messages = crate::child_cargo::messages(&output.stdout)?;
+    let mut results = Vec::with_capacity(families.len());
+    for family in families {
+        let built = messages
+            .iter()
+            .find_map(|message| {
+                if message.reason != "compiler-artifact" {
+                    return None;
+                }
+                let executable = message.executable.as_ref()?;
+                let target = message.target.as_ref()?;
+                (target.name == family.target && target.kind.iter().any(|kind| kind == "example"))
+                    .then_some(executable)
+            })
+            .or_else(|| {
+                (families.len() == 1)
+                    .then(|| {
+                        messages.iter().find_map(|message| {
+                            (message.reason == "compiler-artifact")
+                                .then_some(message.executable.as_ref())
+                                .flatten()
+                        })
+                    })
+                    .flatten()
+            })
+            .with_context(|| format!("cargo build reported no executable for {}", family.name))?;
+        let own = copy_built_executable(family, BuildProfile::Bench, built, environment)?;
+        results.push((family.name, own));
+    }
+    Ok(results)
+}
+
+/// The unified `cargo build --profile bench` command that builds all requested
+/// `families` in one Cargo invocation alongside [`BENCH_FEATURE_UNIFIER_PACKAGE`].
+fn build_bench_batch_command(families: &[&Family], cargo: &OsStr) -> Command {
+    let mut command = crate::child_cargo::command(cargo);
+    command.args(["build", "--message-format", "json-render-diagnostics"]);
+    let mut seen_packages = BTreeSet::new();
+    for family in families {
+        if seen_packages.insert(family.package) {
+            command.args(["-p", family.package]);
+        }
+    }
+    if seen_packages.insert(BENCH_FEATURE_UNIFIER_PACKAGE) {
+        command.args(["-p", BENCH_FEATURE_UNIFIER_PACKAGE]);
+    }
+    for family in families {
+        command.args(["--example", family.target]);
+    }
+    command
+        .args(["--profile", "bench"])
+        .env_remove(CALLGRIND_NAMES_VARIABLE);
+    command
 }
 
 /// The Cargo command that builds `family`'s example under `profile`.
@@ -2481,6 +2576,9 @@ fn build_command(
     callgrind_names_dir: Option<&Path>,
     cargo: &OsStr,
 ) -> Command {
+    if profile == BuildProfile::Bench {
+        return build_bench_batch_command(&[family], cargo);
+    }
     let mut command = crate::child_cargo::command(cargo);
     command
         .args(["build", "--message-format", "json-render-diagnostics"])
@@ -2489,11 +2587,7 @@ fn build_command(
         BuildProfile::Dev => {
             command.env_remove(CALLGRIND_NAMES_VARIABLE);
         }
-        BuildProfile::Bench => {
-            command
-                .args(["-p", BENCH_FEATURE_UNIFIER_PACKAGE, "--profile", "bench"])
-                .env_remove(CALLGRIND_NAMES_VARIABLE);
-        }
+        BuildProfile::Bench => unreachable!("handled above"),
         BuildProfile::BenchCallgrindNames => {
             command.args(["-p", BENCH_FEATURE_UNIFIER_PACKAGE, "--profile", "bench"]);
             if let Some(folder) = callgrind_names_dir {

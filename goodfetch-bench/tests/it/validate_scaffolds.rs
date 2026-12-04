@@ -8,6 +8,8 @@ use goodfetch_bench::competitor::{
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
 
+use crate::skip_or_fail_missing_tool;
+
 #[rstest]
 #[case::rust("rust")]
 #[case::node("node")]
@@ -47,6 +49,10 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
     #[case] required_bin: &str,
 ) {
     if resolve_executable_on_path(required_bin).is_none() {
+        skip_or_fail_missing_tool(
+            &format!("scaffold `{ecosystem}` validation"),
+            &format!("required executable `{required_bin}` not found on PATH"),
+        );
         return;
     }
     let ws = default_workspace_root();

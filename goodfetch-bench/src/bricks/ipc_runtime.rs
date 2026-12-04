@@ -48,7 +48,7 @@ use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 use crate::workloads::generate_dev_html_specimen;
 
 const ENGINE_BENCH_TARGET: &str = "goodfetch-engine/benches/instructions";
-const ENGINE_COUNTS_TARGET: &str = "goodfetch-engine/examples/counts";
+const ENGINE_COUNTS_TARGET: &str = "goodfetch-engine/examples/counts-engine";
 
 const ACTOR_TABLES: RunStateTables = RunStateTables {
     name: "bench_ipc_actor",

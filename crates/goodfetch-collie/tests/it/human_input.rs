@@ -160,6 +160,15 @@ fn warning_codes(finished: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Printable ASCII characters that `guard::human::fill` types as key presses
+/// (control characters like `\t` go through `Input.insertText` so they never
+/// shift focus).
+fn printable_key_count(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| ch.is_ascii() && !ch.is_ascii_control())
+        .count()
+}
+
 /// In a `stealth` Session with `stealth.human_input` on and no recordings
 /// in the Browser cache (offline), clicks curve to their target, filling
 /// types trusted keys producing the exact value, off-screen targets scroll
@@ -234,9 +243,10 @@ fn stealth_human_input_curves_types_scrolls_and_warns_when_recordings_absent() {
     let keys = after_fill["summary"]["keys"].as_array().unwrap();
     assert_eq!(after_fill["field"], json!("hello\tworld 42"));
     assert_eq!(after_fill["num"], json!("12345678901234567890"));
+    let expected = printable_key_count("hello\tworld 42");
     assert!(
-        keys.len() >= "hello world 42".len(),
-        "expected key-by-key typing, got {} keys",
+        keys.len() >= expected,
+        "expected >= {expected} printable keys, got {}",
         keys.len()
     );
     assert!(

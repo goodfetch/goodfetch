@@ -56,7 +56,7 @@ fn export_file(folder: &Path, format: &str) -> PathBuf {
     folder.join(format!("catalog.{format}"))
 }
 
-/// Covers: story:11-1130, story:11-1132, row:SA-01, row:CO-18, row:CO-25, row:CO-27, row:CO-29, story:1-1, story:1-2, story:1-3
+/// Covers: story:6-276, story:11-1130, story:11-1132, row:SA-01, row:CO-18, row:CO-25, row:CO-27, row:CO-29, story:1-1, story:1-2, story:1-3
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -70,6 +70,7 @@ fn cli() {
     let mut committed: Vec<Value> = Vec::new();
     let mut outcomes: Vec<Value> = Vec::new();
     let mut exports: Vec<(String, Value)> = Vec::new();
+    let mut compressed_exports: Vec<(String, Value)> = Vec::new();
     short_idle(run.env());
 
     run.step(
@@ -133,6 +134,27 @@ fn cli() {
                     .json("Export")
                     .unwrap();
                 exports.push((format.to_owned(), export.documents[0].clone()));
+            }
+            for compression in ["gzip", "zstd"] {
+                let out = run
+                    .env()
+                    .folder()
+                    .join(format!("catalog.json.{compression}"));
+                let export = command_line(run.env(), run.engine())
+                    .args([
+                        "run",
+                        "export",
+                        RUN,
+                        "pages",
+                        "--format",
+                        "json",
+                        "--compression",
+                        compression,
+                    ])
+                    .args(["--out", out.to_str().unwrap(), "--json"])
+                    .json("Export")
+                    .unwrap();
+                compressed_exports.push((compression.to_owned(), export.documents[0].clone()));
             }
             let read = command_line(run.env(), run.engine())
                 .args(["run", "records", RUN, "--dataset", "pages", "--json"])
@@ -268,6 +290,32 @@ fn cli() {
                 })
                 .collect();
             assert_eq!(held, expected);
+        },
+    );
+    run.check(
+        "Compressed JSON Exports (`gzip` and `zstd`) report their compression and decompress to the plain JSON Export's exact bytes",
+        |run| {
+            let folder = run.env().folder();
+            let plain_bytes = std::fs::read(export_file(folder, "json")).unwrap();
+            for (compression, export) in &compressed_exports {
+                let packed = std::fs::read(folder.join(format!("catalog.json.{compression}"))).unwrap();
+                assert_eq!(json!(packed.len()), export["size"], "{compression}");
+                assert_eq!(export["compression"], json!(compression), "{export}");
+                let decoded = match compression.as_str() {
+                    "gzip" => {
+                        let mut out = Vec::new();
+                        std::io::Read::read_to_end(
+                            &mut flate2::read::GzDecoder::new(packed.as_slice()),
+                            &mut out,
+                        )
+                        .unwrap();
+                        out
+                    }
+                    "zstd" => zstd::decode_all(packed.as_slice()).unwrap(),
+                    other => panic!("unexpected compression: {other}"),
+                };
+                assert_eq!(decoded, plain_bytes, "{compression}");
+            }
         },
     );
     // The Daemon the commands started stops before the home goes.

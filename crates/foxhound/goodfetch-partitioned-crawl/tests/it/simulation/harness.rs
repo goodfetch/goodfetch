@@ -249,6 +249,14 @@ impl SimCluster {
             .insert(member.to_owned(), tx);
     }
 
+    fn clear_local_starter(&self, member: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_starters
+            .remove(member);
+    }
+
     fn local_starter(&self, member: &str) -> Option<LocalCrawlStarter> {
         self.inner
             .lock()
@@ -809,9 +817,22 @@ pub(super) struct RunningMember {
     pub(super) home: Home,
     pub(super) run_index: RunIndex,
     pub(super) product_version: ProductVersion,
+    member: String,
+    cluster: SimCluster,
+    daemon_drain: TaskOwner,
+    daemon_ended: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl RunningMember {
+    /// Drains the member's Foxhound Daemon cleanly so `Engine::run_daemon`
+    /// runs `clear_runtime_handles()` and closes every SQLite store (such as
+    /// `run-index.sqlite`) before the `turmoil` host runtime drops.
+    pub(super) async fn shutdown(self) {
+        self.cluster.clear_local_starter(&self.member);
+        self.daemon_drain.cancel();
+        let _ = self.daemon_ended.await;
+    }
+
     pub(super) fn membership_context(&self, host: &Host) -> GroupMembershipContext {
         GroupMembershipContext {
             peer: Arc::clone(&self.peer) as Arc<dyn GroupPeer>,
@@ -851,7 +872,7 @@ pub(super) async fn start_member_host(
     cluster.register_local_starter(member, local_tx);
     let local_member = member.to_owned();
     let local_owner = Arc::new(host.owner().child());
-    let local_cluster = cluster;
+    let local_cluster = cluster.clone();
     host.owner().spawn(async move {
         while let Some((params, reply_tx)) = local_rx.recv().await {
             let res =
@@ -936,6 +957,7 @@ pub(super) async fn start_member_host(
         environment: BTreeMap::new(),
         keychain: Keychain::absent(),
     };
+    let daemon_drain = host.owner().child();
     let options = DaemonOptions {
         token: TOKEN.to_owned(),
         endpoint: DaemonEndpoint::Unix(format!("{member}.sock").into()),
@@ -945,7 +967,7 @@ pub(super) async fn start_member_host(
         holds: Holds::new(),
         succession: Arc::new(AlwaysPick),
         drain: Drain {
-            asked: None,
+            asked: Some(daemon_drain.child_token()),
             grace: Duration::from_secs(5),
         },
         install: None,
@@ -956,8 +978,10 @@ pub(super) async fn start_member_host(
         http_listener: None,
     };
 
+    let (daemon_ended_tx, daemon_ended) = tokio::sync::oneshot::channel();
     host.owner().spawn(async move {
         let _ended = engine.run_daemon(rpc_listener, dependencies, options).await;
+        let _ = daemon_ended_tx.send(());
     });
 
     let run_index = RunIndex::of(
@@ -974,6 +998,10 @@ pub(super) async fn start_member_host(
         home,
         run_index,
         product_version,
+        member: member.to_owned(),
+        cluster,
+        daemon_drain,
+        daemon_ended,
     })
 }
 

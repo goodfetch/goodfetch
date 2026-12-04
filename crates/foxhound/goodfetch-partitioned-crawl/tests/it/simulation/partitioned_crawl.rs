@@ -157,7 +157,7 @@ fn run_partitioned_crawl(
     start: SystemTime,
     mut injections: Vec<Injection>,
 ) -> Result<(ObservationLog<Seen>, u64, u64), String> {
-    let temp = TestEnv::new();
+    let temp = TestEnv::in_memory();
     let root = temp.folder().to_path_buf();
 
     // Heal every pair after the fault window so bounded at-least-once
@@ -200,8 +200,18 @@ fn run_partitioned_crawl(
             } else {
                 Vec::new()
             };
+            // Pace the first two handled requests at 130ms each so the second
+            // request's 18 cross-domain URLs always enqueue squarely inside
+            // the 450..750ms partition window regardless of turmoil's seeded
+            // network latency during `crawl.start`, while later requests stay
+            // fast at 60ms.
+            let delay = if count <= 2 {
+                Duration::from_millis(130)
+            } else {
+                Duration::from_millis(60)
+            };
             HandlePlan {
-                delay: Duration::from_millis(60),
+                delay,
                 enqueue,
                 record: json!({ "url": url, "member": member }),
             }
@@ -213,24 +223,41 @@ fn run_partitioned_crawl(
 
     let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let all_ready = Arc::new(tokio::sync::Notify::new());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let all_stopped = Arc::new(tokio::sync::Notify::new());
     for (idx, name) in [(0_u64, PART_0), (1_u64, PART_1), (2_u64, PART_2)] {
         let dir = root.join(name);
         let c = cluster.clone();
         let ready_count = Arc::clone(&ready_count);
         let all_ready = Arc::clone(&all_ready);
+        let stop_rx = stop_rx.clone();
+        let stopped_count = Arc::clone(&stopped_count);
+        let all_stopped = Arc::clone(&all_stopped);
         sim.host(name, move |host: Host| {
             let dir = dir.clone();
             let c = c.clone();
             let ready_count = Arc::clone(&ready_count);
             let all_ready = Arc::clone(&all_ready);
+            let mut stop_rx = stop_rx.clone();
+            let stopped_count = Arc::clone(&stopped_count);
+            let all_stopped = Arc::clone(&all_stopped);
             async move {
-                let _running = start_member_host(name, seed.wrapping_add(idx + 1), dir, &host, c)
+                let running = start_member_host(name, seed.wrapping_add(idx + 1), dir, &host, c)
                     .await
                     .map_err(|e| format!("{e}"))?;
                 if ready_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 3 {
                     all_ready.notify_one();
                 }
-                host.clock().sleep(Duration::from_millis(9500)).await;
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                running.shutdown().await;
+                if stopped_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 3 {
+                    all_stopped.notify_one();
+                }
                 Ok(())
             }
         });
@@ -241,6 +268,8 @@ fn run_partitioned_crawl(
         let driver_log = Rc::clone(&driver_log);
         let ready_count = Arc::clone(&ready_count);
         let all_ready = Arc::clone(&all_ready);
+        let stopped_count = Arc::clone(&stopped_count);
+        let all_stopped = Arc::clone(&all_stopped);
         async move {
             while ready_count.load(std::sync::atomic::Ordering::SeqCst) < 3 {
                 all_ready.notified().await;
@@ -321,6 +350,10 @@ fn run_partitioned_crawl(
             .map_err(|e| format!("run.report failed: {e}"))?;
             if report["lifecycle"] != "finished" {
                 return Err(format!("crawl did not finish cleanly: {report}").into());
+            }
+            let _ = stop_tx.send(true);
+            while stopped_count.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                all_stopped.notified().await;
             }
             Ok(())
         }

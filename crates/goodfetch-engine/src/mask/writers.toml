@@ -453,6 +453,11 @@ count = 1
 how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test project configuration inside TestEnv"
 
 [[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j027.rs"
+count = 1
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing exported Audit log JSONL inside TestEnv"
+
+[[writer]]
 path = "crates/goodfetch-test-client/src/journey_steps/j051.rs"
 count = 5
 how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures, temp config files, and mock plugin payloads inside TestEnv"

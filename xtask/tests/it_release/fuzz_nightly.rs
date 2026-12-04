@@ -6,6 +6,7 @@
 //! repository is a local one. The local gate's tooling declares no Feature.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -47,55 +48,77 @@ fn manifest(package: &str, fuzz: bool, targets: &[&str]) -> String {
     text
 }
 
+/// Initializes a fixture repository whose `origin` is itself, with `main`
+/// holding the fuzz scripts, pinned toolchain, and `extra_files`.
+fn fuzz_repository_with_files(extra_files: &[(&str, Vec<u8>)], commit_message: &str) -> Workspace {
+    let workspace = repository();
+    let path = workspace.path().display().to_string();
+    workspace.git(&["remote", "add", "origin", &path]);
+    workspace.git(&["switch", "--quiet", "main"]);
+    let base_files: [(&str, Vec<u8>); 3] = [
+        ("ci/fuzz-nightly.sh", repository_file("ci/fuzz-nightly.sh")),
+        (
+            "ci/gate-worktree.sh",
+            repository_file("ci/gate-worktree.sh"),
+        ),
+        (
+            "ci/sanitizer-toolchain.toml",
+            repository_file("ci/sanitizer-toolchain.toml"),
+        ),
+    ];
+    for (file, contents) in base_files.iter().chain(extra_files.iter()) {
+        workspace.write(file, contents);
+        workspace.git(&["add", file]);
+    }
+    workspace.git(&["commit", "--quiet", "--message", commit_message]);
+    workspace.git(&["switch", "--quiet", "change"]);
+    workspace
+}
+
 /// The fixture as a repository whose `origin` is itself, `main` holding the
 /// script and two fuzz crates, `a` with targets `one` (with a dictionary) and
 /// `two`, `b` with `three`, and a crate `c` whose `fuzz/` is no `cargo-fuzz`
 /// crate.
 fn fuzz_repository() -> Workspace {
-    let workspace = repository();
-    let path = workspace.path().display().to_string();
-    workspace.git(&["remote", "add", "origin", &path]);
-    workspace.git(&["switch", "--quiet", "main"]);
-    let files: Vec<(String, Vec<u8>)> = vec![
+    let files: Vec<(&str, Vec<u8>)> = vec![
         (
-            "ci/fuzz-nightly.sh".into(),
-            repository_file("ci/fuzz-nightly.sh"),
-        ),
-        (
-            "ci/gate-worktree.sh".into(),
-            repository_file("ci/gate-worktree.sh"),
-        ),
-        (
-            "ci/sanitizer-toolchain.toml".into(),
-            repository_file("ci/sanitizer-toolchain.toml"),
-        ),
-        (
-            "crates/a/fuzz/Cargo.toml".into(),
+            "crates/a/fuzz/Cargo.toml",
             manifest("a-fuzz", true, &["one", "two"]).into_bytes(),
         ),
-        ("crates/a/fuzz/one/seeds/seed".into(), b"1".to_vec()),
+        ("crates/a/fuzz/one/seeds/seed", b"1".to_vec()),
+        ("crates/a/fuzz/one/dictionary.dict", b"\"{\"\n".to_vec()),
+        ("crates/a/fuzz/two/seeds/seed", b"2".to_vec()),
         (
-            "crates/a/fuzz/one/dictionary.dict".into(),
-            b"\"{\"\n".to_vec(),
-        ),
-        ("crates/a/fuzz/two/seeds/seed".into(), b"2".to_vec()),
-        (
-            "crates/b/fuzz/Cargo.toml".into(),
+            "crates/b/fuzz/Cargo.toml",
             manifest("b-fuzz", true, &["three"]).into_bytes(),
         ),
-        ("crates/b/fuzz/three/seeds/seed".into(), b"3".to_vec()),
+        ("crates/b/fuzz/three/seeds/seed", b"3".to_vec()),
         (
-            "crates/c/fuzz/Cargo.toml".into(),
+            "crates/c/fuzz/Cargo.toml",
             manifest("c-fuzz", false, &["not_a_target"]).into_bytes(),
         ),
     ];
-    for (file, contents) in &files {
-        workspace.write(file, contents);
-        workspace.git(&["add", file]);
-    }
-    workspace.git(&["commit", "--quiet", "--message", "Add the fuzz crates"]);
-    workspace.git(&["switch", "--quiet", "change"]);
-    workspace
+    fuzz_repository_with_files(&files, "Add the fuzz crates")
+}
+
+/// Writes a stand-in `sudo` into `bin_dir` that denies reads of credential
+/// files (`hosts.yml`, `.git-credentials`, `.env`) and executes any other
+/// command.
+fn write_isolated_sudo(bin_dir: &Path) {
+    write_executable(
+        &bin_dir.join("sudo"),
+        r#"#!/bin/sh
+# sudo -n -u goodfetch-fuzz -- env -i ... <cmd> [args...]
+while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
+[ "$1" = -- ] && shift
+for arg in "$@"; do
+  case "$arg" in
+    *hosts.yml|*git-credentials|*.env) exit 1 ;;
+  esac
+done
+exec "$@"
+"#,
+    );
 }
 
 /// The input `cargo fuzz tmin`'s stand-in leaves, and its base64.
@@ -103,8 +126,9 @@ const SHRUNK: &str = "shrunk-input-9c2e";
 const SHRUNK_IN_BASE64: &str = "c2hydW5rLWlucHV0LTljMmU=";
 
 /// Stand-ins for `cargo` and `gh` that append each call to `calls` as
-/// `<program> <arguments>|<token>|<HOME>|<folder>`, `<token>` being `token`
-/// when `GITHUB_TOKEN` or `GH_TOKEN` is set and `none` otherwise.
+/// `<program> <arguments>|<token>|<HOME>|<folder>|<RUSTFLAGS>` (for `cargo`;
+/// `gh` records the first four fields), `<token>` being `token` when
+/// `GITHUB_TOKEN` or `GH_TOKEN` is set and `none` otherwise.
 ///
 /// `cargo +<toolchain> fuzz run` grows its first corpus by two inputs; for a
 /// target `crashing` lists, it leaves a crash in its artifact prefix and fails;
@@ -125,7 +149,7 @@ fn stand_ins(workspace: &Workspace) -> PathBuf {
         r#"#!/bin/sh
 token=none
 if [ -n "${{GITHUB_TOKEN:-}}${{GH_TOKEN:-}}" ]; then token=token; fi
-echo "cargo $*|$token|$HOME|$PWD" >>"{calls}"
+echo "cargo $*|$token|$HOME|$PWD|${{RUSTFLAGS:-}}" >>"{calls}"
 [ "$2" = fuzz ] || exit 0
 command=$3
 shift 3
@@ -149,8 +173,9 @@ case $command in
     : >"$corpus/grown-1"
     : >"$corpus/grown-2"
     if [ -f "{holding}" ] && grep -qxF "$target" "{holding}"; then
-      trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{stopped}"; exit 143' TERM
+      trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{stopped}"; echo $held >"{stopped}-$target"; exit 143' TERM
       echo $$ >"{held}"
+      echo $$ >"{held}-$target"
       while [ -f "{hold}" ]; do sleep 0.02; done
     fi
     if [ -f "{crashing}" ] && grep -qxF "$target" "{crashing}"; then
@@ -584,6 +609,11 @@ fn a_crash_is_shrunk_and_filed_privately_and_the_ticket_holds_no_input() {
     let shrinks = night.calls_of(&format!("cargo +{toolchain} fuzz tmin "));
     assert_eq!(shrinks.len(), 1, "{:?}", night.calls);
     assert!(shrinks[0].contains(" two "), "{}", shrinks[0]);
+    assert!(
+        shrinks[0].contains("--target-dir ") && shrinks[0].contains("/target/fuzz/shared "),
+        "expected shared target-dir in {}",
+        shrinks[0]
+    );
     let created = night.calls_of("gh issue create ");
     assert_eq!(created.len(), 2, "{:?}", night.calls);
     for call in &created {
@@ -776,20 +806,7 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     // `true` and refuses reading `hosts.yml`, `.git-credentials`, or `.env`.
     let isolated_bin = dir.path().join("isolated-bin");
     std::fs::create_dir_all(&isolated_bin).unwrap();
-    write_executable(
-        &isolated_bin.join("sudo"),
-        r#"#!/bin/sh
-# sudo -n -u goodfetch-fuzz -- env -i ... <cmd> [args...]
-while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
-[ "$1" = -- ] && shift
-for arg in "$@"; do
-  case "$arg" in
-    *hosts.yml|*git-credentials|*.env) exit 1 ;;
-  esac
-done
-exit 0
-"#,
-    );
+    write_isolated_sudo(&isolated_bin);
 
     let ok_out = Command::new(&script)
         .arg("--dry-run")
@@ -867,19 +884,7 @@ exit 0
         calls = stand_in.join("calls").display(),
     );
     write_executable(&stand_in.join("setfacl"), &setfacl);
-    write_executable(
-        &stand_in.join("sudo"),
-        r#"#!/bin/sh
-while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
-[ "$1" = -- ] && shift
-for arg in "$@"; do
-  case "$arg" in
-    *hosts.yml|*git-credentials|*.env) exit 1 ;;
-  esac
-done
-exec "$@"
-"#,
-    );
+    write_isolated_sudo(&stand_in);
 
     let output = job(
         &workspace,
@@ -921,6 +926,12 @@ exec "$@"
             .any(|path| path.starts_with(&logs_prefix) && path.ends_with("/tmp")),
         "expected $night/tmp in setfacl rwx targets: {rwx_targets:?}"
     );
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|path| path.ends_with("/target/fuzz/shared")),
+        "expected $shared_target_dir in setfacl rwx targets: {rwx_targets:?}"
+    );
 
     for call in &setfacl_calls {
         for arg in call.split_whitespace().skip(3) {
@@ -933,5 +944,446 @@ exec "$@"
                 "setfacl must never be invoked on credential files: {call}"
             );
         }
+    }
+}
+
+/// Fixture repository with one fuzz crate holding `targets`.
+fn fuzz_repository_with_targets(targets: &[&str]) -> Workspace {
+    let files = [(
+        "crates/pool/fuzz/Cargo.toml",
+        manifest("pool-fuzz", true, targets).into_bytes(),
+    )];
+    fuzz_repository_with_files(&files, "Add pool fuzz targets")
+}
+
+/// H1 scheduling math: 33 targets on 32 cores oversubscribes into 1 round
+/// (`lanes=33, rounds=1, share=1800`) instead of a 30-minute straggler round;
+/// `GOODFETCH_FUZZ_TARGET_SECONDS` overrides `share` directly; and 33 targets
+/// on 4 cores stays at `lanes=4, rounds=9, share=400`.
+#[test]
+fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_target_seconds_override()
+ {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/fuzz-nightly.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let isolated_bin = dir.path().join("isolated-bin");
+    std::fs::create_dir_all(&isolated_bin).unwrap();
+    write_isolated_sudo(&isolated_bin);
+
+    let run_dry = |envs: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new(&script);
+        cmd.arg("--dry-run")
+            .current_dir(repo_root)
+            .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
+            .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+            .env("GOODFETCH_FUZZ_IN_T3", "1")
+            .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
+            .envs(envs.iter().copied());
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "dry-run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        stdout
+    };
+
+    let oversub = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "32"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+    ]);
+    assert!(oversub.contains("targets=33\n"), "{oversub}");
+    assert!(oversub.contains("cores=32\n"), "{oversub}");
+    assert!(oversub.contains("lanes=33\n"), "{oversub}");
+    assert!(oversub.contains("rounds=1\n"), "{oversub}");
+    assert!(oversub.contains("share=1800\n"), "{oversub}");
+
+    let override_out = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "32"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_TARGET_SECONDS", "3600"),
+    ]);
+    assert!(override_out.contains("lanes=33\n"), "{override_out}");
+    assert!(override_out.contains("rounds=1\n"), "{override_out}");
+    assert!(override_out.contains("share=3600\n"), "{override_out}");
+
+    let four_cores = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "4"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+    ]);
+    assert!(four_cores.contains("lanes=4\n"), "{four_cores}");
+    assert!(four_cores.contains("rounds=9\n"), "{four_cores}");
+    assert!(four_cores.contains("share=400\n"), "{four_cores}");
+
+    // Invalid `GOODFETCH_FUZZ_TARGET_SECONDS` values and sub-1s computed shares
+    // must fail closed rather than passing `-max_total_time=0` to libFuzzer.
+    for bad in ["0", "-5", "abc"] {
+        let out = Command::new(&script)
+            .arg("--dry-run")
+            .current_dir(repo_root)
+            .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
+            .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+            .env("GOODFETCH_FUZZ_IN_T3", "1")
+            .env("GOODFETCH_FUZZ_TARGET_SECONDS", bad)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected dry-run to fail closed for GOODFETCH_FUZZ_TARGET_SECONDS={bad}, stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("GOODFETCH_FUZZ_TARGET_SECONDS"),
+            "expected diagnostic naming GOODFETCH_FUZZ_TARGET_SECONDS for {bad}, got:\n{stderr}"
+        );
+    }
+
+    let zero_share = Command::new(&script)
+        .arg("--dry-run")
+        .current_dir(repo_root)
+        .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
+        .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+        .env("GOODFETCH_FUZZ_IN_T3", "1")
+        .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
+        .env("GOODFETCH_FUZZ_CORES", "4")
+        .env("GOODFETCH_FUZZ_SECONDS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !zero_share.status.success(),
+        "expected dry-run to fail closed when computed share < 1, stdout:\n{}",
+        String::from_utf8_lossy(&zero_share.stdout)
+    );
+    let zero_stderr = String::from_utf8_lossy(&zero_share.stderr);
+    assert!(
+        zero_stderr.contains("at least 1 second"),
+        "expected diagnostic for share < 1, got:\n{zero_stderr}"
+    );
+}
+
+/// H1/H2 live fixture run: `GOODFETCH_FUZZ_TARGET_SECONDS` overrides
+/// `-max_total_time` and `results.txt`, and `build`/`run`/`cmin` share
+/// `target/fuzz/shared`.
+#[test]
+fn target_seconds_override_and_shared_target_dir_apply_to_live_run() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let output = job(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_FUZZ_TARGET_SECONDS", "42")],
+    )
+    .output()
+    .unwrap();
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+    assert_eq!(night.code, Some(0), "{}", night.log);
+    let toolchain = pinned_toolchain();
+    let runs = night.calls_of(&format!("cargo +{toolchain} fuzz run "));
+    assert_eq!(runs.len(), 3, "{:?}", night.calls);
+    for call in &runs {
+        assert_eq!(target_and_limit(call).1, "42", "{call}");
+        assert!(
+            call.contains("--target-dir ") && call.contains("/target/fuzz/shared "),
+            "expected shared target-dir in {call}"
+        );
+    }
+    for prefix in [
+        format!("cargo +{toolchain} fuzz build "),
+        format!("cargo +{toolchain} fuzz cmin "),
+    ] {
+        let calls = night.calls_of(&prefix);
+        assert!(!calls.is_empty(), "expected calls for {prefix}");
+        for call in calls {
+            assert!(
+                call.contains("/target/fuzz/shared"),
+                "expected shared target-dir in {call}"
+            );
+        }
+    }
+    assert!(
+        night.results.contains(" targets=3 seconds=42 "),
+        "{}",
+        night.results
+    );
+}
+
+/// H1 dynamic `wait -n` work-stealing pool: when an early target crashes in
+/// slot 2 while slot 1 is held, queued targets (`t3`, `t4`, `t5`) dispatch
+/// immediately without waiting for slot 1 to finish.
+#[test]
+fn work_stealing_pool_dispatches_next_target_immediately_when_early_target_crashes() {
+    let workspace = fuzz_repository_with_targets(&["t1", "t2", "t3", "t4", "t5"]);
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("hold"), "").unwrap();
+    std::fs::write(stand_in.join("holding"), "t1\n").unwrap();
+    std::fs::write(stand_in.join("crashing"), "t2\n").unwrap();
+
+    // 5 targets on 2 cores (`5 > 2 + 2`) => `lanes=2`, 3 queued targets behind initial 2.
+    let mut running = Started::spawn(
+        job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_CORES", "2")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+
+    let calls_path = stand_in.join("calls");
+    until("t3, t4, and t5 dispatched while t1 is still held", || {
+        let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
+        [" t3 ", " t4 ", " t5 "].iter().all(|needle| {
+            calls
+                .lines()
+                .any(|line| line.contains(" fuzz run ") && line.contains(needle))
+        })
+    });
+
+    // Release `t1` and confirm the night completes cleanly (exit 1 due to `t2` crash).
+    std::fs::remove_file(stand_in.join("hold")).unwrap();
+    let code = running.wait().code();
+    let night = night_ended(&workspace, &stand_in, code);
+    assert_eq!(night.code, Some(1), "{}", night.log);
+    let toolchain = pinned_toolchain();
+    let mut ran: Vec<String> = night
+        .calls_of(&format!("cargo +{toolchain} fuzz run "))
+        .iter()
+        .map(|call| target_and_limit(call).0)
+        .collect();
+    ran.sort();
+    assert_eq!(ran, ["t1", "t2", "t3", "t4", "t5"]);
+}
+
+/// H1 PGID tracking: `SIGTERM` stops every in-flight pool worker process group
+/// cleanly before releasing the job lock and never dispatches remaining queued
+/// targets.
+#[test]
+fn sigterm_stops_all_in_flight_pool_pgids_cleanly() {
+    let workspace = fuzz_repository_with_targets(&["t1", "t2", "t3", "t4", "t5"]);
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("hold"), "").unwrap();
+    std::fs::write(stand_in.join("holding"), "t1\nt2\n").unwrap();
+
+    let mut running = Started::spawn(
+        job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_CORES", "2")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+
+    let held_t1 = stand_in.join("held-t1");
+    let held_t2 = stand_in.join("held-t2");
+    until("both pool workers in flight", || {
+        std::fs::read_to_string(&held_t1).is_ok_and(|p| p.ends_with('\n'))
+            && std::fs::read_to_string(&held_t2).is_ok_and(|p| p.ends_with('\n'))
+    });
+    let pid_t1 = std::fs::read_to_string(&held_t1).unwrap().trim().to_owned();
+    let pid_t2 = std::fs::read_to_string(&held_t2).unwrap().trim().to_owned();
+    let job_pid = std::fs::read_to_string(job_lock(&workspace).join("pid")).unwrap();
+
+    let sent = Command::new("kill")
+        .args(["-TERM", job_pid.trim()])
+        .status()
+        .unwrap();
+    let code = running.wait().code();
+    std::fs::remove_file(stand_in.join("hold")).unwrap();
+
+    assert!(sent.success());
+    assert_eq!(code, Some(143));
+    assert_eq!(
+        std::fs::read_to_string(stand_in.join("stopped-t1")).ok(),
+        Some("locked\n".to_owned())
+    );
+    assert_eq!(
+        std::fs::read_to_string(stand_in.join("stopped-t2")).ok(),
+        Some("locked\n".to_owned())
+    );
+    assert!(!runs(&pid_t1));
+    assert!(!runs(&pid_t2));
+    assert!(!job_lock(&workspace).exists());
+    let night = night_ended(&workspace, &stand_in, code);
+    assert!(
+        night.results.ends_with(" fuzz=stopped\n"),
+        "{}",
+        night.results
+    );
+    let toolchain = pinned_toolchain();
+    let ran: Vec<String> = night
+        .calls_of(&format!("cargo +{toolchain} fuzz run "))
+        .iter()
+        .map(|call| target_and_limit(call).0)
+        .collect();
+    assert!(
+        !ran.iter().any(|t| matches!(t.as_str(), "t3" | "t4" | "t5")),
+        "queued targets should not have dispatched after SIGTERM: {ran:?}"
+    );
+}
+
+/// H2 fail-closed guard: every `[[bin]]` name across all tracked
+/// `cargo-fuzz = true` manifests must be globally unique so all fuzz crates can
+/// share `target/fuzz/shared` without binary output collisions.
+#[test]
+fn all_tracked_fuzz_manifest_bin_names_are_globally_unique() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let listed = Command::new("git")
+        .args(["ls-files", "--", "fuzz/Cargo.toml", "*/fuzz/Cargo.toml"])
+        .current_dir(repo_root)
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let manifests = String::from_utf8(listed.stdout).unwrap();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut duplicates: Vec<String> = Vec::new();
+    for rel in manifests.lines().filter(|l| !l.is_empty()) {
+        let content = std::fs::read_to_string(repo_root.join(rel)).unwrap();
+        if !content
+            .lines()
+            .any(|line| line.trim() == "cargo-fuzz = true")
+        {
+            continue;
+        }
+        let mut in_bin = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[[bin]]" {
+                in_bin = true;
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                in_bin = false;
+                continue;
+            }
+            if in_bin
+                && let Some(rest) = trimmed.strip_prefix("name")
+                && let Some(rest) = rest.trim_start().strip_prefix('=')
+                && let Some(rest) = rest.trim_start().strip_prefix('"')
+                && let Some(name) = rest.split('"').next()
+                && let Some(prev) = seen.insert(name.to_owned(), rel.to_owned())
+            {
+                duplicates.push(format!("{name}: {prev} and {rel}"));
+            }
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "duplicate [[bin]] names across fuzz manifests would collide in target/fuzz/shared:\n{}",
+        duplicates.join("\n")
+    );
+    assert!(
+        seen.len() >= 33,
+        "expected at least 33 tracked fuzz targets, found {}",
+        seen.len()
+    );
+}
+
+/// H2 `mold` linker inside `untrusted()`: on Linux `x86_64` when `mold` is on
+/// `PATH`, `untrusted()` passes `RUSTFLAGS=-C link-arg=-fuse-ld=mold` to every
+/// cargo fuzz step while still enforcing `#2564` credential isolation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn untrusted_passes_mold_linker_flags_on_linux_x86_64_while_preserving_credential_isolation() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+
+    let home = workspace.path().join("home");
+    let gh_config = home.join(".config/gh");
+    std::fs::create_dir_all(&gh_config).unwrap();
+    std::fs::write(
+        gh_config.join("hosts.yml"),
+        "github.com:\n  oauth_token: test-fixture\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join(".env"), "SECRET=1\n").unwrap();
+
+    write_executable(&stand_in.join("mold"), "#!/bin/sh\necho 'mold 2.42.1'\n");
+    write_executable(&stand_in.join("setfacl"), "#!/bin/sh\nexit 0\n");
+    write_isolated_sudo(&stand_in);
+
+    let output = job(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")],
+    )
+    .output()
+    .unwrap();
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+
+    assert_eq!(night.code, Some(0), "{}", night.log);
+    let logs = workspace.path().join("logs").display().to_string();
+    let cargo_calls = night.calls_of("cargo ");
+    assert!(!cargo_calls.is_empty(), "{}", night.log);
+    for call in &cargo_calls {
+        let fields: Vec<&str> = call.split('|').collect();
+        assert_eq!(fields[1], "none", "a token reached {call}");
+        assert!(
+            fields[2].starts_with(&logs) && fields[2].ends_with("/home"),
+            "the user's home reached {call}"
+        );
+        assert_eq!(
+            fields.get(4).copied(),
+            Some("-C link-arg=-fuse-ld=mold"),
+            "expected mold RUSTFLAGS in {call}"
+        );
+        assert!(
+            fields[0].contains("/target/fuzz/shared"),
+            "expected shared target-dir in {call}"
+        );
+    }
+
+    // Without `mold` on `PATH`, `RUSTFLAGS` must not force `-fuse-ld=mold`.
+    // Build a host-isolated bin dir excluding `mold` so hosts with
+    // `/usr/bin/mold` (or usrmerge `/bin/mold`) cannot mask this check.
+    std::fs::remove_file(stand_in.join("mold")).unwrap();
+    std::fs::remove_file(stand_in.join("calls")).unwrap();
+    let no_mold_bin = workspace.path().join("no-mold-bin");
+    std::fs::create_dir_all(&no_mold_bin).unwrap();
+    for sys_dir in ["/usr/bin", "/bin"] {
+        let Ok(entries) = std::fs::read_dir(sys_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == "mold" {
+                continue;
+            }
+            let target = no_mold_bin.join(&name);
+            if target.symlink_metadata().is_err() {
+                let _ = std::os::unix::fs::symlink(entry.path(), target);
+            }
+        }
+    }
+    let no_mold_path = format!("{}:{}", stand_in.display(), no_mold_bin.display());
+    let no_mold_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("PATH", &no_mold_path),
+        ],
+    )
+    .output()
+    .unwrap();
+    let no_mold_night = night_ended(&workspace, &stand_in, no_mold_out.status.code());
+    assert_eq!(no_mold_night.code, Some(0), "{}", no_mold_night.log);
+    let no_mold_cargo_calls = no_mold_night.calls_of("cargo ");
+    assert!(
+        !no_mold_cargo_calls.is_empty(),
+        "expected cargo calls without mold on PATH: {}",
+        no_mold_night.log
+    );
+    for call in no_mold_cargo_calls {
+        let fields: Vec<&str> = call.split('|').collect();
+        assert_eq!(
+            fields.get(4).copied().unwrap_or(""),
+            "",
+            "did not expect mold RUSTFLAGS without mold on PATH: {call}"
+        );
     }
 }

@@ -22,7 +22,7 @@ use goodfetch_protocol::journey::FeatureId;
 use quote::ToTokens as _;
 
 use super::rstest_names;
-use crate::metadata;
+use crate::{metadata, rust_source};
 
 /// Where a test sits, read from its path (ADR 0075).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -334,7 +334,7 @@ impl Target<'_> {
             .ident
             .to_string();
         if (name == "prop_state_machine" || name == "proptest")
-            && let Ok(PropertyTests(functions)) = syn::parse2(invocation.tokens.clone())
+            && let Ok(functions) = rust_source::parse_proptest_functions(invocation.tokens.clone())
         {
             for function in &functions {
                 self.function(module, function, inherited, tests)?;
@@ -482,44 +482,6 @@ struct Module<'a> {
     names: &'a [String],
     /// Whether it is a `mod name { … }` block inside its file.
     inline: bool,
-}
-
-/// The `fn` items of a `prop_state_machine!` or `proptest!` invocation, each
-/// as the test function it expands to in the invoking module: its
-/// attributes, its name and its body, empty for a state machine's.
-struct PropertyTests(Vec<syn::ItemFn>);
-
-impl syn::parse::Parse for PropertyTests {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-        // The `#![proptest_config(…)]` both macros take first.
-        input.call(syn::Attribute::parse_inner)?;
-        let mut functions = Vec::new();
-        while !input.is_empty() {
-            let attributes = input.call(syn::Attribute::parse_outer)?;
-            input.parse::<syn::Token![fn]>()?;
-            let name: syn::Ident = input.parse()?;
-            let arguments: proc_macro2::Group = input.parse()?;
-            if arguments.delimiter() != proc_macro2::Delimiter::Parenthesis {
-                return Err(syn::Error::new(
-                    arguments.span(),
-                    "expected the test's arguments",
-                ));
-            }
-            // A state machine's test ends at `;`, a property test's body is
-            // a block.
-            let body: syn::Block = if input.peek(syn::Token![;]) {
-                input.parse::<syn::Token![;]>()?;
-                syn::parse_quote!({})
-            } else {
-                input.parse()?
-            };
-            functions.push(syn::parse_quote! {
-                #(#attributes)*
-                fn #name() #body
-            });
-        }
-        Ok(Self(functions))
-    }
 }
 
 /// The line of the first `Covers:` declaration among a macro's tokens, where

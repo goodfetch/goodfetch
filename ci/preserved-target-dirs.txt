@@ -33,3 +33,8 @@ aarch64-apple-darwin
 # per-run runner counts live separately in `target/docs-samples-counts`, which
 # is intentionally excluded so every gate starts with a clean counts directory)
 docs-samples
+
+# Counts Callgrind-named bench build, simulation build, and trybuild compile-fail cache
+goodfetch_callgrind_names
+simulation
+tests

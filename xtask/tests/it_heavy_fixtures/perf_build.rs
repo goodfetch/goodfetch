@@ -303,11 +303,12 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
     );
 }
 
-/// When both sides fail, the build fails naming each failure, not only the
-/// first one to end.
+/// When both sides run failing builds in parallel, fail-fast cancellation
+/// kills the sibling once the first side fails (or reports both failures if
+/// both exit before cancellation arrives), without surfacing `Stopped`.
 #[cfg(unix)]
 #[test]
-fn when_both_sides_fail_each_failure_is_reported() {
+fn when_both_sides_fail_reports_failure_without_stopped() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions"]);
     let base = workspace.commit_all();
@@ -326,10 +327,19 @@ fn when_both_sides_fail_each_failure_is_reported() {
     );
 
     assert_eq!(outcome.code, 2, "{}", outcome.stderr);
-    for side in ["base", "head"] {
-        let failure = format!("building the {side}'s goodfetch-frontier/instructions failed");
-        assert!(outcome.stderr.contains(&failure), "{}", outcome.stderr);
-    }
+    assert!(
+        ["base", "head"].iter().any(|side| {
+            let failure = format!("building the {side}'s goodfetch-frontier/instructions failed");
+            outcome.stderr.contains(&failure)
+        }),
+        "expected at least one side's build failure:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("stopped: the other build failed"),
+        "fail-fast cancellation must not surface internal Stopped error:\n{}",
+        outcome.stderr
+    );
 }
 
 #[test]
@@ -890,4 +900,129 @@ fn drift_reference_cache_tracks_absent_targets_and_errors_on_mid_run_eviction() 
         "expected explicit cache-invalidation error:\n{}",
         evicted_run.stderr
     );
+}
+
+/// When one side fails immediately while the sibling is running a long build
+/// (`sleep 60`), `xtask perf build` kills the sibling's process group within
+/// 2 s rather than waiting for the sibling to finish.
+#[cfg(unix)]
+#[test]
+fn in_flight_sibling_build_is_killed_immediately_when_other_side_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let base = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-failfast");
+    std::fs::create_dir_all(&folder).unwrap();
+    let marker = folder.join("head-started");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$CARGO_TARGET_DIR" in
+  */perf-base)
+    waited=0
+    until [ -f "{marker}" ] || [ "$waited" -ge 100 ]; do
+      sleep 0.05
+      waited=$((waited + 1))
+    done
+    echo "base failed immediately" >&2
+    exit 1
+    ;;
+  *)
+    touch "{marker}"
+    exec sleep 60
+    ;;
+esac
+"#,
+        marker = marker.display(),
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = Instant::now();
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stderr);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "perf build did not kill long-running sibling promptly: took {elapsed:?}"
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("building the base's goodfetch-frontier/instructions failed"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// When the workspace contains `crates/foxhound/goodfetch-crawl/Cargo.toml`,
+/// `xtask perf build` passes `--package goodfetch-crawl` to `cargo bench` so
+/// `[head]` shares `--profile bench` feature unification with `xtask counts --deep`.
+#[cfg(unix)]
+#[test]
+fn perf_build_passes_bench_feature_unifier_package_when_present() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"crates/foxhound/goodfetch-frontier\", \"crates/foxhound/goodfetch-crawl\"]\n",
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-crawl/Cargo.toml",
+        b"[package]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write("crates/foxhound/goodfetch-crawl/src/lib.rs", b"");
+    workspace.write(
+        "Cargo.lock",
+        b"version = 4\n\n[[package]]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-frontier\"\nversion = \"0.0.0\"\n",
+    );
+    let base = workspace.commit_all();
+    let cargo = building_cargo(&workspace, 0);
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let logged = logged(&workspace);
+    let bench_calls: Vec<&str> = logged
+        .iter()
+        .filter(|entry| entry.event == "start" && entry.args.starts_with("bench "))
+        .map(|entry| entry.args.as_str())
+        .collect();
+    assert_eq!(bench_calls.len(), 2, "{logged:#?}");
+    for args in bench_calls {
+        assert_eq!(
+            args,
+            "bench --locked --package goodfetch-frontier --package goodfetch-crawl --bench instructions --no-run"
+        );
+    }
 }

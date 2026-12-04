@@ -305,3 +305,204 @@ fn a_model_tracing_a_path_that_does_not_exist_fails_the_selection() {
         outcome.stderr
     );
 }
+
+struct SimulationJustFixture {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    fake_xtask: std::path::PathBuf,
+    fake_nextest: std::path::PathBuf,
+    xtask_calls: std::path::PathBuf,
+    nextest_calls: std::path::PathBuf,
+}
+
+fn setup_simulation_just_workspace() -> SimulationJustFixture {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let formal_just = repo_root.join("ci/just/formal.just");
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("crates/fake-sim/tests/it/simulation")).unwrap();
+    std::fs::create_dir_all(root.join(".config")).unwrap();
+    std::fs::create_dir_all(root.join("ci")).unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+
+    std::fs::copy(
+        repo_root.join(".config/nextest.toml"),
+        root.join(".config/nextest.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("justfile"),
+        format!(
+            "set shell := [\"bash\", \"-euo\", \"pipefail\", \"-c\"]\n\
+             test_profile := \"test\"\n\
+             xtask_bin := \"\"\n\
+             _xtask := if xtask_bin != \"\" {{ quote(xtask_bin) }} else {{ \"cargo run --quiet --bin xtask --\" }}\n\
+             _just_xtask := if xtask_bin != \"\" {{ \"xtask_bin=\" + quote(xtask_bin) }} else {{ \"\" }}\n\
+             import '{}'\n",
+            formal_just.display()
+        ),
+    )
+    .unwrap();
+
+    let tool_sh = root.join("ci/tool.sh");
+    std::fs::write(
+        &tool_sh,
+        "#!/usr/bin/env bash\nset -euo pipefail\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+
+    let xtask_calls = root.join("xtask-calls.log");
+    let fake_xtask = root.join("bin/fake-xtask");
+    std::fs::write(
+        &fake_xtask,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            xtask_calls.display()
+        ),
+    )
+    .unwrap();
+
+    let fake_cargo = root.join("bin/cargo");
+    std::fs::write(
+        &fake_cargo,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             case \"${{1:-}}\" in\n\
+               metadata) printf '{{\"packages\":[{{\"name\":\"fake-sim\",\"manifest_path\":\"{root}/crates/fake-sim/Cargo.toml\"}}]}}\\n' ;;\n\
+               nextest) printf '{{}}\\n' ;;\n\
+               *) echo \"unexpected cargo invocation: $*\" >&2; exit 99 ;;\n\
+             esac\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+
+    let nextest_calls = root.join("nextest-calls.log");
+    let fake_nextest = root.join("bin/fake-nextest");
+    std::fs::write(
+        &fake_nextest,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             cfg=\"\"; prof=\"\"\n\
+             while [[ $# -gt 0 ]]; do\n\
+               case \"$1\" in\n\
+                 --config-file) cfg=\"$2\"; shift 2 ;;\n\
+                 --profile) prof=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             [[ -n $cfg && -f $cfg && -n $prof ]] || {{ echo \"missing cfg/prof\" >&2; exit 98; }}\n\
+             grep -Fq \"[profile.$prof.junit]\" \"$cfg\" || {{ echo \"missing junit section\" >&2; exit 97; }}\n\
+             printf '%s\\t%s\\t%s\\n' \"$GOODFETCH_TEST_SEED\" \"$prof\" \"$cfg\" >> '{}'\n\
+             mkdir -p \"$GOODFETCH_MODEL_TRACES/sample\"\n\
+             printf '{{\"seed\":%s}}\\n' \"$GOODFETCH_TEST_SEED\" > \"$GOODFETCH_MODEL_TRACES/sample/trace.ndjson\"\n\
+             if [[ $GOODFETCH_TEST_SEED == 7 ]]; then exit 1; fi\n",
+            nextest_calls.display()
+        ),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&tool_sh, &fake_xtask, &fake_cargo, &fake_nextest] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    SimulationJustFixture {
+        _dir: dir,
+        root,
+        fake_xtask,
+        fake_nextest,
+        xtask_calls,
+        nextest_calls,
+    }
+}
+
+#[test]
+fn formal_just_simulation_runs_parallel_seeds_in_disjoint_trace_dirs_and_uses_xtask_var() {
+    let fx = setup_simulation_just_workspace();
+    let root = &fx.root;
+    let path_env = format!(
+        "{}:{}",
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("just")
+        .current_dir(root)
+        .args([
+            &format!("xtask_bin={}", fx.fake_xtask.display()),
+            "simulation",
+        ])
+        .env("PATH", path_env)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.fake_nextest)
+        .env("GOODFETCH_SIMULATION_JOBS", "4")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "seed 7 failure must fail `just simulation`\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("fails from the seeds 7;"),
+        "expected seed 7 failure diagnostic, got stderr:\n{stderr}"
+    );
+
+    // Every seed 1..=16 produced a disjoint trace file and received a distinct
+    // nextest profile + config file so parallel seeds never race on junit.xml.
+    for seed in 1..=16 {
+        let trace = root.join(format!(
+            "target/simulation/model-traces/seed-{seed}/sample/trace.ndjson"
+        ));
+        let body = std::fs::read_to_string(&trace)
+            .unwrap_or_else(|e| panic!("missing trace for seed {seed}: {e}"));
+        assert_eq!(body.trim(), format!("{{\"seed\":{seed}}}"));
+    }
+
+    let nextest_log = std::fs::read_to_string(&fx.nextest_calls).unwrap();
+    let mut profiles = std::collections::BTreeSet::new();
+    let mut configs = std::collections::BTreeSet::new();
+    for line in nextest_log.lines() {
+        let mut cols = line.split('\t');
+        let _seed = cols.next().unwrap();
+        profiles.insert(cols.next().unwrap().to_owned());
+        configs.insert(cols.next().unwrap().to_owned());
+    }
+    assert_eq!(
+        profiles.len(),
+        16,
+        "expected 16 disjoint profiles: {profiles:?}"
+    );
+    assert_eq!(
+        configs.len(),
+        16,
+        "expected 16 disjoint nextest configs: {configs:?}"
+    );
+
+    // `tlc-fetch` and all 16 `tlc validate` calls ran via prebuilt `xtask_bin`
+    // (never `cargo run --bin xtask`).
+    let xtask_log = std::fs::read_to_string(&fx.xtask_calls).unwrap();
+    let xtask_lines: Vec<&str> = xtask_log.lines().collect();
+    assert!(
+        xtask_lines.contains(&"tlc fetch"),
+        "expected `tlc fetch` via forwarded xtask_bin, got:\n{xtask_log}"
+    );
+    let validate_count = xtask_lines
+        .iter()
+        .filter(|line| line.starts_with("tlc validate sample --trace "))
+        .count();
+    assert_eq!(
+        validate_count, 16,
+        "expected 16 `tlc validate` calls, got:\n{xtask_log}"
+    );
+}

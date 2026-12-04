@@ -12,7 +12,7 @@ proxy kind (ADR 0021, pitfall S05)."""
 area = 8
 product = "collie"
 status = "active"
-covers = ["story:8-89", "story:8-90"]
+covers = ["story:8-88", "story:8-89", "story:8-90", "story:8-92"]
 
 [proving_ground]
 seed = 29

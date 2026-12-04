@@ -9,8 +9,10 @@
 # `cargo fuzz run`, on the toolchain and cargo-fuzz of
 # ci/sanitizer-toolchain.toml, at the lowest CPU and disk priority, on
 # GOODFETCH_FUZZ_CORES cores (4) for GOODFETCH_FUZZ_SECONDS seconds (3600) in
-# all: as many targets run at once as there are cores, and each runs for the
-# same share, the hour divided by the rounds the cores take. Each target's
+# all: targets run in a dynamic work-stealing pool (with mild oversubscription
+# into one round when `count <= cores + max(2, cores / 8)`), and each runs for
+# GOODFETCH_FUZZ_TARGET_SECONDS if set or the night's budget divided by the
+# un-oversubscribed round count. Each target's
 # corpus is kept between nights on the volume, in `<log>/corpus/<crate>/
 # <target>/`, listed first so a run grows it and never the committed seeds,
 # and is pruned with `cargo fuzz cmin` after the run. The build and the runs
@@ -80,6 +82,10 @@ rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 # Runs an untrusted fuzz build/target step with a minimal environment and
 # optional `goodfetch-fuzz` user isolation (`#2564`). Retires `nice 19` /
 # `ionice -c 3` when running inside a `T3` window (`GOODFETCH_FUZZ_IN_T3=1`).
+# On Linux x86_64, passes `-C link-arg=-fuse-ld=mold` via `RUSTFLAGS` when
+# `mold` is on `PATH` (`cargo-fuzz` appends incoming `RUSTFLAGS` to its own
+# sanitizer/coverage flags, whereas `CARGO_TARGET_*_RUSTFLAGS` is ignored
+# whenever `RUSTFLAGS` is set).
 untrusted() {
   local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=()
   if ! $in_t3; then
@@ -95,6 +101,9 @@ untrusted() {
   for name in "${names[@]}"; do
     [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
   done
+  if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] && command -v mold >/dev/null 2>&1; then
+    keep+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold")
+  fi
   ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
     RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
 }
@@ -143,6 +152,40 @@ discover_fuzz_targets() {
   count=${#names[@]}
 }
 
+# Computes `lanes`, `rounds`, and `share` from `count`, `cores`, `seconds`, and
+# optional `GOODFETCH_FUZZ_TARGET_SECONDS`. Mild oversubscription when
+# `count <= cores + max(2, cores / 8)` runs all targets in one round to avoid a
+# nearly-idle straggler round while preserving the un-oversubscribed per-target
+# time budget.
+compute_fuzz_schedule() {
+  local oversub_slack rounds_without_oversub
+  oversub_slack=$((cores / 8))
+  if ((oversub_slack < 2)); then
+    oversub_slack=2
+  fi
+  rounds_without_oversub=$(((count + cores - 1) / cores))
+  if ((count <= cores + oversub_slack)); then
+    lanes=$count
+    rounds=1
+  else
+    lanes=$cores
+    rounds=$rounds_without_oversub
+  fi
+  if [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
+    if [[ ! $GOODFETCH_FUZZ_TARGET_SECONDS =~ ^[1-9][0-9]*$ ]]; then
+      echo "error: GOODFETCH_FUZZ_TARGET_SECONDS must be a positive integer (got '$GOODFETCH_FUZZ_TARGET_SECONDS')" >&2
+      return 1
+    fi
+    share=$GOODFETCH_FUZZ_TARGET_SECONDS
+  else
+    share=$((seconds / rounds_without_oversub))
+  fi
+  if ((share < 1)); then
+    echo "error: computed per-target fuzz share must be at least 1 second (got $share from seconds=$seconds, rounds=$rounds_without_oversub)" >&2
+    return 1
+  fi
+}
+
 if $dry_run; then
   root=$(git rev-parse --show-toplevel)
   fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
@@ -163,10 +206,15 @@ if $dry_run; then
     priority=nice19
     cores=${GOODFETCH_FUZZ_CORES:-4}
   fi
+  seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
+  compute_fuzz_schedule || exit 1
   echo "fuzz_dry_run=pass"
   echo "fuzz_user=${fuzz_user:-current-user}"
   echo "priority=$priority"
   echo "cores=$cores"
+  echo "lanes=$lanes"
+  echo "rounds=$rounds"
+  echo "share=$share"
   echo "corpus_dir=$logs/corpus"
   echo "corpus_max_mb=$corpus_max_mb"
   echo "crates=$crate_count"
@@ -306,15 +354,16 @@ else
 fi
 seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
 night="$logs/$day"
+shared_target_dir="$worktree/target/fuzz/shared"
 rm -rf "$night"
-mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz"
+mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$shared_target_dir"
 
 # `fuzz_user` writes the night's folder, the corpora, the build folder and
 # the fuzz crates' folders, where `cargo fuzz` keeps its own artifacts and
 # `cmin` its new corpus; what it writes there stays the job user's to read
 # and remove. Inherited ACLs reach what each night adds below them.
 if [[ -n $fuzz_user ]]; then
-  grants=("$night" "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz")
+  grants=("$night" "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz" "$shared_target_dir")
   while IFS= read -r manifest; do grants+=("$(dirname "$manifest")"); done < <(
     git ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml'
   )
@@ -336,19 +385,19 @@ if ((count == 0)); then
   result fail "targets=0"
   exit 1
 fi
-rounds=$(((count + cores - 1) / cores))
-share=$((seconds / rounds))
-lanes=$((count < cores ? count : cores))
-echo "== $count targets, $lanes at once, $share seconds each, on $toolchain"
+compute_fuzz_schedule || exit 1
+echo "== $count targets, $lanes at once ($rounds round(s)), $share seconds each, on $toolchain"
 
-# Each crate builds first, outside the targets' time, into a folder of its
-# own; a crate that does not build runs no target, and fails the night.
+# Each crate builds sequentially into one shared `--target-dir` with
+# `CARGO_BUILD_JOBS=$cores` (avoiding `.cargo-lock` contention while reusing
+# shared dependencies across standalone fuzz crates); a crate that does not
+# build runs no target, and fails the night.
 failed=()
 built=" "
 for crate in $(printf '%s\n' "${crates[@]}" | sort -u); do
   echo "== $(date -u +%FT%TZ) building $crate"
   if CARGO_BUILD_JOBS=$cores step "$(dirname "$crate")" "$night/build-${crate//\//-}.log" \
-    untrusted cargo "+$toolchain" fuzz build --fuzz-dir fuzz --target-dir "$worktree/target/fuzz/$crate"; then
+    untrusted cargo "+$toolchain" fuzz build --fuzz-dir fuzz --target-dir "$shared_target_dir"; then
     built="$built$crate "
   else
     failed+=("build of $crate")
@@ -368,28 +417,63 @@ run_target() {
   if [[ -d $crate/$name/seeds ]]; then inputs+=("fuzz/$name/seeds"); fi
   if [[ -f $crate/$name/dictionary.dict ]]; then options+=("-dict=fuzz/$name/dictionary.dict"); fi
   (cd "$(dirname "$crate")" && untrusted cargo "+$toolchain" fuzz run --fuzz-dir fuzz \
-    --target-dir "$worktree/target/fuzz/$crate" "$name" "${inputs[@]}" -- "${options[@]}") \
+    --target-dir "$shared_target_dir" "$name" "${inputs[@]}" -- "${options[@]}") \
     >"$night/logs/$key.log" 2>&1 || status=$?
   echo "$before $status" >"$night/status/$key"
 }
 
-# Lane `$1` runs every `lanes`th target from its own, one after the other.
-run_lane() {
-  local i
-  for ((i = $1; i < count; i += lanes)); do
-    if [[ $built == *" ${crates[$i]} "* ]]; then run_target "$i"; fi
+# Drops finished PIDs (and optional `$1` reported by `wait -n -p`) from
+# `active_groups`, keeping `groups` synchronized for `stop()` PGID signaling.
+prune_active_groups() {
+  local finished=${1:-} kept=() pid
+  for pid in ${active_groups[@]+"${active_groups[@]}"}; do
+    if [[ -n $finished && $pid == "$finished" ]]; then
+      continue
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      kept+=("$pid")
+    fi
   done
+  if ((${#kept[@]} > 0)); then
+    active_groups=("${kept[@]}")
+    groups=("${active_groups[@]}")
+  else
+    active_groups=()
+    groups=()
+  fi
 }
 
 echo "== $(date -u +%FT%TZ) fuzzing"
-lane_groups=()
-for ((lane = 0; lane < lanes; lane++)); do
-  run_lane "$lane" &
-  lane_groups+=("$!")
-  groups=("${lane_groups[@]}")
+active_groups=()
+for ((i = 0; i < count; i++)); do
+  [[ $built == *" ${crates[$i]} "* ]] || continue
+  while ((${#active_groups[@]} >= lanes)); do
+    finished_pid=""
+    if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+      wait -n -p finished_pid "${active_groups[@]}" || true
+    elif ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3))); then
+      wait -n || true
+    else
+      sleep 0.05
+      running_jobs=$(jobs -rp)
+      running_jobs=" ${running_jobs//$'\n'/ } "
+      for pid in "${active_groups[@]}"; do
+        if [[ $running_jobs != *" $pid "* ]]; then
+          wait "$pid" 2>/dev/null || true
+          finished_pid=$pid
+        fi
+      done
+    fi
+    prune_active_groups "$finished_pid"
+  done
+  run_target "$i" &
+  active_groups+=("$!")
+  groups=("${active_groups[@]}")
 done
-groups=("${lane_groups[@]}")
-for group in "${lane_groups[@]}"; do wait "$group" || true; done
+for group in ${active_groups[@]+"${active_groups[@]}"}; do
+  wait "$group" || true
+done
+active_groups=()
 groups=()
 
 # What each target left: a crash (`crash-`, `leak-`, `timeout-` or `oom-`
@@ -414,7 +498,7 @@ for ((i = 0; i < count; i++)); do
   key=${keys[$i]} crate=${crates[$i]}
   [[ $built == *" $crate "* && $(files "$logs/corpus/$key") -gt 0 ]] || continue
   step "$(dirname "$crate")" "$night/logs/$key.log" untrusted cargo "+$toolchain" fuzz cmin \
-    --fuzz-dir fuzz --target-dir "$worktree/target/fuzz/$crate" "${names[$i]}" "$logs/corpus/$key" ||
+    --fuzz-dir fuzz --target-dir "$shared_target_dir" "${names[$i]}" "$logs/corpus/$key" ||
     echo "warning: cmin of $key failed; its corpus stays unpruned"
 done
 
@@ -461,7 +545,7 @@ for entry in ${crashed[@]+"${crashed[@]}"}; do
   echo "== $(date -u +%FT%TZ) shrinking the crash of $key"
   shrunk="$night/artifacts/$key.min"
   step "$(dirname "$crate")" "$night/logs/$key.log" untrusted cargo "+$toolchain" fuzz tmin \
-    --fuzz-dir fuzz --target-dir "$worktree/target/fuzz/$crate" "${names[$i]}" "$artifact" -- \
+    --fuzz-dir fuzz --target-dir "$shared_target_dir" "${names[$i]}" "$artifact" -- \
     "-exact_artifact_path=$shrunk" || true
   [[ -s $shrunk ]] || shrunk=$artifact
   mkdir -p "$logs/crashes/$key"

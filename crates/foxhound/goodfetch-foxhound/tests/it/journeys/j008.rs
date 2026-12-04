@@ -20,7 +20,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_support::{JourneyRun, cli as command_line};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, JourneyRun, browser_cache, cli as command_line,
+};
 use serde_json::{Value, json};
 
 use crate::crawl_commands::short_idle;
@@ -30,6 +32,9 @@ const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 /// The Run ID used for J-008's crawl.
 const RUN_ID: &str = "j008-proxy-escalation";
+
+/// The Run ID used for J-008's HTTP-to-browser challenge escalation crawl.
+const CHALLENGE_RUN_ID: &str = "j008-challenge-escalation";
 
 /// The environment variable holding the forward proxies' password.
 const PASSWORD_VARIABLE: &str = "PROVING_GROUND_PROXY_PASSWORD";
@@ -98,9 +103,11 @@ fn crawl_list<C>(
     fields: &Path,
     settings_path: &Path,
     password: &str,
+    browsers_path: &str,
 ) -> Vec<Value> {
     let started = command_line(run.env(), run.engine())
         .env(PASSWORD_VARIABLE, password)
+        .env(BROWSERS_PATH_VARIABLE, browsers_path)
         .args([
             "crawl",
             "start",
@@ -217,16 +224,24 @@ fn assert_proxy_usage_and_report(usage: &Value, report: &Value) {
     );
 }
 
-/// Covers: story:8-218, story:8-219, story:8-224, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
+/// Covers: story:8-209, story:8-218, story:8-219, story:8-224, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
+)]
 fn cli() {
     let mut run = JourneyRun::start("J-008", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-008's cli variant starts");
+    let cache = browser_cache(run.env()).expect("Playwright's Chrome for Testing is installed");
+    let browsers_path = cache.to_string_lossy().into_owned();
     let mut settings_path = PathBuf::new();
     let mut fields_path = PathBuf::new();
     let mut password = String::new();
     let mut items: Vec<Value> = Vec::new();
     let mut outcomes: Vec<Value> = Vec::new();
+    let mut challenge_outcomes: Vec<Value> = Vec::new();
+    let mut challenge_records: Vec<Value> = Vec::new();
     let mut usage = Value::Null;
     let mut report = Value::Null;
     short_idle(run.env());
@@ -263,11 +278,76 @@ fn cli() {
     run.step("Crawl the site's list through the proxies", |run| {
         let proving_ground = run.proving_ground().expect("J-008 has a Proving ground");
         let start = proving_ground.start_url("limits/2").unwrap();
-        outcomes = crawl_list(run, &start, &fields_path, &settings_path, &password);
+        outcomes = crawl_list(
+            run,
+            &start,
+            &fields_path,
+            &settings_path,
+            &password,
+            &browsers_path,
+        );
         items = item_records(run, &password);
         usage = run_cli_json(run, &password, "usage");
         report = run_cli_json(run, &password, "report");
     });
+    run.step(
+        "Crawl a domain whose challenge page answers on the HTTP tier under `fetch.tier = auto`",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-008 has a Proving ground");
+            let escalation_settings = run.env().folder().join("challenge-settings.json");
+            let more = json!({
+                "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "session": { "pool": { "max_size": 1 } },
+            });
+            std::fs::write(
+                &escalation_settings,
+                settings(proving_ground, &more).to_string(),
+            )
+            .unwrap();
+            let sampled = proving_ground.url("access.test", "/corpus/article?n=1");
+            let interstitial = proving_ground.url("access.test", "/corpus/interstitial");
+            let next_page = proving_ground.url("access.test", "/corpus/vendor-script");
+            let started = command_line(run.env(), run.engine())
+                .env(BROWSERS_PATH_VARIABLE, &browsers_path)
+                .args([
+                    "crawl",
+                    "start",
+                    &sampled,
+                    &interstitial,
+                    &next_page,
+                    "--run-id",
+                    CHALLENGE_RUN_ID,
+                    "--format",
+                    "markdown",
+                    "--links",
+                    "none",
+                    "--settings",
+                    escalation_settings.to_str().unwrap(),
+                    "--json",
+                ])
+                .json("RunId")
+                .unwrap();
+            assert_eq!(started.documents, vec![json!(CHALLENGE_RUN_ID)]);
+            challenge_outcomes = command_line(run.env(), run.engine())
+                .args(["run", "outcomes", CHALLENGE_RUN_ID, "--follow", "--json"])
+                .json_lines("CrawlRequestOutcome")
+                .unwrap()
+                .documents;
+            let read = command_line(run.env(), run.engine())
+                .args([
+                    "run",
+                    "records",
+                    CHALLENGE_RUN_ID,
+                    "--dataset",
+                    "pages",
+                    "--json",
+                ])
+                .json_array("RecordRead")
+                .unwrap();
+            challenge_records = read.documents[0].as_array().unwrap().clone();
+        },
+    );
 
     run.check(
         "The run reports the Block cause of each address the site flagged",
@@ -299,6 +379,46 @@ fn cli() {
     run.expect_task(
         "The oracle verifies the Crawl's Records",
         &json!({ "status": "success", "records": items }),
+    );
+    run.check(
+        "A challenge page met on the HTTP tier moves the request to the browser tier, and the domain's next request starts on the browser tier",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-008 has a Proving ground");
+            let interstitial_fetches = proving_ground
+                .received_requests()
+                .unwrap()
+                .of_the_case()
+                .filter(|request| request.target == "/corpus/interstitial")
+                .count();
+            let interstitial_outcome = challenge_outcomes
+                .iter()
+                .find(|outcome| {
+                    outcome["request"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with("/corpus/interstitial"))
+                })
+                .expect("interstitial outcome recorded");
+            let vendor_record = challenge_records
+                .iter()
+                .find(|read| {
+                    read["record"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with("/corpus/vendor-script"))
+                })
+                .unwrap_or_else(|| {
+                    panic!("vendor-script record committed; records={challenge_records:?}")
+                });
+            assert_eq!(
+                (
+                    interstitial_fetches,
+                    &interstitial_outcome["kind"],
+                    &interstitial_outcome["cause"],
+                    &vendor_record["record"]["provenance"]["tier"]["tier"],
+                ),
+                (2, &json!("blocked"), &json!("challenge"), &json!("browser")),
+                "outcomes={challenge_outcomes:?} records={challenge_records:?}"
+            );
+        },
     );
     let _ = command_line(run.env(), FOXHOUND)
         .args(["daemon", "stop"])

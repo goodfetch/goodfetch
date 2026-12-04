@@ -30,12 +30,13 @@
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_test_support::{CrashKind, CrashVfs, TestEnv};
 use proptest::prelude::*;
-use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::blocking_client::BlockingClient;
-use super::{as_sent, dependencies, seeds};
+use super::sharded_model::run_state_machine_sharded;
+use super::{POLICY, as_sent, configure, default_dependencies, seeds};
 
 /// The Run ID every step names.
 const RUN_ID: &str = "table";
@@ -206,7 +207,8 @@ impl Subject {
     fn restart(&mut self) {
         self.client.stop();
         let (env, vfs) = (&self.env, &self.vfs);
-        self.client.reattach(|| dependencies(env, options(vfs)));
+        self.client
+            .reattach(|| default_dependencies(env, options(vfs)));
     }
 
     /// Calls `method` with `params` and returns its reply, answering each
@@ -269,6 +271,7 @@ impl StateMachineTest for Subject {
 
     fn init_test(_: &Model) -> Self {
         let env = TestEnv::in_memory();
+        configure(&env, POLICY);
         let folder = env
             .folder()
             .file_name()
@@ -277,7 +280,7 @@ impl StateMachineTest for Subject {
             .replace(' ', "-");
         let vfs = CrashVfs::register(&format!("start-table-{folder}"), env.seed()).unwrap();
         let client = BlockingClient::attach(goodfetch_test_support::runtime(), || {
-            dependencies(&env, options(&vfs))
+            default_dependencies(&env, options(&vfs))
         });
         Self {
             client,
@@ -326,14 +329,18 @@ impl StateMachineTest for Subject {
     }
 }
 
-prop_state_machine! {
-    #![proptest_config(goodfetch_test_support::proptest_config())]
-
-    /// Covers: story:3-177, error:run_conflict, error:run_in_use,
-    /// error:setting_not_applicable, error:run_state_unavailable,
-    /// operation:crawl.start, setting:crawl.scope.strategy
-    #[test]
-    fn a_start_answers_as_the_start_table_says_through_pauses_finishes_crashes_and_power_cuts(
-        sequential 1..20 => Subject
+/// Covers: story:3-177, error:run_conflict, error:run_in_use,
+/// error:setting_not_applicable, error:run_state_unavailable,
+/// operation:crawl.start, setting:crawl.scope.strategy
+#[test]
+fn a_start_answers_as_the_start_table_says_through_pauses_finishes_crashes_and_power_cuts() {
+    run_state_machine_sharded::<Subject>(
+        goodfetch_test_support::proptest_config(),
+        file!(),
+        concat!(
+            module_path!(),
+            "::a_start_answers_as_the_start_table_says_through_pauses_finishes_crashes_and_power_cuts"
+        ),
+        1..20,
     );
 }

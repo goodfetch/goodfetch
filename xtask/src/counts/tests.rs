@@ -8,8 +8,8 @@ use std::path::Path;
 
 use super::{
     B1, B2, B3, B4, BENCH_FEATURE_UNIFIER_PACKAGE, BuildProfile, CALLGRIND_NAMES_VARIABLE,
-    FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, UnderValgrind, build_command,
-    is_counter_infra_path, median_u64, valgrind_bench_command,
+    FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, UnderValgrind, build_bench_batch_command,
+    build_command, is_counter_infra_path, median_u64, valgrind_bench_command,
 };
 
 /// The rows whose figure a benchmark reads outside Counted work: Callgrind's
@@ -402,4 +402,95 @@ fn every_family_harness_is_one_of_the_gates_own_files() {
         .collect();
 
     assert_eq!(unlisted, Vec::<String>::new());
+}
+
+/// All `BuildProfile::Bench` families compile in one unified
+/// `cargo build --profile bench` command with distinct example names and
+/// deduplicated packages plus `BENCH_FEATURE_UNIFIER_PACKAGE`.
+#[test]
+fn bench_batch_command_builds_all_families_in_one_invocation_with_distinct_examples() {
+    let families = [&B1, &B2, &B3, &B4];
+    let cmd = build_bench_batch_command(&families, OsStr::new("cargo"));
+    let args: Vec<&OsStr> = cmd.get_args().collect();
+
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("bench")]),
+        "batch build must use --profile bench: {args:?}"
+    );
+    let packages = selected_packages(&args);
+    let unique_packages: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+    assert_eq!(
+        packages.len(),
+        unique_packages.len(),
+        "batch build must deduplicate -p packages: {packages:?}"
+    );
+    for expected in [
+        B1.package,
+        B2.package,
+        B3.package,
+        B4.package,
+        BENCH_FEATURE_UNIFIER_PACKAGE,
+    ] {
+        assert!(
+            unique_packages.contains(expected),
+            "batch build must select {expected}: {packages:?}"
+        );
+    }
+
+    let examples: Vec<String> = args
+        .windows(2)
+        .filter(|pair| pair[0] == OsStr::new("--example"))
+        .map(|pair| pair[1].to_string_lossy().into_owned())
+        .collect();
+    let unique_examples: BTreeSet<&str> = examples.iter().map(String::as_str).collect();
+    assert_eq!(
+        examples.len(),
+        families.len(),
+        "batch build must request one --example per family: {examples:?}"
+    );
+    assert_eq!(
+        unique_examples.len(),
+        families.len(),
+        "every Bench family must have a distinct example name: {examples:?}"
+    );
+    for family in families {
+        assert!(
+            unique_examples.contains(family.target),
+            "batch build must include --example {}: {examples:?}",
+            family.target
+        );
+    }
+    assert!(
+        cmd.get_envs()
+            .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_none()),
+        "batch bench build must clear {CALLGRIND_NAMES_VARIABLE}"
+    );
+}
+
+/// `ci/preserved-target-dirs.txt` preserves `goodfetch_callgrind_names`,
+/// `simulation`, and `tests` (`target/tests/trybuild`) across gate checkouts.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading tracked repo registry in a unit test; the blocking-fs ban targets async crates (STYLE.md)"
+)]
+fn preserved_target_dirs_includes_callgrind_names_simulation_and_tests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let raw = std::fs::read_to_string(root.join("ci/preserved-target-dirs.txt")).unwrap();
+    let entries: BTreeSet<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    for required in ["goodfetch_callgrind_names", "simulation", "tests"] {
+        assert!(
+            entries.contains(required),
+            "ci/preserved-target-dirs.txt must include {required}: {entries:?}"
+        );
+    }
 }

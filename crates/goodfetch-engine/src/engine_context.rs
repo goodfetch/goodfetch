@@ -305,15 +305,6 @@ impl HostZone {
     }
 }
 
-/// The host's time zone as an IANA name, read once from the engine's
-/// environment map as the C library reads `TZ` (with or without a leading
-/// `:`, UTC when empty), the system's when `TZ` is unset; UTC, with a
-/// warning, when neither names an IANA zone, such as a POSIX rule.
-#[cfg(test)]
-pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
-    resolve_host_zone(environment.get(OsStr::new("TZ")).map(OsString::as_os_str))
-}
-
 /// The host's `LANG` environment variable as read once from the engine's
 /// environment map (ADR 0059), when set and valid UTF-8.
 pub(crate) fn host_lang(environment: &BTreeMap<OsString, OsString>) -> Option<String> {

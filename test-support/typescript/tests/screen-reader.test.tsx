@@ -55,5 +55,6 @@ test("announces a live region's change", { tags: ["browser"] }, async () => {
 
   await reader.act();
 
+  // oxlint-disable-next-line no-restricted-properties -- virtualScreenReader observes DOM live regions with no completion event.
   await expect.poll(() => reader.spokenPhraseLog()).toContain("polite: The run started");
 });

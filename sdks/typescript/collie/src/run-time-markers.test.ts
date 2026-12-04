@@ -30,18 +30,21 @@ test(
       const run = await collie.start();
       const page = await run.newPage();
       const texts: string[] = [];
+      const { promise: heardBoth, resolve: onHeardBoth } = Promise.withResolvers<void>();
       const consoleSubscription = page.on("console", (message) => {
         texts.push(message.text);
+        if (texts.length === 2) onHeardBoth();
       });
       const errorsSubscription = page.on("pageerror", () => {});
-      await vi.waitFor(() => {
-        expect(texts).toEqual(["first", "second"]);
-      });
+      await heardBoth;
+      expect(texts).toEqual(["first", "second"]);
       consoleSubscription.close();
       errorsSubscription.close();
       await run.finish();
       await collie.close();
       expect(played.done()).toEqual({ kind: "finished" });
+      // `process.emitWarning` delivers `"warning"` listeners on the next tick.
+      await new Promise((resolve) => setImmediate(resolve));
     } finally {
       process.off("warning", listen);
     }

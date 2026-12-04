@@ -240,6 +240,20 @@ source "$here/output-value.sh"
 # (matching `xtask/src/gate/dag_exec.rs`), so `xtask::it_heavy_fixtures::test_tiers`,
 # `docker-sinks`, `daemon-soak`, `xtask journeys listings`, and `just stress`
 # reuse prebuilt metadata without recompiling.
+# Export `RUSTUP_TOOLCHAIN` and `CARGO` so direct `cargo-nextest --binaries-metadata`
+# runs (which bypass `cargo`) still give temp-dir fixture tests the pinned toolchain.
+if [[ -z ${RUSTUP_TOOLCHAIN:-} && -f "$root/rust-toolchain.toml" ]]; then
+  t3_toolchain=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml" | head -n 1)
+  if [[ -n $t3_toolchain ]]; then
+    export RUSTUP_TOOLCHAIN="$t3_toolchain"
+  fi
+fi
+if [[ -z ${CARGO:-} ]]; then
+  t3_cargo=$(rustup which cargo 2>/dev/null || command -v cargo || true)
+  if [[ -n $t3_cargo ]]; then
+    export CARGO="$t3_cargo"
+  fi
+fi
 run_just _test-nextest-prepare t3 "$t3_meta_dir"
 export GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$t3_meta_dir/binaries-metadata.json"
 export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$t3_meta_dir/cargo-metadata.json"

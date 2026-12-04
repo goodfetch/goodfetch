@@ -64,7 +64,7 @@ fn building_cargo(workspace: &Workspace, status: u8) -> std::path::PathBuf {
     let folder = workspace.path().join("stand-in");
     let runs = folder.join("runs");
     std::fs::create_dir_all(&runs).unwrap();
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let script = format!(
         r#"#!/bin/sh
 case "$1" in
@@ -483,7 +483,7 @@ fn walkback_cargo(workspace: &Workspace) -> std::path::PathBuf {
 
     use crate::common::helpers::{bench_summary, metric};
 
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let summary_base = |val: u64| {
         bench_summary(
             "crates/foxhound/goodfetch-frontier",
@@ -545,7 +545,7 @@ fn reference_cache_cargo(workspace: &Workspace) -> (std::path::PathBuf, std::pat
 
     use crate::common::helpers::{bench_summary, metric};
 
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let folder = workspace.path().join("stand-in");
     std::fs::create_dir_all(&folder).unwrap();
     let ref_log = folder.join("ref-bench.log");

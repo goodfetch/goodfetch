@@ -343,7 +343,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
 /// Runs `cargo` in `dir` targeting `dir/target` cleanly (no inherited `CARGO_TARGET_DIR`,
 /// offline, `CARGO_INCREMENTAL=0` as in `ci/gate-build-env.sh`), returning combined stderr.
 fn run_fixture_cargo(dir: &Path, args: &[&str]) -> std::process::Output {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     goodfetch_test_support::child_cargo::command(cargo)
         .args(args)
         .current_dir(dir)

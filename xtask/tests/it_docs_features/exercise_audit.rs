@@ -359,7 +359,7 @@ fn suite_step_with(
     arrange(root);
     let shims = root.join("shims");
     std::fs::create_dir_all(&shims).unwrap();
-    let real_cargo = std::env::var_os("CARGO").expect("nextest runs the test under Cargo");
+    let real_cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     let cargo = shims.join("cargo");
     std::fs::write(
         &cargo,

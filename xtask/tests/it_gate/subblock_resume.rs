@@ -915,7 +915,7 @@ fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal
 }
 
 fn write_l2_stand_in_cargo(stand_in_bin: &Path) {
-    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let cargo_script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail

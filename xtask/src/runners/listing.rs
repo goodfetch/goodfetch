@@ -235,7 +235,7 @@ fn prebuilt_nextest_metadata(options: &ListingOptions<'_>) -> Option<(PathBuf, P
     if let Some(requested_cargo_profile) = options.cargo_profile {
         let built_cargo_profile =
             cache::resolve_env(options, "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE")?;
-        if built_cargo_profile != requested_cargo_profile {
+        if built_cargo_profile.is_empty() || built_cargo_profile != requested_cargo_profile {
             return None;
         }
     }
@@ -976,7 +976,8 @@ echo "tests/test_a.py::test_one"
             "mismatched cargo_profile fallback must include --workspace: {args_wrong_cargo:?}"
         );
 
-        // Incompatible: missing GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE when cargo_profile is requested -> falls back.
+        // Incompatible: missing/empty GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE when cargo_profile is requested -> falls back.
+        // Pass an explicit empty override so an inherited outer-shell value (e.g. `ci/t3-run.sh`) cannot leak in.
         let env_missing_cargo = [
             (
                 "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
@@ -987,6 +988,7 @@ echo "tests/test_a.py::test_one"
                 cargo_str.as_str(),
             ),
             ("GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE", "t2"),
+            ("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE", ""),
         ];
         let opts_missing_cargo = ListingOptions {
             cargo_profile: Some("test"),

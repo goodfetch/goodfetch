@@ -1640,11 +1640,22 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
 
     let mut cancels = 0usize;
     let mut hook_attempts = 0u64;
+    let mut push_count = 0u32;
     loop {
         let message = engine
             .next()
             .expect("the engine closed before the Run ended");
         if message["id"] == json!("start") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": "hook-timeout-169" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish") {
             assert!(message.get("result").is_some(), "{message}");
             break;
         }
@@ -1653,12 +1664,22 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
                 cancels += 1;
             }
             Some("crawl_request.handle") => {
+                push_count += 1;
                 let attempt = message["params"]["attempt"].clone();
-                send_reply(
-                    &mut engine,
-                    &message["id"],
-                    &json!({ "records": [{ "attempt": attempt }] }),
+                let pushed = engine.call(
+                    &format!("push-{push_count}"),
+                    "crawl_request.push",
+                    &json!({
+                        "run_id": message["params"]["run_id"],
+                        "crawl_request_id": message["params"]["crawl_request"]["id"],
+                        "lease_epoch": message["params"]["lease_epoch"],
+                        "dataset": "default",
+                        "records": [{ "attempt": attempt }],
+                    }),
+                    &mut |_| None,
                 );
+                assert!(pushed.get("result").is_some(), "push: {pushed}");
+                send_reply(&mut engine, &message["id"], &json!({}));
             }
             Some("crawl_hook.handle") => {
                 hook_attempts += 1;
@@ -1666,11 +1687,7 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
                     // Stay silent past `timeout.hook` so the engine sends `$/cancel`.
                     continue;
                 }
-                send_reply(
-                    &mut engine,
-                    &message["id"],
-                    &json!({ "records": [{ "attempt": hook_attempts }] }),
-                );
+                send_reply(&mut engine, &message["id"], &json!({}));
             }
             _ => {}
         }
@@ -1679,27 +1696,203 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
     let ended = outcomes(&mut engine, "hook-timeout-169");
     let read = engine.call(
         "read",
-        "dataset.read",
+        "dataset.page",
         &json!({ "run_id": "hook-timeout-169", "dataset": "default" }),
         &mut |_| None,
     );
     let (_, stderr) = engine.finish_with_stderr();
+    let values: Vec<Value> = read["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{read}\n{stderr}"))
+        .iter()
+        .map(|row| row["value"].clone())
+        .collect();
 
     assert_eq!(
-        (
-            cancels,
-            hook_attempts,
-            ended,
-            read["result"]["items"].clone()
-        ),
+        (cancels, hook_attempts, ended, values),
         (
             1,
             2,
             vec![(target_url, json!("succeeded"), Value::Null)],
-            json!([{ "attempt": 2 }]),
+            vec![json!({ "attempt": 2 })],
         ),
         "{stderr}"
     );
+}
+
+fn send_hook_failed(
+    engine: &mut goodfetch_test_client::Attached,
+    id: &Value,
+    exception_message: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32000,
+            "message": "hook raised",
+            "data": {
+                "code": "hook_failed",
+                "group": "handler",
+                "retryable": true,
+                "exception_type": "TypeError",
+                "exception_message": exception_message,
+            },
+        },
+    }));
+}
+
+fn drive_hook_fail_no_retry(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    target_url: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-no-retry",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "hook-fail-no-retry",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": target_url, "label": "listing" }],
+            "labels": { "listing": {} },
+            "settings": hook_settings(proving_ground, "http", &json!({})),
+            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
+        },
+    }));
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == json!("start-no-retry") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish-no-retry",
+                "method": "run.finish",
+                "params": { "run_id": "hook-fail-no-retry" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish-no-retry") {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("crawl_request.handle") => {
+                let pushed = engine.call(
+                    "push-no-retry",
+                    "crawl_request.push",
+                    &json!({
+                        "run_id": message["params"]["run_id"],
+                        "crawl_request_id": message["params"]["crawl_request"]["id"],
+                        "lease_epoch": message["params"]["lease_epoch"],
+                        "dataset": "default",
+                        "records": [{ "attempt": 1 }],
+                    }),
+                    &mut |_| None,
+                );
+                assert!(pushed.get("result").is_some(), "push: {pushed}");
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_hook.handle") => send_hook_failed(engine, &message["id"], "no price"),
+            _ => {}
+        }
+    }
+    let no_retry_outcomes = outcomes(engine, "hook-fail-no-retry");
+    assert_eq!(
+        no_retry_outcomes,
+        vec![(target_url.to_owned(), json!("failed"), json!("hook_failed"))]
+    );
+}
+
+fn drive_hook_fail_with_rollback(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    target_url: &str,
+    discarded_url: &str,
+) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-rollback",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "hook-fail-rollback",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": target_url, "label": "listing" }],
+            "labels": {
+                "listing": {
+                    "settings": { "crawl": { "retry": { "handler_failed": true } } }
+                }
+            },
+            "settings": hook_settings(proving_ground, "http", &json!({})),
+            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
+        },
+    }));
+    let mut seq = 0u32;
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == json!("start-rollback") {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish-rollback",
+                "method": "run.finish",
+                "params": { "run_id": "hook-fail-rollback" },
+            }));
+            continue;
+        }
+        if message["id"] == json!("finish-rollback") {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("crawl_request.handle") => {
+                let attempt = message["params"]["attempt"].as_u64().unwrap();
+                let run_id = &message["params"]["run_id"];
+                let req_id = &message["params"]["crawl_request"]["id"];
+                let epoch = &message["params"]["lease_epoch"];
+                let calls = if attempt == 1 {
+                    vec![
+                        (
+                            "crawl_request.push",
+                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "dataset": "default", "records": [{ "pushed": 1 }] }),
+                        ),
+                        (
+                            "crawl_request.enqueue",
+                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "url": discarded_url, "label": "listing" }),
+                        ),
+                        (
+                            "key_value_store.set",
+                            json!({ "run_id": run_id, "key": "discarded", "value": 1, "attempt": { "crawl_request_id": req_id, "lease_epoch": epoch } }),
+                        ),
+                    ]
+                } else {
+                    vec![(
+                        "crawl_request.push",
+                        json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "dataset": "default", "records": [{ "attempt": attempt }] }),
+                    )]
+                };
+                for (method, params) in calls {
+                    seq += 1;
+                    let reply =
+                        engine.call(&format!("stage-{seq}"), method, &params, &mut |_| None);
+                    assert!(reply.get("result").is_some(), "{method}: {reply}");
+                }
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_hook.handle") => {
+                if message["params"]["attempt"].as_u64() == Some(1) {
+                    send_hook_failed(engine, &message["id"], "rollback me");
+                } else {
+                    send_reply(engine, &message["id"], &json!({}));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A `before_record_commit` Hook that raises fails with `hook_failed` (not
@@ -1716,163 +1909,13 @@ fn a_failed_before_record_commit_hook_rolls_back_staged_writes_and_respects_hand
     let target_url = proving_ground.url(HOST, PATH);
     let discarded_url = proving_ground.url(HOST, "/catalog/2");
 
-    // 1. Default (`crawl.retry.handler_failed = false`): hook failure is not retried.
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": "start-no-retry",
-        "method": "crawl.start",
-        "params": {
-            "run_id": "hook-fail-no-retry",
-            "datasets": [{ "name": "default" }],
-            "seeds": [{ "url": target_url, "label": "listing" }],
-            "labels": { "listing": {} },
-            "settings": hook_settings(&proving_ground, "http", &json!({})),
-            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
-        },
-    }));
-    loop {
-        let message = engine
-            .next()
-            .expect("the engine closed before the Run ended");
-        if message["id"] == json!("start-no-retry") {
-            assert!(message.get("result").is_some(), "{message}");
-            break;
-        }
-        match message["method"].as_str() {
-            Some("crawl_request.handle") => {
-                send_reply(
-                    &mut engine,
-                    &message["id"],
-                    &json!({ "records": [{ "attempt": 1 }] }),
-                );
-            }
-            Some("crawl_hook.handle") => {
-                engine.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": message["id"],
-                    "error": {
-                        "code": -32000,
-                        "message": "hook raised",
-                        "data": {
-                            "code": "hook_failed",
-                            "group": "handler",
-                            "retryable": true,
-                            "exception_type": "TypeError",
-                            "exception_message": "no price",
-                        },
-                    },
-                }));
-            }
-            _ => {}
-        }
-    }
-    let no_retry_outcomes = outcomes(&mut engine, "hook-fail-no-retry");
-    assert_eq!(
-        no_retry_outcomes,
-        vec![(target_url.clone(), json!("failed"), json!("hook_failed"))]
-    );
-
-    // 2. With `crawl.retry.handler_failed = true`: attempt 1 stages push/enqueue/KV
-    //    then hook fails -> all rolled back; attempt 2 commits only its own record.
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": "start-rollback",
-        "method": "crawl.start",
-        "params": {
-            "run_id": "hook-fail-rollback",
-            "datasets": [{ "name": "default" }],
-            "seeds": [{ "url": target_url, "label": "listing" }],
-            "labels": {
-                "listing": {
-                    "settings": { "crawl": { "retry": { "handler_failed": true } } }
-                }
-            },
-            "settings": hook_settings(&proving_ground, "http", &json!({})),
-            "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
-        },
-    }));
-    let mut seq = 0u32;
-    loop {
-        let message = engine
-            .next()
-            .expect("the engine closed before the Run ended");
-        if message["id"] == json!("start-rollback") {
-            assert!(message.get("result").is_some(), "{message}");
-            break;
-        }
-        match message["method"].as_str() {
-            Some("crawl_request.handle") => {
-                let attempt = message["params"]["attempt"].as_u64().unwrap();
-                if attempt == 1 {
-                    let run_id = &message["params"]["run_id"];
-                    let req_id = &message["params"]["crawl_request"]["id"];
-                    let epoch = &message["params"]["lease_epoch"];
-                    for (method, params) in [
-                        (
-                            "crawl_request.push",
-                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "dataset": "default", "records": [{ "pushed": 1 }] }),
-                        ),
-                        (
-                            "crawl_request.enqueue",
-                            json!({ "run_id": run_id, "crawl_request_id": req_id, "lease_epoch": epoch, "url": discarded_url, "label": "listing" }),
-                        ),
-                        (
-                            "key_value_store.set",
-                            json!({ "run_id": run_id, "key": "discarded", "value": 1, "attempt": { "crawl_request_id": req_id, "lease_epoch": epoch } }),
-                        ),
-                    ] {
-                        seq += 1;
-                        let reply =
-                            engine.call(&format!("stage-{seq}"), method, &params, &mut |_| None);
-                        assert!(reply.get("result").is_some(), "{method}: {reply}");
-                    }
-                    send_reply(
-                        &mut engine,
-                        &message["id"],
-                        &json!({ "records": [{ "attempt": 1 }] }),
-                    );
-                } else {
-                    send_reply(
-                        &mut engine,
-                        &message["id"],
-                        &json!({ "records": [{ "attempt": attempt }] }),
-                    );
-                }
-            }
-            Some("crawl_hook.handle") => {
-                let attempt = message["params"]["attempt"].as_u64().unwrap();
-                if attempt == 1 {
-                    engine.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": message["id"],
-                        "error": {
-                            "code": -32000,
-                            "message": "hook raised",
-                            "data": {
-                                "code": "hook_failed",
-                                "group": "handler",
-                                "retryable": true,
-                                "exception_type": "TypeError",
-                                "exception_message": "rollback me",
-                            },
-                        },
-                    }));
-                } else {
-                    send_reply(
-                        &mut engine,
-                        &message["id"],
-                        &json!({ "records": [{ "attempt": 2 }] }),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
+    drive_hook_fail_no_retry(&mut engine, &proving_ground, &target_url);
+    drive_hook_fail_with_rollback(&mut engine, &proving_ground, &target_url, &discarded_url);
 
     let rollback_outcomes = outcomes(&mut engine, "hook-fail-rollback");
     let dataset = engine.call(
         "read-ds",
-        "dataset.read",
+        "dataset.page",
         &json!({ "run_id": "hook-fail-rollback", "dataset": "default" }),
         &mut |_| None,
     );
@@ -1883,17 +1926,19 @@ fn a_failed_before_record_commit_hook_rolls_back_staged_writes_and_respects_hand
         &mut |_| None,
     );
     let (_, stderr) = engine.finish_with_stderr();
+    let values: Vec<Value> = dataset["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{dataset}\n{stderr}"))
+        .iter()
+        .map(|row| row["value"].clone())
+        .collect();
 
     assert_eq!(
-        (
-            rollback_outcomes,
-            dataset["result"]["items"].clone(),
-            kv["result"]["found"].clone(),
-        ),
+        (rollback_outcomes, values, kv["result"]["value"].clone()),
         (
             vec![(target_url, json!("succeeded"), Value::Null)],
-            json!([{ "attempt": 2 }]),
-            json!(false),
+            vec![json!({ "attempt": 2 })],
+            Value::Null,
         ),
         "{stderr}"
     );

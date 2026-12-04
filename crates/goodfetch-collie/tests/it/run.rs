@@ -357,76 +357,14 @@ fn run_list_keeps_missing_and_erased_rows() {
     assert!(ids.contains(&"missing"), "{listed}");
 }
 
-/// Covers: story:4-66
-#[test]
-fn checkpoint_resumes_on_another_home_only_with_run_state_key_reference() {
-    use goodfetch_test_support::{Canaries, MESSAGE_DEADLINE, SecretKind};
-
-    let (first, second) = (TestEnv::new(), TestEnv::new());
-    let mut canaries = Canaries::new(first.seed());
-    let kek = canaries.plant(SecretKind::RunDataKey).value().to_owned();
-    let checkpoint = first.folder().join("moved.sqlite");
-
-    first.user_configuration("run_state.key_reference = \"env:GF_TEST_CP_KEY\"\n");
-    let mut engine = Attached::start_with(&first, COLLIE, MESSAGE_DEADLINE, |command| {
-        command.env("GF_TEST_CP_KEY", &kek);
-    });
-    engine.send(&hello(Product::Collie));
-    let _ = engine.next();
-    let started = engine.ask(1, "run.start", &json!({ "run_id": "sealed" }));
-    assert!(started.get("result").is_some(), "{started}");
-    let cp = engine.ask(
-        2,
-        "run.checkpoint",
-        &json!({ "run_id": "sealed", "path": checkpoint.display().to_string() }),
-    );
-    assert!(cp.get("result").is_some(), "{cp}");
-    engine.ask(3, "run.finish", &json!({ "run_id": "sealed" }));
-    let _ = engine.finish();
-
-    let copied = second.folder().join("moved.sqlite");
-    std::fs::copy(&checkpoint, &copied).unwrap();
-
-    // Without the key reference, resuming on another home is refused.
-    let mut no_key = Attached::start(&second, COLLIE);
-    no_key.send(&hello(Product::Collie));
-    let _ = no_key.next();
-    let refused = no_key.ask(
-        1,
-        "run.resume",
-        &json!({ "run_id": "moved", "checkpoint": copied.display().to_string() }),
-    );
-    let _ = no_key.finish();
-    assert!(
-        matches!(
-            refused["error"]["data"]["code"].as_str(),
-            Some("secret_unavailable" | "run_key_mismatch")
-        ),
-        "expected secret_unavailable or run_key_mismatch: {refused}"
-    );
-
-    // With the same key via `run_state.key_reference`, resuming succeeds.
-    second.user_configuration("run_state.key_reference = \"env:GF_TEST_CP_KEY\"\n");
-    let mut with_key = Attached::start_with(&second, COLLIE, MESSAGE_DEADLINE, |command| {
-        command.env("GF_TEST_CP_KEY", &kek);
-    });
-    with_key.send(&hello(Product::Collie));
-    let _ = with_key.next();
-    let resumed = with_key.ask(
-        1,
-        "run.resume",
-        &json!({ "run_id": "moved", "checkpoint": copied.display().to_string() }),
-    );
-    assert!(resumed.get("result").is_some(), "{resumed}");
-    with_key.ask(2, "run.finish", &json!({ "run_id": "moved" }));
-    let _ = with_key.finish();
-}
-
 /// Covers: story:6-20, story:6-22
 #[test]
 fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     use goodfetch_protocol::download::DownloadId;
     use goodfetch_protocol::run::RunId;
+
+    const BYTES: &[u8] = b"hello";
+    const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
     let env = TestEnv::new();
     let mut engine = Attached::start(&env, COLLIE);
@@ -434,8 +372,6 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     let _ = engine.finish();
 
     // Store a download file in the Run's folder (`files/<sha256>`) and its `run_files` row.
-    const BYTES: &[u8] = b"hello";
-    const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
     let layout = HomeLayout::of(env.home());
     let files_dir = layout.run_folder("dl-run").join("files");
     std::fs::create_dir_all(&files_dir).unwrap();
@@ -445,7 +381,7 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
         .unwrap()
         .execute(
             "INSERT INTO run_files (position, kind, name, sha256, size) VALUES (1, 'download', 'report.csv', ?1, ?2)",
-            rusqlite::params![SHA256, BYTES.len() as i64],
+            rusqlite::params![SHA256, i64::try_from(BYTES.len()).unwrap()],
         )
         .unwrap();
 

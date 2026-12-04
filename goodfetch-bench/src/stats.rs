@@ -798,7 +798,12 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
     }
 
     let mean = total_rank / 2.0;
-    let var = (n * (n + 1) * (2 * n + 1)) as f64 / 24.0;
+    // Exact tie-corrected variance: sum(R_i^2) / 4 = n(n+1)(2n+1)/24 - sum(t_k^3 - t_k)/48.
+    // Using the sum of squared averaged ranks also avoids usize overflow on large n.
+    let var = ranks.iter().map(|r| r * r).sum::<f64>() * 0.25;
+    if var <= 0.0 {
+        return Some(1.0);
+    }
     let z = ((w_obs - mean).abs() - 0.5).max(0.0) / var.sqrt();
     Some(erfc_approx(z / std::f64::consts::SQRT_2).clamp(0.0, 1.0))
 }
@@ -972,4 +977,433 @@ fn erfc_approx(x: f64) -> f64 {
                 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
     let r = poly * (-z * z).exp();
     if x >= 0.0 { r } else { 2.0 - r }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::competitor::LifecycleKind;
+    use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
+    use crate::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+
+    fn make_single_task_block(
+        family: &str,
+        arm: &str,
+        block: u32,
+        throughput: f64,
+    ) -> Layer3TrialRecord {
+        let verified = 1_000_u32;
+        let window_ms = (f64::from(verified) / throughput) * 1_000.0;
+        let verified = u64::from(verified);
+        Layer3TrialRecord {
+            schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "stats-unit".to_owned(),
+                product_version: "0.0.0".to_owned(),
+                commit: "test".to_owned(),
+                run_id: "run-0".to_owned(),
+                host_id: "host-0".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                block,
+                task: "t0".to_owned(),
+                arm: arm.to_owned(),
+                attempt_id: format!("{family}-{arm}-b{block}"),
+            },
+            family: family.to_owned(),
+            product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            window_ms,
+            wall_ms: window_ms,
+            verified_results: verified,
+            false_success_count: 0,
+            same_work_ok: true,
+            oracle_ok: true,
+            timed_out: false,
+            failed_reason: None,
+            usage: ProcessTreeUsage {
+                cpu: CpuUsage {
+                    user_seconds: 0.1,
+                    system_seconds: 0.05,
+                },
+                peak_memory_bytes: 32 * 1024 * 1024,
+                ram_gb_seconds: 0.032,
+                memory_samples: 4,
+                memory_breakdown: MemoryBreakdown::default(),
+                processes_observed: 1,
+                wall_seconds: window_ms / 1_000.0,
+            },
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+        }
+    }
+
+    fn make_testable_comparison(
+        family: &str,
+        raw_p: f64,
+        ci_lo: f64,
+        ci_hi: f64,
+    ) -> StandingComparison {
+        StandingComparison {
+            campaign: "stats-unit".to_owned(),
+            family: family.to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 4,
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "spider".to_owned(),
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            blocks_total: 10,
+            candidate_blocks_ok: 10,
+            rival_blocks_ok: 10,
+            candidate_completion_rate: 1.0,
+            rival_completion_rate: 1.0,
+            effect_ratio_geomean: Some(ci_lo.exp()),
+            candidate_absolute: Some(120.0),
+            rival_absolute: Some(100.0),
+            ci95_log_low: Some(ci_lo),
+            ci95_log_high: Some(ci_hi),
+            tost90_log_low: Some(ci_lo),
+            tost90_log_high: Some(ci_hi),
+            hodges_lehmann_log_ratio: Some(f64::midpoint(ci_lo, ci_hi)),
+            wilcoxon_p_value: Some(raw_p),
+            raw_p_value: Some(raw_p),
+            adjusted_p_value: None,
+            rope_delta: 0.05,
+            verdict: StandingVerdict::Inconclusive,
+            reason: String::new(),
+            invalidation: InvalidationState::Valid,
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "53-bit uniform mantissa conversion is exact in f64"
+    )]
+    fn next_unit_open(rng: &mut ChaCha20Rng) -> f64 {
+        let bits = (rng.next_u64() >> 11).max(1);
+        bits as f64 / ((1_u64 << 53) as f64)
+    }
+
+    fn next_standard_normal(rng: &mut ChaCha20Rng) -> f64 {
+        let u1 = next_unit_open(rng);
+        let u2 = next_unit_open(rng);
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+
+    #[test]
+    fn wilcoxon_signed_rank_matches_exact_and_tie_corrected_oracles() {
+        // All-zero differences -> p = 1.0.
+        assert_eq!(exact_wilcoxon_signed_rank_p(&[0.0, 0.0, 0.0]), Some(1.0));
+
+        // Case 1: n = 10, no ties (exact enumeration: 2 * 3 / 1024 = 0.005859375).
+        let c1 = [1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let p1 = exact_wilcoxon_signed_rank_p(&c1).expect("p1");
+        assert!(
+            (p1 - 0.005_859_375).abs() < 1e-12,
+            "n=10 no-ties exact oracle mismatch: got {p1}"
+        );
+
+        // Case 2: n = 8 nonzero + 2 zeros + ties (exact enumeration: 2 * 3 / 256 = 0.0234375).
+        let c2 = [0.0, 1.0, -1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 0.0, 5.0];
+        let p2 = exact_wilcoxon_signed_rank_p(&c2).expect("p2");
+        assert!(
+            (p2 - 0.023_437_5).abs() < 1e-12,
+            "n=8 ties+zeros exact oracle mismatch: got {p2}"
+        );
+
+        // Case 3: n = 25, no ties (continuity-corrected normal approx oracle).
+        let c3: Vec<f64> = (1..=25)
+            .map(|i| {
+                if i % 5 == 0 {
+                    -f64::from(i)
+                } else {
+                    f64::from(i)
+                }
+            })
+            .collect();
+        let p3 = exact_wilcoxon_signed_rank_p(&c3).expect("p3");
+        assert!(
+            (p3 - 0.019_237_250_787_199_386).abs() < 1e-5,
+            "n=25 no-ties oracle mismatch: got {p3}"
+        );
+
+        // Case 4: n = 30, heavy ties (3 groups of 10 equal magnitudes).
+        // Exact tie-corrected variance = 2301.875 -> p = 0.01799726
+        // (uncorrected buggy variance = 2363.75 -> p = 0.01956922).
+        let mut c4 = Vec::with_capacity(30);
+        c4.extend(std::iter::repeat_n(1.0, 8));
+        c4.extend(std::iter::repeat_n(-1.0, 2));
+        c4.extend(std::iter::repeat_n(2.0, 8));
+        c4.extend(std::iter::repeat_n(-2.0, 2));
+        c4.extend(std::iter::repeat_n(3.0, 7));
+        c4.extend(std::iter::repeat_n(-3.0, 3));
+        let p4 = exact_wilcoxon_signed_rank_p(&c4).expect("p4");
+        assert!(
+            (p4 - 0.017_997_258_432_721_47).abs() < 1e-5,
+            "n=30 heavy-ties oracle mismatch: got {p4}"
+        );
+
+        // Case 5: n = 24, all magnitudes tied (19 pos, 5 neg).
+        // Exact tie-corrected variance = 937.5 -> p = 0.00449148
+        // (uncorrected buggy variance = 1225.0 -> p = 0.01292917).
+        let mut c5 = Vec::with_capacity(24);
+        c5.extend(std::iter::repeat_n(1.0, 19));
+        c5.extend(std::iter::repeat_n(-1.0, 5));
+        let p5 = exact_wilcoxon_signed_rank_p(&c5).expect("p5");
+        assert!(
+            (p5 - 0.004_491_479_485_477_659).abs() < 1e-5,
+            "n=24 all-tied oracle mismatch: got {p5}"
+        );
+    }
+
+    #[test]
+    fn holm_bonferroni_and_bh_multi_hypothesis_correction_enforce_monotonicity_and_demote_borderline()
+     {
+        // Five concurrent cells (m = 5):
+        // - cell 0: strongly separated (p_raw = 0.001)
+        // - cell 1: borderline (p_raw = 0.014 -> 0.014 * 4 = 0.056 >= 0.05 under Holm)
+        // - cell 2: step-down monotonicity check (p_raw = 0.015 -> 0.015 * 3 = 0.045 < 0.05,
+        //           but Holm running_max MUST clamp it to 0.056 and demote it to Inconclusive!)
+        // - cell 3: borderline (p_raw = 0.030)
+        // - cell 4: null (p_raw = 0.40)
+        let base_cells = vec![
+            make_testable_comparison("f0-strong", 0.001, 0.20, 0.30),
+            make_testable_comparison("f1-borderline", 0.014, 0.10, 0.20),
+            make_testable_comparison("f2-monotonic", 0.015, 0.10, 0.20),
+            make_testable_comparison("f3-weak", 0.030, 0.08, 0.18),
+            make_testable_comparison("f4-null", 0.40, 0.06, 0.14),
+        ];
+
+        // Holm-Bonferroni confirmatory FWER.
+        let mut holm = base_cells.clone();
+        let holm_cfg = PairedStatsConfig::confirmatory("foxhound");
+        apply_multiple_testing_correction(&mut holm, &holm_cfg);
+
+        assert!((holm[0].adjusted_p_value.expect("p0") - 0.005).abs() < 1e-12);
+        assert!((holm[1].adjusted_p_value.expect("p1") - 0.056).abs() < 1e-12);
+        assert!(
+            (holm[2].adjusted_p_value.expect("p2") - 0.056).abs() < 1e-12,
+            "Holm running_max must clamp rank-2 (0.015 * 3 = 0.045) up to 0.056"
+        );
+        assert!((holm[3].adjusted_p_value.expect("p3") - 0.060).abs() < 1e-12);
+        assert!((holm[4].adjusted_p_value.expect("p4") - 0.400).abs() < 1e-12);
+
+        assert_eq!(holm[0].verdict, StandingVerdict::Ahead);
+        assert_eq!(holm[1].verdict, StandingVerdict::Inconclusive);
+        assert_eq!(holm[2].verdict, StandingVerdict::Inconclusive);
+        assert_eq!(holm[3].verdict, StandingVerdict::Inconclusive);
+        assert_eq!(holm[4].verdict, StandingVerdict::Inconclusive);
+
+        // Benjamini-Hochberg exploratory FDR: enforces running_min monotonicity.
+        let mut bh = base_cells;
+        let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
+        bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
+        apply_multiple_testing_correction(&mut bh, &bh_cfg);
+
+        // rank 5: 0.40 * 5/5 = 0.40
+        // rank 4: min(0.40, 0.030 * 5/4 = 0.0375) = 0.0375
+        // rank 3: min(0.0375, 0.015 * 5/3 = 0.025) = 0.025
+        // rank 2: min(0.025, 0.014 * 5/2 = 0.035) = 0.025 (running_min clamp!)
+        // rank 1: min(0.025, 0.001 * 5/1 = 0.005) = 0.005
+        assert!((bh[0].adjusted_p_value.expect("bh0") - 0.005).abs() < 1e-12);
+        assert!(
+            (bh[1].adjusted_p_value.expect("bh1") - 0.025).abs() < 1e-12,
+            "BH running_min must clamp rank-2 (0.035) down to 0.025"
+        );
+        assert!((bh[2].adjusted_p_value.expect("bh2") - 0.025).abs() < 1e-12);
+        assert!((bh[3].adjusted_p_value.expect("bh3") - 0.0375).abs() < 1e-12);
+        assert!((bh[4].adjusted_p_value.expect("bh4") - 0.400).abs() < 1e-12);
+
+        assert_eq!(bh[0].verdict, StandingVerdict::Ahead);
+        assert_eq!(bh[1].verdict, StandingVerdict::Ahead);
+        assert_eq!(bh[2].verdict, StandingVerdict::Ahead);
+        assert_eq!(bh[3].verdict, StandingVerdict::Ahead);
+        assert_eq!(bh[4].verdict, StandingVerdict::Inconclusive);
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Monte Carlo replicate counts are small integers"
+    )]
+    fn monte_carlo_type_i_and_power_calibration_across_noise_distributions() {
+        #[derive(Clone, Copy)]
+        enum NoiseKind {
+            Gaussian,
+            LogNormal,
+            HeavyTailedOutlier,
+        }
+
+        let sample_log_noise = |rng: &mut ChaCha20Rng, kind: NoiseKind| -> f64 {
+            match kind {
+                NoiseKind::Gaussian => 0.04 * next_standard_normal(rng),
+                NoiseKind::LogNormal => {
+                    // Multiplicative log-normal jitter on both arms.
+                    let a = (0.06 * next_standard_normal(rng)).exp();
+                    let b = (0.06 * next_standard_normal(rng)).exp();
+                    (a / b).ln()
+                }
+                NoiseKind::HeavyTailedOutlier => {
+                    // 90% tight Gaussian + 10% heavy outlier shock.
+                    let u = next_unit_open(rng);
+                    if u < 0.10 {
+                        0.22 * next_standard_normal(rng)
+                    } else {
+                        0.03 * next_standard_normal(rng)
+                    }
+                }
+            }
+        };
+
+        let replicates = 150_usize;
+        let blocks = 12_u32;
+        let shift_15pct = 1.15_f64.ln();
+        let mut cfg = PairedStatsConfig::confirmatory("foxhound");
+        cfg.bootstrap_resamples = 200;
+
+        for (kind, label, min_power) in [
+            (NoiseKind::Gaussian, "gaussian", 0.90),
+            (NoiseKind::LogNormal, "log_normal", 0.85),
+            (NoiseKind::HeavyTailedOutlier, "heavy_tailed", 0.70),
+        ] {
+            let mut rng = ChaCha20Rng::seed_from_u64(0x53_B4_C0_DE_u64 ^ (label.len() as u64));
+            let mut h0_false_positives = 0_usize;
+            let mut h0_wilcoxon_fp = 0_usize;
+            let mut h1_detections = 0_usize;
+
+            for _ in 0..replicates {
+                // H0: identical arms (true log-ratio = 0.0).
+                let mut h0_rows = Vec::with_capacity((blocks as usize) * 2);
+                for b in 0..blocks {
+                    let lr = sample_log_noise(&mut rng, kind);
+                    let rival_tp = 100.0;
+                    let cand_tp = rival_tp * lr.exp();
+                    h0_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
+                    h0_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
+                }
+                let h0_res = compare_paired_blocks(&h0_rows, &cfg);
+                assert_eq!(h0_res.len(), 1);
+                if matches!(
+                    h0_res[0].verdict,
+                    StandingVerdict::Ahead | StandingVerdict::Behind
+                ) {
+                    h0_false_positives += 1;
+                }
+                if h0_res[0].wilcoxon_p_value.is_some_and(|p| p < 0.05) {
+                    h0_wilcoxon_fp += 1;
+                }
+
+                // H1: candidate has true +15% speedup (ln(1.15) ≈ 0.1398 > ROPE 0.05).
+                let mut h1_rows = Vec::with_capacity((blocks as usize) * 2);
+                for b in 0..blocks {
+                    let lr = shift_15pct + sample_log_noise(&mut rng, kind);
+                    let rival_tp = 100.0;
+                    let cand_tp = rival_tp * lr.exp();
+                    h1_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
+                    h1_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
+                }
+                let h1_res = compare_paired_blocks(&h1_rows, &cfg);
+                assert_eq!(h1_res.len(), 1);
+                if h1_res[0].verdict == StandingVerdict::Ahead {
+                    h1_detections += 1;
+                }
+            }
+
+            let fpr = h0_false_positives as f64 / replicates as f64;
+            let wilcoxon_fpr = h0_wilcoxon_fp as f64 / replicates as f64;
+            let power = h1_detections as f64 / replicates as f64;
+
+            assert!(
+                fpr <= 0.05,
+                "{label}: Standing FPR under H0 exceeded 0.05: {fpr:.3} ({h0_false_positives}/{replicates})"
+            );
+            assert!(
+                wilcoxon_fpr <= 0.08,
+                "{label}: Wilcoxon FPR under H0 drifted above 0.08: {wilcoxon_fpr:.3} ({h0_wilcoxon_fp}/{replicates})"
+            );
+            assert!(
+                power >= min_power,
+                "{label}: Power for +15% shift fell below {min_power:.2}: {power:.3} ({h1_detections}/{replicates})"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(goodfetch_test_support::proptest_config())]
+
+        #[test]
+        fn statistical_invariants_antisymmetry_scale_invariance_and_bounds(
+            pairs in prop::collection::vec((1.0_f64..10_000.0_f64, 1.0_f64..10_000.0_f64), 5..=24),
+            scale in 0.01_f64..1_000.0_f64,
+        ) {
+            let diffs_ab: Vec<f64> = pairs.iter().map(|&(a, b)| (a / b).ln()).collect();
+            let diffs_ba: Vec<f64> = pairs.iter().map(|&(a, b)| (b / a).ln()).collect();
+            let diffs_scaled: Vec<f64> = pairs
+                .iter()
+                .map(|&(a, b)| ((scale * a) / (scale * b)).ln())
+                .collect();
+
+            // 1. Hodges-Lehmann antisymmetry, scale invariance, and range bounds.
+            let hl_ab = paired_hodges_lehmann(&diffs_ab).expect("non-empty hl_ab");
+            let hl_ba = paired_hodges_lehmann(&diffs_ba).expect("non-empty hl_ba");
+            let hl_scaled = paired_hodges_lehmann(&diffs_scaled).expect("non-empty hl_scaled");
+            prop_assert!((hl_ab + hl_ba).abs() < 1e-12, "HL antisymmetry violated: {hl_ab} vs {hl_ba}");
+            prop_assert!((hl_ab - hl_scaled).abs() < 1e-11, "HL scale invariance violated: {hl_ab} vs {hl_scaled}");
+            let min_d = diffs_ab.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_d = diffs_ab.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            prop_assert!(hl_ab >= min_d - 1e-12 && hl_ab <= max_d + 1e-12);
+
+            // 2. Wilcoxon signed-rank symmetry, scale invariance, and p in [0, 1].
+            let p_ab = exact_wilcoxon_signed_rank_p(&diffs_ab).expect("p_ab");
+            let p_ba = exact_wilcoxon_signed_rank_p(&diffs_ba).expect("p_ba");
+            let p_scaled = exact_wilcoxon_signed_rank_p(&diffs_scaled).expect("p_scaled");
+            prop_assert!(p_ab.is_finite() && (0.0..=1.0).contains(&p_ab));
+            prop_assert!((p_ab - p_ba).abs() < 1e-12, "Wilcoxon symmetry violated: {p_ab} vs {p_ba}");
+            prop_assert!((p_ab - p_scaled).abs() < 1e-11, "Wilcoxon scale invariance violated: {p_ab} vs {p_scaled}");
+
+            // 3. Hierarchical block bootstrap CI ordering and p-value bounds.
+            let block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> = pairs
+                .iter()
+                .map(|&(a, b)| {
+                    (
+                        BlockArmMetric {
+                            failed: false,
+                            invalidation: InvalidationState::Valid,
+                            task_values: vec![a],
+                            block_value: Some(a),
+                        },
+                        BlockArmMetric {
+                            failed: false,
+                            invalidation: InvalidationState::Valid,
+                            task_values: vec![b],
+                            block_value: Some(b),
+                        },
+                    )
+                })
+                .collect();
+            let boot = hierarchical_block_bootstrap(
+                &block_pairs,
+                &diffs_ab,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                200,
+                42,
+            );
+            prop_assert!(boot.two_sided_p.is_finite() && (0.0..=1.0).contains(&boot.two_sided_p));
+            prop_assert!(boot.ci95_low <= boot.tost90_low + 1e-12);
+            prop_assert!(boot.tost90_low <= boot.tost90_high + 1e-12);
+            prop_assert!(boot.tost90_high <= boot.ci95_high + 1e-12);
+        }
+    }
 }

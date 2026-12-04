@@ -396,4 +396,66 @@ describe("playScript", () => {
 
     expect(played).toThrow(expect.objectContaining({ code: "fixture_invalid" }));
   });
+
+  test("until resolves at once when the predicate already holds", async () => {
+    const played = playScript("self-test/hello-as-collie.json");
+    const client = new TinyClient(played.transport);
+    await client.request("hello", collieHello);
+    await client.next();
+
+    await expect(played.until((messages) => messages.length >= 2)).resolves.toBeUndefined();
+    await client.close();
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+
+  test("until resolves once a later recorded message satisfies the predicate", async () => {
+    const played = playScript("self-test/call-answered.json");
+    const client = new TinyClient(played.transport);
+    let resolved = false;
+    const waited = (async () => {
+      await played.until((messages) => messages.length === 4);
+      resolved = true;
+    })();
+
+    await client.request("hello", collieHello);
+    await client.next();
+    expect(resolved).toBe(false);
+
+    await client.request("engine.info", {});
+    await client.next();
+    await waited;
+    expect(resolved).toBe(true);
+    await client.close();
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+
+  test("until rejects with play_ended when the play ends before the predicate holds", async () => {
+    const played = playScript("self-test/hello-as-collie.json");
+    const client = new TinyClient(played.transport);
+    const waiting = played.until((messages) => messages.length >= 5);
+
+    await client.request("hello", collieHello);
+    await client.next();
+    await client.close();
+
+    await expect(waiting).rejects.toMatchObject({ code: "play_ended" });
+    await expect(played.until((messages) => messages.length >= 5)).rejects.toMatchObject({
+      code: "play_ended",
+    });
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+
+  test("until rejects with the play's error when the play fails before the predicate holds", async () => {
+    const played = playScript("self-test/call-answered.json");
+    const client = new TinyClient(played.transport);
+    const waiting = played.until((messages) => messages.length >= 4);
+
+    const sent = client.request("hello", { ...collieHello, needs: "foxhound" });
+
+    await expect(sent).rejects.toMatchObject({ code: "unexpected_message" });
+    await expect(waiting).rejects.toMatchObject({ code: "unexpected_message" });
+    await expect(played.until((messages) => messages.length >= 4)).rejects.toMatchObject({
+      code: "unexpected_message",
+    });
+  });
 });

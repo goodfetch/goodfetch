@@ -1866,6 +1866,9 @@ pub struct Runs {
     registry: Arc<TaskOwner>,
     /// How many Runs are live, as the registry last said.
     live: watch::Receiver<usize>,
+    /// Becomes `true` once the registry finishes its startup writes
+    /// (`write_managed`) and dead-run Slice reclaim.
+    startup_done: watch::Receiver<bool>,
 }
 
 /// The composition's Clean-up rules, and the engine's Product version, the
@@ -2227,6 +2230,7 @@ impl Runs {
     ) -> Self {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (live_count, live) = watch::channel(0);
+        let (startup_done_tx, startup_done) = watch::channel(false);
         let readers = Arc::clone(setup.engine.owner());
         let limits = Limits {
             owner: Arc::clone(&readers),
@@ -2252,6 +2256,7 @@ impl Runs {
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
+            startup_done,
         };
         let mut politeness_options = setup.politeness.clone();
         if politeness_options.metrics.is_none() {
@@ -2294,7 +2299,8 @@ impl Runs {
             unrecorded_redone: BTreeMap::new(),
             memory_stop: MemoryStop::Idle,
         };
-        runs.registry.spawn(registry.run(mailbox, startup));
+        runs.registry
+            .spawn(registry.run(mailbox, startup, startup_done_tx));
         // `owner`'s stop waits for the registry, as for one of its tasks,
         // while the registry's panic is told on an owner of its own.
         let registry = Arc::clone(&runs.registry);
@@ -2304,6 +2310,14 @@ impl Runs {
 
     fn downgrade(&self) -> mpsc::WeakSender<Command> {
         self.commands.downgrade()
+    }
+
+    /// Waits until the engine's startup writes (managed Operator policy
+    /// install Limits and dead-run Slice reclaim) have finished, or until the
+    /// registry stops before completing them.
+    pub(crate) async fn wait_startup(&self) {
+        let mut done = self.startup_done.clone();
+        let _ = done.wait_for(|&ready| ready).await;
     }
 
     /// The runtime's counted-work tracker, which what a start does before its
@@ -4757,6 +4771,7 @@ impl Registry {
         mut self,
         mut mailbox: mpsc::Receiver<Command>,
         startup: Pin<Box<dyn Future<Output = ()> + Send>>,
+        startup_done: watch::Sender<bool>,
     ) {
         // No command is answered before the reclaim ends, so a Run starts
         // on a ledger holding its major's managed Limits and rid of dead
@@ -4764,6 +4779,7 @@ impl Registry {
         // writes are done.
         startup.await;
         self.reclaim().await;
+        let _ = startup_done.send(true);
         self.rebuild_orphaned_rows().await;
         self.follow_governor();
         let mut queues = Queues::new();

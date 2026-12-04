@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{Ending, PageLife, SessionLife};
-use crate::errors::{network_error, page_panicked, renderer_crashed};
+use crate::errors::{network_error, page_closed, page_panicked, renderer_crashed};
 use crate::sessions::lifecycle::{
     Attributes, Owner, PageEffect, PageEvent, PageState, SessionEffect, SessionEvent, SessionState,
     Source,
@@ -422,6 +422,34 @@ impl LeaseCheck for Holds {
     renderer_crashed(),
     Ending::Destroyed,
     ("call_cancelled", json!({ "by": "browser", "closed": "page" }))
+)]
+#[case::an_owner_closed_racing_a_run_limit_stop(
+    page_closed(&PageId("page-1".to_owned())),
+    Ending::RunStopped(goodfetch_engine::run::limit_reached(
+        &goodfetch_protocol::run::ReachedLimit {
+            scope: goodfetch_protocol::run::LimitScope {
+                kind: "install".to_owned(),
+                id: String::new(),
+            },
+            usage_kind: "proxy_bytes".to_owned(),
+            currency: Some("USD".to_owned()),
+            period: None,
+            resets_at: None,
+        },
+    )),
+    (
+        "limit_reached",
+        json!({
+            "scope": { "kind": "install", "id": "" },
+            "usage_kind": "proxy_bytes",
+            "currency": "USD",
+        }),
+    )
+)]
+#[case::an_owner_closed_racing_a_program_page_close(
+    page_closed(&PageId("page-1".to_owned())),
+    Ending::Closed(ClosedValue::Page),
+    ("call_cancelled", json!({ "by": "program", "closed": "page" }))
 )]
 fn a_call_that_failed_as_its_page_went_raises_what_ended_the_page(
     #[case] failure: CallError,

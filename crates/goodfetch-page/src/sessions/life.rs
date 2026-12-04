@@ -535,9 +535,11 @@ impl PageLife {
     }
 
     /// The code a call that failed with `error` raises: what ended its page,
-    /// when the failure was the page going and its end is known in time.
+    /// when the failure was the page going (`page_crashed` from the driver, or
+    /// `closed` when the page's owner stopped concurrently with the page's
+    /// ending) and its end is known in time.
     async fn settled(&self, error: CallError) -> CallError {
-        if error.code() != PAGE_CRASHED.name {
+        if error.code() != PAGE_CRASHED.name && error.code() != CLOSED.name {
             return error;
         }
         self.ending_or(error).await

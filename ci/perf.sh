@@ -132,7 +132,7 @@ command -v gungraun-runner >/dev/null 2>&1 || skip "just perf" "gungraun-runner 
 
 if [[ $all_targets == yes ]]; then
   targets=$(cargo metadata --format-version 1 --no-deps \
-    | jq -r '[.packages[] | .name as $p | .targets[] | select(.kind | index("bench")) | "\($p)/\(.name)"] | sort | join(",")')
+    | jq -r '[.packages[] | .name as $p | .targets[] | select(.kind | index("bench")) | "\($p)/\(.name)"] | sort | join(" ")')
 else
   selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
   targets=$(output_value bench-targets "$selection")

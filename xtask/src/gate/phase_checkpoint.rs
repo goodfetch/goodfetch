@@ -62,6 +62,7 @@ pub(crate) enum CheckpointPhase {
     CountsDeep,
     Perf,
     DaemonSoak,
+    #[value(name = "fuzz-32")]
     Fuzz32,
     SwarmDstProptest,
     ConstrainedShuffled,
@@ -1017,6 +1018,9 @@ mod tests {
             "constrained-shuffled",
         ] {
             assert_eq!(CheckpointPhase::parse(allowed).unwrap().as_str(), allowed);
+            let parsed_cli: CheckpointPhase = clap::ValueEnum::from_str(allowed, false)
+                .unwrap_or_else(|e| panic!("clap ValueEnum rejected {allowed:?}: {e}"));
+            assert_eq!(parsed_cli.as_str(), allowed);
         }
     }
 }

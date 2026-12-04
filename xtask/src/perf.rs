@@ -78,8 +78,8 @@ pub(crate) enum Command {
         /// pull-request tier, the group's base in the merge queue.
         #[arg(long)]
         base: String,
-        /// `<crate>/<bench target>`s, separated by spaces, as `xtask
-        /// affected` prints them in `bench-targets`.
+        /// `<crate>/<bench target>`s, separated by spaces or commas, as
+        /// `xtask affected` prints them in `bench-targets`.
         #[arg(long, default_value = "")]
         bench_targets: String,
         /// Optional gate records directory for `perf.base` walkback to the
@@ -243,10 +243,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             reference_cache,
             host_fingerprint,
         } => {
-            let targets: Vec<String> = bench_targets
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
+            let targets = parse_bench_targets(&bench_targets);
             let fingerprint = host_fingerprint
                 .as_deref()
                 .map(serde_json::from_str)
@@ -580,5 +577,41 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
         | Verdict::Improved
         | Verdict::New
         | Verdict::Accepted => None,
+    }
+}
+
+/// Splits `--bench-targets` on whitespace or commas, dropping empty segments.
+fn parse_bench_targets(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bench_targets;
+
+    #[test]
+    fn parse_bench_targets_splits_whitespace_and_commas() {
+        assert_eq!(
+            parse_bench_targets("goodfetch-collie/startup goodfetch-dataset/heap"),
+            vec!["goodfetch-collie/startup", "goodfetch-dataset/heap"]
+        );
+        assert_eq!(
+            parse_bench_targets(
+                "goodfetch-collie/startup,goodfetch-dataset/heap,goodfetch-page/instructions"
+            ),
+            vec![
+                "goodfetch-collie/startup",
+                "goodfetch-dataset/heap",
+                "goodfetch-page/instructions",
+            ]
+        );
+        assert_eq!(
+            parse_bench_targets("  goodfetch-collie/startup,  goodfetch-dataset/heap , "),
+            vec!["goodfetch-collie/startup", "goodfetch-dataset/heap"]
+        );
+        assert_eq!(parse_bench_targets("  ,  "), Vec::<String>::new());
     }
 }

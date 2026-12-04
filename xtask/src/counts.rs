@@ -31,16 +31,23 @@
 //! hold them to the register; the rows' table is most of its length.
 #![expect(
     clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+    reason = "xtask is synchronous; the blocking-fs, process, thread and env bans target async crates (STYLE.md)"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "xtask is a synchronous CLI tool outside loom-tested async crates (ADR 0060)"
 )]
 
 mod strace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
@@ -150,6 +157,9 @@ const CALLGRIND_NAMES_VARIABLE: &str = "GOODFETCH_CALLGRIND_NAMES";
 /// The folder, in the workspace's target folder, that the build setting
 /// [`CALLGRIND_NAMES_VARIABLE`] builds in, named after the `cfg`.
 const CALLGRIND_NAMES_FOLDER: &str = "goodfetch_callgrind_names";
+
+/// Sentinel prefix distinguishing sibling cancellation from a root build error.
+const CANCELLED_PREFIX: &str = "cancelled after sibling build failure: ";
 
 /// One counted row of the register.
 struct Row {
@@ -1587,7 +1597,7 @@ enum BuildProfile {
     BenchCallgrindNames,
 }
 
-#[derive(clap::Args)]
+#[derive(Default, clap::Args)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "clap CLI boolean flags (--fast, --deep, --valgrind, --strace, --prove) resolved into RunMode"
@@ -1849,6 +1859,46 @@ fn select_rows<'a>(
 struct ExecutableKey {
     family: &'static str,
     valgrind_example: bool,
+}
+
+/// Pure build plan for `Arguments::executables`: pre-supplied `--executable`
+/// overrides, `Dev` examples, Build 1 (`BenchCallgrindNames`), Build 2
+/// (unified `--profile bench` batch), and post-Build-2 merged Valgrind
+/// benchmark `--no-run` prebuilds.
+#[derive(Default)]
+struct BuildPlan {
+    supplied: BTreeMap<ExecutableKey, PathBuf>,
+    dev_families: Vec<&'static Family>,
+    valgrind_example_families: Vec<&'static Family>,
+    bench_families: Vec<&'static Family>,
+    valgrind_bench_prebuilds: Vec<(&'static Family, Vec<&'static str>)>,
+}
+
+/// Splits the available Cargo job budget evenly across Build 1 and Build 2 when
+/// both run concurrently so two Cargo invocations never oversubscribe granted
+/// cores (for example Lane M's 8 cores -> 4 jobs each).
+fn parallel_cargo_build_jobs(
+    cargo_build_jobs_env: Option<&str>,
+    gate_cores: Option<usize>,
+    available_parallelism: usize,
+) -> usize {
+    let parsed_env = cargo_build_jobs_env
+        .map(str::trim)
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|&jobs| jobs > 0);
+    let total = match (parsed_env, gate_cores) {
+        (Some(env_jobs), Some(cores)) => env_jobs.min(cores),
+        (Some(env_jobs), None) => env_jobs,
+        (None, Some(cores)) => cores,
+        (None, None) => available_parallelism.max(1),
+    };
+    (total / 2).max(1)
+}
+
+fn concurrent_cargo_build_jobs(environment: &Environment) -> usize {
+    let env_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+    let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    parallel_cargo_build_jobs(env_jobs.as_deref(), environment.gate_cores, available)
 }
 
 fn run_selected_rows(
@@ -2128,6 +2178,70 @@ fn valgrind_cells(
         .collect())
 }
 
+/// The merged `cargo bench --no-run` command that prebuilds all selected
+/// Valgrind bench `targets` for `family` in one Cargo invocation after Build 2,
+/// using the exact same package selection (`family.package` +
+/// [`BENCH_FEATURE_UNIFIER_PACKAGE`]) and `bench` profile (`codegen-units = 1`,
+/// `lto = "thin"`) as [`valgrind_bench_command`].
+fn valgrind_bench_prebuild_command(
+    family: &Family,
+    targets: &[&str],
+    root: &Path,
+    cargo: &OsStr,
+) -> Command {
+    let mut command = crate::child_cargo::command(cargo);
+    command.args([
+        "bench",
+        "--locked",
+        "--package",
+        family.package,
+        "--package",
+        BENCH_FEATURE_UNIFIER_PACKAGE,
+    ]);
+    for target in targets {
+        command.args(["--bench", target]);
+    }
+    command
+        .arg("--no-run")
+        .current_dir(root)
+        // Its rows are read in the build `just perf` measures, with the
+        // wire's functions inlined, whatever the shell exports.
+        .env_remove(CALLGRIND_NAMES_VARIABLE)
+        .stderr(Stdio::inherit());
+    command
+}
+
+/// Prebuilds all selected Valgrind bench `targets` for `family` in one merged
+/// `cargo bench --no-run` invocation before Valgrind measurements start, so
+/// `heap` and `instructions` compile and thin-LTO-link in parallel instead of
+/// sequentially inside [`valgrind_cells`].
+fn prebuild_valgrind_benches(
+    family: &Family,
+    targets: &[&str],
+    environment: &Environment,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let label = targets.join(", ");
+    let status =
+        valgrind_bench_prebuild_command(family, targets, &environment.root, &environment.cargo)
+            .status()
+            .with_context(|| {
+                format!(
+                    "prebuilding {}'s Valgrind benchmarks ({label})",
+                    family.name
+                )
+            })?;
+    if !status.success() {
+        bail!(
+            "prebuilding {}'s Valgrind benchmarks ({label}) failed",
+            family.name
+        );
+    }
+    Ok(())
+}
+
 /// The `cargo bench` command that runs one Valgrind target's benchmark for
 /// `family`, unifying Cargo features with [`BENCH_FEATURE_UNIFIER_PACKAGE`]
 /// so `sccache` shares compiled dependencies with B1/B4's `bench`-profile
@@ -2309,21 +2423,11 @@ impl Arguments {
         }
     }
 
-    /// Each family's executable that this run runs: the one `--executable`
-    /// names, else its built target. In `--deep` (and for `B4`'s Callgrind
-    /// rows), all `BuildProfile::Bench` examples compile together in one
-    /// `cargo build --profile bench` invocation so Cargo unifies features once
-    /// across all families; `E1.handled_page_wire_share` uses
-    /// `BenchCallgrindNames`.
-    fn executables(
-        &self,
-        environment: &Environment,
-        rows: &[&Row],
-        mode: RunMode,
-        register: &QualityRegister,
-    ) -> Result<BTreeMap<ExecutableKey, PathBuf>> {
-        let mut executables = BTreeMap::new();
-        let mut bench_families = Vec::new();
+    /// Pure build plan for this run: pre-supplied `--executable` overrides,
+    /// `Dev` examples, Build 1 (`BenchCallgrindNames`), Build 2 (unified
+    /// `--profile bench`), and post-Build-2 merged Valgrind benchmark prebuilds.
+    fn build_plan(&self, rows: &[&Row], mode: RunMode, register: &QualityRegister) -> BuildPlan {
+        let mut plan = BuildPlan::default();
         for family in &FAMILIES {
             let needs_example = rows
                 .iter()
@@ -2348,51 +2452,159 @@ impl Arguments {
                     .iter()
                     .find(|named| named.family == family.name)
                 {
-                    executables.insert(
+                    plan.supplied.insert(
                         ExecutableKey {
                             family: family.name,
                             valgrind_example: false,
                         },
-                        environment.path(&named.path),
+                        named.path.clone(),
                     );
                 } else if profile == BuildProfile::Bench {
-                    bench_families.push(family);
+                    plan.bench_families.push(family);
                 } else {
-                    let executable = build(family, profile, environment)?;
-                    executables.insert(
-                        ExecutableKey {
-                            family: family.name,
-                            valgrind_example: false,
-                        },
-                        executable,
-                    );
+                    plan.dev_families.push(family);
                 }
             }
             let needs_valgrind_example = rows.iter().any(|row| {
                 row.family == family.name && matches!(row.valgrind, Some(UnderValgrind::Example))
             });
             if needs_valgrind_example {
-                let executable =
-                    self.executable_for(family, BuildProfile::BenchCallgrindNames, environment)?;
-                executables.insert(
-                    ExecutableKey {
-                        family: family.name,
-                        valgrind_example: true,
-                    },
-                    executable,
-                );
+                if let Some(named) = self
+                    .executable
+                    .iter()
+                    .find(|named| named.family == family.name)
+                {
+                    plan.supplied.insert(
+                        ExecutableKey {
+                            family: family.name,
+                            valgrind_example: true,
+                        },
+                        named.path.clone(),
+                    );
+                } else {
+                    plan.valgrind_example_families.push(family);
+                }
+            }
+            if family.valgrind.is_some() {
+                let mut targets: Vec<&'static str> = rows
+                    .iter()
+                    .filter(|row| row.family == family.name)
+                    .filter(|row| self.plant.as_deref().is_none_or(|plant| plant == row.name))
+                    .filter_map(|row| match row.valgrind {
+                        Some(UnderValgrind::Benchmark(figure)) => Some(figure.target),
+                        Some(UnderValgrind::Example) | None => None,
+                    })
+                    .collect();
+                targets.sort_unstable();
+                targets.dedup();
+                if !targets.is_empty() {
+                    plan.valgrind_bench_prebuilds.push((family, targets));
+                }
             }
         }
-        if !bench_families.is_empty() {
-            for (family_name, executable) in build_bench_batch(&bench_families, environment)? {
-                executables.insert(
-                    ExecutableKey {
-                        family: family_name,
-                        valgrind_example: false,
+        plan
+    }
+
+    /// Each family's executable that this run runs: the one `--executable`
+    /// names, else its built target. In `--deep` (and for `B4`'s Callgrind
+    /// rows), Build 1 (`BenchCallgrindNames` for `E1.handled_page_wire_share`
+    /// in `target/goodfetch_callgrind_names`) and Build 2 (the unified
+    /// `cargo build --profile bench` batch across families) run concurrently
+    /// with split `CARGO_BUILD_JOBS` and fail-fast sibling cancellation; after
+    /// they join, any selected `UnderValgrind::Benchmark` targets (such as
+    /// `B3`'s `heap` and `instructions`) prebuild together in one merged
+    /// `cargo bench --no-run` command before Valgrind measurements start.
+    fn executables(
+        &self,
+        environment: &Environment,
+        rows: &[&Row],
+        mode: RunMode,
+        register: &QualityRegister,
+    ) -> Result<BTreeMap<ExecutableKey, PathBuf>> {
+        let plan = self.build_plan(rows, mode, register);
+        let mut executables: BTreeMap<ExecutableKey, PathBuf> = plan
+            .supplied
+            .into_iter()
+            .map(|(key, path)| (key, environment.path(&path)))
+            .collect();
+        for family in &plan.dev_families {
+            let executable = build(family, BuildProfile::Dev, environment)?;
+            executables.insert(
+                ExecutableKey {
+                    family: family.name,
+                    valgrind_example: false,
+                },
+                executable,
+            );
+        }
+        let has_valgrind_examples = !plan.valgrind_example_families.is_empty();
+        let has_bench_batch = !plan.bench_families.is_empty();
+        let (valgrind_built, bench_built) = match (has_valgrind_examples, has_bench_batch) {
+            (true, true) => {
+                let callgrind_names_dir =
+                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                        .join(CALLGRIND_NAMES_FOLDER);
+                let per_build_jobs = Some(concurrent_cargo_build_jobs(environment));
+                run_parallel_builds(
+                    |cancel| {
+                        build_valgrind_examples(
+                            &plan.valgrind_example_families,
+                            &callgrind_names_dir,
+                            per_build_jobs,
+                            environment,
+                            cancel,
+                        )
                     },
-                    executable,
-                );
+                    |cancel| {
+                        build_bench_batch(&plan.bench_families, per_build_jobs, environment, cancel)
+                    },
+                )?
             }
+            (true, false) => {
+                let callgrind_names_dir =
+                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                        .join(CALLGRIND_NAMES_FOLDER);
+                let never_cancel = AtomicBool::new(false);
+                (
+                    build_valgrind_examples(
+                        &plan.valgrind_example_families,
+                        &callgrind_names_dir,
+                        None,
+                        environment,
+                        &never_cancel,
+                    )?,
+                    Vec::new(),
+                )
+            }
+            (false, true) => {
+                let never_cancel = AtomicBool::new(false);
+                (
+                    Vec::new(),
+                    build_bench_batch(&plan.bench_families, None, environment, &never_cancel)?,
+                )
+            }
+            (false, false) => (Vec::new(), Vec::new()),
+        };
+        for (family_name, executable) in valgrind_built {
+            executables.insert(
+                ExecutableKey {
+                    family: family_name,
+                    valgrind_example: true,
+                },
+                executable,
+            );
+        }
+        for (family_name, executable) in bench_built {
+            executables.insert(
+                ExecutableKey {
+                    family: family_name,
+                    valgrind_example: false,
+                },
+                executable,
+            );
+        }
+        for (family, targets) in &plan.valgrind_bench_prebuilds {
+            prebuild_valgrind_benches(family, targets, environment)?;
         }
         Ok(executables)
     }
@@ -2435,6 +2647,179 @@ fn done_though_not_run(row: &NotRunYet, cells: &[Cell]) -> Option<Finding> {
     ))
 }
 
+/// Runs two independent build tasks concurrently with shared fail-fast
+/// cancellation (`cancel`). If either fails, `cancel` is signalled immediately
+/// so the sibling aborts and kills its child process group; when both return
+/// errors, any non-cancellation (root) error takes precedence over a sibling's
+/// cancellation error.
+fn run_parallel_builds<T1, T2, F1, F2>(first: F1, second: F2) -> Result<(T1, T2)>
+where
+    T1: Send,
+    T2: Send,
+    F1: FnOnce(&AtomicBool) -> Result<T1> + Send,
+    F2: FnOnce(&AtomicBool) -> Result<T2> + Send,
+{
+    let cancel = AtomicBool::new(false);
+    let (res1, res2) = std::thread::scope(|scope| {
+        let cancel_ref = &cancel;
+        let first_handle = scope.spawn(move || record_cancel_on_err(cancel_ref, first(cancel_ref)));
+        let second_handle =
+            scope.spawn(move || record_cancel_on_err(cancel_ref, second(cancel_ref)));
+        let first_result = first_handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let second_result = second_handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (first_result, second_result)
+    });
+    match (res1, res2) {
+        (Ok(v1), Ok(v2)) => Ok((v1, v2)),
+        (Err(e1), Ok(_)) => Err(e1),
+        (Ok(_), Err(e2)) => Err(e2),
+        (Err(e1), Err(e2)) => {
+            if is_cancelled_error(&e1) && !is_cancelled_error(&e2) {
+                Err(e2)
+            } else {
+                Err(e1)
+            }
+        }
+    }
+}
+
+fn record_cancel_on_err<T>(cancel: &AtomicBool, result: Result<T>) -> Result<T> {
+    if result.is_err() {
+        cancel.store(true, Ordering::Release);
+    }
+    result
+}
+
+fn is_cancelled_error(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with(CANCELLED_PREFIX)
+}
+
+/// Runs `command`, streaming its stdout on a reader thread while waiting with
+/// fail-fast sibling cancellation (`cancel`). On Unix, each child runs in its
+/// own process group so cancellation kills the entire process tree cleanly.
+fn run_cancellable_stdout(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    what: &str,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("{CANCELLED_PREFIX}{what}");
+    }
+    set_own_process_group(command);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("{what}: starting"))?;
+    let mut stdout = child.stdout.take().expect("invariant: stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let status = match wait_cancellable(&mut child, cancel, what) {
+        Ok(status) => status,
+        Err(err) => {
+            // On Unix, `wait_cancellable` already sent `SIGKILL` to the child's
+            // entire process group so stdout hits EOF immediately and joining
+            // finishes promptly. On non-Unix, a grandchild may still hold the
+            // pipe open after `child.kill()`, so detach the reader to keep
+            // fail-fast cancellation non-blocking.
+            #[cfg(unix)]
+            {
+                let _ = reader.join();
+            }
+            #[cfg(not(unix))]
+            drop(reader);
+            return Err(err);
+        }
+    };
+    let bytes = reader
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .with_context(|| format!("{what}: reading stdout"))?;
+    Ok((status, bytes))
+}
+
+fn wait_cancellable(child: &mut Child, cancel: &AtomicBool, what: &str) -> Result<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_process_group(child);
+                let _ = child.wait();
+                return Err(err).with_context(|| format!("{what}: waiting"));
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            kill_process_group(child);
+            let _ = child.wait();
+            bail!("{CANCELLED_PREFIX}{what}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn set_own_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn set_own_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "terminates the entire child process group created by CommandExt::process_group(0)"
+)]
+fn kill_process_group(child: &mut Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: `pgid > 0` targets a child process group created by this
+        // process via `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// Builds every `BuildProfile::BenchCallgrindNames` family in `families`
+/// inside the pre-resolved `callgrind_names_dir` target directory.
+fn build_valgrind_examples(
+    families: &[&'static Family],
+    callgrind_names_dir: &Path,
+    cargo_build_jobs: Option<usize>,
+    environment: &Environment,
+    cancel: &AtomicBool,
+) -> Result<Vec<(&'static str, PathBuf)>> {
+    let mut results = Vec::with_capacity(families.len());
+    for family in families {
+        let executable = build_cancellable(
+            family,
+            BuildProfile::BenchCallgrindNames,
+            Some(callgrind_names_dir),
+            cargo_build_jobs,
+            environment,
+            cancel,
+        )?;
+        results.push((family.name, executable));
+    }
+    Ok(results)
+}
+
 /// Builds `family`'s target and answers its executable under `profile`.
 fn build(family: &Family, profile: BuildProfile, environment: &Environment) -> Result<PathBuf> {
     let callgrind_names_dir = match profile {
@@ -2444,20 +2829,38 @@ fn build(family: &Family, profile: BuildProfile, environment: &Environment) -> R
         ),
         BuildProfile::Dev | BuildProfile::Bench => None,
     };
-    let output = build_command(
+    let never_cancel = AtomicBool::new(false);
+    build_cancellable(
         family,
         profile,
         callgrind_names_dir.as_deref(),
-        &environment.cargo,
+        None,
+        environment,
+        &never_cancel,
     )
-    .current_dir(&environment.root)
-    .stderr(Stdio::inherit())
-    .output()
-    .with_context(|| format!("building {}'s benchmark", family.name))?;
-    if !output.status.success() {
+}
+
+/// Builds `family`'s target under `profile` with optional `CARGO_BUILD_JOBS`
+/// splitting and fail-fast cancellation.
+fn build_cancellable(
+    family: &Family,
+    profile: BuildProfile,
+    callgrind_names_dir: Option<&Path>,
+    cargo_build_jobs: Option<usize>,
+    environment: &Environment,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let mut command = build_command(family, profile, callgrind_names_dir, &environment.cargo);
+    command.current_dir(&environment.root);
+    if let Some(jobs) = cargo_build_jobs {
+        command.env("CARGO_BUILD_JOBS", jobs.to_string());
+    }
+    let what = format!("building {}'s benchmark", family.name);
+    let (status, stdout) = run_cancellable_stdout(&mut command, cancel, &what)?;
+    if !status.success() {
         bail!("cargo build of {}'s benchmark failed", family.name);
     }
-    let built = crate::child_cargo::messages(&output.stdout)?
+    let built = crate::child_cargo::messages(&stdout)?
         .into_iter()
         .find_map(|message| message.executable)
         .with_context(|| format!("cargo build reported no executable for {}", family.name))?;
@@ -2495,19 +2898,23 @@ fn copy_built_executable(
 /// across all families and links their distinct example targets in parallel.
 fn build_bench_batch(
     families: &[&'static Family],
+    cargo_build_jobs: Option<usize>,
     environment: &Environment,
+    cancel: &AtomicBool,
 ) -> Result<Vec<(&'static str, PathBuf)>> {
     let names: Vec<&str> = families.iter().map(|family| family.name).collect();
     let label = names.join(", ");
-    let output = build_bench_batch_command(families, &environment.cargo)
-        .current_dir(&environment.root)
-        .stderr(Stdio::inherit())
-        .output()
-        .with_context(|| format!("building bench benchmarks ({label})"))?;
-    if !output.status.success() {
+    let mut command = build_bench_batch_command(families, &environment.cargo);
+    command.current_dir(&environment.root);
+    if let Some(jobs) = cargo_build_jobs {
+        command.env("CARGO_BUILD_JOBS", jobs.to_string());
+    }
+    let what = format!("building bench benchmarks ({label})");
+    let (status, stdout) = run_cancellable_stdout(&mut command, cancel, &what)?;
+    if !status.success() {
         bail!("cargo build of bench benchmarks ({label}) failed");
     }
-    let messages = crate::child_cargo::messages(&output.stdout)?;
+    let messages = crate::child_cargo::messages(&stdout)?;
     let mut results = Vec::with_capacity(families.len());
     for family in families {
         let built = messages

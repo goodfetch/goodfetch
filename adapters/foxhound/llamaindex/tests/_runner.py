@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import traceback
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
@@ -318,8 +319,8 @@ def _cmd_unit_batch() -> dict[str, Any]:
         try:
             fn()
             results[key] = {"ok": True}
-        except BaseException as exc:
-            results[key] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        except Exception:
+            results[key] = {"ok": False, "error": traceback.format_exc()}
     return {"ok": True, "results": results}
 
 

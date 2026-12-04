@@ -231,8 +231,8 @@ impl Default for T2SelectionFlags {
             t2_playwright: true,
             pytest_t2_attached: true,
             mcp_conformance_t2: true,
-            t2_docker_sinks: false,
-            rust_browser_canary: false,
+            t2_docker_sinks: true,
+            rust_browser_canary: true,
         }
     }
 }
@@ -1051,8 +1051,12 @@ impl ProcessStepExecutor {
             None,
             log_opt,
         )?;
-        let (status, audit_failed) =
+        let (mut status, audit_failed) =
             self.maybe_run_features_audit(step_name, nextest_status, log_opt)?;
+        let (c4_rc, c4_failed_junits) = self.run_t2_c4_recipes(step_name)?;
+        if c4_rc != 0 && status == 0 {
+            status = c4_rc;
+        }
         let elapsed = start.elapsed().as_secs();
         let ended_epoch = jiff::Timestamp::now().as_second();
         self.emit_line(
@@ -1088,6 +1092,7 @@ impl ProcessStepExecutor {
             audit_failed,
             elapsed,
             docs_site_prebuilt,
+            &c4_failed_junits,
         )
     }
 
@@ -1146,6 +1151,7 @@ impl ProcessStepExecutor {
         audit_failed: bool,
         elapsed: u64,
         docs_site_prebuilt: bool,
+        c4_failed_junits: &[&'static str],
     ) -> Result<RawExecutionResult, FatalGateError> {
         let step_evidence_dirs = vec![ev_dir.to_owned()];
         let raw_exit = status;
@@ -1208,7 +1214,7 @@ impl ProcessStepExecutor {
             compile_failed: false,
             inventory_failed: inv_failed,
         };
-        let evidence = suite_record_evidence(
+        let mut evidence = suite_record_evidence(
             &self.root,
             junit_rel,
             record_status,
@@ -1217,6 +1223,12 @@ impl ProcessStepExecutor {
             halt_kind.is_halted(),
             &step_evidence_dirs,
         );
+        if record_status != RecordStatus::Pass && !faults.audit_failed && !faults.inventory_failed {
+            for c4_junit in c4_failed_junits {
+                evidence.push("--junit".to_owned());
+                evidence.push((*c4_junit).to_owned());
+            }
+        }
         Ok(RawExecutionResult {
             raw_exit_status: raw_exit,
             effective_status,
@@ -1352,6 +1364,10 @@ impl ProcessStepExecutor {
         }
         if !self.t2_flags.t2_playwright {
             playwright.clear();
+        }
+        if !self.t2_flags.mcp_conformance_t2 {
+            vitest.retain(|m| m != "conformance/mcp" && !m.starts_with("conformance/mcp/"));
+            pytest.retain(|m| m != "conformance/mcp/python" && !m.starts_with("conformance/mcp/"));
         }
         NonRustScope::Members {
             vitest,
@@ -2764,19 +2780,16 @@ impl ProcessStepExecutor {
         )
     }
 
-    fn run_t2_triggered_rust_extras(
+    fn run_t2_c4_recipes(
         &self,
         step_name: &str,
-        state: &mut ChunkedSuiteState,
-    ) -> Result<(), FatalGateError> {
+    ) -> Result<(i32, Vec<&'static str>), FatalGateError> {
         if step_name != "t2-suite"
             || self.form != Form::T2
             || self.layer == "release"
-            || state.halt_kind.is_halted()
-            || (state.suite_compile_failed && self.fail_fast)
             || self.interrupted()
         {
-            return Ok(());
+            return Ok((0, Vec::new()));
         }
         let tools_ready = self.root.join("target/test-tools.json").is_file();
         let extra_env: &[(&str, &str)] = if tools_ready {
@@ -2784,33 +2797,67 @@ impl ProcessStepExecutor {
         } else {
             &[]
         };
-        for (enabled, recipe) in [
-            (self.t2_flags.rust_browser_canary, "t2-browser-canary"),
-            (self.t2_flags.t2_docker_sinks, "t2-docker-sinks"),
+        let mut c4_rc = 0;
+        let mut failed_junits = Vec::new();
+        for (enabled, recipe, junit_rel) in [
+            (
+                self.t2_flags.rust_browser_canary,
+                "t2-browser-canary",
+                "target/nextest/browser/junit.xml",
+            ),
+            (
+                self.t2_flags.t2_docker_sinks,
+                "t2-docker-sinks",
+                "target/nextest/container/junit.xml",
+            ),
         ] {
             if !enabled || self.interrupted() {
                 continue;
             }
+            let junit_abs = self.root.join(junit_rel);
+            let _ = std::fs::remove_file(&junit_abs);
             let (rc, _elapsed) =
                 self.run_timed(recipe, None, &[recipe.to_owned()], extra_env, None)?;
             if rc != 0 {
-                if state.raw_overall == 0 {
-                    state.raw_overall = rc;
+                if c4_rc == 0 {
+                    c4_rc = rc;
                 }
-                if state.overall == 0 {
-                    state.overall = rc;
-                }
-                let target = self.root.join("target");
-                let _ = std::fs::create_dir_all(&target);
-                if let Ok(mut file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(target.join("non-junit-failure.txt"))
-                {
-                    let _ = writeln!(file, "{recipe}:{rc}");
+                if rc == 100 && junit_abs.is_file() {
+                    failed_junits.push(junit_rel);
+                } else {
+                    let target = self.root.join("target");
+                    let _ = std::fs::create_dir_all(&target);
+                    if let Ok(mut file) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(target.join("non-junit-failure.txt"))
+                    {
+                        let _ = writeln!(file, "{recipe}:{rc}");
+                    }
                 }
             }
         }
+        Ok((c4_rc, failed_junits))
+    }
+
+    fn run_t2_triggered_rust_extras(
+        &self,
+        step_name: &str,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        if state.halt_kind.is_halted() || (state.suite_compile_failed && self.fail_fast) {
+            return Ok(());
+        }
+        let (c4_rc, failed_junits) = self.run_t2_c4_recipes(step_name)?;
+        if c4_rc != 0 {
+            if state.raw_overall == 0 {
+                state.raw_overall = c4_rc;
+            }
+            if state.overall == 0 {
+                state.overall = c4_rc;
+            }
+        }
+        state.c4_failed_junits.extend(failed_junits);
         Ok(())
     }
 
@@ -3170,6 +3217,16 @@ impl ProcessStepExecutor {
             halted,
             ev_dirs_snapshot,
         );
+        if record_status != RecordStatus::Pass
+            && !faults.audit_failed
+            && !faults.compile_failed
+            && !faults.inventory_failed
+        {
+            for c4_junit in &state.c4_failed_junits {
+                evidence.push("--junit".to_owned());
+                evidence.push((*c4_junit).to_owned());
+            }
+        }
         if !l1_state.reused_ts.is_empty() {
             evidence.extend(l1_state.reused_ts.to_record_args());
         }
@@ -4548,6 +4605,7 @@ struct ChunkedSuiteState {
     doctests_failed: bool,
     retried_subblocks: BTreeSet<String>,
     isolated_retry_budget: Arc<AtomicUsize>,
+    c4_failed_junits: Vec<&'static str>,
 }
 
 impl Default for ChunkedSuiteState {
@@ -4563,6 +4621,7 @@ impl Default for ChunkedSuiteState {
             doctests_failed: false,
             retried_subblocks: BTreeSet::new(),
             isolated_retry_budget: Arc::new(AtomicUsize::new(ISOLATED_RETRY_MAX_NEW_FAILURES)),
+            c4_failed_junits: Vec::new(),
         }
     }
 }
@@ -8478,7 +8537,7 @@ fn open_subblock_session(
     abs_root: &Path,
     run_mode: RunMode,
     plan_header: &PlanHeader,
-    vitest_t2_tags_filter: Option<&str>,
+    t2_flags: &T2SelectionFlags,
 ) -> Result<(crate::environment::GateCacheEnv, Option<SubblockSession>)> {
     let cache_env = crate::environment::GateCacheEnv {
         no_resume: arguments.no_resume || environment.gate_cache.no_resume,
@@ -8507,7 +8566,9 @@ fn open_subblock_session(
         layer: layer_enum,
         policy,
         explicit_order_seed: environment.order_seed.as_deref(),
-        vitest_t2_tags_filter,
+        vitest_t2_tags_filter: t2_flags.vitest_t2_tags_filter.as_deref(),
+        pytest_t2_attached: t2_flags.pytest_t2_attached,
+        mcp_conformance_t2: t2_flags.mcp_conformance_t2,
         docs_samples_expected_products: environment.docs_samples_expected_products.as_deref(),
         ci: environment.ci,
         variables_bytes: environment.variables_bytes,
@@ -8549,7 +8610,7 @@ fn build_process_executor(
         &abs_root,
         run_mode,
         plan_header,
-        t2_flags.vitest_t2_tags_filter.as_deref(),
+        &t2_flags,
     )?;
     Ok(Arc::new(ProcessStepExecutor {
         root: abs_root,
@@ -8917,8 +8978,13 @@ mod tests {
                 ),
             ]
         );
+        let default_flags = T2SelectionFlags::default();
+        assert!(
+            default_flags.t2_docker_sinks && default_flags.rust_browser_canary,
+            "conservative default must fail closed for C4 suites"
+        );
         let mut all_env = Vec::new();
-        T2SelectionFlags::default().append_t2_env(None, &mut all_env);
+        default_flags.append_t2_env(None, &mut all_env);
         assert!(
             all_env.is_empty(),
             "conservative default must emit no skip flags: {all_env:?}"

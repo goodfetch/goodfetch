@@ -1384,7 +1384,15 @@ fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
     true
 )]
 #[case::engine_hooks_triggers_browser_canary(
-    &["crates/goodfetch-engine/src/hooks/mod.rs"],
+    &["crates/goodfetch-engine/src/plugin_kinds/hook.rs"],
+    false,
+    false,
+    false,
+    false,
+    true
+)]
+#[case::collie_hooks_triggers_browser_canary(
+    &["crates/goodfetch-collie/tests/it/hooks.rs"],
     false,
     false,
     false,
@@ -1407,8 +1415,32 @@ fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
     false,
     false
 )]
+#[case::goodfetch_mcp_crate_triggers_mcp_conformance(
+    &["crates/goodfetch-mcp/src/lib.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
 #[case::sink_crate_triggers_docker_sinks(
     &["crates/foxhound/sinks/goodfetch-sink-kafka/src/lib.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_src_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/src/postgres.rs"],
+    false,
+    false,
+    false,
+    true,
+    false
+)]
+#[case::goodfetch_sink_it_triggers_docker_sinks(
+    &["crates/foxhound/goodfetch-sink/tests/it/postgres.rs"],
     false,
     false,
     false,
@@ -1427,6 +1459,8 @@ fn t2_path_gating_predicates_match_expected_surfaces(
     for (name, folder) in [
         ("goodfetch-page", "crates/goodfetch-page"),
         ("goodfetch-cdp", "crates/goodfetch-cdp"),
+        ("goodfetch-mcp", "crates/goodfetch-mcp"),
+        ("goodfetch-sink", "crates/foxhound/goodfetch-sink"),
     ] {
         ws.crates.push(Crate {
             name: name.to_owned(),

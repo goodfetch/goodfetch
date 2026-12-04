@@ -183,6 +183,7 @@ fn is_pytest_attached_trigger(path: &RepoPath) -> bool {
 fn is_mcp_conformance_trigger(path: &RepoPath) -> bool {
     let raw = path.as_str();
     path.is_in("conformance/mcp")
+        || path.is_in("crates/goodfetch-mcp")
         || path.is_in("sdks/typescript")
         || path.is_in("sdks/python")
         || path.is_in("crates/goodfetch-protocol")
@@ -190,14 +191,16 @@ fn is_mcp_conformance_trigger(path: &RepoPath) -> bool {
 }
 
 /// Tight path triggers for the `T2` Rust browser canary (`C4` / `P1-11`):
-/// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`, or
-/// `crates/goodfetch-engine/src/hooks*` (explicitly excluding
+/// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`,
+/// `crates/goodfetch-engine/src/plugin_kinds/hook.rs`, or
+/// `crates/goodfetch-collie/tests/it/hooks.rs` (explicitly excluding
 /// `goodfetch-protocol`).
 fn is_rust_browser_canary_trigger(path: &RepoPath) -> bool {
     let raw = path.as_str();
     path.is_in("crates/goodfetch-page")
         || path.is_in("crates/goodfetch-cdp")
-        || raw.starts_with("crates/goodfetch-engine/src/hooks")
+        || raw == "crates/goodfetch-engine/src/plugin_kinds/hook.rs"
+        || raw == "crates/goodfetch-collie/tests/it/hooks.rs"
 }
 
 /// Paths no test reads: the Quick suite, which always runs, checks them.
@@ -763,10 +766,9 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
     let touched_sinks = names(reached.iter().filter(|krate| is_sink(krate)));
-    let t2_docker_sinks = !touched_sinks.is_empty()
-        && paths
-            .iter()
-            .any(|path| path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER));
+    let t2_docker_sinks = paths
+        .iter()
+        .any(|path| path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER));
     let dual_manifest_folders = dual_manifest_folders(workspace);
     Selection {
         jobs,

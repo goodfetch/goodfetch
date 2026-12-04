@@ -1319,7 +1319,7 @@ test suite *packages:
               pytest_t2_ignores+=(--ignore-glob='**/test_*_attached.py')
             fi
             if [[ "${GOODFETCH_T2_SKIP_MCP_CONFORMANCE:-0}" == 1 ]]; then
-              pytest_t2_ignores+=(--ignore=conformance/mcp)
+              pytest_t2_ignores+=(--ignore-glob='conformance/mcp/*')
             fi
           fi
           rc=0
@@ -2057,7 +2057,8 @@ _visual-elsewhere:
 
 # Path-gated T2 Rust real-Chromium browser canary (`C4` / `P1-11`): runs 4
 # targeted `[profile.browser]` integration tests when `crates/goodfetch-page/`,
-# `crates/goodfetch-cdp/`, or `crates/goodfetch-engine/src/hooks*` change.
+# `crates/goodfetch-cdp/`, `crates/goodfetch-engine/src/plugin_kinds/hook.rs`,
+# or `crates/goodfetch-collie/tests/it/hooks.rs` change.
 t2-browser-canary:
     #!/usr/bin/env bash
     set -euo pipefail

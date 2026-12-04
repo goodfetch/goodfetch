@@ -26,6 +26,8 @@ import pytest
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 RUNNER_PATH = Path(__file__).resolve().parent / "_runner.py"
 
+pytestmark = pytest.mark.xdist_group("llamaindex-unit")
+
 
 def _run_llamaindex(
     command: str,

@@ -410,7 +410,6 @@ const ACTIONS: [(&str, &str); 3] = [
 const FILLS: usize = 2;
 
 /// What one run of the scenario counted.
-#[derive(Clone)]
 pub(crate) struct Counted {
     /// The commands the browser read, each once.
     pub(crate) commands: u64,

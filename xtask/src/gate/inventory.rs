@@ -1032,6 +1032,44 @@ fn test_suite_for_step(step: &str) -> &'static str {
     }
 }
 
+/// Returns extra runner CLI args and environment variables for `t2-suite`
+/// executable test listing so `inventory` and `subblock_exec` (L2 resume) stay
+/// in lockstep with `ci/just/test.just`.
+pub(super) fn t2_listing_exclusions(
+    runner: Runner,
+    vitest_t2_tags_filter: Option<&str>,
+    skip_pytest_attached: bool,
+    skip_mcp: bool,
+) -> (Vec<String>, Vec<(&'static str, &'static str)>) {
+    let mut extra_args = Vec::new();
+    let mut extra_env = Vec::new();
+    match runner {
+        Runner::Vitest => {
+            extra_env.push(("GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS", "1"));
+            if skip_mcp {
+                extra_env.push(("GOODFETCH_T2_SKIP_MCP_CONFORMANCE", "1"));
+            }
+            if let Some(filter) = vitest_t2_tags_filter
+                && !filter.trim().is_empty()
+            {
+                extra_args.push(format!("--tags-filter={}", filter.trim()));
+            }
+        }
+        Runner::Pytest => {
+            extra_args.push("--ignore-glob=*/tests/journeys/*".to_owned());
+            extra_args.push("--ignore-glob=**/test_*_docs_samples.py".to_owned());
+            if skip_pytest_attached {
+                extra_args.push("--ignore-glob=**/test_*_attached.py".to_owned());
+            }
+            if skip_mcp {
+                extra_args.push("--ignore-glob=conformance/mcp/*".to_owned());
+            }
+        }
+        Runner::Nextest | Runner::Playwright => {}
+    }
+    (extra_args, extra_env)
+}
+
 fn live_listing_bytes(
     runner: Runner,
     step: &str,
@@ -1052,30 +1090,15 @@ fn live_listing_bytes(
             .ok()
             .as_deref()
             == Some("1");
-        match runner {
-            Runner::Vitest => {
-                extra_env.push(("GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS", "1"));
-                if skip_mcp {
-                    extra_env.push(("GOODFETCH_T2_SKIP_MCP_CONFORMANCE", "1"));
-                }
-                if let Ok(filter) = std::env::var("GOODFETCH_VITEST_T2_TAGS_FILTER")
-                    && !filter.trim().is_empty()
-                {
-                    extra_args.push(format!("--tags-filter={}", filter.trim()));
-                }
-            }
-            Runner::Pytest => {
-                extra_args.push("--ignore-glob=*/tests/journeys/*".to_owned());
-                extra_args.push("--ignore-glob=**/test_*_docs_samples.py".to_owned());
-                if skip_pytest_attached {
-                    extra_args.push("--ignore-glob=**/test_*_attached.py".to_owned());
-                }
-                if skip_mcp {
-                    extra_args.push("--ignore=conformance/mcp".to_owned());
-                }
-            }
-            Runner::Nextest | Runner::Playwright => {}
-        }
+        let tags_filter = std::env::var("GOODFETCH_VITEST_T2_TAGS_FILTER").ok();
+        let (t2_args, t2_env) = t2_listing_exclusions(
+            runner,
+            tags_filter.as_deref(),
+            skip_pytest_attached,
+            skip_mcp,
+        );
+        extra_args.extend(t2_args);
+        extra_env.extend(t2_env);
     }
     let prebuilt_override = std::env::var("GOODFETCH_DOCS_SITE_PREBUILT").ok();
     if runner == Runner::Playwright {

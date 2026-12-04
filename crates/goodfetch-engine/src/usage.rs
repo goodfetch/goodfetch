@@ -68,6 +68,7 @@ fn refusal_error(refusal: Refusal) -> CallError {
 }
 
 async fn list(_: UsageListParams, context: CallContext) -> Result<UsageListResult, CallError> {
+    context.runs().wait_startup().await;
     let engine = context.engine().clone();
     let product = context.identity().product;
     let owner = Arc::clone(engine.owner());
@@ -154,6 +155,7 @@ where
         + Send
         + 'static,
 {
+    context.runs().wait_startup().await;
     let engine = context.engine().clone();
     let product: Product = context.identity().product;
     let owner = Arc::clone(engine.owner());

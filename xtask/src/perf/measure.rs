@@ -6,11 +6,11 @@
 //!   from one build to the next beside the output folder, to the base, so
 //!   Git rewrites only the files the base changed and Cargo rebuilds only
 //!   what they reach; fetches what its lockfile needs, and builds the
-//!   head's selected bench targets and every bench target the base has in a
-//!   selected crate, into the one target folder, so the base's dependencies
-//!   come from the same cache. The base's build and the head's run at the same
-//!   time, each with the commands, folders and order it would have alone, so
-//!   their binaries are the ones a build of one after the other makes;
+//!   head's selected bench targets, then every bench target the base has in a
+//!   selected crate, then the pinned reference build (unless cached locally),
+//!   one tree at a time with batched `cargo bench --no-run` invocations so
+//!   each build uses all host cores uncontended and a failing head build
+//!   aborts before building base or reference;
 //! - **run**, under the deny: runs the base targets with
 //!   `--save-baseline=base`, then the head targets with `--baseline=base`,
 //!   then twenty more runs of each head target holding a benchmark the base
@@ -38,21 +38,16 @@
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-process, blocking-fs and thread bans target async crates (STYLE.md)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "xtask is no engine crate loom models (ADR 0060): the two builds share their cancellation state through std::sync::Mutex"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{base_console, gate_key, git, metadata, output};
@@ -239,44 +234,33 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             })
             .collect()
     };
-    let (reference, ()) = at_once(
-        |builds| {
-            build_side(
-                cargo,
-                builds,
-                &Side {
-                    name: "base",
-                    tree: &tree,
-                    target_directory: &target_directory.join(BASE_TARGET),
-                },
-                &base_targets,
-            )?;
-            reference
-                .map(|ref_commit| {
-                    prepare_reference(
-                        cargo,
-                        root,
-                        builds,
-                        &target_directory,
-                        &ref_commit,
-                        targets,
-                        &cache_path,
-                        &fingerprint,
-                    )
-                })
-                .transpose()
+    // Build `[head]`, then `[base]`, then `[reference]` sequentially so each
+    // batched `cargo bench --no-run` gets all host cores uncontended (avoiding
+    // dual-Cargo CPU/L3/thin-LTO contention) and a failing head build aborts
+    // immediately before fetching or building base/reference.
+    build_batches("head", cargo, root, &target_directory, targets)?;
+    build_side(
+        cargo,
+        &Side {
+            name: "base",
+            tree: &tree,
+            target_directory: &target_directory.join(BASE_TARGET),
         },
-        |builds| {
-            for target in targets {
-                builds.run(
-                    "head",
-                    cargo_bench(cargo, root, &target_directory, target).arg("--no-run"),
-                    &format!("building the head's {target}"),
-                )?;
-            }
-            Ok(())
-        },
+        &base_targets,
     )?;
+    let reference = reference
+        .map(|ref_commit| {
+            prepare_reference(
+                cargo,
+                root,
+                &target_directory,
+                &ref_commit,
+                targets,
+                &cache_path,
+                &fingerprint,
+            )
+        })
+        .transpose()?;
     let plan = Plan {
         base: commit,
         head_targets: targets.to_vec(),
@@ -291,14 +275,9 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reference-build helper threading build context and host-local cache parameters"
-)]
 fn prepare_reference(
     cargo: &OsStr,
     root: &Path,
-    builds: &AtOnce,
     target_directory: &Path,
     ref_commit: &str,
     targets: &[String],
@@ -340,7 +319,6 @@ fn prepare_reference(
     }
     build_side(
         cargo,
-        builds,
         &Side {
             name: "reference",
             tree: &tree,
@@ -399,9 +377,9 @@ struct Side<'a> {
 
 /// Builds `side`'s `targets`, after its own Console when its tree still has
 /// one.
-fn build_side(cargo: &OsStr, builds: &AtOnce, side: &Side<'_>, targets: &[String]) -> Result<()> {
+fn build_side(cargo: &OsStr, side: &Side<'_>, targets: &[String]) -> Result<()> {
     if !targets.is_empty() {
-        builds.run(
+        run_side_command(
             side.name,
             cargo_command(cargo, side.tree, side.target_directory).args(["fetch", "--locked"]),
             &format!("cargo fetch in the {}", side.name),
@@ -409,235 +387,65 @@ fn build_side(cargo: &OsStr, builds: &AtOnce, side: &Side<'_>, targets: &[String
         // A side that predates the Console's removal builds its own Console
         // first (issue 2516).
         if base_console::in_tree(side.tree) {
-            builds.run(
+            run_side_command(
                 side.name,
                 &mut base_console::install(side.tree),
                 &format!("installing the {}'s packages", side.name),
             )?;
-            builds.run(
+            run_side_command(
                 side.name,
                 &mut base_console::build(cargo, side.tree, side.target_directory),
                 &format!("building the {}'s Console", side.name),
             )?;
         }
     }
-    for target in targets {
-        builds.run(
-            side.name,
-            cargo_bench(cargo, side.tree, side.target_directory, target).arg("--no-run"),
-            &format!("building the {}'s {target}", side.name),
+    build_batches(side.name, cargo, side.tree, side.target_directory, targets)
+}
+
+/// Runs batched `cargo bench --no-run` commands for `side` so all selected
+/// bench targets compile and thin-LTO-link in parallel across all host cores.
+fn build_batches(
+    side: &str,
+    cargo: &OsStr,
+    folder: &Path,
+    target_directory: &Path,
+    targets: &[String],
+) -> Result<()> {
+    for (label, mut command) in cargo_bench_batches(cargo, folder, target_directory, targets) {
+        run_side_command(
+            side,
+            &mut command,
+            &format!("building the {side}'s {label}"),
         )?;
     }
     Ok(())
 }
 
-/// Runs the base's build and the head's at the same time, the base's on a
-/// thread of its own, and returns what each returned. Each starts its
-/// commands through the [`AtOnce`] it is given. A failure is returned as it
-/// stands; when both builds fail, both failures are.
-fn at_once<B: Send, H>(
-    base: impl FnOnce(&AtOnce) -> Result<B> + Send,
-    head: impl FnOnce(&AtOnce) -> Result<H>,
-) -> Result<(B, H)> {
-    let builds = AtOnce::default();
-    let (base, head) = std::thread::scope(|scope| {
-        let base = scope.spawn(|| builds.track(base(&builds)));
-        let head = builds.track(head(&builds));
-        let base = base
+/// Runs `command` for `side`, writing each line of its stdout and stderr as
+/// `[side] <line>` to the same stream.
+fn run_side_command(side: &str, command: &mut Command, what: &str) -> Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("{what}: starting"))?;
+    let stdout = child.stdout.take().expect("invariant: stdout is piped");
+    let stderr = child.stderr.take().expect("invariant: stderr is piped");
+    let (relayed_stdout, relayed_stderr) = std::thread::scope(|scope| {
+        let relayed_stdout = scope.spawn(|| relay(stdout, side, output::line));
+        let relayed_stderr = relay(stderr, side, output::error);
+        let relayed_stdout = relayed_stdout
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (base, head)
+        (relayed_stdout, relayed_stderr)
     });
-    match (base, head) {
-        (Ok(base), Ok(head)) => Ok((base, head)),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
-        (Err(base), Err(head)) if head.is::<Stopped>() => Err(base),
-        (Err(base), Err(head)) if base.is::<Stopped>() => Err(head),
-        (Err(base), Err(head)) => Err(anyhow!("both builds failed:\n{base:#}\n{head:#}")),
+    let status = child.wait().with_context(|| format!("{what}: waiting"))?;
+    relayed_stdout.with_context(|| format!("{what}: reading its stdout"))?;
+    relayed_stderr.with_context(|| format!("{what}: reading its stderr"))?;
+    if !status.success() {
+        bail!("{what} failed with {status}");
     }
-}
-
-/// The builds [`at_once`] runs side by side. Each line a command writes goes
-/// out with its side's name before it, so the two builds' lines stay apart
-/// in one log, and once either build has failed the other's in-flight child
-/// process group is killed immediately and it starts no further command.
-#[derive(Default)]
-struct AtOnce {
-    state: Mutex<AtOnceState>,
-}
-
-#[derive(Default)]
-struct AtOnceState {
-    failed: bool,
-    active_pids: Vec<u32>,
-    killed_pids: BTreeSet<u32>,
-}
-
-#[cfg(unix)]
-fn set_own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn set_own_process_group(_command: &mut Command) {}
-
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "kill sibling process group on fail-fast cancellation"
-)]
-fn kill_process_group(pid: u32) {
-    if let Ok(pgid) = i32::try_from(pid)
-        && pgid > 0
-    {
-        // SAFETY: `pgid > 0` is a child PID placed in its own process group via
-        // `CommandExt::process_group(0)`; sending `SIGKILL` to `-pgid` kills the
-        // child and all its descendants immediately.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
-
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "wait for child exit with WNOWAIT before removing pid from active_pids so the zombie holds the PID/PGID across concurrent kill_process_group"
-)]
-fn wait_without_reaping(pid: u32) {
-    let id: libc::id_t = pid;
-    // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero bit pattern is valid.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    loop {
-        // SAFETY: `id` is a live child PID and `&raw mut info` points to a valid
-        // `libc::siginfo_t`; `WEXITED | WNOWAIT` waits for exit without reaping
-        // so the child's PID/PGID cannot be recycled before we remove it from `active_pids`.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                id,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            break;
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn wait_without_reaping(_pid: u32) {}
-
-/// What a command returns instead of starting, once the other build failed.
-#[derive(Debug)]
-struct Stopped;
-
-impl std::fmt::Display for Stopped {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("stopped: the other build failed")
-    }
-}
-
-impl std::error::Error for Stopped {}
-
-impl AtOnce {
-    /// Marks the paired run as failed and immediately kills every active
-    /// sibling process group so it does not keep burning CPU after the other
-    /// side has already failed.
-    fn mark_failed_and_kill_active(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("invariant: AtOnceState lock is not poisoned");
-        state.failed = true;
-        let pids = std::mem::take(&mut state.active_pids);
-        state.killed_pids.extend(pids.iter().copied());
-        for pid in pids {
-            kill_process_group(pid);
-        }
-    }
-
-    /// Notes a build's failure, which kills any in-flight sibling process
-    /// group and stops the other build at its next command.
-    fn track<T>(&self, result: Result<T>) -> Result<T> {
-        if result.as_ref().is_err_and(|error| !error.is::<Stopped>()) {
-            self.mark_failed_and_kill_active();
-        }
-        result
-    }
-
-    /// Runs `command` for `side`, writing each line of its stdout and stderr
-    /// as `[side] <line>` to the same stream, unless the other build failed.
-    fn run(&self, side: &str, command: &mut Command, what: &str) -> Result<()> {
-        if self
-            .state
-            .lock()
-            .expect("invariant: AtOnceState lock is not poisoned")
-            .failed
-        {
-            return Err(Stopped.into());
-        }
-        set_own_process_group(command);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("{what}: starting"))?;
-        let pid = child.id();
-        {
-            let mut state = self
-                .state
-                .lock()
-                .expect("invariant: AtOnceState lock is not poisoned");
-            if state.failed {
-                drop(state);
-                kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Stopped.into());
-            }
-            state.active_pids.push(pid);
-        }
-        let stdout = child.stdout.take().expect("invariant: stdout is piped");
-        let stderr = child.stderr.take().expect("invariant: stderr is piped");
-        let (relayed_stdout, relayed_stderr) = std::thread::scope(|scope| {
-            let relayed_stdout = scope.spawn(|| relay(stdout, side, output::line));
-            let relayed_stderr = relay(stderr, side, output::error);
-            let relayed_stdout = relayed_stdout
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (relayed_stdout, relayed_stderr)
-        });
-        wait_without_reaping(pid);
-        let was_killed = {
-            let mut state = self
-                .state
-                .lock()
-                .expect("invariant: AtOnceState lock is not poisoned");
-            state.active_pids.retain(|&active| active != pid);
-            state.killed_pids.remove(&pid)
-        };
-        let wait_result = child.wait();
-        let status = wait_result.with_context(|| format!("{what}: waiting"))?;
-        if was_killed && !status.success() && status.code().is_none() {
-            return Err(Stopped.into());
-        }
-        relayed_stdout.with_context(|| format!("{what}: reading its stdout"))?;
-        relayed_stderr.with_context(|| format!("{what}: reading its stderr"))?;
-        if !status.success() {
-            self.mark_failed_and_kill_active();
-            bail!("{what} failed with {status}");
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Writes each line `from` gives as `[side] <line>` through `write`, until
@@ -824,20 +632,32 @@ fn resolve_reference_reports(
 /// Measures the `side`'s `targets` as many at once as the host has cores, each
 /// into a report of its own, then appends the reports to `report` in the
 /// order of `targets`: concurrent writers to one file could interleave
-/// their summaries. A failed measurement stops the others.
+/// their summaries. A failed measurement stops the others. Returns each
+/// target's raw JSONL chunk for additive caching.
 fn measure_at_once(
     side: &str,
     targets: &[String],
     report: &Path,
     command: impl Fn(&str) -> Command,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
+    let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    measure_at_once_with_workers(side, targets, report, workers, command)
+}
+
+fn measure_at_once_with_workers(
+    side: &str,
+    targets: &[String],
+    report: &Path,
+    workers: usize,
+    command: impl Fn(&str) -> Command,
+) -> Result<BTreeMap<String, String>> {
     let folder = report.with_extension("parts");
     if folder.exists() {
         std::fs::remove_dir_all(&folder)
             .with_context(|| format!("removing {}", folder.display()))?;
     }
     std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
-    let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let workers = workers.max(1);
     let mut parts = Vec::with_capacity(targets.len());
     let mut runs = Runs::default();
     for (index, target) in targets.iter().enumerate() {
@@ -849,27 +669,35 @@ fn measure_at_once(
         let what = format!("measuring the {side}'s {target}");
         let child = spawn_measured(&mut command(target), &part, &what)?;
         runs.running.push_back((child, what));
-        parts.push(part);
+        parts.push((target, part));
     }
     while !runs.running.is_empty() {
         runs.wait_oldest()?;
     }
+    let mut by_target = BTreeMap::new();
     let mut out = std::fs::OpenOptions::new()
         .append(true)
         .open(report)
         .with_context(|| format!("opening {}", report.display()))?;
-    for part in &parts {
-        let mut input = File::open(part).with_context(|| format!("opening {}", part.display()))?;
-        std::io::copy(&mut input, &mut out)
+    for (target, part) in &parts {
+        let chunk =
+            std::fs::read_to_string(part).with_context(|| format!("reading {}", part.display()))?;
+        out.write_all(chunk.as_bytes())
             .with_context(|| format!("appending {}", part.display()))?;
+        if !chunk.is_empty() && !chunk.ends_with('\n') {
+            out.write_all(b"\n")
+                .with_context(|| format!("appending newline after {}", part.display()))?;
+        }
+        by_target.insert((*target).clone(), chunk);
     }
     std::fs::remove_dir_all(&folder).with_context(|| format!("removing {}", folder.display()))?;
-    Ok(())
+    Ok(by_target)
 }
 
-/// Measures the reference's targets and returns both their combined report and
-/// per-target raw JSONL chunks for additive host-local caching: gungraun's
-/// `new` is the reference's figure, so a folder of its own holds no baseline.
+/// Measures the reference's targets in parallel (bounded to host cores) and
+/// returns both their combined report and per-target raw JSONL chunks for
+/// additive host-local caching: gungraun's `new` is the reference's figure,
+/// so a folder of its own holds no baseline.
 fn measure_reference(
     cargo: &OsStr,
     root: &Path,
@@ -882,28 +710,12 @@ fn measure_reference(
     let gungraun_home = std::path::absolute(out.join("gungraun-reference"))
         .context("resolving gungraun's folder")?;
     let target_directory = plan.target_directory.join(REFERENCE_TARGET);
-    let mut by_target = BTreeMap::new();
-    let mut combined = String::new();
-    for (index, target) in reference.targets.iter().enumerate() {
-        let part = out.join(format!("reference-part-{index}.jsonl"));
-        File::create(&part).with_context(|| format!("creating {}", part.display()))?;
-        measure(
-            cargo_bench(cargo, &reference_tree(root), &target_directory, target)
-                .env("GUNGRAUN_HOME", &gungraun_home)
-                .arg("--"),
-            &part,
-            &format!("measuring the reference's {target}"),
-        )?;
-        let chunk = std::fs::read_to_string(&part)
-            .with_context(|| format!("reading {}", part.display()))?;
-        let _ = std::fs::remove_file(&part);
-        combined.push_str(&chunk);
-        if !chunk.is_empty() && !chunk.ends_with('\n') {
-            combined.push('\n');
-        }
-        by_target.insert(target.clone(), chunk);
-    }
-    std::fs::write(&report, combined).context("writing reference.jsonl")?;
+    let tree = reference_tree(root);
+    let by_target = measure_at_once("reference", &reference.targets, &report, |target| {
+        let mut command = cargo_bench(cargo, &tree, &target_directory, target);
+        command.env("GUNGRAUN_HOME", &gungraun_home).arg("--");
+        command
+    })?;
     Ok((report, by_target))
 }
 
@@ -1114,6 +926,101 @@ fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Comma
     command
 }
 
+/// Packages whose feature sets diverge from the workspace's library bench
+/// crates (and from each other): `goodfetch-collie`'s `[dev-dependencies]`
+/// activates `opentelemetry` and `test-util` on itself, and
+/// `goodfetch-foxhound/executable` enables `reqwest/json` (absent from
+/// `goodfetch-dev-workspace-hack` and `goodfetch-fetch-tier`) and, on older
+/// reference commits without `goodfetch-dev-workspace-hack`, pulls
+/// `tokio/{rt-multi-thread,signal}` and `opentelemetry/logs` into library
+/// crates. Always partitioning `goodfetch-foxhound` and `goodfetch-collie`
+/// away from library bench crates (up to 3 feature-isolated partitions) keeps
+/// every batched `--no-run` build's feature set identical to per-target
+/// `perf run` invocations.
+const COLLIE_PACKAGE: &str = "goodfetch-collie";
+const FOXHOUND_PACKAGE: &str = "goodfetch-foxhound";
+
+/// Groups `targets` (`<crate>/<bench>`) into batched `cargo bench --no-run`
+/// commands so all targets of a tree compile and thin-LTO-link in parallel
+/// without building unused lib bench harnesses (as `--benches` would),
+/// without cross-contaminating features between library crates,
+/// `goodfetch-foxhound`, and `goodfetch-collie`, and without compiling
+/// unselected Cartesian-product benches on asymmetric target lists.
+fn cargo_bench_batches(
+    cargo: &OsStr,
+    folder: &Path,
+    target_directory: &Path,
+    targets: &[String],
+) -> Vec<(String, Command)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut lib_by_pkg: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut foxhound_by_pkg: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut collie_by_pkg: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for target in targets {
+        let (package, bench) = target.split_once('/').unwrap_or((target, target));
+        let partition = match package {
+            FOXHOUND_PACKAGE => &mut foxhound_by_pkg,
+            COLLIE_PACKAGE => &mut collie_by_pkg,
+            _ => &mut lib_by_pkg,
+        };
+        partition.entry(package).or_default().insert(bench);
+    }
+    let mut batches = Vec::new();
+    for partition in [lib_by_pkg, foxhound_by_pkg, collie_by_pkg] {
+        let mut by_benches: BTreeMap<BTreeSet<&str>, BTreeSet<&str>> = BTreeMap::new();
+        for (package, benches) in partition {
+            by_benches.entry(benches).or_default().insert(package);
+        }
+        for (benches, packages) in by_benches {
+            batches.push(cargo_bench_batch(
+                cargo,
+                folder,
+                target_directory,
+                &packages,
+                &benches,
+            ));
+        }
+    }
+    batches
+}
+
+fn cargo_bench_batch(
+    cargo: &OsStr,
+    folder: &Path,
+    target_directory: &Path,
+    packages: &BTreeSet<&str>,
+    benches: &BTreeSet<&str>,
+) -> (String, Command) {
+    let mut command = cargo_command(cargo, folder, target_directory);
+    command.args(["bench", "--locked"]);
+    for package in packages {
+        command.args(["--package", package]);
+    }
+    if !packages.contains(BENCH_FEATURE_UNIFIER_PACKAGE)
+        && folder.join(BENCH_FEATURE_UNIFIER_MANIFEST).is_file()
+    {
+        command.args(["--package", BENCH_FEATURE_UNIFIER_PACKAGE]);
+    }
+    for bench in benches {
+        command.args(["--bench", bench]);
+    }
+    command.arg("--no-run");
+    let count = packages.len() * benches.len();
+    let label = if count == 1 {
+        let package = packages.iter().next().copied().unwrap_or_default();
+        let bench = benches.iter().next().copied().unwrap_or_default();
+        format!("{package}/{bench}")
+    } else {
+        format!(
+            "{count} targets ({})",
+            packages.iter().copied().collect::<Vec<_>>().join(", ")
+        )
+    };
+    (label, command)
+}
+
 /// `cargo bench` of one `<crate>/<bench target>`, with the `bench` profile.
 ///
 /// When the workspace at `folder` includes [`BENCH_FEATURE_UNIFIER_PACKAGE`],
@@ -1131,12 +1038,6 @@ fn cargo_bench(cargo: &OsStr, folder: &Path, target_directory: &Path, target: &s
     }
     command.args(["--bench", bench]);
     command
-}
-
-/// Runs `command` with gungraun's JSON output, appending its stdout to
-/// `report`.
-fn measure(command: &mut Command, report: &Path, what: &str) -> Result<()> {
-    gungraun_output(command, report)?.status_checked(what)
 }
 
 /// Starts `command` with gungraun's JSON output, appending its stdout to
@@ -1166,20 +1067,6 @@ pub(crate) fn gungraun_output<'command>(
         // any spread.
         .env("GUNGRAUN_ALLOW_ASLR", "yes")
         .stdout(file))
-}
-
-trait StatusChecked {
-    fn status_checked(&mut self, what: &str) -> Result<()>;
-}
-
-impl StatusChecked for Command {
-    fn status_checked(&mut self, what: &str) -> Result<()> {
-        let status = self.status().with_context(|| format!("{what}: starting"))?;
-        if !status.success() {
-            bail!("{what} failed with {status}");
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

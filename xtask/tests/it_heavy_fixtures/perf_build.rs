@@ -53,27 +53,20 @@ fn crate_with_benches(workspace: &Workspace, benches: &[&str]) {
 /// A stand-in for Cargo that hands every command but `fetch`, `bench` and
 /// `run` to the real one. It logs each of the three as it starts and ends,
 /// with its folder, `CARGO_TARGET_DIR` and arguments, hands `fetch` on too,
-/// and runs nothing for `run`.
-/// Each `bench` waits, up to 10 s, until the other side's has started, and
-/// fails when the sides build one after the other; then it writes a line to
-/// stderr and exits with `status`.
+/// runs nothing for `run`, and writes a line to stderr before exiting with
+/// `status` for `bench`.
 #[cfg(unix)]
 fn building_cargo(workspace: &Workspace, status: u8) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let folder = workspace.path().join("stand-in");
-    let runs = folder.join("runs");
-    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
     let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let script = format!(
         r#"#!/bin/sh
 case "$1" in
   fetch | bench | run) ;;
   *) exec "{real}" "$@" ;;
-esac
-case "$CARGO_TARGET_DIR" in
-  */perf-base) side=base ;;
-  *) side=head ;;
 esac
 log() {{ printf '%s\t%s\t%s\t%s\n' "$1" "$(pwd -P)" "$CARGO_TARGET_DIR" "$2" >> "{log}"; }}
 log start "$*"
@@ -86,21 +79,10 @@ if [ "$1" = fetch ]; then
   log end "$*"
   exit 0
 fi
-touch "{runs}/started.$side"
-waited=0
-until [ "$(ls "{runs}" | grep -c '^started\.')" -gt 1 ]; do
-  if [ "$waited" -ge 200 ]; then
-    echo "the $side's bench targets built alone" >&2
-    exit 1
-  fi
-  sleep 0.05
-  waited=$((waited + 1))
-done
 echo "built $*" >&2
 log end "$*"
 exit {status}
 "#,
-        runs = runs.display(),
         log = folder.join("log").display(),
     );
     let cargo = folder.join("cargo");
@@ -137,15 +119,14 @@ fn logged(workspace: &Workspace) -> Vec<Logged> {
         .collect()
 }
 
-/// The base's bench targets build at the same time as the head's, so the
-/// two builds of about 50 minutes each overlap, and each side runs the very
-/// commands it ran when they built one after the other: the same arguments,
-/// folder and `CARGO_TARGET_DIR`, in the same order, so the binaries and
-/// what they measure stay the same. Each line a side's command writes
-/// carries the side's name.
+/// The head's bench targets build in one batched `cargo bench --no-run`
+/// invocation, followed sequentially by the base's batched `cargo bench
+/// --no-run`, so each side gets all host cores uncontended and compiles its
+/// bench binaries in parallel. Each line a side's command writes carries the
+/// side's name.
 #[cfg(unix)]
 #[test]
-fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
+fn the_bases_and_the_heads_bench_targets_build_batched_and_uncontended() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions", "heap"]);
     let base = workspace.commit_all();
@@ -170,19 +151,18 @@ fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
     let root = workspace.path().canonicalize().unwrap();
     let tree = root.join("target/perf-base-tree");
     let logged = logged(&workspace);
-    let first_end = logged
+    let head_end = logged
         .iter()
-        .position(|logged| logged.event == "end" && logged.args.starts_with("bench"))
+        .position(|logged| logged.event == "end" && logged.folder == root)
         .unwrap();
-    for folder in [&root, &tree] {
-        assert!(
-            logged[..first_end]
-                .iter()
-                .any(|logged| &logged.folder == folder && logged.args.starts_with("bench")),
-            "no bench of {} started before the first ended: {logged:#?}",
-            folder.display()
-        );
-    }
+    let base_start = logged
+        .iter()
+        .position(|logged| logged.event == "start" && logged.folder == tree)
+        .unwrap();
+    assert!(
+        head_end < base_start,
+        "head must finish before base starts to avoid dual-Cargo contention: {logged:#?}"
+    );
     let started = |folder: &std::path::Path| -> Vec<(String, String)> {
         logged
             .iter()
@@ -191,30 +171,18 @@ fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
             .collect()
     };
     let base_directory = format!("{target_directory}/perf-base");
-    let bench =
-        |name: &str| format!("bench --locked --package goodfetch-frontier --bench {name} --no-run");
+    let batched =
+        "bench --locked --package goodfetch-frontier --bench heap --bench instructions --no-run";
     assert_eq!(
         started(&tree),
         vec![
             (base_directory.clone(), "fetch --locked".to_owned()),
-            (base_directory.clone(), bench("heap")),
-            (base_directory, bench("instructions")),
+            (base_directory, batched.to_owned()),
         ]
     );
-    assert_eq!(
-        started(&root),
-        vec![
-            (target_directory.clone(), bench("instructions")),
-            (target_directory, bench("heap")),
-        ]
-    );
-    for (side, name) in [
-        ("base", "heap"),
-        ("base", "instructions"),
-        ("head", "instructions"),
-        ("head", "heap"),
-    ] {
-        let line = format!("[{side}] built {}", bench(name));
+    assert_eq!(started(&root), vec![(target_directory, batched.to_owned())]);
+    for side in ["base", "head"] {
+        let line = format!("[{side}] built {batched}");
         assert!(
             outcome.stderr.lines().any(|written| written == line),
             "no `{line}` in:\n{}",
@@ -303,12 +271,11 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
     );
 }
 
-/// When both sides run failing builds in parallel, fail-fast cancellation
-/// kills the sibling once the first side fails (or reports both failures if
-/// both exit before cancellation arrives), without surfacing `Stopped`.
+/// When the head build fails, `perf build` aborts immediately without
+/// fetching or building the base.
 #[cfg(unix)]
 #[test]
-fn when_both_sides_fail_reports_failure_without_stopped() {
+fn when_head_fails_base_is_not_built() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions"]);
     let base = workspace.commit_all();
@@ -328,17 +295,20 @@ fn when_both_sides_fail_reports_failure_without_stopped() {
 
     assert_eq!(outcome.code, 2, "{}", outcome.stderr);
     assert!(
-        ["base", "head"].iter().any(|side| {
-            let failure = format!("building the {side}'s goodfetch-frontier/instructions failed");
-            outcome.stderr.contains(&failure)
-        }),
-        "expected at least one side's build failure:\n{}",
+        outcome
+            .stderr
+            .contains("building the head's goodfetch-frontier/instructions failed"),
+        "expected head build failure:\n{}",
         outcome.stderr
     );
+    let tree = workspace
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("target/perf-base-tree");
     assert!(
-        !outcome.stderr.contains("stopped: the other build failed"),
-        "fail-fast cancellation must not surface internal Stopped error:\n{}",
-        outcome.stderr
+        logged(&workspace).iter().all(|entry| entry.folder != tree),
+        "base must not start after head fails"
     );
 }
 
@@ -902,76 +872,76 @@ fn drift_reference_cache_tracks_absent_targets_and_errors_on_mid_run_eviction() 
     );
 }
 
-/// When one side fails immediately while the sibling is running a long build
-/// (`sleep 60`), `xtask perf build` kills the sibling's process group within
-/// 2 s rather than waiting for the sibling to finish.
+/// When the base build fails after head succeeds, `perf build` aborts
+/// immediately without checking out or building the pinned reference.
 #[cfg(unix)]
 #[test]
-fn in_flight_sibling_build_is_killed_immediately_when_other_side_fails() {
+fn when_base_fails_reference_is_not_built() {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::time::{Duration, Instant};
 
     let workspace = Workspace::from_fixture("empty");
     crate_with_bench(&workspace, "instructions");
-    let base = workspace.commit_all();
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
 
     let folder = workspace.path().join("stand-in-failfast");
     std::fs::create_dir_all(&folder).unwrap();
-    let marker = folder.join("head-started");
+    let ref_marker = folder.join("reference-started");
     let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let script = format!(
         r#"#!/bin/sh
 case "$1" in
+  fetch) exit 0 ;;
   bench) ;;
   *) exec "{real}" "$@" ;;
 esac
 case "$CARGO_TARGET_DIR" in
   */perf-base)
-    waited=0
-    until [ -f "{marker}" ] || [ "$waited" -ge 100 ]; do
-      sleep 0.05
-      waited=$((waited + 1))
-    done
     echo "base failed immediately" >&2
     exit 1
     ;;
+  */perf-reference)
+    touch "{ref_marker}"
+    exit 0
+    ;;
   *)
-    touch "{marker}"
-    exec sleep 60
+    exit 0
     ;;
 esac
 "#,
-        marker = marker.display(),
+        ref_marker = ref_marker.display(),
     );
     let cargo = folder.join("cargo");
     std::fs::write(&cargo, script).unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let started = Instant::now();
     let outcome = workspace.xtask_with_env(
         &[
             "perf",
             "build",
             "--base",
-            &base,
+            &c0,
             "--bench-targets",
             "goodfetch-frontier/instructions",
         ],
         &[("CARGO", cargo.as_os_str())],
     );
-    let elapsed = started.elapsed();
 
     assert_eq!(outcome.code, 2, "{}", outcome.stderr);
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "perf build did not kill long-running sibling promptly: took {elapsed:?}"
-    );
     assert!(
         outcome
             .stderr
             .contains("building the base's goodfetch-frontier/instructions failed"),
         "{}",
         outcome.stderr
+    );
+    assert!(
+        !ref_marker.exists(),
+        "reference build must not start after base build fails"
     );
 }
 

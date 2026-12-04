@@ -16,6 +16,7 @@
     reason = "test support reserves free loopback ports and probes Valkey's TCP listener outside any async worker or Simulation (ADR 0062)"
 )]
 
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -35,6 +36,25 @@ const START_DEADLINE: Duration = Duration::from_secs(20);
 
 /// How often the socket or cluster readiness is polled.
 const POLL: Duration = Duration::from_millis(20);
+
+/// Verifies that a Valkey server is accepting RESP commands on `addr` by
+/// sending `PING` and expecting `+PONG`.
+fn tcp_ping(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(100));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return false;
+    }
+    if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
+        return false;
+    }
+    let mut buf = [0_u8; 7];
+    stream
+        .read(&mut buf)
+        .is_ok_and(|n| n >= 5 && &buf[..5] == b"+PONG")
+}
 
 /// How a [`Valkey`] test instance is reached.
 enum ValkeyEndpoint {
@@ -315,9 +335,7 @@ impl Valkey {
         loop {
             let ready = match &self.endpoint {
                 ValkeyEndpoint::Unix(socket) => socket.exists(),
-                ValkeyEndpoint::Tcp(addr) => {
-                    TcpStream::connect_timeout(addr, Duration::from_millis(100)).is_ok()
-                }
+                ValkeyEndpoint::Tcp(addr) => tcp_ping(*addr),
             };
             if ready {
                 return;

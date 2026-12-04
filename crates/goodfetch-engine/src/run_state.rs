@@ -684,7 +684,7 @@ pub trait WriteWatch: Send + Sync + std::fmt::Debug {
 type Watching = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn WriteWatch>>>;
 
 /// What a job in the writer's queue is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Job {
     /// A write.
     Write,
@@ -696,6 +696,10 @@ enum Job {
     /// These statements prepared on each of the writer's connections. It
     /// writes nothing and commits in no group.
     Prepare(Vec<&'static str>),
+    /// Runs a one-time warming callback on each of the writer's connections
+    /// (for example, pre-preparing virtual-table internal statements inside a
+    /// rolled-back transaction). It commits in no group.
+    Warm(fn(&Connection) -> rusqlite::Result<()>),
     /// A seal of the open batch ([`RunState::seal`]): it writes nothing
     /// itself, and is answered once the batch holding every write queued
     /// before it is in the file.
@@ -1205,6 +1209,38 @@ impl RunState {
         await_answer(&self.mailbox, answered).await
     }
 
+    /// Runs `warm` once on each of the writer's connections (not readers),
+    /// without committing a write group of its own (sealing any already-open
+    /// batch first so every writer connection runs outside a write
+    /// transaction), so virtual-table statements that SQLite prepares lazily
+    /// (such as FTS5's segment-merge statements) are cached before the crawl's
+    /// hot path begins (ADRs 0138 and 0140, `F2.prepares`). Any uncommitted
+    /// transaction left open by `warm` is rolled back.
+    ///
+    /// # Errors
+    ///
+    /// `Sqlite` when `warm` returns an error, `Closed` when the writer has
+    /// stopped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future does not withdraw a warming job already queued.
+    pub async fn warm_writers(
+        &self,
+        warm: fn(&Connection) -> rusqlite::Result<()>,
+    ) -> Result<(), RunStateError> {
+        let (write, answered) = preparation();
+        self.mailbox
+            .send(Queued {
+                write,
+                job: Job::Warm(warm),
+                syncing: Syncing::Deferred { charged: 0 },
+            })
+            .await
+            .map_err(|_| RunStateError::Closed)?;
+        await_answer(&self.mailbox, answered).await
+    }
+
     /// A place in the writer's queue, for a write the caller queues once it
     /// knows it: without awaiting, so in order with a change it makes under
     /// a lock, such as a Run's charging and its journal.
@@ -1298,6 +1334,31 @@ impl WriterConnection {
             write(None).0(prepared);
         }
     }
+
+    /// Takes the warming jobs out of `group` and runs each on every writer
+    /// connection, for the file at `path`.
+    fn warm(&self, group: &mut Vec<Queued>, path: &Path) {
+        let (warmers, writes): (Vec<Queued>, Vec<Queued>) = std::mem::take(group)
+            .into_iter()
+            .partition(|queued| matches!(queued.job, Job::Warm(_)));
+        *group = writes;
+        for Queued { write, job, .. } in warmers {
+            let Job::Warm(warm) = job else {
+                continue;
+            };
+            let warmed = std::iter::once(&self.connection)
+                .chain(&self.deferring)
+                .try_for_each(|connection| {
+                    let outcome = warm(connection);
+                    if !connection.is_autocommit() {
+                        roll_back(connection);
+                    }
+                    outcome
+                })
+                .map_err(|error| sqlite_error(path, &error));
+            write(None).0(warmed);
+        }
+    }
 }
 
 /// The writer's actor: its connections, what it knows of its syncs and
@@ -1328,9 +1389,18 @@ impl Writer {
     fn handle(&mut self, mut group: Vec<Queued>) -> ControlFlow<()> {
         let ticked = without_ticks(&mut group);
         self.connection.prepare(&mut group, &self.path);
-        let last = group.iter().position(|queued| queued.job == Job::Last);
+        let last = group
+            .iter()
+            .position(|queued| matches!(queued.job, Job::Last));
         let refused = last.map_or_else(Vec::new, |at| group.split_off(at + 1));
         let last = last.is_some();
+        if group
+            .iter()
+            .any(|queued| matches!(queued.job, Job::Warm(_)))
+        {
+            self.commit_open_batch();
+            self.connection.warm(&mut group, &self.path);
+        }
         let seals = without_seals(&mut group);
         let sent = self.syncs_sent(&group, last);
         let switched = sent && self.switch_to_full();
@@ -1676,7 +1746,7 @@ fn open_connections(
 fn without_seals(group: &mut Vec<Queued>) -> Vec<QueuedWrite> {
     let (seals, writes): (Vec<Queued>, Vec<Queued>) = std::mem::take(group)
         .into_iter()
-        .partition(|queued| queued.job == Job::Seal);
+        .partition(|queued| matches!(queued.job, Job::Seal));
     *group = writes;
     seals.into_iter().map(|seal| seal.write).collect()
 }
@@ -1684,7 +1754,7 @@ fn without_seals(group: &mut Vec<Queued>) -> Vec<QueuedWrite> {
 /// Takes the idle timer's ticks out of `group`: whether it held one.
 fn without_ticks(group: &mut Vec<Queued>) -> bool {
     let before = group.len();
-    group.retain(|queued| queued.job != Job::Tick);
+    group.retain(|queued| !matches!(queued.job, Job::Tick));
     group.len() != before
 }
 

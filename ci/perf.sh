@@ -25,14 +25,20 @@ source "$root/ci/container.sh"
 # shellcheck source=ci/output-value.sh
 source "$root/ci/output-value.sh"
 
+if [[ -n ${GOODFETCH_XTASK_BIN:-} && -f ${GOODFETCH_XTASK_BIN} && -x ${GOODFETCH_XTASK_BIN} ]]; then
+  xtask_cmd=("$GOODFETCH_XTASK_BIN")
+else
+  xtask_cmd=(cargo run --quiet --bin xtask --)
+fi
+
 requested=${1:-}
 if [[ $requested == drift-scan ]]; then
   shift
-  exec cargo run --quiet --bin xtask -- perf drift-scan "$@"
+  exec "${xtask_cmd[@]}" perf drift-scan "$@"
 fi
 if [[ $requested == checkpoint ]]; then
   shift
-  exec cargo run --quiet --bin xtask -- perf checkpoint "$@"
+  exec "${xtask_cmd[@]}" perf checkpoint "$@"
 fi
 counting=no all_targets=no recipe="just perf"
 forward_args=()
@@ -93,23 +99,23 @@ fi
 #    or when counter-infrastructure inputs changed since `prove_base`.
 counted_rows_fast() {
   local prove_base=$1
-  nice -n 10 cargo run --quiet --bin xtask -- counts --fast
+  nice -n 10 "${xtask_cmd[@]}" counts --fast
   if [[ ${GOODFETCH_COUNTS_PROVE:-0} == 1 ]]; then
-    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove
+    nice -n 10 "${xtask_cmd[@]}" counts --fast --prove
   else
-    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove-if-changed "$prove_base"
+    nice -n 10 "${xtask_cmd[@]}" counts --fast --prove-if-changed "$prove_base"
   fi
 }
 
 counted_rows_deep() {
   local prove_base=$1
-  nice -n 10 cargo run --quiet --bin xtask -- counts --deep
+  nice -n 10 "${xtask_cmd[@]}" counts --deep
   if [[ ${GOODFETCH_COUNTS_PROVE:-0} == 1 ]]; then
-    nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove
-    nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove
+    nice -n 10 "${xtask_cmd[@]}" counts --deep --prove
+    nice -n 10 "${xtask_cmd[@]}" counts --strace --prove
   else
-    nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove-if-changed "$prove_base"
-    nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove-if-changed "$prove_base"
+    nice -n 10 "${xtask_cmd[@]}" counts --deep --prove-if-changed "$prove_base"
+    nice -n 10 "${xtask_cmd[@]}" counts --strace --prove-if-changed "$prove_base"
   fi
 }
 
@@ -134,7 +140,7 @@ if [[ $all_targets == yes ]]; then
   targets=$(cargo metadata --format-version 1 --no-deps \
     | jq -r '[.packages[] | .name as $p | .targets[] | select(.kind | index("bench")) | "\($p)/\(.name)"] | sort | join(" ")')
 else
-  selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
+  selection=$("${xtask_cmd[@]}" affected "${change[@]}")
   targets=$(output_value bench-targets "$selection")
 fi
 records_args=()
@@ -144,11 +150,11 @@ if [[ -z "$requested" && -x "$root/ci/gate-records.sh" ]]; then
     records_args=(--records "$records_dir")
   fi
 fi
-cargo run --quiet --bin xtask -- perf build --base "$base" --bench-targets "$targets" "${records_args[@]}"
+"${xtask_cmd[@]}" perf build --base "$base" --bench-targets "$targets" "${records_args[@]}"
 
 # `just merge` saves the pull request's acceptance (ci/merge-pr.sh); without
 # it, every figure past its threshold is reported. Until M1's optimization
 # pass, each is a note that fails nothing, and only a broken measurement
 # fails (`xtask perf`'s `GATING`, ADR 0134 as amended on 2026-10-22).
-cargo run --quiet --bin xtask -- perf run \
+"${xtask_cmd[@]}" perf run \
   ${GOODFETCH_PERF_PULL_REQUEST:+--pull-request "$GOODFETCH_PERF_PULL_REQUEST"}

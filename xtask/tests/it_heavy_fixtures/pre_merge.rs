@@ -3646,9 +3646,10 @@ fn run_split_non_rust_overlap_probe(
 
 #[rstest]
 #[case::overlap_24(24, true, 6, 9, 9)]
-#[case::serial_12(12, false, 6, 8, 8)]
-#[case::serial_19(19, false, 9, 12, 12)]
-fn t2_split_non_rust_dag_overlaps_at_24_cores_and_serializes_at_12_and_19_cores(
+#[case::overlap_12(12, true, 3, 4, 4)]
+#[case::overlap_19(19, true, 4, 7, 7)]
+#[case::serial_11(11, false, 5, 7, 7)]
+fn t2_split_non_rust_dag_overlaps_at_12_19_24_cores_and_serializes_at_11_cores(
     #[case] cores: usize,
     #[case] expect_overlap: bool,
     #[case] expected_pw: usize,

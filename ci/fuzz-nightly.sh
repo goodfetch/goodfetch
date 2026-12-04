@@ -9,13 +9,17 @@
 # `cargo fuzz run`, on the toolchain and cargo-fuzz of
 # ci/sanitizer-toolchain.toml, at the lowest CPU and disk priority, on
 # GOODFETCH_FUZZ_CORES cores (4) for GOODFETCH_FUZZ_SECONDS seconds (3600) in
-# all: targets run in a dynamic work-stealing pool (with mild oversubscription
-# into one round when `count <= cores + max(2, cores / 8)`), and each runs for
+# all, controlled by GOODFETCH_FUZZ_MODE (`replay|quick|deep`, default `deep`):
+# targets run in a dynamic work-stealing pool (with mild oversubscription into
+# one round when `count <= cores + max(2, cores / 8)`). In `replay` mode each
+# target runs with `-runs=0`, skips `cmin`, and keeps corpora local; in `quick`
+# mode each target defaults to 600s when GOODFETCH_FUZZ_TARGET_SECONDS is unset,
+# skips `cmin`, and pushes corpora; in `deep` mode each target runs for
 # GOODFETCH_FUZZ_TARGET_SECONDS if set or the night's budget divided by the
-# un-oversubscribed round count. Each target's
-# corpus is kept between nights on the volume, in `<log>/corpus/<crate>/
-# <target>/`, listed first so a run grows it and never the committed seeds,
-# and is pruned with `cargo fuzz cmin` after the run. The build and the runs
+# un-oversubscribed round count, and prunes corpora in parallel with `cargo fuzz
+# cmin` after the run. Each target's corpus is kept between nights on the
+# volume, in `<log>/corpus/<crate>/<target>/`, listed first so a run grows it
+# and never the committed seeds. The build and the runs
 # get no token and no `.env`: only the variables `untrusted` keeps. They run
 # as the system user GOODFETCH_FUZZ_USER (goodfetch-fuzz, which
 # ci/fuzz-user.sh sets up; empty runs them as the job's user), which cannot
@@ -42,10 +46,11 @@
 # Nothing here changes a gate's verdict.
 #
 # Each night appends one line to `<log>/results.txt`, `<UTC day> <commit>
-# fuzz=<pass|crash (…)|fail (…)|stopped|skipped (…)>`, followed, for a night
-# that ran, by `targets=<n> seconds=<each target's share> grew=<targets whose
-# corpus grew>/<n> corpora=<pushed|local (…)>`; a night that ends on its
-# setup reads `fail`. Its log is `<log>/<day>.log`, each target's output in
+# fuzz=<pass|crash (…)|fail (…)|crash (…) fail (…)|stopped|skipped (…)>`,
+# followed, for a night that ran, by `targets=<n> seconds=<each target's share>
+# grew=<targets whose corpus grew>/<n> corpora=<pushed|local (…)>`; a night that
+# ends on its setup reads `fail`. Its log is `<log>/<day>.log`, each target's
+# output in
 # `<log>/<day>/`, with `<log>` GOODFETCH_FUZZ_LOG or ~/fuzz-nightly. It fails
 # unless the night passed. A night is the scripts of the commit it fuzzes,
 # whichever script started it: nothing fast-forwards the checkout cron starts
@@ -65,6 +70,15 @@ in_t3=false
 if [[ ${GOODFETCH_FUZZ_IN_T3:-0} == 1 ]]; then
   in_t3=true
 fi
+
+fuzz_mode=${GOODFETCH_FUZZ_MODE:-deep}
+case $fuzz_mode in
+  replay | quick | deep) ;;
+  *)
+    echo "error: GOODFETCH_FUZZ_MODE must be one of replay, quick, deep (got '$fuzz_mode')" >&2
+    exit 2
+    ;;
+esac
 
 ref=${1:-origin/main}
 if [[ -n ${GOODFETCH_FUZZ_LOG:-} ]]; then
@@ -94,9 +108,14 @@ untrusted() {
   fi
   if [[ -n $fuzz_user ]]; then
     as=(sudo -n -u "$fuzz_user" --)
-    keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="$night/tmp")
+    keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="${untrusted_tmpdir:-$night/tmp}")
   else
-    names+=(USER LOGNAME TMPDIR)
+    names+=(USER LOGNAME)
+    if [[ -n ${untrusted_tmpdir:-} ]]; then
+      keep+=("TMPDIR=$untrusted_tmpdir")
+    else
+      names+=(TMPDIR)
+    fi
   fi
   for name in "${names[@]}"; do
     [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
@@ -135,6 +154,42 @@ check_fuzz_credentials() {
   done
 }
 
+# Ensures `fuzz_user` can read `$cargo_home/registry/src` before `untrusted`
+# builds start. Fixes restrictive crate-tarball modes (e.g. 0600/0640) only on
+# entries owned by the caller; fails closed with an actionable message if any
+# entry or parent directory remains unreadable by `fuzz_user`.
+check_cargo_registry_readability() {
+  local registry_src="$cargo_home/registry/src" find_root me find_out find_rc=0 unreadable
+  [[ -n $fuzz_user && -d $registry_src ]] || return 0
+  case $registry_src in
+    -*) find_root="./$registry_src" ;;
+    *) find_root=$registry_src ;;
+  esac
+  me=$(id -un)
+  find -H "$find_root" -user "$me" \
+    \( \( -type f ! -perm -o+r \) -o \( -type d ! -perm -o+rx \) \) \
+    -exec chmod o+rX -- {} + 2>/dev/null || true
+  find_out=$(find -H "$find_root" \
+    \( \( -type f ! -perm -o+r \) -o \( -type d ! -perm -o+rx \) \) \
+    -print) || find_rc=$?
+  unreadable=${find_out%%$'\n'*}
+  if [[ -n $unreadable ]]; then
+    echo "== cargo registry path is not readable by $fuzz_user: $unreadable (fix with: chmod -R a+rX \"$registry_src\")"
+    result "fail (cargo registry not readable by $fuzz_user: $unreadable)"
+    return 1
+  fi
+  if ((find_rc != 0)); then
+    echo "== failed to inspect cargo registry readability under $registry_src (exit $find_rc; fix with: chmod -R a+rX \"$registry_src\")"
+    result "fail (cargo registry not readable by $fuzz_user: $registry_src)"
+    return 1
+  fi
+  if ! untrusted test -r "$registry_src" || ! untrusted test -x "$registry_src"; then
+    echo "== $fuzz_user cannot read or traverse $registry_src (ensure parent directories are traversable and run: chmod -R a+rX \"$registry_src\")"
+    result "fail (cargo registry not readable by $fuzz_user)"
+    return 1
+  fi
+}
+
 # Populates `crates`, `names`, `keys`, and `count` from every tracked
 # `cargo-fuzz = true` manifest under `$1`.
 discover_fuzz_targets() {
@@ -171,16 +226,20 @@ compute_fuzz_schedule() {
     lanes=$cores
     rounds=$rounds_without_oversub
   fi
-  if [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
+  if [[ $fuzz_mode == replay ]]; then
+    share=0
+  elif [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
     if [[ ! $GOODFETCH_FUZZ_TARGET_SECONDS =~ ^[1-9][0-9]*$ ]]; then
       echo "error: GOODFETCH_FUZZ_TARGET_SECONDS must be a positive integer (got '$GOODFETCH_FUZZ_TARGET_SECONDS')" >&2
       return 1
     fi
     share=$GOODFETCH_FUZZ_TARGET_SECONDS
+  elif [[ $fuzz_mode == quick ]]; then
+    share=600
   else
     share=$((seconds / rounds_without_oversub))
   fi
-  if ((share < 1)); then
+  if [[ $fuzz_mode != replay ]] && ((share < 1)); then
     echo "error: computed per-target fuzz share must be at least 1 second (got $share from seconds=$seconds, rounds=$rounds_without_oversub)" >&2
     return 1
   fi
@@ -209,6 +268,7 @@ if $dry_run; then
   seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
   compute_fuzz_schedule || exit 1
   echo "fuzz_dry_run=pass"
+  echo "mode=$fuzz_mode"
   echo "fuzz_user=${fuzz_user:-current-user}"
   echo "priority=$priority"
   echo "cores=$cores"
@@ -375,6 +435,7 @@ fi
 # night that cannot run as `fuzz_user`, or whose untrusted steps can read one
 # of them, ends here, before anything builds.
 check_fuzz_credentials "$root" live || exit 1
+check_cargo_registry_readability || exit 1
 
 # The targets, from the fuzz crates' manifests: `crates[i]` is the fuzz
 # crate's folder, `names[i]` the target, `keys[i]` `<crate>/<target>`, the
@@ -386,7 +447,7 @@ if ((count == 0)); then
   exit 1
 fi
 compute_fuzz_schedule || exit 1
-echo "== $count targets, $lanes at once ($rounds round(s)), $share seconds each, on $toolchain"
+echo "== $count targets, $lanes at once ($rounds round(s)), mode=$fuzz_mode, $share seconds each, on $toolchain"
 
 # Each crate builds sequentially into one shared `--target-dir` with
 # `CARGO_BUILD_JOBS=$cores` (avoiding `.cargo-lock` contention while reusing
@@ -411,7 +472,12 @@ files() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
 run_target() {
   local i=$1 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
   local corpus="$logs/corpus/$key" artifacts="$night/artifacts/$key/" before status=0
-  local inputs=("$corpus") options=("-max_total_time=$share" "-artifact_prefix=$artifacts")
+  local inputs=("$corpus") options=()
+  if [[ $fuzz_mode == replay ]]; then
+    options=("-runs=0" "-artifact_prefix=$artifacts")
+  else
+    options=("-max_total_time=$share" "-artifact_prefix=$artifacts")
+  fi
   mkdir -p "$corpus" "$artifacts" "$night/status/${key%/*}" "$night/logs/${key%/*}"
   before=$(files "$corpus")
   if [[ -d $crate/$name/seeds ]]; then inputs+=("fuzz/$name/seeds"); fi
@@ -420,6 +486,19 @@ run_target() {
     --target-dir "$shared_target_dir" "$name" "${inputs[@]}" -- "${options[@]}") \
     >"$night/logs/$key.log" 2>&1 || status=$?
   echo "$before $status" >"$night/status/$key"
+}
+
+# Prunes target `$1`'s corpus with `cargo fuzz cmin` using an isolated temp dir.
+cmin_target() {
+  local i=$1 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
+  local cmin_tmp="$night/tmp/cmin/$key" status=0
+  mkdir -p "$cmin_tmp"
+  (cd "$(dirname "$crate")" && untrusted_tmpdir="$cmin_tmp" untrusted cargo "+$toolchain" fuzz cmin \
+    --fuzz-dir fuzz --target-dir "$shared_target_dir" "$name" "$logs/corpus/$key") \
+    >>"$night/logs/$key.log" 2>&1 || status=$?
+  if ((status != 0)); then
+    echo "warning: cmin of $key failed; its corpus stays unpruned"
+  fi
 }
 
 # Drops finished PIDs (and optional `$1` reported by `wait -n -p`) from
@@ -443,10 +522,9 @@ prune_active_groups() {
   fi
 }
 
-echo "== $(date -u +%FT%TZ) fuzzing"
-active_groups=()
-for ((i = 0; i < count; i++)); do
-  [[ $built == *" ${crates[$i]} "* ]] || continue
+# Blocks until fewer than `lanes` background worker process groups are active.
+wait_for_pool_slot() {
+  local finished_pid running_jobs pid
   while ((${#active_groups[@]} >= lanes)); do
     finished_pid=""
     if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
@@ -466,6 +544,13 @@ for ((i = 0; i < count; i++)); do
     fi
     prune_active_groups "$finished_pid"
   done
+}
+
+echo "== $(date -u +%FT%TZ) fuzzing ($fuzz_mode)"
+active_groups=()
+for ((i = 0; i < count; i++)); do
+  [[ $built == *" ${crates[$i]} "* ]] || continue
+  wait_for_pool_slot
   run_target "$i" &
   active_groups+=("$!")
   groups=("${active_groups[@]}")
@@ -493,19 +578,30 @@ for ((i = 0; i < count; i++)); do
   if (($(files "$logs/corpus/$key") > before)); then grew=$((grew + 1)); fi
 done
 
-echo "== $(date -u +%FT%TZ) pruning the corpora"
-for ((i = 0; i < count; i++)); do
-  key=${keys[$i]} crate=${crates[$i]}
-  [[ $built == *" $crate "* && $(files "$logs/corpus/$key") -gt 0 ]] || continue
-  step "$(dirname "$crate")" "$night/logs/$key.log" untrusted cargo "+$toolchain" fuzz cmin \
-    --fuzz-dir fuzz --target-dir "$shared_target_dir" "${names[$i]}" "$logs/corpus/$key" ||
-    echo "warning: cmin of $key failed; its corpus stays unpruned"
-done
+if [[ $fuzz_mode == deep ]]; then
+  echo "== $(date -u +%FT%TZ) pruning the corpora ($lanes at once)"
+  active_groups=()
+  for ((i = 0; i < count; i++)); do
+    key=${keys[$i]} crate=${crates[$i]}
+    [[ $built == *" $crate "* && $(files "$logs/corpus/$key") -gt 0 ]] || continue
+    wait_for_pool_slot
+    cmin_target "$i" &
+    active_groups+=("$!")
+    groups=("${active_groups[@]}")
+  done
+  for group in ${active_groups[@]+"${active_groups[@]}"}; do
+    wait "$group" || true
+  done
+  active_groups=()
+  groups=()
+else
+  echo "== $(date -u +%FT%TZ) skipping cmin in $fuzz_mode mode"
+fi
 
 # Enforce automatic disk-bound corpus pruning (`GOODFETCH_FUZZ_CORPUS_MAX_MB`,
 # default 2048 MB) in a single portable O(N log N) pass so persistent corpora
 # on the 500 GB volume stay bounded on both Linux and macOS/BSD.
-if [[ -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+$ ]] && ((corpus_max_mb > 0)); then
+if [[ $fuzz_mode != replay && -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+$ ]] && ((corpus_max_mb > 0)); then
   perl -MFile::Find -e '
     use strict;
     use warnings;
@@ -580,10 +676,14 @@ push_corpora() {
     git -C "$clone" commit --quiet --message "The corpora of $day, at $commit" || return 1
   ${bounded[@]+"${bounded[@]}"} git -C "$clone" push --quiet origin HEAD
 }
-corpora="local (no clone of the fuzzing repository)"
-if [[ -n $have_clone ]]; then
-  echo "== $(date -u +%FT%TZ) pushing the corpora"
-  if push_corpora; then corpora=pushed; else corpora="local (the push failed)"; fi
+if [[ $fuzz_mode == replay ]]; then
+  corpora="local (replay mode)"
+else
+  corpora="local (no clone of the fuzzing repository)"
+  if [[ -n $have_clone ]]; then
+    echo "== $(date -u +%FT%TZ) pushing the corpora"
+    if push_corpora; then corpora=pushed; else corpora="local (the push failed)"; fi
+  fi
 fi
 
 # Runs gh in folder `$1`, bounded.
@@ -612,7 +712,11 @@ for entry in ${kept[@]+"${kept[@]}"}; do
         echo '```'
         echo
       fi
-      echo "The input is in this repository at \`crashes/$key/$(basename "$input")\`. Replay it from \`$(dirname "$crate")\`:"
+      if [[ $corpora == pushed ]]; then
+        echo "The input is in this repository at \`crashes/$key/$(basename "$input")\`. Replay it from \`$(dirname "$crate")\`:"
+      else
+        echo "The input is kept on the gate host at \`$input\` (not pushed: $corpora). Replay it from \`$(dirname "$crate")\`:"
+      fi
       echo
       echo "    cargo +$toolchain fuzz run --fuzz-dir fuzz $name <input>"
       echo
@@ -661,7 +765,10 @@ done
 
 [[ -z $stop_asked ]] || echo "== a stop came while the night filed; the night ends now"
 summary="targets=$count seconds=$share grew=$grew/$count corpora=$corpora"
-if ((${#crashes[@]} > 0)); then
+if ((${#crashes[@]} > 0 && ${#failed[@]} > 0)); then
+  result "crash ($(printf '%s; ' "${crashes[@]}" | sed 's/; $//')) fail ($(printf '%s, ' "${failed[@]}" | sed 's/, $//'))" "$summary"
+  exit 1
+elif ((${#crashes[@]} > 0)); then
   result "crash ($(printf '%s; ' "${crashes[@]}" | sed 's/; $//'))" "$summary"
   exit 1
 elif ((${#failed[@]} > 0)); then

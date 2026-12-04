@@ -1269,6 +1269,7 @@ fn under_a_forced_discovered_api_the_network_wait_row_is_served_or_refused() {
             &proving_ground,
             &json!({
                 "consent": { "handling": "off" },
+                "frontier": { "learning": false },
                 "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
                 "site_preferences": { "respect_robots_txt": false },
             }),

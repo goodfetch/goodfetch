@@ -458,6 +458,7 @@ mod tests {
             kernel: "Linux 6.8.0".to_owned(),
             rustc_version: "rustc 1.99.0".to_owned(),
             ci_image_digest: "goodfetch-ci:0123456789abcdef".to_owned(),
+            ..HostFingerprint::default()
         }
     }
 

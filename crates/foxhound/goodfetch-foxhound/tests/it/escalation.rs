@@ -363,7 +363,7 @@ fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() 
 /// browser, in the same Session, where its page passes, and the domain's
 /// next request starts on the browser.
 ///
-/// Covers: story:8-216, story:8-209
+/// Covers: story:8-216, story:8-209, story:8-240
 #[test]
 fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_detected_one_does() {
     let env = TestEnv::new();

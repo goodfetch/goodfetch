@@ -222,7 +222,7 @@ fn run_start_json_prints_the_run_started(#[case] mode: Mode) {
     "#);
 }
 
-/// Covers: story:11-197, story:11-204, story:11-206, command:run.finish, exit:run_stopped
+/// Covers: story:11-197, story:11-204, story:11-206, command:run.finish, exit:run_stopped, story:3-153
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -364,7 +364,7 @@ fn a_failed_call_prints_its_message_code_and_retryability_on_stderr(#[case] mode
     );
 }
 
-/// Covers: story:11-198, command:page.body
+/// Covers: story:11-198, command:page.body, story:3-10
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -546,7 +546,7 @@ fn run_progress_answers_the_last_progress_of_a_run_that_ended(#[case] mode: Mode
     );
 }
 
-/// Covers: story:3-165, command:run.report
+/// Covers: story:3-165, command:run.report, story:3-154
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]

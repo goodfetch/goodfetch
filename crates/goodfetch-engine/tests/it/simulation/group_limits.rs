@@ -654,7 +654,7 @@ fn injections(plan: &FaultPlan) -> Result<Vec<Injection>, String> {
         .collect()
 }
 
-/// Covers: story:3-112, story:3-115
+/// Covers: story:3-112, story:3-115, story:3-68
 #[test]
 fn group_limits_simulation_is_deterministic() {
     let env = TestEnv::new();

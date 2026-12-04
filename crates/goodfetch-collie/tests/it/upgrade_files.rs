@@ -47,7 +47,7 @@ fn upgrade_files_json_with_no_older_major_has_nothing_to_upgrade() {
 /// upgrade, and no file is written; during `0.y` previews the next preview
 /// is a newer major (ADRs 0030 and 0066).
 ///
-/// Covers: story:3-96, command:upgrade-files, error:upgrade_source_unsupported
+/// Covers: story:3-96, command:upgrade-files, error:upgrade_source_unsupported, story:3-38
 #[test]
 fn upgrade_files_refuses_a_newer_major() {
     let env = TestEnv::new();

@@ -849,7 +849,7 @@ fn full_outcomes(engine: &mut goodfetch_test_client::Attached, run_id: &str) -> 
 /// backend; a crawl with no backend reserves nothing (ADR 0033; Shared path
 /// E3; ticket #1117).
 ///
-/// Covers: story:7-208
+/// Covers: story:7-208, story:3-70
 #[test]
 fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() {
     let env = TestEnv::new();

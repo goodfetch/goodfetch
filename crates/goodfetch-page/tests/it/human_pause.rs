@@ -317,7 +317,7 @@ fn non_person_surface_cannot_answer_human_pause() {
 /// Person answers (Done, Hand back, Decline), short `timeout.human_pause`,
 /// `timeout: 0` refusal, program cancel, `progress().pauses`, Run trace, and
 /// Audit log on real Chrome for Testing.
-/// Covers: story:5-82, operation:page.pause, operation:page.pause_answer, error:human_pause_declined, setting:timeout.human_pause
+/// Covers: story:5-82, operation:page.pause, operation:page.pause_answer, error:human_pause_declined, setting:timeout.human_pause, story:3-163
 #[test]
 fn human_pause_answers_decline_timeout_cancel_progress_trace_and_audit() {
     let env = TestEnv::new();

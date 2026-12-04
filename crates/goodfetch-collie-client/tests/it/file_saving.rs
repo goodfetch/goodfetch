@@ -555,6 +555,7 @@ mod saver {
         assert_eq!(std::fs::read(&path).unwrap(), b"");
     }
 
+    /// Covers: story:6-18
     #[test]
     fn a_failure_of_the_engine_mid_stream_leaves_the_path_as_it_was() {
         let folder = tempfile::tempdir().unwrap();

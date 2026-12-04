@@ -316,7 +316,7 @@ fn a_daemon_under_a_deep_home_and_temporary_folder_serves_on_a_socket_the_os_tak
     );
 }
 
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: story:3-18, setting:daemon.idle_timeout, story:3-19
 #[test]
 fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     let env = TestEnv::new();

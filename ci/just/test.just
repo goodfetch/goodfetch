@@ -1333,16 +1333,6 @@ test suite *packages:
               docs_check_args+=(--runner-counts "$count_file")
             fi
           done
-          if $non_rust_only; then
-            if $typescript && $vitest_given; then
-              docs_check_args+=(--expected-runner vitest)
-            fi
-            if $python; then
-              docs_check_args+=(--expected-runner pytest)
-            fi
-          elif $rust_only; then
-            docs_check_args+=(--expected-runner rustdoc --expected-runner trycmd --expected-runner rmcp)
-          fi
           if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
             docs_check_args+=(--expected-run-id "$GOODFETCH_DOCS_SAMPLES_RUN_ID")
             if [[ -n "${GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS:-}" ]]; then
@@ -1357,6 +1347,19 @@ test suite *packages:
             fi
           fi
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
+            if $non_rust_only; then
+              if $typescript && $vitest_given; then
+                docs_check_args+=(--expected-runner vitest)
+              fi
+              if $python; then
+                docs_check_args+=(--expected-runner pytest)
+              fi
+            elif $rust_only; then
+              if [[ "${GOODFETCH_TEST_SKIP_DOCTESTS:-0}" != 1 ]]; then
+                docs_check_args+=(--expected-runner rustdoc)
+              fi
+              docs_check_args+=(--expected-runner trycmd --expected-runner rmcp)
+            fi
             {{ _xtask }} docs-samples check "${docs_check_args[@]}" \
               || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; evidence_non_test+=("docs-samples-check:$code"); runner_failed docs-samples-check "$code"; }
           fi

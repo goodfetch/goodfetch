@@ -363,7 +363,7 @@ fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() 
 /// browser, in the same Session, where its page passes, and the domain's
 /// next request starts on the browser.
 ///
-/// Covers: story:8-216, story:8-209, story:8-240
+/// Covers: story:8-216, story:8-209
 #[test]
 fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_detected_one_does() {
     let env = TestEnv::new();
@@ -881,5 +881,62 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
             false,
         ),
         "handled_by={handled_by:?}, rules={rules:?}"
+    );
+}
+
+/// Covers: story:8-240
+#[rstest::rstest]
+#[case::base_trial_due(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+#[case::base_trial_passed(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::base_trial_blocked(
+    goodfetch_session_pool::escalation::State::Base,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::escalated_trial_passed(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialPassed
+)]
+#[case::escalated_trial_blocked(
+    goodfetch_session_pool::escalation::State::Escalated,
+    goodfetch_session_pool::escalation::Event::TrialBlocked
+)]
+#[case::trialing_trial_due(
+    goodfetch_session_pool::escalation::State::Trialing,
+    goodfetch_session_pool::escalation::Event::TrialDue
+)]
+fn refused_escalation_transitions_return_internal_error_naming_escalation_state_and_event(
+    #[case] state: goodfetch_session_pool::escalation::State,
+    #[case] event: goodfetch_session_pool::escalation::Event,
+) {
+    use goodfetch_session_pool::escalation::{OBJECT, TierPosition, apply, refusal_error};
+
+    let invalid = apply(
+        state,
+        event,
+        TierPosition {
+            has_higher_kind: true,
+            below_is_lowest: true,
+        },
+    )
+    .unwrap_err();
+    let error = refusal_error(invalid);
+    assert_eq!(error.code(), "internal");
+    let details = error.details().unwrap();
+    assert_eq!(details.get("object"), Some(&json!(OBJECT)), "{details:?}");
+    assert_eq!(
+        details.get("state"),
+        Some(&json!(state.as_str())),
+        "{details:?}"
+    );
+    assert_eq!(
+        details.get("event"),
+        Some(&json!(event.as_str())),
+        "{details:?}"
     );
 }

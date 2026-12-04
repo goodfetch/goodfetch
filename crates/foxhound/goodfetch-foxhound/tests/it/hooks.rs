@@ -1630,7 +1630,7 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
             "seeds": [{ "url": target_url, "label": "listing" }],
             "labels": {
                 "listing": {
-                    "settings": { "timeout": { "hook": 150 } }
+                    "settings": { "timeout": { "hook": 500 } }
                 }
             },
             "settings": crawl_settings,
@@ -1638,9 +1638,7 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
         },
     }));
 
-    let mut cancels = 0usize;
-    let mut hook_attempts = 0u64;
-    let mut push_count = 0u32;
+    let (mut cancels, mut hook_attempts, mut push_count) = (0usize, 0u64, 0u32);
     loop {
         let message = engine
             .next()
@@ -1718,6 +1716,36 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
         ),
         "{stderr}"
     );
+    assert_hook_timeout_attempt_error(&env, "hook-timeout-169", 500, "before_record_commit");
+}
+
+fn assert_hook_timeout_attempt_error(env: &TestEnv, run_id: &str, limit_ms: u64, stage: &str) {
+    let db = rusqlite::Connection::open(
+        goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id),
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare_cached("SELECT code, details FROM attempt_errors")
+        .unwrap();
+    let errors: Vec<(String, Value)> = stmt
+        .query_map([], |row| {
+            let code: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((code, serde_json::from_str(&raw).unwrap()))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let (code, details) = &errors[0];
+    assert_eq!(code, "deadline_exceeded", "{errors:?}");
+    assert_eq!(details["limit"]["key"], json!("timeout.hook"), "{details}");
+    assert_eq!(details["limit"]["value"], json!(limit_ms), "{details}");
+    assert_eq!(
+        details["waited_for"],
+        json!(format!("answer of a `{stage}` Hook")),
+        "{details}"
+    );
 }
 
 fn send_hook_failed(
@@ -1760,6 +1788,8 @@ fn drive_hook_fail_no_retry(
             "hooks": [{ "name": "stamp", "stage": "before_record_commit" }],
         },
     }));
+    let mut handle_attempts = 0u32;
+    let mut hook_attempts = 0u32;
     loop {
         let message = engine
             .next()
@@ -1780,29 +1810,37 @@ fn drive_hook_fail_no_retry(
         }
         match message["method"].as_str() {
             Some("crawl_request.handle") => {
+                handle_attempts += 1;
                 let pushed = engine.call(
-                    "push-no-retry",
+                    &format!("push-no-retry-{handle_attempts}"),
                     "crawl_request.push",
                     &json!({
                         "run_id": message["params"]["run_id"],
                         "crawl_request_id": message["params"]["crawl_request"]["id"],
                         "lease_epoch": message["params"]["lease_epoch"],
                         "dataset": "default",
-                        "records": [{ "attempt": 1 }],
+                        "records": [{ "attempt": handle_attempts }],
                     }),
                     &mut |_| None,
                 );
                 assert!(pushed.get("result").is_some(), "push: {pushed}");
                 send_reply(engine, &message["id"], &json!({}));
             }
-            Some("crawl_hook.handle") => send_hook_failed(engine, &message["id"], "no price"),
+            Some("crawl_hook.handle") => {
+                hook_attempts += 1;
+                send_hook_failed(engine, &message["id"], "no price");
+            }
             _ => {}
         }
     }
     let no_retry_outcomes = outcomes(engine, "hook-fail-no-retry");
     assert_eq!(
-        no_retry_outcomes,
-        vec![(target_url.to_owned(), json!("failed"), json!("hook_failed"))]
+        (handle_attempts, hook_attempts, no_retry_outcomes),
+        (
+            1,
+            1,
+            vec![(target_url.to_owned(), json!("failed"), json!("hook_failed"))]
+        )
     );
 }
 

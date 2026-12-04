@@ -248,6 +248,7 @@ fn the_kennels_job_follows_what_its_workspace_builds_on_and_runs(
     assert_eq!(value(&outcome, "jobs").contains(r#""kennel""#), selected);
 }
 
+/// Covers: story:1-64
 #[test]
 fn base_and_head_mode_ignores_what_the_base_changed_since_the_merge_base() {
     let workspace = repository();
@@ -326,8 +327,12 @@ fn local_mode_since_a_branch_reads_the_working_tree_against_its_merge_base() {
     let against_main = workspace.xtask(&["affected", "--local"]);
 
     assert_eq!(
-        (value(&since, "crates"), value(&since, "gate")),
-        (String::new(), "docs".to_owned())
+        (
+            value(&since, "crates"),
+            value(&since, "gate"),
+            value(&since, "jobs"),
+        ),
+        (String::new(), "docs".to_owned(), r#"["docs"]"#.to_owned(),)
     );
     assert_eq!(
         (value(&against_main, "crates"), value(&against_main, "gate")),

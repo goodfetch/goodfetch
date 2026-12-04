@@ -647,7 +647,7 @@ fn the_robots_txt_fetch_counts_in_its_domains_politeness() {
 /// through the wait, and the request is fetched and handled in its first
 /// attempt, which a crawl allowed no retry needs.
 ///
-/// Covers: story:6-241, setting:politeness.domain.delay, setting:timeout.handler, setting:crawl.retry.max, story:3-42
+/// Covers: story:6-241, setting:politeness.domain.delay, setting:timeout.handler, setting:crawl.retry.max
 #[test]
 fn a_document_waiting_for_its_delay_after_robots_txt_keeps_its_lease() {
     let env = TestEnv::new();

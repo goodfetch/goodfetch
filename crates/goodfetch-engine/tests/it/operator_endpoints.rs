@@ -451,6 +451,7 @@ mod m1_stories {
     use std::net::{IpAddr, SocketAddr, SocketAddrV6};
     use std::time::{Duration, SystemTime};
 
+    use super::table;
     use goodfetch_engine::age_notice::AgeNotice;
     use goodfetch_engine::egress::{AddressClass, classify, classify_socket};
     use goodfetch_engine::home::Home;
@@ -463,45 +464,38 @@ mod m1_stories {
     use goodfetch_protocol::settings::{Exposure, SettingsLayer};
     use goodfetch_test_support::TestEnv;
     use jiff::civil::{Date, date};
+    use rstest::rstest;
     use serde_json::{Map, Value, json};
-
-    fn table(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(map) => map,
-            _ => panic!("settings are a table"),
-        }
-    }
 
     fn values(layer: SettingsLayer, value: Value) -> Values {
         Values::read(layer, &table(value), Product::Foxhound).unwrap()
     }
 
     /// Covers: story:4-9
+    #[rstest]
+    #[case::ipv4_mapped("::ffff:127.0.0.1", false)]
+    #[case::nat64("64:ff9b::7f00:1", false)]
+    #[case::six_to_four("2002:7f00:1::1", false)]
+    // Teredo embedding 127.0.0.1 (inverted bits: 80.ff.ff.fe -> 80ff:fffe).
+    #[case::teredo("2001:0000:4136:e378:8000:63bf:80ff:fffe", false)]
+    #[case::public_ipv4("93.184.215.14", true)]
+    fn egress_classifies_ipv4_embedded_ipv6_forms_as_private_and_public_as_global(
+        #[case] raw: &str,
+        #[case] is_global: bool,
+    ) {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert_eq!(
+            classify(ip) == AddressClass::Global,
+            is_global,
+            "unexpected classification for {raw}"
+        );
+    }
+
+    /// Covers: story:4-9
     #[test]
-    fn egress_classifies_ipv4_embedded_ipv6_forms_and_zone_ids_as_private() {
-        let embedded_private: [&str; 4] = [
-            "::ffff:127.0.0.1",
-            "64:ff9b::7f00:1",
-            "2002:7f00:1::1",
-            // Teredo embedding 127.0.0.1 (inverted bits: 80.ff.ff.fe -> 80ff:fffe).
-            "2001:0000:4136:e378:8000:63bf:80ff:fffe",
-        ];
-        for raw in embedded_private {
-            let ip: IpAddr = raw.parse().unwrap();
-            assert_ne!(
-                classify(ip),
-                AddressClass::Global,
-                "expected {raw} to classify as non-global"
-            );
-        }
+    fn egress_classifies_ipv6_zone_id_as_private() {
         let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 2));
         assert_ne!(classify_socket(scoped), AddressClass::Global);
-
-        // Positive control: globally reachable public IPv4.
-        assert_eq!(
-            classify("93.184.215.14".parse().unwrap()),
-            AddressClass::Global
-        );
     }
 
     /// Covers: story:3-87
@@ -778,21 +772,26 @@ mod m1_stories {
             resolved.value(key("delivery.report_guarantee_class")),
             &json!(true)
         );
-        for guarantee in ["write_ids_and_epochs", "report_guarantee_class"] {
-            let override_layers = Layers {
-                run: values(
-                    SettingsLayer::Run,
-                    json!({ "delivery": { guarantee: false } }),
-                ),
-                ..Layers::default()
-            };
-            assert_eq!(
-                resolve(&override_layers, Product::Foxhound, Product::Foxhound)
-                    .unwrap_err()
-                    .code(),
-                "setting_locked"
-            );
-        }
+    }
+
+    /// Covers: setting:delivery.write_ids_and_epochs, setting:delivery.report_guarantee_class
+    #[rstest]
+    #[case::write_ids_and_epochs("write_ids_and_epochs")]
+    #[case::report_guarantee_class("report_guarantee_class")]
+    fn delivery_honesty_guarantees_refuse_run_override(#[case] guarantee: &str) {
+        let override_layers = Layers {
+            run: values(
+                SettingsLayer::Run,
+                json!({ "delivery": { guarantee: false } }),
+            ),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&override_layers, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
     }
 
     /// Covers: story:3-94
@@ -833,5 +832,132 @@ mod m1_stories {
             std::fs::copy(older.join("operator-policy.toml"), files.operator_policy()).unwrap();
         }
         assert!(files.load(Product::Collie).is_ok());
+    }
+
+    /// Covers: story:3-90
+    #[rstest]
+    #[case::tls_trusted_cas_from_run(
+        json!({ "tls": { "trusted_cas": {} } }),
+        SettingsLayer::Run,
+        json!({ "tls": { "trusted_cas": { "intranet.example": ["ca.pem"] } } })
+    )]
+    #[case::tls_accept_invalid_certs_from_recipe(
+        json!({ "tls": { "accept_invalid_certs": {} } }),
+        SettingsLayer::Recipe,
+        json!({ "tls": { "accept_invalid_certs": { "intranet.example": "any" } } })
+    )]
+    #[case::paid_fetch_domains_from_run(
+        json!({ "paid_fetch": { "domains": ["shop.example"] } }),
+        SettingsLayer::Run,
+        json!({ "paid_fetch": { "domains": ["shop.example", "other.example"] } })
+    )]
+    #[case::consent_domains_from_run(
+        json!({ "consent": { "domains": ["news.example"] } }),
+        SettingsLayer::Run,
+        json!({ "consent": { "domains": ["news.example", "blog.example"] } })
+    )]
+    #[case::wall_domains_from_run(
+        json!({ "wall": { "domains": ["paper.example"] } }),
+        SettingsLayer::Run,
+        json!({ "wall": { "domains": ["other.example"] } })
+    )]
+    fn lower_layer_only_settings_refuse_widening_from_upper_layers(
+        #[case] configured: Value,
+        #[case] layer: SettingsLayer,
+        #[case] upper: Value,
+    ) {
+        let mut layers = Layers {
+            operator_policy: Policy {
+                settings: values(SettingsLayer::OperatorPolicy, configured),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        };
+        match layer {
+            SettingsLayer::Run => {
+                layers.run = values(SettingsLayer::Run, upper);
+            }
+            SettingsLayer::Recipe => {
+                layers.recipe = Some(
+                    Recipe::read(
+                        &RecipeManifest {
+                            version: RECIPE_MANIFEST_VERSION,
+                            name: "widen".to_owned(),
+                            product: Product::Foxhound,
+                            entry: RecipeEntry::Steps("widen.steps.json".to_owned()),
+                            runtime: None,
+                            settings: table(upper),
+                            expose: std::collections::BTreeMap::new(),
+                        },
+                        Product::Foxhound,
+                    )
+                    .unwrap(),
+                );
+            }
+            other => panic!("unexpected upper layer: {other:?}"),
+        }
+        assert_eq!(
+            resolve(&layers, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
+    }
+
+    /// Covers: story:3-90
+    #[rstest]
+    #[case::from_user_configuration(SettingsLayer::UserConfiguration, true)]
+    #[case::from_run(SettingsLayer::Run, false)]
+    fn filter_lists_extra_scriptlets_are_only_from_configuration(
+        #[case] layer: SettingsLayer,
+        #[case] from_configuration: bool,
+    ) {
+        let mut layers = Layers::default();
+        let entry = json!({ "filter_lists": { "extra": ["lists/extra.txt"] } });
+        match layer {
+            SettingsLayer::UserConfiguration => {
+                layers.user_configuration = values(SettingsLayer::UserConfiguration, entry);
+            }
+            SettingsLayer::Run => {
+                layers.run = values(SettingsLayer::Run, entry);
+            }
+            other => panic!("unexpected layer: {other:?}"),
+        }
+        let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+        let key = goodfetch_engine::settings::setting("filter_lists.extra").unwrap();
+        assert_eq!(
+            resolved.effective(key).unwrap().layer.is_configuration(),
+            from_configuration
+        );
+    }
+
+    /// Covers: story:3-90
+    #[test]
+    fn recipe_cannot_set_session_source() {
+        let recipe = Recipe::read(
+            &RecipeManifest {
+                version: RECIPE_MANIFEST_VERSION,
+                name: "bad-session".to_owned(),
+                product: Product::Collie,
+                entry: RecipeEntry::Steps("bad.steps.json".to_owned()),
+                runtime: None,
+                settings: table(
+                    json!({ "session": { "source": { "kind": "saved_identity", "name": "work" } } }),
+                ),
+                expose: std::collections::BTreeMap::new(),
+            },
+            Product::Foxhound,
+        )
+        .unwrap();
+        let layers = Layers {
+            recipe: Some(recipe),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&layers, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
     }
 }

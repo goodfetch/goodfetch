@@ -53,23 +53,20 @@ fn the_cli_omits_cookies_storage_page_lend_and_effect_commands() {
     assert!(!top_names.contains(&"cookies"), "{top_names:?}");
     assert!(!top_names.contains(&"storage"), "{top_names:?}");
 
-    if let Some(page) = root.find_subcommand("page") {
-        let page_subs: Vec<&str> = page
-            .get_subcommands()
-            .map(clap::Command::get_name)
-            .collect();
-        assert!(!page_subs.contains(&"lend"), "{page_subs:?}");
-    }
-    if let Some(effect) = root.find_subcommand("effect") {
-        let effect_subs: Vec<&str> = effect
-            .get_subcommands()
-            .map(clap::Command::get_name)
-            .collect();
-        assert!(!effect_subs.contains(&"open"), "{effect_subs:?}");
-        assert!(!effect_subs.contains(&"close"), "{effect_subs:?}");
-    }
+    let page = root
+        .find_subcommand("page")
+        .expect("page subcommand exists");
+    let page_subs: Vec<&str> = page
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    assert!(!page_subs.contains(&"lend"), "{page_subs:?}");
+    assert!(root.find_subcommand("effect").is_none());
 
     let env = TestEnv::new();
-    let output = cli(&env, COLLIE).args(["cookies"]).run().unwrap();
-    assert_eq!(output.exit, Some(2), "{output}");
+    let output = goodfetch_test_support::command(&env, COLLIE)
+        .arg("cookies")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }

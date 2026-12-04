@@ -191,12 +191,17 @@ fn with_security_redaction_off_secrets_remain_masked_in_call_returns() {
     let echoed = engine.ask(
         2,
         "sample.echo",
-        &json!({ "run_id": "unredacted", "message": format!("token={secret}") }),
+        &json!({ "text": format!("token={secret}") }),
     );
     let finished = engine.ask(3, "run.finish", &json!({ "run_id": "unredacted" }));
     let _ = engine.finish();
 
-    let echoed_text = serde_json::to_string(&echoed).unwrap();
+    assert!(echoed.get("result").is_some(), "{echoed}");
+    let echoed_text = echoed["result"]["text"].as_str().unwrap();
+    assert!(
+        echoed_text.contains("token="),
+        "expected echoed text prefix: {echoed}"
+    );
     assert!(
         !echoed_text.contains(&secret),
         "secret must stay masked in call returns even when security.redaction = false: {echoed}"

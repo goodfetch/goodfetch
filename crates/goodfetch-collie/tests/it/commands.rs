@@ -222,7 +222,7 @@ fn run_start_json_prints_the_run_started(#[case] mode: Mode) {
     "#);
 }
 
-/// Covers: story:11-197, story:11-204, story:11-206, command:run.finish, exit:run_stopped, story:3-153
+/// Covers: story:11-197, story:11-204, story:11-206, command:run.finish, exit:run_stopped
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]

@@ -1722,7 +1722,7 @@ fn code(answer: &Value) -> Value {
 /// handler starts the Run's browser before the handler under test is
 /// leased ([`warm_up_the_browser`]).
 ///
-/// Covers: story:5-135, error:attempt_ended, setting:timeout.handler, setting:crawl.retry.max, operation:page.goto, operation:page.request, operation:locator.click, operation:run.new_page
+/// Covers: story:5-135, story:3-42, error:attempt_ended, setting:timeout.handler, setting:crawl.retry.max, operation:page.goto, operation:page.request, operation:locator.click, operation:run.new_page
 #[test]
 fn a_handlers_page_past_its_work_items_lease_sends_nothing_more() {
     let env = TestEnv::new();

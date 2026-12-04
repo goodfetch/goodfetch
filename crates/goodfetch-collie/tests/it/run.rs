@@ -332,14 +332,22 @@ fn run_list_keeps_missing_and_erased_rows() {
     let mut engine = Attached::start(&env, COLLIE);
     engine.send(&hello(Product::Collie));
     let _ = engine.next();
-    for (id, run_id) in [(1, "kept"), (2, "missing")] {
+    for (id, run_id) in [(1, "kept"), (2, "missing"), (3, "erased")] {
         engine.ask(id, "run.start", &json!({ "run_id": run_id }));
         engine.ask(id + 10, "run.finish", &json!({ "run_id": run_id }));
     }
+    let discarded = engine.ask(30, "run.discard", &json!({ "run_id": "erased" }));
+    assert!(discarded.get("result").is_some(), "{discarded}");
     let _ = engine.finish();
 
     // Remove the run folder on disk so `missing` has no files left while its index row stays.
     std::fs::remove_dir_all(HomeLayout::of(env.home()).run_folder("missing")).unwrap();
+
+    let reindexed = goodfetch_test_support::cli(&env, COLLIE)
+        .args(["runs", "reindex", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(reindexed.exit, Some(0), "{}", reindexed.stderr);
 
     let mut engine = Attached::start(&env, COLLIE);
     engine.send(&hello(Product::Collie));
@@ -347,14 +355,15 @@ fn run_list_keeps_missing_and_erased_rows() {
     let listed = engine.ask(1, "run.list", &json!({}));
     let _ = engine.finish();
 
-    let ids: Vec<&str> = listed["result"]["runs"]
+    let rows: Vec<(&str, &str)> = listed["result"]["runs"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|row| row["run_id"].as_str())
+        .filter_map(|row| Some((row["run_id"].as_str()?, row["presence"].as_str()?)))
         .collect();
-    assert!(ids.contains(&"kept"), "{listed}");
-    assert!(ids.contains(&"missing"), "{listed}");
+    assert!(rows.contains(&("kept", "present")), "{listed}");
+    assert!(rows.contains(&("missing", "missing")), "{listed}");
+    assert!(rows.contains(&("erased", "erased")), "{listed}");
 }
 
 /// Covers: story:6-20, story:6-22
@@ -417,4 +426,161 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
         "{after}"
     );
     assert!(!after_discard_path.exists());
+}
+
+/// Covers: story:3-38
+#[test]
+fn run_resume_refuses_newer_checkpoint_format_and_older_major_names_upgrade_files() {
+    use goodfetch_protocol::catalog::ProtocolVersion;
+    use goodfetch_protocol::formats::{Compatibility, Format, RUN_STATE};
+
+    let env = TestEnv::new();
+    let ckpt = env.folder().join("ckpt-38.sqlite");
+    let location = ckpt.display().to_string();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(1, "run.start", &json!({ "run_id": "src-38" }));
+    assert!(started.get("result").is_some(), "{started}");
+    let migrated = engine.ask(
+        2,
+        "run.migrate",
+        &json!({ "run_id": "src-38", "location": location }),
+    );
+    assert!(migrated.get("result").is_some(), "{migrated}");
+    let _ = engine.finish();
+
+    Connection::open(&ckpt)
+        .unwrap()
+        .execute(
+            "UPDATE format SET version = '0.2' WHERE name = 'run-state'",
+            [],
+        )
+        .unwrap();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let refused = engine.ask(
+        1,
+        "run.resume",
+        &json!({ "run_id": "resumed-38", "checkpoint": location }),
+    );
+    let _ = engine.finish();
+
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        json!("format_version_unsupported"),
+        "{refused}"
+    );
+    let message = refused["error"]["message"].as_str().unwrap().to_lowercase();
+    assert!(
+        message.contains("upgrade"),
+        "expected upgrade guidance in message: {refused}"
+    );
+
+    let reader = Format {
+        version: ProtocolVersion { major: 1, minor: 0 },
+        ..RUN_STATE
+    };
+    let older = goodfetch_engine::run::format_refusal(&reader, "0.1", Compatibility::OlderMajor);
+    assert_eq!(older.code(), "format_version_unsupported");
+    assert!(
+        older.message().contains("upgrade-files"),
+        "{}",
+        older.message()
+    );
+}
+
+/// Covers: story:3-131
+#[test]
+fn run_abort_and_migrate_emit_lifecycle_and_checkpoint_events() {
+    let env = TestEnv::new();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "sub", "credits": 32 },
+    }));
+
+    let collect_until = |engine: &mut Attached, reply_id: u64| -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let msg = engine.next().expect("engine closed before lifecycle reply");
+            if msg["id"] == json!(reply_id) {
+                assert!(msg.get("result").is_some(), "{msg}");
+                return seen;
+            }
+            if let Some(events) = msg["params"]["events"].as_array() {
+                for event in events {
+                    if let Some(name) = event["event"].as_str() {
+                        seen.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    };
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "run.start",
+        "params": { "run_id": "aborted-131" },
+    }));
+    let _ = collect_until(&mut engine, 2);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "run.abort",
+        "params": { "run_id": "aborted-131" },
+    }));
+    let abort_events = collect_until(&mut engine, 3);
+    assert!(
+        abort_events.iter().any(|e| e == "run.aborting"),
+        "{abort_events:?}"
+    );
+    assert!(
+        abort_events.iter().any(|e| e == "run.checkpointing"),
+        "{abort_events:?}"
+    );
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "run.start",
+        "params": { "run_id": "migrated-131" },
+    }));
+    let _ = collect_until(&mut engine, 4);
+    let location = env
+        .folder()
+        .join("migrated-131.sqlite")
+        .display()
+        .to_string();
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "run.migrate",
+        "params": { "run_id": "migrated-131", "location": location },
+    }));
+    let migrate_events = collect_until(&mut engine, 5);
+    let _ = engine.finish();
+
+    assert!(
+        migrate_events.iter().any(|e| e == "run.migrating"),
+        "{migrate_events:?}"
+    );
+    assert!(
+        migrate_events.iter().any(|e| e == "run.checkpointing"),
+        "{migrate_events:?}"
+    );
 }

@@ -432,7 +432,7 @@ fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_los
 /// `governor.waiting_for_admission` within the Client's first deadline and
 /// proceeds once the first page closes (ADR 0040, FQ107).
 ///
-/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page, story:3-131
+/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page
 #[test]
 fn a_client_new_page_waiting_for_governor_admission_emits_waiting_event_before_deadline() {
     let env = TestEnv::new();

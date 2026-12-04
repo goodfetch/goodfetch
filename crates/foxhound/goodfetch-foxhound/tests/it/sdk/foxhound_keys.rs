@@ -32,7 +32,6 @@ async fn refused(connection: &impl Connection) -> ErrorCode {
     refused.code()
 }
 
-/// Covers: story:3-141
 #[test]
 fn a_crawls_key_refuses_a_collie_run_on_either_products_engine() {
     let env = TestEnv::new();

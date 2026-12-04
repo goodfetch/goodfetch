@@ -55,6 +55,8 @@ pub fn run_audit_security_switch_journey<C>(run: &mut JourneyRun<C>) {
     let mut canaries = Canaries::new(run.env().seed());
     let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
     let mut started_stderr = String::new();
+    let mut protected_stderr = String::new();
+    let mut finished_stderr = String::new();
     let mut report = Value::Null;
     let mut exported_jsonl = String::new();
     let mut exported: Vec<Value> = Vec::new();
@@ -90,6 +92,7 @@ pub fn run_audit_security_switch_journey<C>(run: &mut JourneyRun<C>) {
             .output()
             .expect("protected run starts");
         assert!(output.status.success(), "{output:?}");
+        protected_stderr = printed(&output).1;
     });
     run.step("Read the first run's report", |run| {
         let output = run
@@ -98,7 +101,9 @@ pub fn run_audit_security_switch_journey<C>(run: &mut JourneyRun<C>) {
             .args(["run", "finish", UNPROTECTED, "--attached", "--json"])
             .output()
             .expect("unprotected run finishes");
-        report = serde_json::from_str(&printed(&output).0).expect("run report is valid JSON");
+        let (stdout, stderr) = printed(&output);
+        finished_stderr = stderr;
+        report = serde_json::from_str(&stdout).expect("run report is valid JSON");
     });
     run.step("Export the Audit log", |run| {
         let output = run
@@ -201,8 +206,16 @@ pub fn run_audit_security_switch_journey<C>(run: &mut JourneyRun<C>) {
             let leaks = canaries
                 .leaks(&[
                     Output::Bytes {
-                        name: "stderr",
+                        name: "start-unprotected-stderr",
                         bytes: started_stderr.as_bytes(),
+                    },
+                    Output::Bytes {
+                        name: "start-protected-stderr",
+                        bytes: protected_stderr.as_bytes(),
+                    },
+                    Output::Bytes {
+                        name: "finish-unprotected-stderr",
+                        bytes: finished_stderr.as_bytes(),
                     },
                     Output::Bytes {
                         name: "report",

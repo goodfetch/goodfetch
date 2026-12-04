@@ -403,7 +403,6 @@ fn cli() {
                 .find(|read| {
                     read["record"]["url"]
                         .as_str()
-                        .or_else(|| read["record"]["value"]["url"].as_str())
                         .is_some_and(|url| url.ends_with("/corpus/vendor-script"))
                 })
                 .unwrap_or_else(|| {

@@ -9,23 +9,19 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::default_address;
-use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, DaemonEndpoint, Foreground, JourneyRun, ProvingGround, RuntimeFile,
-    TestEnv, browser_cache,
+    browser_cache,
 };
 use serde_json::{Map, Value, json};
 
-use crate::{DaemonClient, Hello, HomeLayout};
+use super::{ANY_PORT, opened};
+use crate::{DaemonClient, HomeLayout};
 
 /// This commit's Product version, whose major folder is `0.0`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Loopback on port 0 so the Daemon binds a free port of its own.
-const ANY_PORT: &str = "127.0.0.1:0";
 
 /// The two runs, each with its share of the catalog's product numbers.
 const SHARES: [(&str, [u32; 6]); 2] = [
@@ -46,15 +42,6 @@ fn took_a_free_port(endpoint: &DaemonEndpoint) -> bool {
         if bound.ip() == Ipv4Addr::LOCALHOST
             && bound.port() != 0
             && *bound != default)
-}
-
-fn opened(env: &TestEnv, endpoint: &DaemonEndpoint) -> DaemonClient {
-    let token = std::fs::read_to_string(HomeLayout::of(env.home()).daemon_file(DaemonFile::Token))
-        .expect("foreground Daemon wrote its persistent token");
-    let hello = Hello::needing(Product::Collie)
-        .surface(Surface::SdkTypescript)
-        .token(&token);
-    DaemonClient::opened(endpoint, &hello)
 }
 
 /// The run settings that map the Proving ground's hosts to its address.

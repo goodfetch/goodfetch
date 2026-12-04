@@ -1,40 +1,21 @@
 //! Shared runner for J-029 (`J-029@cli` and `J-029@foxhound-cli`, ADRs 0021,
 //! 0063, 0075, 0088 and 0101).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the person's steps start and stop the foreground Daemon and read its token file"
-)]
 
 use std::collections::BTreeSet;
 
-use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::Surface;
-use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, DaemonEndpoint, Foreground, JourneyRun, ProvingGround, TestEnv,
-    browser_cache,
+    BROWSERS_PATH_VARIABLE, DaemonEndpoint, Foreground, JourneyRun, ProvingGround, browser_cache,
 };
 use serde_json::{Map, Value, json};
 
-use crate::{DaemonClient, Hello, HomeLayout};
-
-/// Loopback on port 0 so the Daemon binds a free port of its own.
-const ANY_PORT: &str = "127.0.0.1:0";
+use super::{ANY_PORT, opened};
+use crate::DaemonClient;
 
 /// The variable the account's password is read from.
 const PASSWORD_VARIABLE: &str = "OXYLABS_PASSWORD";
 
 /// The program's run.
 const RUN_ID: &str = "through-oxylabs";
-
-fn opened(env: &TestEnv, endpoint: &DaemonEndpoint) -> DaemonClient {
-    let token = std::fs::read_to_string(HomeLayout::of(env.home()).daemon_file(DaemonFile::Token))
-        .expect("foreground Daemon wrote its persistent token");
-    let hello = Hello::needing(Product::Collie)
-        .surface(Surface::SdkTypescript)
-        .token(&token);
-    DaemonClient::opened(endpoint, &hello)
-}
 
 /// The run settings that map the Proving ground's hosts to its address, and
 /// draw each Session's proxy from `oxylabs` of the `residential` kind.

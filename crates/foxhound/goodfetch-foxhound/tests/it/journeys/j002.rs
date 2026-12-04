@@ -332,7 +332,7 @@ fn cli() {
 /// `CrawlExtraction`, streams Records as they arrive, and exports JSON, CSV
 /// and Parquet.
 ///
-/// Covers: story:6-276, story:11-1130, story:11-1132, row:SA-01, row:CO-18, row:CO-25, row:CO-27, row:CO-29, story:1-1, story:1-2, story:1-3
+/// Covers: story:11-1130, story:11-1132, row:SA-01, row:CO-18, row:CO-25, row:CO-27, row:CO-29, story:1-1, story:1-2, story:1-3
 #[test]
 #[expect(
     clippy::too_many_lines,

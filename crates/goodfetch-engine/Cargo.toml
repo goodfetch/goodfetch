@@ -211,6 +211,12 @@ goodfetch-simulation.workspace = true
 [target.'cfg(goodfetch_loom)'.dev-dependencies]
 loom.workspace = true
 
+# ADR 0140: B3's counts benchmark, uniquely named so all `--profile bench`
+# counts examples compile in one Cargo invocation.
+[[example]]
+name = "counts-engine"
+path = "examples/counts.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

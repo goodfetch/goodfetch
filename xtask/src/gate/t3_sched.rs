@@ -712,8 +712,8 @@ pub(crate) fn scale_fuzz_target_seconds(
     fuzz_cpus: usize,
 ) -> u64 {
     let denom = u64::try_from(fuzz_cpus.max(1)).unwrap_or(1);
-    let numer = base_secs.saturating_mul(u64::try_from(total_cpus.max(1)).unwrap_or(1));
-    numer.div_ceil(denom)
+    let numerator = base_secs.saturating_mul(u64::try_from(total_cpus.max(1)).unwrap_or(1));
+    numerator.div_ceil(denom)
 }
 
 /// Smoothly scales a Lane M phase timeout when granted fewer than

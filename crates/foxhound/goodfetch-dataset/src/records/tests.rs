@@ -406,3 +406,77 @@ fn prune_acknowledged_removes_only_records_every_sink_acknowledged_past_retentio
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].number, 4);
 }
+
+#[test]
+fn warm_search_index_commits_nothing_leaves_index_empty_and_skips_missing_or_populated_tables() {
+    use std::sync::Arc;
+
+    // Without `record_search`, warming is a no-op.
+    let bare = Connection::open_in_memory().unwrap();
+    super::warm_search_index(&bare).unwrap();
+
+    // Fresh run file with `record_search`: warming commits zero transactions and leaves zero rows.
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in crate::TABLES.statements {
+        connection.execute(statement, []).unwrap();
+    }
+    let commits = Arc::new(crate::sync::Mutex::new(0_u64));
+    let counted = Arc::clone(&commits);
+    connection
+        .commit_hook(Some(move || {
+            *counted.lock() += 1;
+            false
+        }))
+        .unwrap();
+
+    super::warm_search_index(&connection).unwrap();
+    assert_eq!(*commits.lock(), 0);
+    let idx_rows: i64 = connection
+        .query_row("SELECT count(*) FROM record_search_idx", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(idx_rows, 0);
+    connection
+        .execute(
+            "INSERT INTO record_search (record_search, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+
+    // Warming inside an already-open transaction rolls back only its savepoint.
+    connection.execute("BEGIN IMMEDIATE", []).unwrap();
+    connection
+        .execute(
+            "INSERT INTO datasets (name, position, schema, schema_hash, key) VALUES ('pages', 0, NULL, NULL, '[]')",
+            [],
+        )
+        .unwrap();
+    super::warm_search_index(&connection).unwrap();
+    connection.execute("COMMIT", []).unwrap();
+    let dataset_count: i64 = connection
+        .query_row("SELECT count(*) FROM datasets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(dataset_count, 1);
+
+    // Populated index: first real row starts at rowid 1 (no drift), and
+    // warming leaves existing indexed rows untouched.
+    connection
+        .execute(
+            "INSERT INTO record_search (dataset, number, text) VALUES ('pages', 1, 'hello world')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(connection.last_insert_rowid(), 1);
+    let commits_before = *commits.lock();
+    super::warm_search_index(&connection).unwrap();
+    assert_eq!(*commits.lock(), commits_before);
+    let found: i64 = connection
+        .query_row(
+            "SELECT number FROM record_search WHERE record_search MATCH 'hello'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 1);
+}

@@ -169,7 +169,7 @@ use crate::run_state::{
     Message, Opening, OutcomeWriter, PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState,
     StateError, Stored, Unkeyed, Within,
 };
-use crate::serving::{Crawls, Opened, Server};
+use crate::serving::{self, Crawls, Opened, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
@@ -378,6 +378,7 @@ pub(crate) async fn drive(
         .invariants
         .prepare((run.identity(), run.state()), &work_items::SITEMAP_READ)
         .await;
+    warm_search_index(&run).await;
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
     let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(arrivals.asking.clone());
@@ -404,6 +405,24 @@ pub(crate) async fn drive(
     .await;
     drop(sweep);
     crawls.close(run.identity().id()).await;
+}
+
+/// Pre-warms `record_search`'s lazy FTS5 merge statements on `run`'s writer
+/// connections before delivery starts (ADRs 0138 and 0140, `F2.prepares`).
+async fn warm_search_index(run: &CrawlRun) {
+    if serving::keeps_records(run.identity())
+        && serving::indexes_records(run.identity())
+        && let Err(error) = run
+            .state()
+            .warm_writers(goodfetch_dataset::warm_search_index)
+            .await
+    {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "the crawl's full-text search index statements were not prepared as it started"
+        );
+    }
 }
 
 /// Drops any remaining [`FetchTiers`] table entries for a crawl Run when its

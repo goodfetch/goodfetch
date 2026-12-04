@@ -226,7 +226,7 @@ const HANDLED_PAGE_HUNDREDTHS: &str = "handled_page_hundredths";
 
 /// What a `--wire-share` run does once it started, as Callgrind names it:
 /// all of a handled page's work is beneath it.
-const WHOLE_RUN: &str = "counts::main";
+const WHOLE_RUN: &str = "counts_foxhound::main";
 
 /// The wire, as Callgrind names its functions: on the engine's side, each
 /// message's line read from the connection, framed and decoded, its params
@@ -249,9 +249,9 @@ const WIRE: [&str; 11] = [
     "goodfetch_engine::wire::request_line::<*>",
     "<goodfetch_engine::wire::Received>::read::<*>",
     "tokio::runtime::task::raw::poll::<*goodfetch_engine::rpc::connection::write_lines*>",
-    "counts::scenarios::encode",
-    "counts::scenarios::decode",
-    "<counts::scenarios::Wire<*> as core::future::future::Future>::poll",
+    "counts_foxhound::scenarios::encode",
+    "counts_foxhound::scenarios::decode",
+    "<counts_foxhound::scenarios::Wire<*> as core::future::future::Future>::poll",
 ];
 
 /// The Limit of `requests` the default cell's crawl meets, far above what it
@@ -275,7 +275,7 @@ const PREPARES: [(&str, &str); 3] = [
 const PREPARE: &str = "sqlite3_prepare_v3";
 
 /// [`planted_prepare`], as Callgrind names it.
-const PLANTED_PREPARE: &str = "counts::planted_prepare";
+const PLANTED_PREPARE: &str = "counts_foxhound::planted_prepare";
 
 /// The one prepare a planted `F3.prepares` does, in a function of its own, as
 /// Callgrind counts only what its named functions call.

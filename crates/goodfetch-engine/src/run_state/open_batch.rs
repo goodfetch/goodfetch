@@ -438,6 +438,14 @@ impl Writer {
         }
     }
 
+    /// Commits any open batch before an operation that needs every writer
+    /// connection outside a write transaction (such as [`WriterConnection::warm`]).
+    pub(super) fn seal_if_open(&mut self) {
+        if self.batching.as_ref().is_some_and(Batching::has_open) {
+            self.commit_batch(Sealed::Early, false, false);
+        }
+    }
+
     /// Commits the open batch, if one is open, and answers each of `seals`
     /// once it is in the file; with none open, at once.
     pub(super) fn seal(&mut self, seals: Vec<super::QueuedWrite>) {

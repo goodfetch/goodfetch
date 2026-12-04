@@ -946,6 +946,42 @@ fn a_preparation_commits_nothing_and_answers_a_statement_that_does_not_prepare()
     assert_eq!(written.unwrap(), vec![1, 2]);
 }
 
+/// Warming writer connections commits nothing when no batch is open, propagates
+/// SQLite errors, and leaves the writer able to keep committing.
+#[test]
+fn warm_writers_commits_nothing_and_propagates_errors() {
+    let env = TestEnv::new();
+
+    let (before, warmed, after, refused, written) = with_writer(&env, 1, async |state| {
+        state.write(insert(1)).await.unwrap();
+        let before = *state.commits().borrow();
+        let warmed = state
+            .warm_writers(|connection| {
+                connection
+                    .prepare_cached("SELECT value FROM items WHERE value = ?1")
+                    .map(drop)
+            })
+            .await;
+        let after = *state.commits().borrow();
+        let refused = state
+            .warm_writers(|connection| {
+                connection
+                    .prepare_cached("SELECT nothing FROM nowhere")
+                    .map(drop)
+            })
+            .await;
+        state.write(insert(2)).await.unwrap();
+        (before, warmed, after, refused, state.read(items).await)
+    });
+
+    assert_eq!((warmed, after), (Ok(()), before));
+    assert!(
+        matches!(refused, Err(RunStateError::Sqlite { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(written.unwrap(), vec![1, 2]);
+}
+
 /// A group that does not commit counts no transaction.
 #[test]
 fn a_group_the_file_refuses_counts_no_transaction() {

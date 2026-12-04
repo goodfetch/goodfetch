@@ -182,7 +182,10 @@ simulation:
         seed="${seeds[$((offset + slot))]}"
         seed_traces="$traces/seed-$seed"
         seed_log="$sim_logs_dir/seed-$seed.log"
+        seed_nextest_cfg="$sim_meta_dir/nextest-seed-$seed.toml"
         mkdir -p "$seed_traces"
+        cp .config/nextest.toml "$seed_nextest_cfg"
+        printf '\n[profile.simulation-seed-%s.junit]\npath = "junit.xml"\n' "$seed" >> "$seed_nextest_cfg"
         (
           echo "The Simulation from seed $seed ($idx of $total):"
           GOODFETCH_TEST_SEED="$seed" \
@@ -190,6 +193,8 @@ simulation:
             GOODFETCH_MODEL_TRACES="$seed_traces" \
             NEXTEST_TEST_THREADS="$per_seed_threads" \
             "$nextest_bin" nextest run \
+              --config-file "$seed_nextest_cfg" \
+              --profile "simulation-seed-$seed" \
               --binaries-metadata "$sim_bin_meta" \
               --cargo-metadata "$sim_cargo_meta" \
               -E "$sim_filter"
@@ -212,7 +217,7 @@ simulation:
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
     if compgen -G "$traces/seed-*/*/*.ndjson" >/dev/null; then
-      ci/tool.sh java {{ just_executable() }} tlc-fetch
+      ci/tool.sh java {{ just_executable() }} {{ _just_xtask }} tlc-fetch
       for trace in "$traces"/seed-*/*/*.ndjson; do
         model=$(basename "$(dirname "$trace")")
         ci/tool.sh java {{ _xtask }} tlc validate "$model" --trace "$trace" \

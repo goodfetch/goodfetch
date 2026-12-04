@@ -326,8 +326,10 @@ phase_timeout_seconds() {
 t3_run_cmd() {
   local budget_s=$1
   shift
-  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && command -v timeout >/dev/null 2>&1; then
-    timeout --signal=TERM --kill-after=30s "${budget_s}s" "$@"
+  local timeout_bin=""
+  timeout_bin=$(command -v timeout || command -v gtimeout || true)
+  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && [[ -n $timeout_bin ]]; then
+    "$timeout_bin" --signal=TERM --kill-after=30s "${budget_s}s" "$@"
   else
     "$@"
   fi
@@ -888,8 +890,14 @@ run_docker_sinks() {
 run_lazyfs_smoke() {
   local lazyfs_bin="${GOODFETCH_LAZYFS:-}"
   if [[ -z $lazyfs_bin ]]; then
-    if [[ -x "/Users/jb/.local/share/goodfetch/lazyfs/bin/lazyfs" ]]; then
-      lazyfs_bin="/Users/jb/.local/share/goodfetch/lazyfs/bin/lazyfs"
+    local xdg_data=""
+    if [[ -n ${XDG_DATA_HOME:-} ]]; then
+      xdg_data="$XDG_DATA_HOME"
+    elif [[ -n ${HOME:-} ]]; then
+      xdg_data="$HOME/.local/share"
+    fi
+    if [[ -n $xdg_data && -x "$xdg_data/goodfetch/lazyfs/bin/lazyfs" ]]; then
+      lazyfs_bin="$xdg_data/goodfetch/lazyfs/bin/lazyfs"
     elif [[ -x "$root/target/lazyfs/bin/lazyfs" ]]; then
       lazyfs_bin="$root/target/lazyfs/bin/lazyfs"
     fi
@@ -984,14 +992,20 @@ run_swarm_dst_proptest() {
   # H6: Run 100% of workspace `proptest!`, `prop_state_machine!`, and
   # `proptest_config()` tests (both unit and `tests/it/`) via prebuilt nextest
   # metadata, skipping ~12,000 non-proptest unit tests and eliminating Cargo.
-  local proptest_filter=""
-  proptest_filter=$(run_xtask test-tiers --print-filter proptest)
-  if [[ -n $proptest_filter && $proptest_filter != "none()" ]]; then
+  local proptest_filter="" pt_rc=0
+  proptest_filter=$(run_xtask test-tiers --print-filter proptest) || pt_rc=$?
+  if ((pt_rc != 0)); then
+    echo "error: xtask test-tiers --print-filter proptest failed (exit $pt_rc)" >&2
+    ((s != 0)) || s=$pt_rc
+  elif [[ -n $proptest_filter && $proptest_filter != "none()" ]]; then
     PROPTEST_CASES="$cases" \
       GOODFETCH_PROPTEST_ROTATING=1 \
       GOODFETCH_TEST_SEED="$rotating_seed" \
       T3_CMD_TIMEOUT_S="$budget" \
-      run_prebuilt_nextest "t3" "$proptest_filter" "" false true || s=$?
+      run_prebuilt_nextest "t3" "$proptest_filter" "" false true || {
+        local nextest_rc=$?
+        ((s != 0)) || s=$nextest_rc
+      }
   fi
   return "$s"
 }

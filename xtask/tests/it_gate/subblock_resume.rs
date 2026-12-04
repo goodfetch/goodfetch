@@ -1534,154 +1534,323 @@ fn t2_persistent_single_failure_retries_at_most_once_and_fails_immediately() {
     );
 }
 
-fn t3_observability_probe_script(root: &Path, timings: &Path) -> String {
-    format!(
-        r#"
+struct T3HarnessFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    records: PathBuf,
+    timings: PathBuf,
+    just_log: PathBuf,
+    nextest_log: PathBuf,
+    stand_in_just: PathBuf,
+    stand_in_xtask: PathBuf,
+    stand_in_nextest: PathBuf,
+}
+
+const T3_STAND_IN_XTASK: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
-root="{root}"
-xtask_target_root="$root/target"
-t3_junit_dir="$root/target/t3-junit"
-t3_timings_file="{timings}"
-mkdir -p "$(dirname "$t3_timings_file")" "$t3_junit_dir"
-commit="0123456789abcdef0123456789abcdef01234567"
-mode="quiet-window"
-verdict=0
-timing_phases=()
-timing_durations=()
-timing_codes=()
-timing_reused=()
-active_phase=""
+case "${1:-}" in
+  gate)
+    case "${2:-}" in
+      host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
+      phase-checkpoint)
+        case "${3:-}" in
+          check) printf 'hit=false\n' ;;
+          record) printf 'recorded=true\n' ;;
+        esac
+        ;;
+      t3)
+        case "${3:-}" in
+          phase-plan) printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n' ;;
+          phase-record) printf 'recorded=true\n' ;;
+        esac
+        ;;
+    esac
+    ;;
+  test-tiers)
+    if [[ ${2:-} == --print-filter && ${3:-} == container ]]; then
+      printf 'none()\n'
+    elif [[ ${2:-} == --print-filter && ${3:-} == proptest ]]; then
+      if [[ ${TEST_FAIL_PROPTEST_FILTER:-0} == 1 ]]; then
+        echo "simulated proptest filter failure" >&2
+        exit 2
+      fi
+      printf 'package(=fake-crate) & test(/^prop_/)\n'
+    fi
+    ;;
+esac
+"#;
 
-move_nextest_profile_junit() {{
-  local profile=$1 dest=$2 report
-  for report in "$xtask_target_root/nextest/$profile/junit.xml" "$root/target/nextest/$profile/junit.xml"; do
-    [[ -f $report ]] || continue
-    mkdir -p "$dest"
-    cp "$report" "$dest/nextest-$profile.xml"
-    rm -f "$report"
-  done
-}}
-snapshot_phase_junit() {{
-  local phase=$1 dest="$t3_junit_dir/$1"
-  case "$phase" in
-    nextest-t3) move_nextest_profile_junit "t3" "$dest" ;;
-  esac
-}}
-t3_run_cmd() {{
-  local budget_s=$1
-  shift
-  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && command -v timeout >/dev/null 2>&1; then
-    timeout --signal=TERM --kill-after=30s "${{budget_s}}s" "$@"
-  else
-    "$@"
-  fi
-}}
-append_phase_timing() {{
-  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6
-  timing_phases+=("$phase")
-  timing_durations+=("$duration_s")
-  timing_codes+=("$exit_code")
-  timing_reused+=("$reused")
-  printf '{{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s}}\n' \
-    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" \
-    >>"$t3_timings_file"
-}}
-print_phase_summary_table() {{
-  local count=${{#timing_phases[@]}} total_s=0 i reused_label
-  echo "=== T3 Phase Summary ($mode @ ${{commit:0:10}}) ==="
-  for ((i = 0; i < count; i++)); do
-    total_s=$((total_s + timing_durations[i]))
-    reused_label="no"
-    [[ ${{timing_reused[$i]}} == true ]] && reused_label="yes"
-    printf '%-22s %9ss %8s %8s\n' "${{timing_phases[$i]}}" "${{timing_durations[$i]}}" "${{timing_codes[$i]}}" "$reused_label"
-  done
-  printf '%-22s %9ss %8s %8s\n' "TOTAL" "$total_s" "$verdict" "-"
-}}
-trap 'if [[ -n ${{active_phase:-}} && $active_phase != junit-scan ]]; then snapshot_phase_junit "$active_phase" || true; fi' EXIT
+fn write_t3_stand_ins(
+    stand_in_dir: &Path,
+    just_log: &Path,
+    nextest_log: &Path,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let stand_in_xtask = stand_in_dir.join("xtask");
+    std::fs::write(&stand_in_xtask, T3_STAND_IN_XTASK).unwrap();
+    make_executable(&stand_in_xtask);
 
-append_phase_timing "nextest-t3" "2026-12-04T00:00:00Z" "2026-12-04T00:00:05Z" 5 0 false
-append_phase_timing "ts-python" "2026-12-04T00:00:05Z" "2026-12-04T00:00:05Z" 0 0 true
-print_phase_summary_table
-
-# Verify timeout kills a hung command and EXIT trap snapshots active_phase JUnit.
-active_phase="nextest-t3"
-rc=0
-t3_run_cmd 1 sleep 5 || rc=$?
-printf 'TIMEOUT_RC=%s\n' "$rc"
-exit 143
+    let stand_in_just = stand_in_dir.join("just");
+    std::fs::write(
+        &stand_in_just,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+while [[ ${{1:-}} == *=* ]]; do shift; done
+printf '%s\tsuite=%s\tmcp_full=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{just_log}'
+case "${{1:-}}" in
+  _test-nextest-prepare)
+    meta_dir="$3"
+    mkdir -p "$meta_dir"
+    printf '{{}}\n' > "$meta_dir/binaries-metadata.json"
+    printf '{{}}\n' > "$meta_dir/cargo-metadata.json"
+    printf 't3\n' > "$meta_dir/profile.txt"
+    printf 'test\n' > "$meta_dir/cargo-profile.txt"
+    ;;
+  _test-tools)
+    mkdir -p target
+    printf '{{}}\n' > target/test-tools.json
+    ;;
+esac
 "#,
-        root = root.display(),
-        timings = timings.display()
+            just_log = just_log.display()
+        ),
     )
+    .unwrap();
+    make_executable(&stand_in_just);
+
+    let stand_in_nextest = stand_in_dir.join("cargo-nextest");
+    std::fs::write(
+        &stand_in_nextest,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+prof=""
+filter=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -P | --profile) prof="$2"; shift 2 ;;
+    -E) filter="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\n' \
+  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{nextest_log}'
+if [[ $prof == t3 && $filter != binary_id\(goodfetch-foxhound::it\)* && $filter != *prop_* ]]; then
+  mkdir -p target/nextest/t3
+  printf '<testsuites tests="1"/>\n' > target/nextest/t3/junit.xml
+  if [[ ${{TEST_HANG_NEXTEST_T3:-0}} == 1 ]]; then
+    sleep 10
+  fi
+fi
+"#,
+            nextest_log = nextest_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&stand_in_nextest);
+
+    (stand_in_just, stand_in_xtask, stand_in_nextest)
+}
+
+fn setup_t3_harness_fixture() -> T3HarnessFixture {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let records = root.join("records");
+    let timings = root.join("timings.jsonl");
+    let just_log = root.join("just-calls.log");
+    let nextest_log = root.join("nextest-calls.log");
+    let stand_in_dir = root.join("stand-in");
+    std::fs::create_dir_all(root.join("ci/test-health")).unwrap();
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&stand_in_dir).unwrap();
+
+    // Symlink the real `ci/` orchestration scripts so `ci/t3-run.sh` runs verbatim
+    // with `root` pointing to this temp git workspace.
+    for script in [
+        "t3-run.sh",
+        "gate-host.sh",
+        "gate-records.sh",
+        "gate-variables.sh",
+        "output-value.sh",
+        "t3-debt.sh",
+    ] {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repo_root.join("ci").join(script),
+            root.join("ci").join(script),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(
+            repo_root.join("ci").join(script),
+            root.join("ci").join(script),
+        )
+        .unwrap();
+    }
+
+    let fuzz_sh = root.join("ci/fuzz-nightly.sh");
+    std::fs::write(&fuzz_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    let constrained_sh = root.join("ci/test-health/constrained.sh");
+    std::fs::write(&constrained_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    make_executable(&fuzz_sh);
+    make_executable(&constrained_sh);
+
+    let (stand_in_just, stand_in_xtask, stand_in_nextest) =
+        write_t3_stand_ins(&stand_in_dir, &just_log, &nextest_log);
+
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test User"],
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "base",
+        ],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    T3HarnessFixture {
+        _dir: dir,
+        root,
+        records,
+        timings,
+        just_log,
+        nextest_log,
+        stand_in_just,
+        stand_in_xtask,
+        stand_in_nextest,
+    }
+}
+
+fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let _ = std::fs::remove_file(&fx.timings);
+    let _ = std::fs::remove_file(&fx.just_log);
+    let _ = std::fs::remove_file(&fx.nextest_log);
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(&fx.root)
+        .args([
+            "ci/t3-run.sh",
+            "--mode",
+            "quiet-window",
+            "--no-resume",
+            "--records",
+        ])
+        .arg(&fx.records)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_T3_TIMINGS_FILE", &fx.timings)
+        .env("GOODFETCH_XTASK_BIN", &fx.stand_in_xtask)
+        .env("JUST", &fx.stand_in_just)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
+        .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
+        .env("GOODFETCH_LAZYFS", "");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn parse_timings_jsonl(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+        .collect()
 }
 
 #[test]
 fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let t3_script = std::fs::read_to_string(repo_root.join("ci/t3-run.sh")).unwrap();
+    let fx = setup_t3_harness_fixture();
 
-    // Structural contracts for H6, H7-T3, H13, and S1 wiring in `ci/t3-run.sh`.
-    assert!(
-        t3_script.contains("export GOODFETCH_TEST_SUITE=pre-merge")
-            && t3_script.contains("export GOODFETCH_MCP_MATRIX_FULL=1"),
-        "ci/t3-run.sh must keep GOODFETCH_TEST_SUITE=pre-merge and export GOODFETCH_MCP_MATRIX_FULL=1"
-    );
-    assert!(
-        t3_script.contains("test-tiers --print-filter proptest"),
-        "ci/t3-run.sh must query xtask test-tiers --print-filter proptest"
-    );
-    assert!(
-        t3_script.contains("--vitest-only")
-            && t3_script.contains("--playwright-only")
-            && t3_script.contains("--pytest-only")
-            && t3_script.contains("docs-site-build"),
-        "ci/t3-run.sh must run docs-site-build before concurrent vitest/playwright/pytest"
-    );
-    assert!(
-        t3_script.contains("lazyfs-smoke") && t3_script.contains("GOODFETCH_TEST_SUITE=release"),
-        "ci/t3-run.sh must wire lazyfs-smoke with command-scoped GOODFETCH_TEST_SUITE=release"
-    );
-    assert!(
-        t3_script.contains("goodfetch-t3-timings.jsonl") && t3_script.contains("active_phase="),
-        "ci/t3-run.sh must write goodfetch-t3-timings.jsonl and track active_phase"
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let timings_path = root.join("common/goodfetch-t3-timings.jsonl");
-    let junit_src = root.join("target/nextest/t3/junit.xml");
-    std::fs::create_dir_all(junit_src.parent().unwrap()).unwrap();
-    std::fs::write(&junit_src, "<testsuites tests=\"1\"/>\n").unwrap();
-
-    let probe = t3_observability_probe_script(root, &timings_path);
-    let out = Command::new("bash").args(["-c", &probe]).output().unwrap();
-    assert_eq!(out.status.code(), Some(143));
+    // 1. Happy path through the real `ci/t3-run.sh`: verifies summary table,
+    // timings JSONL schema, `GOODFETCH_TEST_SUITE=pre-merge` + `GOODFETCH_MCP_MATRIX_FULL=1`,
+    // `docs-site-build` before concurrent vitest/playwright/pytest, and proptest filter.
+    let out = run_real_t3_script(&fx, &[]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("T3 Phase Summary"), "{stdout}");
-    assert!(stdout.contains("TIMEOUT_RC=124"), "{stdout}");
-
-    // EXIT trap must have snapshotted the in-flight JUnit XML before exiting.
-    let snapshotted = root.join("target/t3-junit/nextest-t3/nextest-t3.xml");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        snapshotted.is_file(),
-        "EXIT trap must snapshot in-flight phase JUnit XML to {}",
-        snapshotted.display()
+        out.status.success(),
+        "real ci/t3-run.sh failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(!junit_src.exists(), "transient JUnit XML should be moved");
+    assert!(
+        stdout.contains("=== T3 Phase Summary (quiet-window @") && stdout.contains("TOTAL"),
+        "{stdout}"
+    );
 
-    // Verify JSONL schema parses cleanly with all 7 required fields.
-    let jsonl = std::fs::read_to_string(&timings_path).unwrap();
-    let lines: Vec<serde_json::Value> = jsonl
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
-        .collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["phase"], "nextest-t3");
-    assert_eq!(lines[0]["duration_s"], 5);
-    assert_eq!(lines[0]["exit_code"], 0);
-    assert_eq!(lines[0]["reused"], false);
-    assert_eq!(lines[1]["phase"], "ts-python");
-    assert_eq!(lines[1]["reused"], true);
+    let rows = parse_timings_jsonl(&fx.timings);
+    assert_eq!(rows.len(), 15, "expected 15 quiet-window phases");
+    for row in &rows {
+        for key in [
+            "phase",
+            "commit",
+            "start_utc",
+            "end_utc",
+            "duration_s",
+            "exit_code",
+            "reused",
+        ] {
+            assert!(row.get(key).is_some(), "missing {key} in {row}");
+        }
+        assert_eq!(row["exit_code"], 0, "unexpected failure in {row}");
+    }
+
+    let snapshotted = fx.root.join("target/t3-junit/nextest-t3/nextest-t3.xml");
+    assert!(snapshotted.is_file(), "missing {}", snapshotted.display());
+
+    let just_calls = std::fs::read_to_string(&fx.just_log).unwrap();
+    let docs_pos = just_calls
+        .find("docs-site-build\t")
+        .expect("docs-site-build must run");
+    for flag in ["--vitest-only", "--playwright-only", "--pytest-only"] {
+        let pos = just_calls
+            .find(flag)
+            .unwrap_or_else(|| panic!("missing {flag} in:\n{just_calls}"));
+        assert!(docs_pos < pos, "docs-site-build must precede {flag}");
+    }
+
+    let nextest_calls = std::fs::read_to_string(&fx.nextest_log).unwrap();
+    assert!(
+        nextest_calls.contains("suite=pre-merge\tmcp_full=1")
+            && nextest_calls.contains("filter=package(=fake-crate) & test(/^prop_/)"),
+        "expected pre-merge suite, MCP full matrix, and proptest filter:\n{nextest_calls}"
+    );
+
+    // 2. Failing `xtask test-tiers --print-filter proptest` must fail `swarm-dst-proptest`.
+    let fail_pt = run_real_t3_script(&fx, &[("TEST_FAIL_PROPTEST_FILTER", "1")]);
+    let fail_pt_err = String::from_utf8_lossy(&fail_pt.stderr);
+    assert!(!fail_pt.status.success());
+    assert!(
+        fail_pt_err.contains("xtask test-tiers --print-filter proptest failed")
+            && fail_pt_err.contains("swarm-dst-proptest:"),
+        "stderr:\n{fail_pt_err}"
+    );
+
+    // 3. Timed-out `nextest-t3` is killed (exit 124) and JUnit XML is preserved.
+    let timeout_out = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_HANG_NEXTEST_T3", "1"),
+            ("GOODFETCH_T3_TIMEOUT_NEXTEST_T3_S", "1"),
+        ],
+    );
+    assert!(!timeout_out.status.success());
+    let timeout_rows = parse_timings_jsonl(&fx.timings);
+    let nextest_row = timeout_rows
+        .iter()
+        .find(|row| row["phase"] == "nextest-t3")
+        .expect("nextest-t3 row");
+    assert_eq!(nextest_row["exit_code"], 124, "got {nextest_row}");
+    assert!(snapshotted.is_file(), "JUnit XML must be preserved");
 }

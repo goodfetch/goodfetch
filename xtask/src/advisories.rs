@@ -174,11 +174,8 @@ fn git_command(folder: &Path, args: &[&str]) -> ProcessCommand {
             "init.defaultBranch=pinned",
             "-c",
             "advice.detachedHead=false",
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=30",
         ])
+        .args(crate::git::HTTP_LOW_SPEED_ARGS)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");

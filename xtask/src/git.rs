@@ -81,11 +81,30 @@ pub(crate) fn bytes(folder: &Path, arguments: &[&str]) -> Result<Vec<u8>, Error>
     Ok(output.stdout)
 }
 
+/// Git config flags that bound stalled HTTP transfers (`ls-remote`, `fetch`,
+/// `push`) so a half-open socket fails in 30 seconds instead of hanging forever.
+pub(crate) const HTTP_LOW_SPEED_ARGS: [&str; 4] = [
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=30",
+];
+
 /// What `git <arguments>` in `folder` prints, as text.
 pub(crate) fn text(folder: &Path, arguments: &[&str]) -> Result<String, Error> {
     String::from_utf8(bytes(folder, arguments)?).map_err(|_| Error::NotText {
         arguments: arguments.join(" "),
     })
+}
+
+/// What `git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 <arguments>` in
+/// `folder` prints, as text: for network Git commands (`ls-remote`, `fetch`,
+/// `push`).
+pub(crate) fn network_text(folder: &Path, arguments: &[&str]) -> Result<String, Error> {
+    let mut full = Vec::with_capacity(HTTP_LOW_SPEED_ARGS.len() + arguments.len());
+    full.extend_from_slice(&HTTP_LOW_SPEED_ARGS);
+    full.extend_from_slice(arguments);
+    text(folder, &full)
 }
 
 /// The one line `git <arguments>` in `folder` prints, without its line

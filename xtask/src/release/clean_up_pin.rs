@@ -284,7 +284,7 @@ fn resolve_from_registry(
     token: Option<&str>,
 ) -> Result<Option<ResolvedSet>> {
     let base = registry.trim_end_matches('/');
-    let agent: Agent = Agent::config_builder()
+    let agent: Agent = crate::http::config_builder(crate::http::HttpTimeouts::DEFAULT)
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent(USER_AGENT)

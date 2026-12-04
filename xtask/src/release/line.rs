@@ -162,16 +162,16 @@ pub(super) fn cut(root: &Path, minor: Minor) -> Result<ProductVersion> {
     }
     let mut listing = vec!["ls-remote", REMOTE];
     listing.extend(references.iter().map(String::as_str));
-    if let Some(found) = git::text(root, &listing)?.lines().next() {
+    if let Some(found) = git::network_text(root, &listing)?.lines().next() {
         bail!("{REMOTE} holds {found} already: minor {minor} is cut");
     }
-    git::text(
+    git::network_text(
         root,
         &["fetch", "--quiet", REMOTE, &format!("refs/heads/{MAIN}")],
     )?;
     let main = git::commit(root, "FETCH_HEAD")?;
 
-    git::text(
+    git::network_text(
         root,
         &[
             "push",

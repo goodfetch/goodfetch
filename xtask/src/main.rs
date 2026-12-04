@@ -55,6 +55,7 @@ mod gate_key;
 mod gate_narrowed;
 mod git;
 mod github;
+mod http;
 mod image_pins;
 mod interrupted_locks;
 mod issues;

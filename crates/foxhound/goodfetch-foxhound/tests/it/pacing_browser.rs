@@ -1,6 +1,6 @@
-//! Browser-tier pacing integration tests on Foxhound's executable against the
-//! Proving ground (`[profile.browser]`, split from `pacing.rs` so T2 `hermetic`
-//! runs no browser-tier crawl).
+//! Browser-tier adaptive-delay pacing integration test on Foxhound's executable
+//! against the Proving ground (`[profile.browser]`, split from `pacing.rs` so
+//! this multi-step browser-tier crawl stays out of T2 `hermetic`).
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"

@@ -1,16 +1,13 @@
 //! Live readers of a crawl's outcomes on Foxhound's Daemon against the
 //! Proving ground (ADRs 0102 and 0103):
 //!
-//! - A reader that stalls never slows the crawl (spec #213's Seam 1): one
-//!   Connection drives a crawl of `scale.test` items while another asks for
-//!   outcomes again and again and never reads an answer. No test asserts
-//!   elapsed time: the throughput shown is that every page went through
-//!   while the reader held its answers unread.
 //! - A reader started with `kinds: ["skipped", "blocked"]` and `after: "now"`
 //!   before the crawl's refusals receives, as each commits, a crawl request
 //!   that robots.txt disallows as `skipped` with `robots_txt`, and a
 //!   blocked crawl request as `blocked` with its Block cause, and receives
 //!   no succeeded or earlier outcome (CO-11, story 6-238).
+//!
+//! The stalled-reader scale crawl lives in `foxhound_heavy`.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"

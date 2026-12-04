@@ -4,14 +4,11 @@
 //! `run.export` writes a Dataset's Records committed when the call is made,
 //! in number order, as JSON or JSONL in UTF-8 with no BOM, characters as
 //! themselves and each value as committed, so the Unicode record
-//! round-trips byte for byte; it answers an Export only once its file is
-//! whole, which `export.save_as` writes at the program's path and
-//! `export.stream` sends, and which outlives the engine killed during the
-//! next call. On Linux, on a tmpfs of its own, a write the full filesystem refuses
-//! fails with `file_write_failed`, side `engine`, leaving no unfinished
-//! file, and one at the `critical` storage level fails before writing. An
-//! XLSX Export past what a sheet holds fails with `sheet_capacity_exceeded`
-//! and leaves no file.
+//! round-trips byte for byte; `export.save_as` writes at the program's path
+//! and `export.stream` sends the committed file; and an XLSX Export past what
+//! a sheet holds fails with `sheet_capacity_exceeded` and leaves no file.
+//! The kill-during-next-call, full-tmpfs, critical-storage, and logged-in
+//! browser export tests live in `foxhound_heavy`.
 //! Exports and Records read under `TZ=Pacific/Chatham` and
 //! `LANG=tr_TR.UTF-8` are byte-identical to those read under the host's.
 #![expect(

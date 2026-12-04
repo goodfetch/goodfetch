@@ -1,16 +1,12 @@
 //! Partition handoff integration tests on real Foxhound Daemons against the
 //! Proving ground (ADRs 0052, 0054, 0055 and 0094, issue 249):
-//! - Adding a Group member while a Partitioned crawl runs publishes a higher
-//!   partition-map epoch and hands off only the domains won by the new member,
-//!   while the Proving ground's observations show no domain fetched by two
-//!   Partitions at once.
-//! - Removing a Group member (`group leave`) hands off all its domains, and a
-//!   Partition left with no domains ends `finished` with Completeness counting
-//!   only the domains it still owned.
 //! - `runs adopt` completes a Partition handoff from a removed member's kept
 //!   volume, carrying pending URLs, seen fingerprints, Wall allowance refetch
 //!   stops (ADR 0052), and attached per-domain state to the current owner
 //!   Partition rather than resuming the removed Partition as a standalone Run.
+//!
+//! The live member-join / `group leave` fenced-handoff test lives in
+//! `foxhound_heavy`.
 #![expect(
     clippy::disallowed_methods,
     reason = "integration test starts Foxhound Daemons, inspects SQLite state, and reads Proving ground observations"

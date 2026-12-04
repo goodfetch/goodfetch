@@ -3,7 +3,7 @@
 //! in-memory network (spec #564, issue 618; ADRs 0015 and 0016): with
 //! `security.field_encryption` off a Run stores its fields as it was given
 //! them and makes no data key; with `security.secure_delete` off what its
-//! run file deletes stays in its free pages; and thirty Runs discarded one
+//! run file deletes stays in its free pages; and six Runs discarded one
 //! after another, in either layout, leave none of their fields in the home.
 
 use std::path::{Path, PathBuf};
@@ -216,6 +216,7 @@ const ROUNDS: usize = 6;
 #[rstest]
 fn thirty_discarded_runs_leave_none_of_their_fields_in_the_home(
     #[values(Layout::PerRun, Layout::PerInstall)] layout: Layout,
+    // Keep `#[values(0)]` so the two surviving `part_1_0` TestIds stay stable.
     #[values(0)] part: usize,
 ) {
     let env = TestEnv::new();

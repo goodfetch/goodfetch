@@ -3,8 +3,8 @@
 //! `run.add_seed` is committed at once and answered as an enqueue is,
 //! bound to its attempt through a handler's context; `run.add_seeds` takes
 //! a stream of seeds under the credits the engine grants, answering each
-//! in order, so a million seeds never sit in the engine's memory; and a
-//! keep-alive crawl with nothing to do takes seeds from both.
+//! in order; and a keep-alive crawl with nothing to do takes seeds from both.
+//! The million-seed streaming memory-bound test lives in `foxhound_heavy`.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"

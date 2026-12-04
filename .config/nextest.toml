@@ -226,7 +226,7 @@ filter = """
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
 | (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing|politeness_store)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|foxhound_heavy|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
+| (binary_id(goodfetch-foxhound::it) & (test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/) | test(/^foxhound_heavy::(two_crawls_take_the_governors_http_admissions_in_turn|the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max|membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches)($|::)/)))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))

@@ -284,7 +284,7 @@ fn assert_nextest_profile_list(
     profile: &str,
     package: &str,
     expected_substring: Option<&str>,
-) {
+) -> Result<(), String> {
     let output = if let Some((bin_meta, cargo_meta)) = prebuilt {
         goodfetch_test_support::child_cargo::command("cargo")
             .current_dir(repo_root)
@@ -296,9 +296,9 @@ fn assert_nextest_profile_list(
             .arg(cargo_meta)
             .args(["-P", profile])
             .output()
-            .unwrap_or_else(|e| {
-                panic!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
-            })
+            .map_err(|e| {
+                format!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
+            })?
     } else {
         let target_dir = scratch.expect("fallback nextest list requires a scratch target dir");
         goodfetch_test_support::child_cargo::command_with_target_dir("cargo", target_dir)
@@ -316,25 +316,25 @@ fn assert_nextest_profile_list(
                 package,
             ])
             .output()
-            .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"))
+            .map_err(|e| format!("running cargo nextest list -P {profile} -p {package}: {e}"))?
     };
-    assert!(
-        output.status.success(),
-        "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        return Err(format!(
+            "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
     let raw_stdout = String::from_utf8_lossy(&output.stdout);
     let stdout = filter_nextest_list_for_package(&raw_stdout, package);
     match expected_substring {
-        Some(substr) => assert!(
-            stdout.contains(substr),
+        Some(substr) if !stdout.contains(substr) => Err(format!(
             "expected `{substr}` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
-        ),
-        None => assert!(
-            !stdout.contains("test_tiers::"),
+        )),
+        None if stdout.contains("test_tiers::") => Err(format!(
             "did not expect `test_tiers::` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
-        ),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -369,16 +369,24 @@ fn nextest_cost_and_suite_profiles_resolve_expected_tests(
     let scratch = prebuilt
         .is_none()
         .then(|| tempfile::tempdir().expect("creating isolated nextest scratch dir"));
+    let mut failures = Vec::new();
     for &(profile, expected_substring) in profiles {
-        assert_nextest_profile_list(
+        if let Err(err) = assert_nextest_profile_list(
             repo_root,
             prebuilt.as_ref(),
             scratch.as_ref().map(tempfile::TempDir::path),
             profile,
             package,
             expected_substring,
-        );
+        ) {
+            failures.push(format!("[{profile}] {err}"));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "nextest profile list checks failed for `{package}`:\n{}",
+        failures.join("\n\n")
+    );
 }
 
 #[test]

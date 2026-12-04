@@ -1,7 +1,8 @@
 //! The Resource governor on Foxhound's executable over stdio (spec #213's
-//! Seam 1; ADR 0040): two crawls of one engine take each attempt's HTTP
-//! admission from its governor, whose fixed cap holds both, and what one
-//! gives back goes to the other in turn.
+//! Seam 1; ADR 0040): admissions are released while a fetched page is handled,
+//! and due requests, handlers, and `client.new_page` calls waiting for an
+//! HTTP admission report their governor wait. The two-crawl admission
+//! turn-taking soak lives in `foxhound_heavy`.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"

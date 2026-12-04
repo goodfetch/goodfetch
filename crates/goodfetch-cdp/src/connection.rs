@@ -912,7 +912,11 @@ fn dispatch(
     work: &CountedWork,
     auth_priming: &AuthPrimingSessions,
 ) {
-    let Ok(envelope) = serde_json::from_slice::<Envelope<'_>>(&bytes) else {
+    let Ok(json) = std::str::from_utf8(&bytes) else {
+        tracing::warn!("the browser sent a message that is not valid UTF-8");
+        return;
+    };
+    let Ok(envelope) = serde_json::from_str::<Envelope<'_>>(json) else {
         tracing::warn!("the browser sent a message that is not a JSON object");
         return;
     };

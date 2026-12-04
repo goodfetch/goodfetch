@@ -44,11 +44,16 @@ pub struct SinkPluginRecord {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub committed_at: String,
     /// The committed Record value.
+    #[serde(deserialize_with = "crate::jsonrpc::deserialize_plain_value")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub value: Value,
     /// Under a keyed write mode, the values of its key fields in order; absent
     /// under `append`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::jsonrpc::deserialize_option_plain_values"
+    )]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: Option<Vec<Value>>,
 }
@@ -123,7 +128,11 @@ pub struct SinkPluginDeliverParams {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: Option<Vec<String>>,
     /// The Dataset's declared JSON Schema, when declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::jsonrpc::deserialize_option_plain_value"
+    )]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub declared_schema: Option<Value>,
     /// The registered SDK handler's name when routed to a Client's SDK handler;
@@ -397,6 +406,44 @@ mod tests {
         let mut extra_probe = probe_wire;
         extra_probe["unexpected"] = json!(true);
         assert!(serde_json::from_value::<SinkPluginProbeResult>(extra_probe).is_err());
+    }
+
+    #[test]
+    fn sink_deliver_params_preserve_raw_value_sentinel_keys() {
+        let raw = br#"{
+            "delivery_id": "run-1/toy/items/1",
+            "run_id": "run-1",
+            "run_epoch": 2,
+            "dataset": "items",
+            "records": [{
+                "delivery_id": "run-1/toy/items/1",
+                "number": 1,
+                "committed_at": "2026-11-29T00:00:00Z",
+                "value": {"z":1,"$serde_json::private::RawValue":"  1"},
+                "key": [{"$serde_json::private::RawValue":"  2"}]
+            }],
+            "write_mode": "upsert",
+            "key": ["sku"],
+            "declared_schema": {"z":1,"$serde_json::private::RawValue":"  3"}
+        }"#;
+
+        let params: SinkPluginDeliverParams = serde_json::from_slice(raw).unwrap();
+        let written = serde_json::to_vec(&params).unwrap();
+        let again: SinkPluginDeliverParams = serde_json::from_slice(&written).unwrap();
+
+        assert_eq!(again, params);
+        assert_eq!(
+            again.records[0].value,
+            json!({ "z": 1, "$serde_json::private::RawValue": "  1" })
+        );
+        assert_eq!(
+            again.records[0].key,
+            Some(vec![json!({ "$serde_json::private::RawValue": "  2" })])
+        );
+        assert_eq!(
+            again.declared_schema,
+            Some(json!({ "z": 1, "$serde_json::private::RawValue": "  3" }))
+        );
     }
 
     mod sink_messages_fuzz {

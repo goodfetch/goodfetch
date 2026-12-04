@@ -34,6 +34,7 @@ from typing import (
 )
 
 from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.generated.errors import HookDuplicateError
 from goodfetch_collie_client.generated.models import (
     KeyValueStoreAttempt,
     PageResponse,
@@ -57,6 +58,8 @@ from goodfetch_foxhound.generated.errors import (
     AttemptEndedError,
     DatasetDuplicateError,
     DatasetKeyInvalidError,
+    DatasetUnknownError,
+    HookIneffectiveError,
     LabelDuplicateError,
     LabelUnhandledError,
     LabelUnknownError,
@@ -65,6 +68,8 @@ from goodfetch_foxhound.generated.errors import (
     RetryRequestedError,
 )
 from goodfetch_foxhound.generated.models import (
+    AttemptError,
+    CrawlHookDeclaration,
     CrawlRequestEnqueueLinksParams,
     CrawlRequestEnqueueParams,
     CrawlRequestKeptResponseParams,
@@ -121,7 +126,7 @@ if TYPE_CHECKING:
         MatchedLink,
         RejectedRecord,
     )
-    from goodfetch_foxhound.generated.open_values import FetchTier
+    from goodfetch_foxhound.generated.open_values import CrawlHookStage, FetchTier
     from goodfetch_foxhound.generated.operations import (
         AsyncFoxhoundOperations,
         FoxhoundOperations,
@@ -129,16 +134,24 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.settings import LabelSettings
 
 __all__ = [
+    "AfterResponseContext",
+    "AsyncAfterResponseContext",
     "AsyncAttemptRun",
+    "AsyncBeforeRecordCommitContext",
+    "AsyncBeforeRequestContext",
     "AsyncCrawl",
     "AsyncCrawlContext",
+    "AsyncPageHookContext",
     "AttemptRun",
+    "BeforeRecordCommitContext",
+    "BeforeRequestContext",
     "Crawl",
     "CrawlContext",
     "CrawlRequest",
     "Dataset",
     "DatasetRecord",
     "Label",
+    "PageHookContext",
     "seed",
     "sitemap",
 ]
@@ -231,6 +244,320 @@ class CrawlRequest(Generic[P]):
     """Its crawl depth: `0` for a seed, `parent + 1` for a child (ADR 0093)."""
     attempt: int = 1
     """Which attempt this is, from `1` (ADR 0093)."""
+    body: bytes | None = None
+    """Its HTTP body as enqueued, if any (ADR 0093)."""
+
+
+@final
+class AsyncBeforeRequestContext(Generic[P]):
+    """Context given to an async `before_request` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AsyncAttemptRun,
+        tier: FetchTier | None,
+        previous_error: AttemptError | None,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier and previous error."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._previous_error = previous_error
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request about to be fetched, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AsyncAttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier about to fetch this attempt, when known."""
+        return self._tier
+
+    @property
+    def previous_error(self) -> AttemptError | None:
+        """The error of the attempt before; `None` on the first attempt."""
+        return self._previous_error
+
+
+@final
+class BeforeRequestContext(Generic[P]):
+    """Context given to a sync `before_request` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AttemptRun,
+        tier: FetchTier | None,
+        previous_error: AttemptError | None,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier and previous error."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._previous_error = previous_error
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request about to be fetched, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier about to fetch this attempt, when known."""
+        return self._tier
+
+    @property
+    def previous_error(self) -> AttemptError | None:
+        """The error of the attempt before; `None` on the first attempt."""
+        return self._previous_error
+
+
+@final
+class AsyncAfterResponseContext(Generic[P]):
+    """Context given to an async `after_response` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AsyncAttemptRun,
+        tier: FetchTier | None,
+        response: AsyncResponse,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier and final response."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._response = response
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AsyncAttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    @property
+    def response(self) -> AsyncResponse:
+        """The final response after redirects."""
+        return self._response
+
+
+@final
+class AfterResponseContext(Generic[P]):
+    """Context given to a sync `after_response` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AttemptRun,
+        tier: FetchTier | None,
+        response: Response,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier and final response."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._response = response
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    @property
+    def response(self) -> Response:
+        """The final response after redirects."""
+        return self._response
+
+
+@final
+class AsyncPageHookContext(Generic[P]):
+    """Context given to an async page-stage Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AsyncAttemptRun,
+        tier: FetchTier | None,
+        stage: CrawlHookStage,
+        page: AsyncPage,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier, stage and page."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._stage = stage
+        self._page = page
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AsyncAttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    @property
+    def stage(self) -> CrawlHookStage:
+        """The page Hook stage currently running."""
+        return self._stage
+
+    @property
+    def page(self) -> AsyncPage:
+        """Collie's page for this attempt."""
+        return self._page
+
+
+@final
+class PageHookContext(Generic[P]):
+    """Context given to a sync page-stage Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        run: AttemptRun,
+        tier: FetchTier | None,
+        stage: CrawlHookStage,
+        page: Page,
+    ) -> None:
+        """Takes the request, attempt-bound Run, tier, stage and page."""
+        self._request = request
+        self._run = run
+        self._tier = tier
+        self._stage = stage
+        self._page = page
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
+
+    @property
+    def run(self) -> AttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    @property
+    def stage(self) -> CrawlHookStage:
+        """The page Hook stage currently running."""
+        return self._stage
+
+    @property
+    def page(self) -> Page:
+        """Collie's page for this attempt."""
+        return self._page
+
+
+@final
+class AsyncBeforeRecordCommitContext(Generic[R]):
+    """Context given to an async `before_record_commit` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[object],
+        run: AsyncAttemptRun,
+        dataset: str,
+        record: R,
+    ) -> None:
+        """Takes the request, attempt-bound Run, Dataset name and Record."""
+        self._request = request
+        self._run = run
+        self._dataset = dataset
+        self._record = record
+
+    @property
+    def request(self) -> CrawlRequest[object]:
+        """The crawl request whose attempt staged this Record."""
+        return self._request
+
+    @property
+    def run(self) -> AsyncAttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    @property
+    def dataset(self) -> str:
+        """The name of the Dataset the Record is about to commit into."""
+        return self._dataset
+
+    @property
+    def record(self) -> R:
+        """The Record about to commit, typed by the Hook's Dataset scope."""
+        return self._record
+
+
+@final
+class BeforeRecordCommitContext(Generic[R]):
+    """Context given to a sync `before_record_commit` Hook in code (ADR 0104)."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[object],
+        run: AttemptRun,
+        dataset: str,
+        record: R,
+    ) -> None:
+        """Takes the request, attempt-bound Run, Dataset name and Record."""
+        self._request = request
+        self._run = run
+        self._dataset = dataset
+        self._record = record
+
+    @property
+    def request(self) -> CrawlRequest[object]:
+        """The crawl request whose attempt staged this Record."""
+        return self._request
+
+    @property
+    def run(self) -> AttemptRun:
+        """The crawl's Run bound to this attempt."""
+        return self._run
+
+    @property
+    def dataset(self) -> str:
+        """The name of the Dataset the Record is about to commit into."""
+        return self._dataset
+
+    @property
+    def record(self) -> R:
+        """The Record about to commit, typed by the Hook's Dataset scope."""
+        return self._record
 
 
 def retry_requested_error(message: str) -> RetryRequestedError:
@@ -1786,11 +2113,23 @@ class _Declared:
 
 
 @dataclass
+class _DeclaredHook:
+    """One Hook in code declared on a crawl: its wire declaration and callable."""
+
+    wire: CrawlHookDeclaration
+    fn: Callable[..., object]
+
+
+@dataclass
 class _Crawl:
-    """What one crawl declares: its Labels by name and its Datasets."""
+    """What one crawl declares: its Labels, Datasets and Hooks in code."""
 
     labels: dict[str, _Declared] = field(default_factory=dict[str, _Declared])
     datasets: list[DatasetDeclaration] = field(default_factory=list[DatasetDeclaration])
+    dataset_handles: dict[str, Dataset[Any]] = field(
+        default_factory=dict[str, Dataset[Any]]
+    )
+    hooks: list[_DeclaredHook] = field(default_factory=list[_DeclaredHook])
     defined_module: str | None = None
     defined_file: str | None = None
     defined_at_module: bool = False
@@ -1804,6 +2143,25 @@ class _Crawl:
         declared = self.labels.get(label.name)
         if declared is None or declared.label is not label:
             raise self.unknown(label.name)
+        return declared
+
+    def declared_dataset(self, dataset: Dataset[Any]) -> Dataset[Any]:
+        """The `dataset` handle this crawl's `dataset` returned.
+
+        Raises:
+            DatasetUnknownError: `dataset` is another crawl's.
+        """
+        declared = self.dataset_handles.get(dataset.name)
+        if declared is None or declared is not dataset:
+            raise DatasetUnknownError(
+                f"the Crawl does not declare the Dataset {dataset.name}",
+                fix="Use a Dataset this crawl's `crawl.dataset` returned, or declare "
+                "it on this crawl.",
+                details={
+                    "dataset": dataset.name,
+                    "declared": list(self.dataset_handles),
+                },
+            )
         return declared
 
     def unknown(self, name: str) -> LabelUnknownError:
@@ -1952,7 +2310,68 @@ class _Declaration:
         if key is not None:
             declaration["key"] = list(key)
         crawl.datasets.append(DatasetDeclaration.model_validate(declaration))
+        crawl.dataset_handles[name] = dataset
         return dataset
+
+    def _add_hook(
+        self,
+        stage: CrawlHookStage,
+        fn: Callable[..., object],
+        labels: Sequence[Label[Any]] | None,
+        datasets: Sequence[Dataset[Any]] | None,
+        name: str | None,
+    ) -> None:
+        """Validates and registers a Hook in code on this crawl (ADR 0104)."""
+        crawl = _crawls[self]
+        position = (
+            sum(1 for existing in crawl.hooks if existing.wire.stage == stage) + 1
+        )
+        qualname = getattr(fn, "__qualname__", None)
+        fn_name = (
+            qualname
+            if isinstance(qualname, str) and qualname and "<lambda>" not in qualname
+            else None
+        )
+        resolved = name if name else (fn_name or f"{stage}#{position}")
+        if any(existing.wire.name == resolved for existing in crawl.hooks):
+            raise HookDuplicateError(
+                f"the Crawl already declares a Hook named `{resolved}` "
+                f"(refused at stage `{stage}`)",
+                fix="Give each Hook its own `name`.",
+                details={"hook": resolved, "stage": stage},
+            )
+        wire_labels: list[str] | None = None
+        if labels is not None:
+            if len(labels) == 0:
+                raise HookIneffectiveError(
+                    f"the Hook `{resolved}` at stage `{stage}` has an empty `labels` "
+                    "list and can never run",
+                    fix="Scope the Hook to at least one Label it can see, or omit "
+                    "`labels` to run for every Label.",
+                    details={"hook": resolved, "stage": stage},
+                )
+            wire_labels = [crawl.declared(label).label.name for label in labels]
+        wire_datasets: list[str] | None = None
+        if datasets is not None:
+            if len(datasets) == 0:
+                raise HookIneffectiveError(
+                    f"the Hook `{resolved}` at stage `{stage}` has an empty `datasets` "
+                    "list and can never run",
+                    fix="Scope the Hook to at least one Dataset it can see, or omit "
+                    "`datasets` to run for every Dataset.",
+                    details={"hook": resolved, "stage": stage},
+                )
+            wire_datasets = [
+                crawl.declared_dataset(dataset).name for dataset in datasets
+            ]
+        wire_fields: dict[str, object] = {"name": resolved, "stage": stage}
+        if wire_labels is not None:
+            wire_fields["labels"] = wire_labels
+        if wire_datasets is not None:
+            wire_fields["datasets"] = wire_datasets
+        crawl.hooks.append(
+            _DeclaredHook(wire=CrawlHookDeclaration.model_validate(wire_fields), fn=fn)
+        )
 
     def _attach(self, label: Label[Any], handler: Callable[..., object]) -> None:
         """Attaches `handler` to `label`, which this crawl must declare.
@@ -2003,6 +2422,262 @@ class AsyncCrawl(_Declaration):
 
         return attach
 
+    @overload
+    def before_request(
+        self,
+        fn: Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]]: ...
+    @overload
+    def before_request(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncBeforeRequestContext[P]], Awaitable[None]]],
+        Callable[[AsyncBeforeRequestContext[P]], Awaitable[None]],
+    ]: ...
+    @overload
+    def before_request(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]]],
+        Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]],
+    ]: ...
+    def before_request(
+        self,
+        fn: Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `before_request` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]]:
+            self._add_hook("before_request", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def after_response(
+        self,
+        fn: Callable[[AsyncAfterResponseContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncAfterResponseContext[object]], Awaitable[None]]: ...
+    @overload
+    def after_response(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncAfterResponseContext[P]], Awaitable[None]]],
+        Callable[[AsyncAfterResponseContext[P]], Awaitable[None]],
+    ]: ...
+    @overload
+    def after_response(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncAfterResponseContext[object]], Awaitable[None]]],
+        Callable[[AsyncAfterResponseContext[object]], Awaitable[None]],
+    ]: ...
+    def after_response(
+        self,
+        fn: Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `after_response` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]]:
+            self._add_hook("after_response", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def before_navigation(
+        self,
+        fn: Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncPageHookContext[object]], Awaitable[None]]: ...
+    @overload
+    def before_navigation(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[P]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[P]], Awaitable[None]],
+    ]: ...
+    @overload
+    def before_navigation(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[object]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ]: ...
+    def before_navigation(
+        self,
+        fn: Callable[[AsyncPageHookContext[Any]], Awaitable[None]] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `before_navigation` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncPageHookContext[Any]], Awaitable[None]]:
+            self._add_hook("before_navigation", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def after_navigation(
+        self,
+        fn: Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncPageHookContext[object]], Awaitable[None]]: ...
+    @overload
+    def after_navigation(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[P]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[P]], Awaitable[None]],
+    ]: ...
+    @overload
+    def after_navigation(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[object]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ]: ...
+    def after_navigation(
+        self,
+        fn: Callable[[AsyncPageHookContext[Any]], Awaitable[None]] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `after_navigation` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncPageHookContext[Any]], Awaitable[None]]:
+            self._add_hook("after_navigation", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def page_ready(
+        self,
+        fn: Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncPageHookContext[object]], Awaitable[None]]: ...
+    @overload
+    def page_ready(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[P]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[P]], Awaitable[None]],
+    ]: ...
+    @overload
+    def page_ready(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncPageHookContext[object]], Awaitable[None]]],
+        Callable[[AsyncPageHookContext[object]], Awaitable[None]],
+    ]: ...
+    def page_ready(
+        self,
+        fn: Callable[[AsyncPageHookContext[Any]], Awaitable[None]] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `page_ready` Hook and returns it unchanged (ADR 0104)."""
+
+        def attach(
+            hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncPageHookContext[Any]], Awaitable[None]]:
+            self._add_hook("page_ready", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def before_record_commit(
+        self,
+        fn: Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]],
+    ) -> Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]]: ...
+    @overload
+    def before_record_commit(
+        self,
+        *,
+        datasets: Sequence[Dataset[R]],
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[None]]],
+        Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[None]],
+    ]: ...
+    @overload
+    def before_record_commit(
+        self,
+        *,
+        datasets: Sequence[Dataset[Any]] | None = None,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]]],
+        Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]],
+    ]: ...
+    def before_record_commit(
+        self,
+        fn: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]]
+        | None = None,
+        *,
+        datasets: Sequence[Dataset[Any]] | None = None,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares an async `before_record_commit` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]],
+        ) -> Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]]:
+            self._add_hook("before_record_commit", hook, labels, datasets, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
 
 @final
 class Crawl(_Declaration):
@@ -2033,6 +2708,288 @@ class Crawl(_Declaration):
             return handler
 
         return attach
+
+    @overload
+    def before_request(
+        self,
+        fn: Callable[[BeforeRequestContext[object]], None],
+    ) -> Callable[[BeforeRequestContext[object]], None]: ...
+    @overload
+    def before_request(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[BeforeRequestContext[P]], None]],
+        Callable[[BeforeRequestContext[P]], None],
+    ]: ...
+    @overload
+    def before_request(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[BeforeRequestContext[object]], None]],
+        Callable[[BeforeRequestContext[object]], None],
+    ]: ...
+    def before_request(
+        self,
+        fn: Callable[[BeforeRequestContext[Any]], None] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `before_request` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[BeforeRequestContext[Any]], None],
+        ) -> Callable[[BeforeRequestContext[Any]], None]:
+            self._add_hook("before_request", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def after_response(
+        self,
+        fn: Callable[[AfterResponseContext[object]], None],
+    ) -> Callable[[AfterResponseContext[object]], None]: ...
+    @overload
+    def after_response(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AfterResponseContext[P]], None]],
+        Callable[[AfterResponseContext[P]], None],
+    ]: ...
+    @overload
+    def after_response(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[AfterResponseContext[object]], None]],
+        Callable[[AfterResponseContext[object]], None],
+    ]: ...
+    def after_response(
+        self,
+        fn: Callable[[AfterResponseContext[Any]], None] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `after_response` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[AfterResponseContext[Any]], None],
+        ) -> Callable[[AfterResponseContext[Any]], None]:
+            self._add_hook("after_response", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def before_navigation(
+        self,
+        fn: Callable[[PageHookContext[object]], None],
+    ) -> Callable[[PageHookContext[object]], None]: ...
+    @overload
+    def before_navigation(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[P]], None]],
+        Callable[[PageHookContext[P]], None],
+    ]: ...
+    @overload
+    def before_navigation(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[object]], None]],
+        Callable[[PageHookContext[object]], None],
+    ]: ...
+    def before_navigation(
+        self,
+        fn: Callable[[PageHookContext[Any]], None] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `before_navigation` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[PageHookContext[Any]], None],
+        ) -> Callable[[PageHookContext[Any]], None]:
+            self._add_hook("before_navigation", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def after_navigation(
+        self,
+        fn: Callable[[PageHookContext[object]], None],
+    ) -> Callable[[PageHookContext[object]], None]: ...
+    @overload
+    def after_navigation(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[P]], None]],
+        Callable[[PageHookContext[P]], None],
+    ]: ...
+    @overload
+    def after_navigation(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[object]], None]],
+        Callable[[PageHookContext[object]], None],
+    ]: ...
+    def after_navigation(
+        self,
+        fn: Callable[[PageHookContext[Any]], None] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `after_navigation` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[PageHookContext[Any]], None],
+        ) -> Callable[[PageHookContext[Any]], None]:
+            self._add_hook("after_navigation", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def page_ready(
+        self,
+        fn: Callable[[PageHookContext[object]], None],
+    ) -> Callable[[PageHookContext[object]], None]: ...
+    @overload
+    def page_ready(
+        self,
+        *,
+        labels: Sequence[Label[P]],
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[P]], None]],
+        Callable[[PageHookContext[P]], None],
+    ]: ...
+    @overload
+    def page_ready(
+        self,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[PageHookContext[object]], None]],
+        Callable[[PageHookContext[object]], None],
+    ]: ...
+    def page_ready(
+        self,
+        fn: Callable[[PageHookContext[Any]], None] | None = None,
+        *,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `page_ready` Hook and returns it unchanged (ADR 0104)."""
+
+        def attach(
+            hook: Callable[[PageHookContext[Any]], None],
+        ) -> Callable[[PageHookContext[Any]], None]:
+            self._add_hook("page_ready", hook, labels, None, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+    @overload
+    def before_record_commit(
+        self,
+        fn: Callable[[BeforeRecordCommitContext[object]], None],
+    ) -> Callable[[BeforeRecordCommitContext[object]], None]: ...
+    @overload
+    def before_record_commit(
+        self,
+        *,
+        datasets: Sequence[Dataset[R]],
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[BeforeRecordCommitContext[R]], None]],
+        Callable[[BeforeRecordCommitContext[R]], None],
+    ]: ...
+    @overload
+    def before_record_commit(
+        self,
+        *,
+        datasets: Sequence[Dataset[Any]] | None = None,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Callable[
+        [Callable[[BeforeRecordCommitContext[object]], None]],
+        Callable[[BeforeRecordCommitContext[object]], None],
+    ]: ...
+    def before_record_commit(
+        self,
+        fn: Callable[[BeforeRecordCommitContext[Any]], None] | None = None,
+        *,
+        datasets: Sequence[Dataset[Any]] | None = None,
+        labels: Sequence[Label[Any]] | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Declares a sync `before_record_commit` Hook, returning it unchanged."""
+
+        def attach(
+            hook: Callable[[BeforeRecordCommitContext[Any]], None],
+        ) -> Callable[[BeforeRecordCommitContext[Any]], None]:
+            self._add_hook("before_record_commit", hook, labels, datasets, name)
+            return hook
+
+        return attach(fn) if fn is not None else attach
+
+
+def crawl_hooks(crawl: AsyncCrawl | Crawl) -> list[CrawlHookDeclaration]:
+    """The Hooks in code `crawl.start` declares for `crawl`, in order."""
+    return [hook.wire for hook in _crawls[crawl].hooks]
+
+
+def hook_of(crawl: AsyncCrawl | Crawl, name: str) -> Callable[..., object] | None:
+    """The Hook callable named `name` declared on `crawl`, if any."""
+    for declared in _crawls[crawl].hooks:
+        if declared.wire.name == name:
+            return declared.fn
+    return None
+
+
+def read_hook_record(
+    crawl: AsyncCrawl | Crawl, dataset_name: str, data: JSONValue
+) -> object:
+    """Decodes a staged Record for `before_record_commit` via its Dataset's model."""
+    dataset = _crawls[crawl].dataset_handles.get(dataset_name)
+    codec = None if dataset is None else _record_codecs.get(dataset)
+    if codec is None:
+        return data
+    try:
+        return codec.decode(data, keep_unknown=True)
+    except SchemaRejectedError:
+        return data
 
 
 def crawl_declaration(

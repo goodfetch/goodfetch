@@ -9,8 +9,12 @@ import {
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
 import { Crawl } from "./crawl.ts";
-import { CrawlRun, handleRequest, type CrawlHost } from "./crawl-run.ts";
-import { type CrawlRequestHandleParams, type FoxhoundOperationTypes } from "./generated/index.ts";
+import { CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
+import {
+  type CrawlHookHandleParams,
+  type CrawlRequestHandleParams,
+  type FoxhoundOperationTypes,
+} from "./generated/index.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhound } from "./product.ts";
 import type { ParentToWorkerMessage, WorkerToParentMessage } from "./workers.ts";
@@ -133,6 +137,18 @@ async function serveRun(runId: string): Promise<void> {
         { type: "CrawlRequestHandleParams" satisfies FoxhoundWireType },
         foxhoundWire.types,
       ) as CrawlRequestHandleParams,
+      signal,
+    ),
+  );
+  connection.serve("crawl_hook.handle", async (params, signal) =>
+    handleHook(
+      run,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine requests are not validated beyond `hello`'s protocol version (STYLE.md).
+      fromWire(
+        params,
+        { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
+        foxhoundWire.types,
+      ) as CrawlHookHandleParams,
       signal,
     ),
   );

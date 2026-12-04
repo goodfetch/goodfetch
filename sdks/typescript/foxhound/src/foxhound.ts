@@ -39,7 +39,7 @@ import {
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
-import { attachWorkers, CrawlRun, handleRequest, type CrawlHost } from "./crawl-run.ts";
+import { attachWorkers, CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
@@ -47,6 +47,8 @@ import {
   foxhoundOperations,
   type CrawlDeclaration,
   type CrawlExtraction,
+  type CrawlHookHandleParams,
+  type CrawlHookHandled,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
   type CrawlStartParams,
@@ -210,6 +212,17 @@ export class Foxhound implements Connection {
           { type: "CrawlRequestHandleParams" satisfies FoxhoundWireType },
           foxhoundWire.types,
         ) as CrawlRequestHandleParams,
+        signal,
+      ),
+    );
+    connection.serve("crawl_hook.handle", async (params, signal) =>
+      this.#handleHook(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the engine's requests are not validated beyond `hello`'s protocol version (STYLE.md): `crawl_hook.handle` carries its params as the catalog types them, read in camelCase.
+        fromWire(
+          params,
+          { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
+          foxhoundWire.types,
+        ) as CrawlHookHandleParams,
         signal,
       ),
     );
@@ -506,12 +519,30 @@ export class Foxhound implements Connection {
     }
     return handleRequest(run, request, signal);
   }
+
+  /** Answers a `crawl_hook.handle` request with the Hook of its crawl's Run. */
+  async #handleHook(
+    request: CrawlHookHandleParams,
+    signal: AbortSignal,
+  ): Promise<CrawlHookHandled> {
+    if (!this.#crawlRuns.has(request.runId)) {
+      await Promise.allSettled(this.#starting);
+    }
+    const run = this.#crawlRuns.get(request.runId);
+    if (run === undefined) {
+      throw new RunNotFoundError(
+        `the Hook call \`${request.hook}\` names the Run ${request.runId}, which no crawl started on this Connection runs`,
+        { details: { run_id: request.runId } },
+      );
+    }
+    return handleHook(run, request, signal);
+  }
 }
 
-/** What `crawl.start` takes for `target`: a crawl's Labels and Datasets, a declaration or an extraction. */
+/** What `crawl.start` takes for `target`: a crawl's Labels, Datasets and Hooks, a declaration or an extraction. */
 function crawlShape(
   target: Crawl | CodeFreeCrawl,
-): Pick<CrawlStartParams, "labels" | "datasets" | "declaration" | "extraction"> {
+): Pick<CrawlStartParams, "labels" | "datasets" | "hooks" | "declaration" | "extraction"> {
   if (target instanceof Crawl) return crawlDeclaration(target);
   if (target.labels === undefined) return { extraction: target.extraction };
   // A value typed loosely may name both: each goes as its own, and the

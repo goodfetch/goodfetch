@@ -2695,6 +2695,33 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1041
+title = "As a developer, I want to declare Hooks in code on the `Crawl` with one method per stage (`beforeRequest`, `afterResponse`, `beforeNavigation`, `afterNavigation`, `pageReady`, `beforeRecordCommit`; Python snake_case decorators returning the function unchanged; Rust `HookOn` and `RecordHookOn`), scoped by typed Label and Dataset handles (single Label typed, several a union, none `unknown`), so that Hooks share the catalog's stages and type safety (ADR 0104; RT-07, P46, K12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1042
+title = "As a developer, I want Hooks per stage to run in declaration order after Hooks named in settings, with no integer priorities, and with a foreign Label or Dataset failing at once with `label_unknown` or `dataset_unknown`, so that Hook ordering is explicit and mistakes fail before the crawl runs (ADR 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1045
+title = "As a developer, I want a Hook that can never run (empty `labels` or `datasets`, or a navigation Hook whose Labels all force `http`, `discovered_api` or `browser_fetch`) to fail with `hook_ineffective`, a duplicate name with `hook_duplicate`, and an unnamed Hook to default to its function's name (Python `__qualname__`) or `stage#position`, so that ineffective or colliding Hooks never hide silently (ADR 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

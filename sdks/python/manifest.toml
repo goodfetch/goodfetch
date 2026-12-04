@@ -4979,3 +4979,507 @@ reason = "A source a newer engine sent that this SDK does not know (ADR 0106)."
 only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
 words = ["effect", "source", "unknown"]
 form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "before_request"
+entry = "none"
+reason = "Decorator declaring a sync `before_request` Hook in code (ADR 0104)."
+words = ["before", "request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "after_response"
+entry = "none"
+reason = "Decorator declaring a sync `after_response` Hook in code (ADR 0104)."
+words = ["after", "response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "before_navigation"
+entry = "none"
+reason = "Decorator declaring a sync `before_navigation` Hook in code (ADR 0104)."
+words = ["before", "navigation"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "after_navigation"
+entry = "none"
+reason = "Decorator declaring a sync `after_navigation` Hook in code (ADR 0104)."
+words = ["after", "navigation"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "page_ready"
+entry = "none"
+reason = "Decorator declaring a sync `page_ready` Hook in code (ADR 0104)."
+words = ["page", "ready"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Crawl"
+member = "before_record_commit"
+entry = "none"
+reason = "Decorator declaring a sync `before_record_commit` Hook in code (ADR 0104)."
+words = ["before", "record", "commit"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "before_request"
+entry = "none"
+reason = "Decorator declaring an async `before_request` Hook in code (ADR 0104)."
+words = ["before", "request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "after_response"
+entry = "none"
+reason = "Decorator declaring an async `after_response` Hook in code (ADR 0104)."
+words = ["after", "response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "before_navigation"
+entry = "none"
+reason = "Decorator declaring an async `before_navigation` Hook in code (ADR 0104)."
+words = ["before", "navigation"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "after_navigation"
+entry = "none"
+reason = "Decorator declaring an async `after_navigation` Hook in code (ADR 0104)."
+words = ["after", "navigation"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "page_ready"
+entry = "none"
+reason = "Decorator declaring an async `page_ready` Hook in code (ADR 0104)."
+words = ["page", "ready"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawl"
+member = "before_record_commit"
+entry = "none"
+reason = "Decorator declaring an async `before_record_commit` Hook in code (ADR 0104)."
+words = ["before", "record", "commit"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "BeforeRequestContext"
+entry = "none"
+reason = "Context given to a sync `before_request` Hook in code (ADR 0104)."
+words = ["before", "request", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AsyncBeforeRequestContext"
+entry = "none"
+reason = "Context given to an async `before_request` Hook in code (ADR 0104)."
+only = "Python async twin (ADR 0081)."
+words = ["async", "before", "request", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRequestContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRequestContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRequestContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier about to fetch this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRequestContext"
+member = "previous_error"
+entry = "none"
+reason = "Previous attempt error, if any, read without a round trip."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRequestContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRequestContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRequestContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier about to fetch this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRequestContext"
+member = "previous_error"
+entry = "none"
+reason = "Previous attempt error, if any, read without a round trip."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AfterResponseContext"
+entry = "none"
+reason = "Context given to a sync `after_response` Hook in code (ADR 0104)."
+words = ["after", "response", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AsyncAfterResponseContext"
+entry = "none"
+reason = "Context given to an async `after_response` Hook in code (ADR 0104)."
+only = "Python async twin (ADR 0081)."
+words = ["async", "after", "response", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "response"
+entry = "none"
+reason = "Final response after redirects, read without a round trip."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "response"
+entry = "none"
+reason = "Final response after redirects, read without a round trip."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "PageHookContext"
+entry = "none"
+reason = "Context given to a sync page-stage Hook in code (ADR 0104)."
+words = ["page", "hook", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AsyncPageHookContext"
+entry = "none"
+reason = "Context given to an async page-stage Hook in code (ADR 0104)."
+only = "Python async twin (ADR 0081)."
+words = ["async", "page", "hook", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "PageHookContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "PageHookContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "PageHookContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "PageHookContext"
+member = "stage"
+entry = "none"
+reason = "Page Hook stage currently executing, read without a round trip."
+words = ["stage"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "PageHookContext"
+member = "page"
+entry = "none"
+reason = "Collie Page for this attempt, read without a round trip."
+words = ["page"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncPageHookContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncPageHookContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncPageHookContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncPageHookContext"
+member = "stage"
+entry = "none"
+reason = "Page Hook stage currently executing, read without a round trip."
+words = ["stage"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncPageHookContext"
+member = "page"
+entry = "none"
+reason = "Collie Page for this attempt, read without a round trip."
+words = ["page"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "BeforeRecordCommitContext"
+entry = "none"
+reason = "Context given to a sync `before_record_commit` Hook in code (ADR 0104)."
+words = ["before", "record", "commit", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AsyncBeforeRecordCommitContext"
+entry = "none"
+reason = "Context given to an async `before_record_commit` Hook in code (ADR 0104)."
+only = "Python async twin (ADR 0081)."
+words = ["async", "before", "record", "commit", "context"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "dataset"
+entry = "none"
+reason = "Target Dataset name, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "record"
+entry = "none"
+reason = "Staged Record about to commit, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["record"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "dataset"
+entry = "none"
+reason = "Target Dataset name, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "record"
+entry = "none"
+reason = "Staged Record about to commit, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
+words = ["record"]
+form = "read"

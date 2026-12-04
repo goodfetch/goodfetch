@@ -5,22 +5,30 @@
     clippy::disallowed_types,
     reason = "integration tests record Hook observations across async tasks"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests lay out Plugin store bundles and read Run traces"
+)]
 
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use goodfetch_foxhound::settings::{Settings, fetch, politeness, site_preferences};
 use goodfetch_foxhound::{
-    BeforeRecordCommitContext, BeforeRequestContext, Crawl, CrawlContext, CrawlHookStage, Dataset,
-    ErrorCode, Foxhound, HookOn, Label, LabelDeclaration, PageHookContext, RecordHookOn, Seed,
-    blocking, error_code,
+    BeforeRecordCommitContext, BeforeRequestContext, ConnectOptions, Crawl, CrawlContext,
+    CrawlHookStage, Dataset, ErrorCode, Foxhound, HookOn, Label, LabelDeclaration, PageHookContext,
+    RecordHookOn, Seed, blocking, error_code,
 };
 use goodfetch_protocol::foxhound::hook::HookIneffectiveDetails;
 use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::hook::HookDuplicateDetails;
-use goodfetch_test_support::{ProvingGround, TestEnv, real_time_runtime};
+use goodfetch_test_client::HomeLayout;
+use goodfetch_test_support::{ProvingGround, TestEnv, Tool, real_time_runtime, tools};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::options;
 
@@ -46,6 +54,7 @@ fn fast_http_settings() -> Settings {
         .set(politeness::domain::DELAY, Some(Duration::ZERO))
 }
 
+/// Covers: story:11-1041, story:11-1042, story:11-1045
 #[test]
 fn immediate_hook_declaration_checks_need_no_io() {
     let mut crawl = Crawl::new();
@@ -118,6 +127,7 @@ fn immediate_hook_declaration_checks_need_no_io() {
     let _ = titles;
 }
 
+/// Covers: story:11-1045
 #[test]
 fn navigation_hook_on_forced_http_fails_start_with_hook_ineffective() {
     let env = TestEnv::new();
@@ -272,6 +282,7 @@ fn build_scoped_hook_crawl(
     (crawl, book, author)
 }
 
+/// Covers: story:11-1041, story:11-1042
 #[test]
 fn scoped_hooks_run_in_declaration_order_with_typed_payloads_and_records() {
     let env = TestEnv::new();
@@ -456,4 +467,138 @@ fn blocking_crawl_declares_and_runs_hooks() {
     assert_eq!(report.requests.as_ref().unwrap().succeeded, 1);
     assert_eq!(*seen.lock().unwrap(), vec!["before:3", "after:200"]);
     foxhound.close().unwrap();
+}
+
+/// Installs `goodfetch-scripted-plugin` as a `before_request` Hook plugin
+/// declared in Operator policy (`[[settings.hooks]]`), so it runs before any
+/// code Hook at that stage.
+fn install_settings_hook_plugin(home: &Path, plugin_name: &str, hook_name: &str) {
+    let policy = HomeLayout::of(home).operator_policy();
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    let written = fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
+    fs::write(
+        &policy,
+        format!(
+            "{written}\n[settings.plugins.{plugin_name}]\nallow = true\n\n[[settings.hooks]]\nname = \"{hook_name}\"\nstage = \"before_request\"\nplugin = \"{plugin_name}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let bundle = home.join("plugins").join(plugin_name).join("1.0.0");
+    fs::create_dir_all(&bundle).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedPlugin)
+        .unwrap()
+        .to_owned();
+    fs::copy(scripted, bundle.join("plugin")).unwrap();
+
+    let script = json!({
+        "hello": {
+            "protocol_version": "0.1",
+            "name": plugin_name,
+            "version": "1.0.0",
+            "kinds": [{ "kind": "hook", "capabilities": [] }],
+            "hook_stages": ["before_request"],
+            "network_level": "none",
+        },
+        "answers": { "hook.call": { "result": {} } },
+    });
+    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": plugin_name,
+        "version": "1.0.0",
+        "kinds": ["hook"],
+        "hook_stages": ["before_request"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+}
+
+/// Settings-named Hooks run before code Hooks at the same stage on a Proving
+/// Ground crawl, and code Hooks then run in declaration order.
+///
+/// Covers: story:11-1042
+#[test]
+fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 767).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+    install_settings_hook_plugin(env.home(), "order-probe", "settings_first");
+
+    let home = env.home().to_path_buf();
+    let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    real_time_runtime().block_on(async {
+        let mut env_map = env.env_os();
+        env_map.insert(
+            std::ffi::OsString::from("GOODFETCH_FOXHOUND_ENGINE_PATH"),
+            tools().unwrap().path(Tool::Foxhound).unwrap().into(),
+        );
+        let foxhound = Foxhound::connect(ConnectOptions::default().environment(env_map))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+
+        let o1 = Arc::clone(&order);
+        let h1 = home.clone();
+        crawl
+            .before_request(HookOn::from(&page).named("code_first"), move |ctx| {
+                let o1 = Arc::clone(&o1);
+                let trace_path =
+                    HomeLayout::of(&h1).run_trace(ctx.run().id().as_str(), RUN_TRACE_PLUGIN_CALLS);
+                async move {
+                    let trace = fs::read_to_string(&trace_path).unwrap_or_default();
+                    let mut log = o1.lock().unwrap();
+                    if trace.contains("\"plugin\":\"order-probe\"")
+                        || trace.contains("\"order-probe\"")
+                    {
+                        log.push("settings_first".to_owned());
+                    }
+                    log.push("code_first".to_owned());
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let o2 = Arc::clone(&order);
+        crawl
+            .before_request(HookOn::from(&page).named("code_second"), move |_ctx| {
+                let o2 = Arc::clone(&o2);
+                async move {
+                    o2.lock().unwrap().push("code_second".to_owned());
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        crawl
+            .handle(&page, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [Seed::new(
+                    proving_ground.url("catalog.test", "/catalog/1"),
+                    &page,
+                    (),
+                )],
+            )
+            .settings(fast_http_settings())
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.requests.as_ref().unwrap().succeeded, 1);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["settings_first", "code_first", "code_second"]
+        );
+        foxhound.close().await.unwrap();
+    });
 }

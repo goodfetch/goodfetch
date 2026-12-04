@@ -1,0 +1,401 @@
+"""Unit tests for Python Crawl Hooks in code (ADR 0104; stories 11-1041..1045)."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, cast
+
+import anyio
+import pytest
+from anyio.abc import ByteStream
+from goodfetch_collie_client.generated.errors import HookDuplicateError
+from goodfetch_foxhound import (
+    AfterResponseContext,
+    AsyncAfterResponseContext,
+    AsyncBeforeRecordCommitContext,
+    AsyncBeforeRequestContext,
+    AsyncCrawl,
+    AsyncPageHookContext,
+    BeforeRecordCommitContext,
+    BeforeRequestContext,
+    Crawl,
+    PageHookContext,
+    seed,
+)
+from goodfetch_foxhound.crawl import crawl_hooks
+from goodfetch_foxhound.generated.errors import (
+    DatasetUnknownError,
+    HookIneffectiveError,
+    LabelUnknownError,
+)
+from goodfetch_foxhound.testing import async_connect_over, connect_over
+from pydantic import BaseModel
+
+
+class BookPayload(BaseModel):
+    """Typed Payload for book pages."""
+
+    shelf: int
+
+
+class BookRecord(BaseModel):
+    """Typed Record for titles Dataset."""
+
+    title: str
+
+
+class _ScriptedHookStream(ByteStream):
+    """In-memory ByteStream delivering 6 stage Hook calls on crawl.start."""
+
+    def __init__(self) -> None:
+        self._incoming_send, self._incoming_recv = anyio.create_memory_object_stream[
+            bytes
+        ](64)
+        self._buffer = ""
+        self.replies: dict[str, object] = {}
+        self.all_replied = anyio.Event()
+        self.sent_hooks: list[dict[str, object]] = []
+
+    async def send(self, item: bytes) -> None:
+        self._buffer += item.decode("utf-8")
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            if not line.strip():
+                continue
+            await self._handle_line(line)
+
+    async def _handle_line(self, line: str) -> None:
+        msg = cast("dict[str, object]", json.loads(line))
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        if method == "hello":
+            await self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "protocol_version": "0.1",
+                        "product": "foxhound",
+                        "product_version": "0.0.0",
+                        "engine_instance": "01J0000000000000000000000",
+                        "resolved_settings": [],
+                    },
+                }
+            )
+        elif method == "crawl.start":
+            params = cast("dict[str, object]", msg.get("params") or {})
+            raw_hooks = params.get("hooks")
+            if isinstance(raw_hooks, list):
+                hooks_list = cast("list[object]", raw_hooks)
+                self.sent_hooks = [cast("dict[str, object]", h) for h in hooks_list]
+            await self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "run_id": "run-py-hooks",
+                        "lifecycle": "running",
+                        "started_as": "new",
+                        "needs": "foxhound",
+                        "seeds": [],
+                    },
+                }
+            )
+            base: dict[str, object] = {
+                "run_id": "run-py-hooks",
+                "crawl_request": {
+                    "id": "req-1",
+                    "url": "https://shop.test/book/1",
+                    "label": "book",
+                    "method": "GET",
+                    "payload": {"shelf": 5},
+                    "depth": 0,
+                },
+                "attempt": 1,
+                "lease_epoch": 1,
+                "tier": "browser",
+            }
+            calls: list[dict[str, object]] = [
+                {"id": "h1", "hook": "br", "stage": "before_request"},
+                {
+                    "id": "h2",
+                    "hook": "bn",
+                    "stage": "before_navigation",
+                    "page_id": "p1",
+                },
+                {
+                    "id": "h3",
+                    "hook": "an",
+                    "stage": "after_navigation",
+                    "page_id": "p1",
+                },
+                {
+                    "id": "h4",
+                    "hook": "ar",
+                    "stage": "after_response",
+                    "page_id": "p1",
+                    "response": {
+                        "url": "https://shop.test/book/1",
+                        "status": 200,
+                        "status_text": "OK",
+                        "headers": {},
+                        "request_id": "r1",
+                        "from_service_worker": False,
+                    },
+                },
+                {"id": "h5", "hook": "pr", "stage": "page_ready", "page_id": "p1"},
+                {
+                    "id": "h6",
+                    "hook": "brc",
+                    "stage": "before_record_commit",
+                    "record": {"dataset": "titles", "data": {"title": "Neuromancer"}},
+                },
+            ]
+            for call in calls:
+                cid = call["id"]
+                extra = {k: v for k, v in call.items() if k != "id"}
+                await self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": cid,
+                        "method": "crawl_hook.handle",
+                        "params": {**base, **extra},
+                    }
+                )
+        elif method == "run.abort":
+            await self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"run_id": "run-py-hooks", "lifecycle": "stopped"},
+                }
+            )
+        elif method == "shutdown":
+            await self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            await self._incoming_send.aclose()
+        elif isinstance(msg_id, str) and msg_id.startswith("h"):
+            self.replies[msg_id] = msg.get("result")
+            if len(self.replies) == 6:
+                self.all_replied.set()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._incoming_recv.receive()
+
+    async def send_eof(self) -> None:
+        await self._incoming_send.aclose()
+
+    async def aclose(self) -> None:
+        await self._incoming_send.aclose()
+        await self._incoming_recv.aclose()
+
+    async def _emit(self, payload: dict[str, object]) -> None:
+        await self._incoming_send.send((json.dumps(payload) + "\n").encode("utf-8"))
+
+
+@pytest.mark.covers("story:11-1041", "story:11-1045")
+def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
+    """Decorators return fn unchanged; empty/foreign/duplicate fail with no I/O."""
+    crawl = Crawl()
+    other = Crawl()
+    book = crawl.label("book", payload=BookPayload)
+    foreign_label = other.label("foreign")
+    titles = crawl.dataset("titles", schema=BookRecord)
+    foreign_ds = other.dataset("other_titles")
+
+    # Empty labels -> HookIneffectiveError immediately
+    with pytest.raises(HookIneffectiveError) as empty_lbl:
+
+        @crawl.before_request(labels=[])
+        def _empty_labels(ctx: BeforeRequestContext[object]) -> None:
+            del ctx
+
+    assert empty_lbl.value.details["stage"] == "before_request"
+
+    # Empty datasets -> HookIneffectiveError immediately
+    with pytest.raises(HookIneffectiveError) as empty_ds:
+
+        @crawl.before_record_commit(datasets=[])
+        def _empty_datasets(ctx: BeforeRecordCommitContext[object]) -> None:
+            del ctx
+
+    assert empty_ds.value.details["stage"] == "before_record_commit"
+
+    # Foreign Label -> LabelUnknownError immediately
+    with pytest.raises(LabelUnknownError):
+
+        @crawl.before_request(labels=[foreign_label])
+        def _foreign_lbl(ctx: BeforeRequestContext[None]) -> None:
+            del ctx
+
+    # Foreign Dataset -> DatasetUnknownError immediately
+    with pytest.raises(DatasetUnknownError):
+
+        @crawl.before_record_commit(datasets=[foreign_ds])
+        def _foreign_ds(ctx: BeforeRecordCommitContext[Any]) -> None:
+            del ctx
+
+    # Decorator returns the function unchanged and defaults name to __qualname__
+    def add_token(ctx: BeforeRequestContext[BookPayload]) -> None:
+        del ctx
+
+    returned = crawl.before_request(labels=[book])(add_token)
+    assert returned is add_token
+
+    # Duplicate name across stages -> HookDuplicateError immediately
+    with pytest.raises(HookDuplicateError) as dup:
+        crawl.after_response(name=add_token.__qualname__)(lambda _ctx: None)
+    assert dup.value.details == {
+        "hook": add_token.__qualname__,
+        "stage": "after_response",
+    }
+
+    # Lambda gets `stage#position` (position 2 at before_request)
+    def _ignore(_ctx: object) -> None:
+        return None
+
+    lam = crawl.before_request(labels=[book])(lambda ctx: _ignore(ctx))
+    assert lam.__name__ == "<lambda>"
+    with pytest.raises(HookDuplicateError):
+        crawl.after_response(name="before_request#2")(lambda ctx: _ignore(ctx))
+
+    # All six stages appear in declaration order
+    crawl.after_response(name="ar")(lambda ctx: _ignore(ctx))
+    crawl.before_navigation(labels=[book], name="bn")(lambda ctx: _ignore(ctx))
+    crawl.after_navigation(labels=[book], name="an")(lambda ctx: _ignore(ctx))
+    crawl.page_ready(name="pr")(lambda ctx: _ignore(ctx))
+    crawl.before_record_commit(datasets=[titles], labels=[book], name="brc")(
+        lambda ctx: _ignore(ctx)
+    )
+
+    hooks = [(h.name, h.stage, h.labels, h.datasets) for h in crawl_hooks(crawl)]
+    assert hooks == [
+        (add_token.__qualname__, "before_request", ["book"], None),
+        ("before_request#2", "before_request", ["book"], None),
+        ("ar", "after_response", None, None),
+        ("bn", "before_navigation", ["book"], None),
+        ("an", "after_navigation", ["book"], None),
+        ("pr", "page_ready", None, None),
+        ("brc", "before_record_commit", ["book"], ["titles"]),
+    ]
+
+
+@pytest.mark.covers("story:11-1041", "story:11-1042")
+@pytest.mark.anyio
+async def test_async_crawl_dispatches_all_six_hook_stages() -> None:
+    """AsyncCrawl serves crawl_hook.handle for all six stages with typed contexts."""
+    seen: list[str] = []
+    crawl = AsyncCrawl()
+    book = crawl.label("book", payload=BookPayload)
+    titles = crawl.dataset("titles", schema=BookRecord)
+
+    @crawl.before_request(labels=[book], name="br")
+    async def br(ctx: AsyncBeforeRequestContext[BookPayload]) -> None:
+        seen.append(
+            f"before_request:{ctx.request.payload.shelf}:{ctx.tier()}:{ctx.previous_error}"
+        )
+
+    @crawl.before_navigation(labels=[book], name="bn")
+    async def bn(ctx: AsyncPageHookContext[BookPayload]) -> None:
+        seen.append(f"before_navigation:{ctx.stage}:{ctx.request.payload.shelf}")
+
+    @crawl.after_navigation(labels=[book], name="an")
+    async def an(ctx: AsyncPageHookContext[BookPayload]) -> None:
+        seen.append(f"after_navigation:{ctx.stage}")
+
+    @crawl.after_response(labels=[book], name="ar")
+    async def ar(ctx: AsyncAfterResponseContext[BookPayload]) -> None:
+        seen.append(f"after_response:{ctx.response.status}")
+
+    @crawl.page_ready(labels=[book], name="pr")
+    async def pr(ctx: AsyncPageHookContext[BookPayload]) -> None:
+        seen.append(f"page_ready:{ctx.stage}")
+
+    @crawl.before_record_commit(datasets=[titles], labels=[book], name="brc")
+    async def brc(ctx: AsyncBeforeRecordCommitContext[BookRecord]) -> None:
+        seen.append(f"before_record_commit:{ctx.dataset}:{ctx.record.title}")
+
+    @crawl.handle(book)
+    async def _handle(ctx: object) -> None:
+        del ctx
+
+    del br, bn, an, ar, pr, brc, _handle
+
+    stream = _ScriptedHookStream()
+    async with await async_connect_over(stream) as foxhound:
+        run = await foxhound.start_crawl(
+            crawl, seeds=[seed("https://shop.test/book/1", book, BookPayload(shelf=5))]
+        )
+        await stream.all_replied.wait()
+        await run.close()
+
+    assert len(stream.sent_hooks) == 6
+    assert len(stream.replies) == 6
+    assert seen == [
+        "before_request:5:browser:None",
+        "before_navigation:before_navigation:5",
+        "after_navigation:after_navigation",
+        "after_response:200",
+        "page_ready:page_ready",
+        "before_record_commit:titles:Neuromancer",
+    ]
+
+
+@pytest.mark.covers("story:11-1041", "story:11-1042")
+def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
+    """Sync Crawl serves crawl_hook.handle on worker threads across all six stages."""
+    seen: list[str] = []
+    crawl = Crawl()
+    book = crawl.label("book", payload=BookPayload)
+    titles = crawl.dataset("titles", schema=BookRecord)
+
+    @crawl.before_request(labels=[book], name="br")
+    def br(ctx: BeforeRequestContext[BookPayload]) -> None:
+        seen.append(f"before_request:{ctx.request.payload.shelf}:{ctx.tier()}")
+
+    @crawl.before_navigation(labels=[book], name="bn")
+    def bn(ctx: PageHookContext[BookPayload]) -> None:
+        seen.append(f"before_navigation:{ctx.stage}")
+
+    @crawl.after_navigation(labels=[book], name="an")
+    def an(ctx: PageHookContext[BookPayload]) -> None:
+        seen.append(f"after_navigation:{ctx.stage}")
+
+    @crawl.after_response(labels=[book], name="ar")
+    def ar(ctx: AfterResponseContext[BookPayload]) -> None:
+        seen.append(f"after_response:{ctx.response.status}")
+
+    @crawl.page_ready(labels=[book], name="pr")
+    def pr(ctx: PageHookContext[BookPayload]) -> None:
+        seen.append(f"page_ready:{ctx.stage}")
+
+    @crawl.before_record_commit(datasets=[titles], labels=[book], name="brc")
+    def brc(ctx: BeforeRecordCommitContext[BookRecord]) -> None:
+        seen.append(f"before_record_commit:{ctx.dataset}:{ctx.record.title}")
+
+    @crawl.handle(book)
+    def _handle(ctx: object) -> None:
+        del ctx
+
+    del br, bn, an, ar, pr, brc, _handle
+
+    stream = _ScriptedHookStream()
+    with connect_over(stream) as foxhound:
+        run = foxhound.start_crawl(
+            crawl, seeds=[seed("https://shop.test/book/1", book, BookPayload(shelf=5))]
+        )
+        deadline = time.monotonic() + 5.0
+        while len(stream.replies) < 6 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        run.close()
+
+    assert len(stream.replies) == 6
+    assert set(seen) == {
+        "before_request:5:browser",
+        "before_navigation:before_navigation",
+        "after_navigation:after_navigation",
+        "after_response:200",
+        "page_ready:page_ready",
+        "before_record_commit:titles:Neuromancer",
+    }

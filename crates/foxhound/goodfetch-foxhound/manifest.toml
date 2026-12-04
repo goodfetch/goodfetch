@@ -3439,7 +3439,6 @@ receiver = "Crawl"
 member = "before_request"
 entry = "none"
 reason = "Declares a `before_request` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["before", "request"]
 form = "read"
 
@@ -3449,7 +3448,6 @@ receiver = "Crawl"
 member = "after_response"
 entry = "none"
 reason = "Declares an `after_response` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["after", "response"]
 form = "read"
 
@@ -3459,7 +3457,6 @@ receiver = "Crawl"
 member = "before_navigation"
 entry = "none"
 reason = "Declares a `before_navigation` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["before", "navigation"]
 form = "read"
 
@@ -3469,7 +3466,6 @@ receiver = "Crawl"
 member = "after_navigation"
 entry = "none"
 reason = "Declares an `after_navigation` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["after", "navigation"]
 form = "read"
 
@@ -3479,7 +3475,6 @@ receiver = "Crawl"
 member = "page_ready"
 entry = "none"
 reason = "Declares a `page_ready` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["page", "ready"]
 form = "read"
 
@@ -3489,7 +3484,6 @@ receiver = "Crawl"
 member = "before_record_commit"
 entry = "none"
 reason = "Declares a `before_record_commit` Hook in code on the Crawl (ADR 0104)."
-only = "TypeScript and Python Hook methods follow in the next #1481 commit on this branch."
 words = ["before", "record", "commit"]
 form = "read"
 
@@ -3559,7 +3553,6 @@ receiver = "(crate)"
 member = "BeforeRequestContext"
 entry = "none"
 reason = "Context given to a `before_request` Hook in code (ADR 0104)."
-only = "TypeScript and Python Hook contexts follow in the next #1481 commit on this branch."
 words = ["before", "request", "context"]
 form = "type"
 
@@ -3569,6 +3562,7 @@ receiver = "BeforeRequestContext"
 member = "id"
 entry = "none"
 reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["id"]
 form = "read"
 
@@ -3578,6 +3572,7 @@ receiver = "BeforeRequestContext"
 member = "url"
 entry = "none"
 reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["url"]
 form = "read"
 
@@ -3587,6 +3582,7 @@ receiver = "BeforeRequestContext"
 member = "label"
 entry = "none"
 reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["label"]
 form = "read"
 
@@ -3596,6 +3592,7 @@ receiver = "BeforeRequestContext"
 member = "payload"
 entry = "none"
 reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["payload"]
 form = "read"
 
@@ -3605,6 +3602,7 @@ receiver = "BeforeRequestContext"
 member = "depth"
 entry = "none"
 reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["depth"]
 form = "read"
 
@@ -3614,6 +3612,7 @@ receiver = "BeforeRequestContext"
 member = "attempt"
 entry = "none"
 reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
 form = "read"
 
@@ -3641,6 +3640,7 @@ receiver = "BeforeRequestContext"
 member = "method"
 entry = "none"
 reason = "HTTP method as enqueued, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["method"]
 form = "read"
 
@@ -3650,6 +3650,7 @@ receiver = "BeforeRequestContext"
 member = "body"
 entry = "none"
 reason = "HTTP body as enqueued, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["body"]
 form = "read"
 
@@ -3659,6 +3660,7 @@ receiver = "BeforeRequestContext"
 member = "headers"
 entry = "none"
 reason = "Headers built so far, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["headers"]
 form = "read"
 
@@ -3677,7 +3679,6 @@ receiver = "(crate)"
 member = "AfterResponseContext"
 entry = "none"
 reason = "Context given to an `after_response` Hook in code (ADR 0104)."
-only = "TypeScript and Python Hook contexts follow in the next #1481 commit on this branch."
 words = ["after", "response", "context"]
 form = "type"
 
@@ -3687,6 +3688,7 @@ receiver = "AfterResponseContext"
 member = "id"
 entry = "none"
 reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["id"]
 form = "read"
 
@@ -3696,6 +3698,7 @@ receiver = "AfterResponseContext"
 member = "url"
 entry = "none"
 reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["url"]
 form = "read"
 
@@ -3705,6 +3708,7 @@ receiver = "AfterResponseContext"
 member = "label"
 entry = "none"
 reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["label"]
 form = "read"
 
@@ -3714,6 +3718,7 @@ receiver = "AfterResponseContext"
 member = "payload"
 entry = "none"
 reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["payload"]
 form = "read"
 
@@ -3723,6 +3728,7 @@ receiver = "AfterResponseContext"
 member = "depth"
 entry = "none"
 reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["depth"]
 form = "read"
 
@@ -3732,6 +3738,7 @@ receiver = "AfterResponseContext"
 member = "attempt"
 entry = "none"
 reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
 form = "read"
 
@@ -3768,7 +3775,6 @@ receiver = "(crate)"
 member = "PageHookContext"
 entry = "none"
 reason = "Context given to a `before_navigation`, `after_navigation` or `page_ready` Hook in code (ADR 0104)."
-only = "TypeScript and Python Hook contexts follow in the next #1481 commit on this branch."
 words = ["page", "hook", "context"]
 form = "type"
 
@@ -3778,6 +3784,7 @@ receiver = "PageHookContext"
 member = "id"
 entry = "none"
 reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["id"]
 form = "read"
 
@@ -3787,6 +3794,7 @@ receiver = "PageHookContext"
 member = "url"
 entry = "none"
 reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["url"]
 form = "read"
 
@@ -3796,6 +3804,7 @@ receiver = "PageHookContext"
 member = "label"
 entry = "none"
 reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["label"]
 form = "read"
 
@@ -3805,6 +3814,7 @@ receiver = "PageHookContext"
 member = "payload"
 entry = "none"
 reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["payload"]
 form = "read"
 
@@ -3814,6 +3824,7 @@ receiver = "PageHookContext"
 member = "depth"
 entry = "none"
 reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["depth"]
 form = "read"
 
@@ -3823,6 +3834,7 @@ receiver = "PageHookContext"
 member = "attempt"
 entry = "none"
 reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
 form = "read"
 
@@ -3868,7 +3880,6 @@ receiver = "(crate)"
 member = "BeforeRecordCommitContext"
 entry = "none"
 reason = "Context given to a `before_record_commit` Hook in code (ADR 0104)."
-only = "TypeScript and Python Hook contexts follow in the next #1481 commit on this branch."
 words = ["before", "record", "commit", "context"]
 form = "type"
 
@@ -3878,6 +3889,7 @@ receiver = "BeforeRecordCommitContext"
 member = "id"
 entry = "none"
 reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["id"]
 form = "read"
 
@@ -3887,6 +3899,7 @@ receiver = "BeforeRecordCommitContext"
 member = "url"
 entry = "none"
 reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["url"]
 form = "read"
 
@@ -3896,6 +3909,7 @@ receiver = "BeforeRecordCommitContext"
 member = "label"
 entry = "none"
 reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["label"]
 form = "read"
 
@@ -3905,6 +3919,7 @@ receiver = "BeforeRecordCommitContext"
 member = "payload"
 entry = "none"
 reason = "Crawl request Payload as JSON Value, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["payload"]
 form = "read"
 
@@ -3914,6 +3929,7 @@ receiver = "BeforeRecordCommitContext"
 member = "depth"
 entry = "none"
 reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["depth"]
 form = "read"
 
@@ -3923,6 +3939,7 @@ receiver = "BeforeRecordCommitContext"
 member = "attempt"
 entry = "none"
 reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
 form = "read"
 
@@ -3932,6 +3949,7 @@ receiver = "BeforeRecordCommitContext"
 member = "run"
 entry = "none"
 reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["run"]
 form = "read"
 
@@ -3941,6 +3959,7 @@ receiver = "BeforeRecordCommitContext"
 member = "dataset"
 entry = "none"
 reason = "Target Dataset name, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["dataset"]
 form = "read"
 
@@ -3950,6 +3969,7 @@ receiver = "BeforeRecordCommitContext"
 member = "record"
 entry = "none"
 reason = "Staged Record about to commit, read without a round trip."
+only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["record"]
 form = "read"
 

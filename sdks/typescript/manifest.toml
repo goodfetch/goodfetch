@@ -4612,3 +4612,293 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "beforeRequest"
+entry = "none"
+reason = "Declares a `before_request` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "request"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "afterResponse"
+entry = "none"
+reason = "Declares an `after_response` Hook in code on the Crawl (ADR 0104)."
+words = ["after", "response"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "beforeNavigation"
+entry = "none"
+reason = "Declares a `before_navigation` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "navigation"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "afterNavigation"
+entry = "none"
+reason = "Declares an `after_navigation` Hook in code on the Crawl (ADR 0104)."
+words = ["after", "navigation"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "pageReady"
+entry = "none"
+reason = "Declares a `page_ready` Hook in code on the Crawl (ADR 0104)."
+words = ["page", "ready"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Crawl"
+member = "beforeRecordCommit"
+entry = "none"
+reason = "Declares a `before_record_commit` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "record", "commit"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "BeforeRequestContext"
+entry = "none"
+reason = "Context given to a `before_request` Hook in code (ADR 0104)."
+words = ["before", "request", "context"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRequestContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRequestContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRequestContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier about to fetch this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRequestContext"
+member = "previousError"
+entry = "none"
+reason = "Previous attempt error, if any, read without a round trip."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "AfterResponseContext"
+entry = "none"
+reason = "Context given to an `after_response` Hook in code (ADR 0104)."
+words = ["after", "response", "context"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "response"
+entry = "none"
+reason = "Final response after redirects, read without a round trip."
+words = ["response"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "PageHookContext"
+entry = "none"
+reason = "Context given to a `before_navigation`, `after_navigation` or `page_ready` Hook in code (ADR 0104)."
+words = ["page", "hook", "context"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "PageHookContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "PageHookContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "PageHookContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "PageHookContext"
+member = "stage"
+entry = "none"
+reason = "Page Hook stage currently executing, read without a round trip."
+words = ["stage"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "PageHookContext"
+member = "page"
+entry = "none"
+reason = "Collie Page for this attempt, read without a round trip."
+words = ["page"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "BeforeRecordCommitContext"
+entry = "none"
+reason = "Context given to a `before_record_commit` Hook in code (ADR 0104)."
+words = ["before", "record", "commit", "context"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "HookOptions"
+entry = "none"
+reason = "Options for request and page Hook declarations (`labels`, `name`; ADR 0104)."
+only = "TypeScript options object; Python uses keyword arguments and Rust `HookOn`."
+words = ["hook", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "RecordHookOptions"
+entry = "none"
+reason = "Options for `beforeRecordCommit` Hook declarations (`datasets`, `labels`, `name`; ADR 0104)."
+only = "TypeScript options object; Python uses keyword arguments and Rust `RecordHookOn`."
+words = ["record", "hook", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "BeforeRequestHook"
+entry = "none"
+reason = "Callback type of a `beforeRequest` Hook (ADR 0104)."
+only = "TypeScript callback type alias; Python uses decorators and Rust `FnOnce` bounds."
+words = ["before", "request", "hook"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "AfterResponseHook"
+entry = "none"
+reason = "Callback type of an `afterResponse` Hook (ADR 0104)."
+only = "TypeScript callback type alias; Python uses decorators and Rust `FnOnce` bounds."
+words = ["after", "response", "hook"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "PageHook"
+entry = "none"
+reason = "Callback type of a page-stage Hook (ADR 0104)."
+only = "TypeScript callback type alias; Python uses decorators and Rust `FnOnce` bounds."
+words = ["page", "hook"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "BeforeRecordCommitHook"
+entry = "none"
+reason = "Callback type of a `beforeRecordCommit` Hook (ADR 0104)."
+only = "TypeScript callback type alias; Python uses decorators and Rust `FnOnce` bounds."
+words = ["before", "record", "commit", "hook"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "LabelPayload"
+entry = "none"
+reason = "Extracts the Payload type carried by a Label handle (ADR 0104)."
+only = "TypeScript type helper for inferring union Payloads from a Label handle list."
+words = ["label", "payload"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "DatasetRecordType"
+entry = "none"
+reason = "Extracts the Record type carried by a Dataset handle (ADR 0104)."
+only = "TypeScript type helper for inferring union Records from a Dataset handle list."
+words = ["dataset", "record", "type"]
+form = "type"

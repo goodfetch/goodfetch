@@ -3,6 +3,7 @@
 //! (ADR 0019). Pure, so the check-and-arm round trip's benchmark builds the
 //! very command the guard sends (ADR 0071).
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
@@ -13,6 +14,40 @@ use serde_json::{Value, json};
 
 /// The check and arm, a function the guard's world calls.
 pub(crate) const CHECK: &str = include_str!("check.js");
+
+/// Locator resolution helpers bundled with the guard's scripts.
+const RESOLVE_JS: &str = include_str!("../locator/resolve.js");
+
+/// The disarm, which says where the gesture landed.
+pub(crate) const DISARM: &str = include_str!("disarm.js");
+
+/// The fill of an input whose value a person picks rather than types.
+pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
+
+/// One-time installer expression evaluated once per guard world context
+/// (`Runtime.evaluate`, `returnByValue: false`), returning a remote-object
+/// bundle holding `check`, `disarm`, `setValue`, and `settled` so no action
+/// check, disarm, picked fill, or press resends script source (ADR 0140's
+/// C3, #1893, cases C3-1..C3-5).
+pub(crate) static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(() => {{\n\
+         {RESOLVE_JS}\n\
+         {CHECK}\n\
+         {DISARM}\n\
+         {SET_VALUE}\n\
+         return {{\n\
+           check(arg) {{ return check(arg, resolveLocator); }},\n\
+           disarm() {{ return disarm(); }},\n\
+           setValue(value) {{ return setValue(value); }},\n\
+           settled() {{}},\n\
+         }};\n\
+         }})()"
+    )
+});
+
+/// Short invocation stub called on the kept guard bundle handle (`objectId`).
+pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 
 /// The events of a click the interception listener checks.
 const CLICK_EVENTS: [&str; 5] = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];

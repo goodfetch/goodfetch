@@ -117,18 +117,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 /// How long the guard's check may wait in the page.
 const SLICE: Duration = Duration::from_secs(1);
 
-/// Locator resolution helpers bundled with the guard's scripts.
-const RESOLVE_JS: &str = include_str!("../src/locator/resolve.js");
-
-/// The disarm, which says where the gesture landed.
-const DISARM: &str = include_str!("../src/guard/disarm.js");
-
-/// The fill of an input whose value a person picks rather than types.
-const SET_VALUE: &str = include_str!("../src/guard/set_value.js");
-
-/// Short invocation stub called on the kept guard bundle handle (`objectId`).
-const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
-
 /// What the browser end answers the one-time guard bundle install with:
 /// a kept remote-object handle (`objectId`).
 fn installed_handle(id: &Value) -> Vec<u8> {
@@ -187,22 +175,7 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
         let (_, ready, ()) = tokio::join!(
             driver.run(),
             async {
-                let guard_bundle = format!(
-                    "(() => {{\n\
-                     {RESOLVE_JS}\n\
-                     {check}\n\
-                     {DISARM}\n\
-                     {SET_VALUE}\n\
-                     return {{\n\
-                       check(arg) {{ return check(arg, resolveLocator); }},\n\
-                       disarm() {{ return disarm(); }},\n\
-                       setValue(value) {{ return setValue(value); }},\n\
-                       settled() {{}},\n\
-                     }};\n\
-                     }})()",
-                    check = check::CHECK,
-                );
-                let install = world::evaluate_handle(&guard_bundle, 1);
+                let install = world::evaluate_handle(&check::GUARD_BUNDLE, 1);
                 let installed = connection
                     .send(None, &install, Duration::from_secs(30))
                     .await
@@ -215,7 +188,7 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
                 for _ in 0..count {
                     let command = world::call_handle_typed::<_, check::Seen>(
                         &bundle_id,
-                        CALL_CHECK,
+                        check::CALL_CHECK,
                         check::argument(
                             check::Target::Locator("#target", &[]),
                             "pointer",

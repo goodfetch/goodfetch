@@ -2813,15 +2813,23 @@ fn deep_mode_builds_all_bench_families_in_one_cargo_invocation() {
     );
     workspace.write(MANIFEST, manifest.as_bytes());
 
+    let b1_marker = workspace.path().join("b1-ran.marker");
+    let b4_marker = workspace.path().join("b4-ran.marker");
     let b1 = executable_script(
         &workspace,
         "fake-b1.sh",
-        "#!/bin/sh\necho '{\"cell\":\"default\",\"units\":{\"pages\":10},\"counts\":{\"F1.parses\":10}}'\n",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}'\n",
+            b1_marker.display(),
+        ),
     );
     let b4 = executable_script(
         &workspace,
         "fake-b4.sh",
-        "#!/bin/sh\necho '{\"cell\":\"default\",\"units\":{\"pages\":10},\"counts\":{\"F1.parses\":10}}'\n",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}'\n",
+            b4_marker.display(),
+        ),
     );
     let cargo_log = workspace.path().join("cargo-args.log");
     let cargo = executable_script(
@@ -2863,4 +2871,12 @@ echo '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"counts-extracti
             invocations[0]
         );
     }
+    assert!(
+        b1_marker.is_file(),
+        "expected fake B1 executable to have run"
+    );
+    assert!(
+        b4_marker.is_file(),
+        "expected fake B4 executable to have run"
+    );
 }

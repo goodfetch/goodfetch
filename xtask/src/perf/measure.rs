@@ -40,7 +40,7 @@
 )]
 #![expect(
     clippy::disallowed_types,
-    reason = "xtask is no engine crate loom models (ADR 0060): the two builds share their stop flag through std's atomics"
+    reason = "xtask is no engine crate loom models (ADR 0060): the two builds share their cancellation state through std::sync::Mutex"
 )]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,7 +55,9 @@ use std::sync::Mutex;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{base_console, counts, gate_key, git, metadata, output};
+use crate::{base_console, gate_key, git, metadata, output};
+
+use super::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::budget;
 use super::gungraun;
@@ -501,6 +503,39 @@ fn kill_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
 
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "wait for child exit with WNOWAIT before removing pid from active_pids so the zombie holds the PID/PGID across concurrent kill_process_group"
+)]
+fn wait_without_reaping(pid: u32) {
+    let id: libc::id_t = pid;
+    // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero bit pattern is valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `id` is a live child PID and `&raw mut info` points to a valid
+        // `libc::siginfo_t`; `WEXITED | WNOWAIT` waits for exit without reaping
+        // so the child's PID/PGID cannot be recycled before we remove it from `active_pids`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_without_reaping(_pid: u32) {}
+
 /// What a command returns instead of starting, once the other build failed.
 #[derive(Debug)]
 struct Stopped;
@@ -518,16 +553,13 @@ impl AtOnce {
     /// sibling process group so it does not keep burning CPU after the other
     /// side has already failed.
     fn mark_failed_and_kill_active(&self) {
-        let pids = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.failed = true;
-            let pids = std::mem::take(&mut state.active_pids);
-            state.killed_pids.extend(pids.iter().copied());
-            pids
-        };
+        let mut state = self
+            .state
+            .lock()
+            .expect("invariant: AtOnceState lock is not poisoned");
+        state.failed = true;
+        let pids = std::mem::take(&mut state.active_pids);
+        state.killed_pids.extend(pids.iter().copied());
         for pid in pids {
             kill_process_group(pid);
         }
@@ -548,7 +580,7 @@ impl AtOnce {
         if self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("invariant: AtOnceState lock is not poisoned")
             .failed
         {
             return Err(Stopped.into());
@@ -564,7 +596,7 @@ impl AtOnce {
             let mut state = self
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .expect("invariant: AtOnceState lock is not poisoned");
             if state.failed {
                 drop(state);
                 kill_process_group(pid);
@@ -584,15 +616,16 @@ impl AtOnce {
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             (relayed_stdout, relayed_stderr)
         });
-        let wait_result = child.wait();
+        wait_without_reaping(pid);
         let was_killed = {
             let mut state = self
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .expect("invariant: AtOnceState lock is not poisoned");
             state.active_pids.retain(|&active| active != pid);
             state.killed_pids.remove(&pid)
         };
+        let wait_result = child.wait();
         let status = wait_result.with_context(|| format!("{what}: waiting"))?;
         if was_killed && !status.success() && status.code().is_none() {
             return Err(Stopped.into());
@@ -1083,7 +1116,7 @@ fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Comma
 
 /// `cargo bench` of one `<crate>/<bench target>`, with the `bench` profile.
 ///
-/// When the workspace at `folder` includes [`counts::BENCH_FEATURE_UNIFIER_PACKAGE`],
+/// When the workspace at `folder` includes [`BENCH_FEATURE_UNIFIER_PACKAGE`],
 /// selects it alongside `package` so Cargo resolver 3 unifies features identically
 /// with `xtask counts --deep` and `[head]` reuses its warm `--profile bench`
 /// artifacts.
@@ -1091,12 +1124,10 @@ fn cargo_bench(cargo: &OsStr, folder: &Path, target_directory: &Path, target: &s
     let (package, bench) = target.split_once('/').unwrap_or((target, target));
     let mut command = cargo_command(cargo, folder, target_directory);
     command.args(["bench", "--locked", "--package", package]);
-    if package != counts::BENCH_FEATURE_UNIFIER_PACKAGE
-        && folder
-            .join(counts::BENCH_FEATURE_UNIFIER_MANIFEST)
-            .is_file()
+    if package != BENCH_FEATURE_UNIFIER_PACKAGE
+        && folder.join(BENCH_FEATURE_UNIFIER_MANIFEST).is_file()
     {
-        command.args(["--package", counts::BENCH_FEATURE_UNIFIER_PACKAGE]);
+        command.args(["--package", BENCH_FEATURE_UNIFIER_PACKAGE]);
     }
     command.args(["--bench", bench]);
     command

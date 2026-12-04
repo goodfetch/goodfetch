@@ -48,6 +48,7 @@ use serde::Deserialize;
 use crate::check::{self, Finding};
 use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
+use crate::perf::BENCH_FEATURE_UNIFIER_PACKAGE;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
 use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, RunsAt, Tier};
@@ -145,29 +146,6 @@ const EXECUTABLES_OUT: &str = "target/counts/executables";
 /// inlined there, so that Callgrind names them in
 /// `E1.handled_page_wire_share` (ADR 0140).
 const CALLGRIND_NAMES_VARIABLE: &str = "GOODFETCH_CALLGRIND_NAMES";
-
-/// Companion workspace package selected alongside every `--profile bench`
-/// build in `xtask counts` (example builds in `Bench` / `BenchCallgrindNames`
-/// and B3's gungraun `cargo bench` targets) so Cargo resolver 3 unifies
-/// features identically across all of them and `sccache` serves the second
-/// compile (#3411).
-///
-/// `goodfetch-dev-workspace-hack` unifies every registry crate except the
-/// vendored `reqwest` fork (excluded in `.config/hakari.toml` so
-/// `cargo fmt --all` does not traverse `vendor/reqwest`). Selecting
-/// `goodfetch-crawl` (which depends on `goodfetch-fetch-tier` -> `reqwest`
-/// with `http2` and `rustls-no-provider`, and declares no `counts` example or
-/// `instructions`/`heap` bench of its own) unifies `reqwest` and its
-/// transitive dependents (`rmcp`, `goodfetch-dev-workspace-hack`,
-/// `goodfetch-test-support`) with zero extra compiled targets and zero
-/// changes to `goodfetch-engine`'s library features.
-pub(crate) const BENCH_FEATURE_UNIFIER_PACKAGE: &str = "goodfetch-crawl";
-
-/// Manifest path of [`BENCH_FEATURE_UNIFIER_PACKAGE`] relative to the workspace
-/// root, used by `xtask perf` to include the unifier only in workspaces that
-/// contain it.
-pub(crate) const BENCH_FEATURE_UNIFIER_MANIFEST: &str =
-    "crates/foxhound/goodfetch-crawl/Cargo.toml";
 
 /// The folder, in the workspace's target folder, that the build setting
 /// [`CALLGRIND_NAMES_VARIABLE`] builds in, named after the `cfg`.
@@ -2535,6 +2513,9 @@ fn build_bench_batch(
         let built = messages
             .iter()
             .find_map(|message| {
+                if message.reason != "compiler-artifact" {
+                    return None;
+                }
                 let executable = message.executable.as_ref()?;
                 let target = message.target.as_ref()?;
                 (target.name == family.target && target.kind.iter().any(|kind| kind == "example"))
@@ -2543,9 +2524,11 @@ fn build_bench_batch(
             .or_else(|| {
                 (families.len() == 1)
                     .then(|| {
-                        messages
-                            .iter()
-                            .find_map(|message| message.executable.as_ref())
+                        messages.iter().find_map(|message| {
+                            (message.reason == "compiler-artifact")
+                                .then_some(message.executable.as_ref())
+                                .flatten()
+                        })
                     })
                     .flatten()
             })

@@ -130,6 +130,19 @@ pub(crate) async fn snapshot_consent_state(
 }
 
 impl Consent {
+    /// Returns the embedded Consent prompt runner bundle, decompressing it once
+    /// on a blocking task of `identity` and caching it for later pages.
+    pub(crate) async fn runner(&self, identity: &RunIdentity) -> &Arc<Runner> {
+        self.runner
+            .get_or_init(|| async {
+                let loaded = identity.owner().blocking(Runner::embedded).await.expect(
+                    "invariant: the build wrote the Consent prompt runner's bundle with this binary",
+                );
+                Arc::new(loaded)
+            })
+            .await
+    }
+
     /// Starts the Consent prompt runner on the page `page_id`, which
     /// `driver` drives for the Run of `run`: the bundle in the guard's
     /// world of every frame from the next document on, out-of-process
@@ -164,15 +177,7 @@ impl Consent {
         let approval = resolved
             .and_then(|resolved| resolved.effective(&CONSENT_DOMAINS))
             .and_then(|effective| Approval::of(&effective.value, effective.layer));
-        let runner = self
-            .runner
-            .get_or_init(|| async {
-                let loaded = run.identity.owner().blocking(Runner::embedded).await.expect(
-                    "invariant: the build wrote the Consent prompt runner's bundle with this binary",
-                );
-                Arc::new(loaded)
-            })
-            .await;
+        let runner = self.runner(&run.identity).await;
         let cdp = CdpPage::of(driver);
         let (session, events) = cdp.main_consent_events();
         let state_owner = run.identity.owner().state_owner();

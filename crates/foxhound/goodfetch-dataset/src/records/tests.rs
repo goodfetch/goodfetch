@@ -428,9 +428,17 @@ fn warm_search_index_commits_nothing_leaves_index_empty_and_skips_missing_or_pop
             false
         }))
         .unwrap();
+    let rollbacks = Arc::new(crate::sync::Mutex::new(0_u64));
+    let rolled_back = Arc::clone(&rollbacks);
+    connection
+        .rollback_hook(Some(move || {
+            *rolled_back.lock() += 1;
+        }))
+        .unwrap();
 
     super::warm_search_index(&connection).unwrap();
     assert_eq!(*commits.lock(), 0);
+    assert_eq!(*rollbacks.lock(), 1);
     let idx_rows: i64 = connection
         .query_row("SELECT count(*) FROM record_search_idx", [], |row| {
             row.get(0)
@@ -471,6 +479,7 @@ fn warm_search_index_commits_nothing_leaves_index_empty_and_skips_missing_or_pop
     let commits_before = *commits.lock();
     super::warm_search_index(&connection).unwrap();
     assert_eq!(*commits.lock(), commits_before);
+    assert_eq!(*rollbacks.lock(), 1);
     let found: i64 = connection
         .query_row(
             "SELECT number FROM record_search WHERE record_search MATCH 'hello'",

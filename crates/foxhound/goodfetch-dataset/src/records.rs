@@ -245,15 +245,13 @@ pub fn warm_search_index(connection: &Connection) -> rusqlite::Result<()> {
             .execute([])?;
         Ok(())
     })();
-    let rolled_back = if autocommit {
-        if connection.is_autocommit() {
-            Ok(())
-        } else {
-            connection
-                .prepare_cached("ROLLBACK")
-                .and_then(|mut statement| statement.execute([]))
-                .map(drop)
-        }
+    let rolled_back = if connection.is_autocommit() {
+        Ok(())
+    } else if autocommit {
+        connection
+            .prepare_cached("ROLLBACK")
+            .and_then(|mut statement| statement.execute([]))
+            .map(drop)
     } else {
         connection
             .prepare_cached("ROLLBACK TO warm_record_search")

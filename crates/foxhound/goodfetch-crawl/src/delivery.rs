@@ -373,12 +373,12 @@ pub(crate) async fn drive(
         run_kept_responses,
         label_kept_responses,
     };
+    warm_search_index(&run).await;
     warn_all_switched_off(&run, settings.resolved(), &fetching.labels).await;
     arrivals
         .invariants
         .prepare((run.identity(), run.state()), &work_items::SITEMAP_READ)
         .await;
-    warm_search_index(&run).await;
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
     let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(arrivals.asking.clone());

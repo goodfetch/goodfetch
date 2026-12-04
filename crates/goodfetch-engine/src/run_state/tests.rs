@@ -982,6 +982,161 @@ fn warm_writers_commits_nothing_and_propagates_errors() {
     assert_eq!(written.unwrap(), vec![1, 2]);
 }
 
+/// At `batch` durability, `warm_writers` seals any open batch first so its
+/// callback runs in autocommit mode and readers see the previously deferred
+/// write once warming completes.
+#[test]
+fn warm_writers_seals_open_batch_before_running_callback() {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the test records whether the writer connection was in autocommit mode inside a fn pointer callback"
+    )]
+    static OBSERVED_AUTOCOMMIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    let env = TestEnv::new();
+    let options = RunStateOptions {
+        durability: Durability::BATCH,
+        ..RunStateOptions::default()
+    };
+
+    let (before, after) = with_writer_options(&env, &options, async |state| {
+        state.write_deferred(insert(1)).await.unwrap();
+        let before = state.read(items).await.unwrap();
+        state
+            .warm_writers(|connection| {
+                OBSERVED_AUTOCOMMIT.store(
+                    connection.is_autocommit(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after = state.read(items).await.unwrap();
+        (before, after)
+    });
+
+    assert!(OBSERVED_AUTOCOMMIT.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(before, Vec::<i64>::new());
+    assert_eq!(after, vec![1]);
+}
+
+/// At `full` durability (which opens both a primary and a deferring writer
+/// connection), `warm_writers` invokes its callback on both connections.
+#[test]
+fn warm_writers_runs_on_both_primary_and_deferring_connections_at_full() {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the test counts invocations across writer connections inside a fn pointer callback"
+    )]
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    let env = TestEnv::new();
+    let options = RunStateOptions {
+        durability: Durability::FULL,
+        ..RunStateOptions::default()
+    };
+    assert!(options.durability.defers());
+
+    with_writer_options(&env, &options, async |state| {
+        state
+            .warm_writers(|_connection| {
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A `warm_writers` job queued behind `write_last` in the same group is
+/// refused with `RunStateError::Closed` without invoking the callback.
+#[test]
+fn warm_writers_queued_behind_write_last_is_refused_without_running() {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the test verifies the callback is not invoked inside a fn pointer"
+    )]
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    let env = TestEnv::new();
+    let path = env.folder().join("run.sqlite");
+    let (last, warmed) = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let state = RunState::open(path, &RunStateOptions::default(), vec![ITEMS], 1, &owner)
+            .await
+            .unwrap();
+        let (started, starts) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let blocking = state.write(move |_| {
+            let _ = started.send(());
+            let _ = released.recv();
+            Ok(())
+        });
+        let trailing = async {
+            starts.await.unwrap();
+            let mut last = Box::pin(state.write_last(insert(1)));
+            let mut warm = Box::pin(state.warm_writers(|_connection| {
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(last.as_mut().poll(cx).is_pending());
+                assert!(warm.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            release.send(()).unwrap();
+            (last.await, warm.await)
+        };
+        let (blocked, trailing) = tokio::join!(blocking, trailing);
+        blocked.unwrap();
+        drop(state);
+        owner.wait().await;
+        trailing
+    });
+
+    assert_eq!(last, Ok(()));
+    assert_eq!(warmed, Err(RunStateError::Closed));
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// If a `warm_writers` callback leaves a transaction open (whether returning
+/// `Ok(())` or `Err`), the writer rolls it back so subsequent writes succeed.
+#[test]
+fn warm_writers_rolls_back_uncommitted_transaction_left_by_callback() {
+    fn open_tx_ok(connection: &Connection) -> rusqlite::Result<()> {
+        connection.execute("BEGIN IMMEDIATE", [])?;
+        insert(99)(connection)?;
+        Ok(())
+    }
+
+    fn open_tx_err(connection: &Connection) -> rusqlite::Result<()> {
+        connection.execute("BEGIN IMMEDIATE", [])?;
+        insert(100)(connection)?;
+        Err(rusqlite::Error::InvalidQuery)
+    }
+
+    let env = TestEnv::new();
+    let (ok_warm, err_warm, written) = with_writer(&env, 1, async |state| {
+        let ok_warm = state.warm_writers(open_tx_ok).await;
+        state.write(insert(1)).await.unwrap();
+        let err_warm = state.warm_writers(open_tx_err).await;
+        state.write(insert(2)).await.unwrap();
+        (ok_warm, err_warm, state.read(items).await.unwrap())
+    });
+
+    assert_eq!(ok_warm, Ok(()));
+    assert!(
+        matches!(err_warm, Err(RunStateError::Sqlite { .. })),
+        "{err_warm:?}"
+    );
+    assert_eq!(written, vec![1, 2]);
+}
+
 /// A group that does not commit counts no transaction.
 #[test]
 fn a_group_the_file_refuses_counts_no_transaction() {

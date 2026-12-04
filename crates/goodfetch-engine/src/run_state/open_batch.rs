@@ -385,8 +385,9 @@ impl Writer {
         }
     }
 
-    /// Commits the open batch before the writer's connection switches to
-    /// syncing, which it does outside a transaction only.
+    /// Commits the open batch, if one is open, before an operation that needs
+    /// the writer's connections outside a write transaction (switching to
+    /// syncing, or [`WriterConnection::warm`]).
     pub(super) fn commit_open_batch(&mut self) {
         self.commit_batch(Sealed::Early, false, false);
     }
@@ -435,14 +436,6 @@ impl Writer {
                 self.fail_batch(&error, last);
                 false
             }
-        }
-    }
-
-    /// Commits any open batch before an operation that needs every writer
-    /// connection outside a write transaction (such as [`WriterConnection::warm`]).
-    pub(super) fn seal_if_open(&mut self) {
-        if self.batching.as_ref().is_some_and(Batching::has_open) {
-            self.commit_batch(Sealed::Early, false, false);
         }
     }
 

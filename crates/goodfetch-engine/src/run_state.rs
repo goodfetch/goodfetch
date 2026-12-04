@@ -1214,7 +1214,8 @@ impl RunState {
     /// batch first so every writer connection runs outside a write
     /// transaction), so virtual-table statements that SQLite prepares lazily
     /// (such as FTS5's segment-merge statements) are cached before the crawl's
-    /// hot path begins (ADRs 0138 and 0140, `F2.prepares`).
+    /// hot path begins (ADRs 0138 and 0140, `F2.prepares`). Any uncommitted
+    /// transaction left open by `warm` is rolled back.
     ///
     /// # Errors
     ///
@@ -1347,7 +1348,13 @@ impl WriterConnection {
             };
             let warmed = std::iter::once(&self.connection)
                 .chain(&self.deferring)
-                .try_for_each(warm)
+                .try_for_each(|connection| {
+                    let outcome = warm(connection);
+                    if !connection.is_autocommit() {
+                        roll_back(connection);
+                    }
+                    outcome
+                })
                 .map_err(|error| sqlite_error(path, &error));
             write(None).0(warmed);
         }
@@ -1391,7 +1398,7 @@ impl Writer {
             .iter()
             .any(|queued| matches!(queued.job, Job::Warm(_)))
         {
-            self.seal_if_open();
+            self.commit_open_batch();
             self.connection.warm(&mut group, &self.path);
         }
         let seals = without_seals(&mut group);

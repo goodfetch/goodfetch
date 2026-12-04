@@ -362,37 +362,33 @@ fn run_partitioned_crawl(
     // the post-window heal relative to `started_at`. This prevents seeded
     // turmoil startup latency from pushing `crawl.start` into the partition
     // window or pushing cross-domain forwarding past the heal.
-    let mut finished_early = false;
     while !crawl_started.load(std::sync::atomic::Ordering::SeqCst) {
         match sim.step() {
             Ok(true) => {
-                finished_early = true;
-                break;
+                return Err("simulation finished before fault injection started".to_owned());
             }
             Ok(false) => {}
             Err(error) => return Err(error.to_string()),
         }
     }
-    if !finished_early {
-        let started_at = sim.elapsed();
-        let mut max_offset = Duration::from_millis(FAULT_WINDOW_END_MS);
-        for injection in &mut injections {
-            max_offset = max_offset.max(injection.at);
-            injection.at += started_at;
-        }
-        // Heal every pair after the fault window so bounded at-least-once
-        // forwarding drains cleanly while all three Partitions are still live.
-        let heal_at = started_at + max_offset + Duration::from_millis(POST_FAULT_HEAL_MARGIN_MS);
-        for (a, b) in [(PART_0, PART_1), (PART_0, PART_2), (PART_1, PART_2)] {
-            injections.push(Injection {
-                at: heal_at,
-                host: a.to_owned(),
-                fault: Fault::Heal { peer: b.to_owned() },
-            });
-        }
-        sim.run_injecting(injections)
-            .map_err(|error| error.to_string())?;
+    let started_at = sim.elapsed();
+    let mut max_offset = Duration::from_millis(FAULT_WINDOW_END_MS);
+    for injection in &mut injections {
+        max_offset = max_offset.max(injection.at);
+        injection.at += started_at;
     }
+    // Heal every pair after the fault window so bounded at-least-once
+    // forwarding drains cleanly while all three Partitions are still live.
+    let heal_at = started_at + max_offset + Duration::from_millis(POST_FAULT_HEAL_MARGIN_MS);
+    for (a, b) in [(PART_0, PART_1), (PART_0, PART_2), (PART_1, PART_2)] {
+        injections.push(Injection {
+            at: heal_at,
+            host: a.to_owned(),
+            fault: Fault::Heal { peer: b.to_owned() },
+        });
+    }
+    sim.run_injecting(injections)
+        .map_err(|error| error.to_string())?;
     drop(sim);
 
     // Inspect the REAL SQLite `run.sqlite` files written by all three Partitions.
@@ -557,6 +553,12 @@ fn generator(env: &TestEnv) -> FaultPlanGenerator {
 }
 
 fn injections(plan: &FaultPlan) -> Result<Vec<Injection>, String> {
+    if plan.generator_version != GENERATOR_VERSION {
+        return Err(format!(
+            "unsupported {SCENARIO} fault plan generator_version {}; expected {GENERATOR_VERSION}",
+            plan.generator_version
+        ));
+    }
     plan.steps
         .iter()
         .map(|step| {
@@ -676,4 +678,18 @@ fn partitioned_crawl_invariants_hold_under_fault_plans() {
     if let Err(failure) = checked {
         panic!("{failure}");
     }
+}
+
+#[test]
+fn injections_rejects_mismatched_generator_version() {
+    let stale = FaultPlan {
+        seed: 1,
+        generator_version: 1,
+        steps: Vec::new(),
+    };
+    let err = injections(&stale).expect_err("v1 fault plan must be rejected");
+    assert!(
+        err.contains('1') && err.contains(&GENERATOR_VERSION.to_string()),
+        "error should name both versions: {err}"
+    );
 }

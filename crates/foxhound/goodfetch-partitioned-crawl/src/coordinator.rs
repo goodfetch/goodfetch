@@ -2703,18 +2703,19 @@ fn collect_initial_seed_domains(
     initial_domains
 }
 
-type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-/// Polls a bounded batch of futures concurrently in slot order without bare
+/// Polls a batch of futures concurrently in slot order without bare
 /// `tokio::spawn`, returning their outputs in the original order.
-async fn join_all_bounded<T>(futures: Vec<BoxedFuture<T>>) -> Vec<T> {
-    let mut pending: Vec<Option<BoxedFuture<T>>> = futures.into_iter().map(Some).collect();
-    let mut results: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
+async fn join_all_slots<F>(futures: Vec<F>) -> Vec<F::Output>
+where
+    F: Future + Unpin,
+{
+    let mut pending: Vec<Option<F>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<F::Output>> = (0..pending.len()).map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut all_done = true;
         for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
             if let Some(fut) = slot_fut.as_mut() {
-                match fut.as_mut().poll(cx) {
+                match Pin::new(fut).poll(cx) {
                     std::task::Poll::Ready(res) => {
                         *slot_res = Some(res);
                         *slot_fut = None;
@@ -2736,6 +2737,46 @@ async fn join_all_bounded<T>(futures: Vec<BoxedFuture<T>>) -> Vec<T> {
         .collect()
 }
 
+/// Polls a batch of fallible futures concurrently in slot order without bare
+/// `tokio::spawn`, short-circuiting on the first error and dropping any
+/// remaining pending futures.
+async fn try_join_all_slots<T, E, F>(futures: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>> + Unpin,
+{
+    let mut pending: Vec<Option<F>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
+    let outcome = std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot_fut.as_mut() {
+                match Pin::new(fut).poll(cx) {
+                    std::task::Poll::Ready(Ok(val)) => {
+                        *slot_res = Some(val);
+                        *slot_fut = None;
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    drop(pending);
+    outcome?;
+    Ok(results
+        .into_iter()
+        .map(|res| res.expect("invariant: every joined future succeeded"))
+        .collect())
+}
+
 async fn register_partitioned_record(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
@@ -2752,24 +2793,21 @@ async fn register_partitioned_record(
         .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
         .await?;
     let local_member = peer.member_name();
-    let pending: Vec<BoxedFuture<()>> = record
+    let pending: Vec<_> = record
         .map
         .slots
         .iter()
         .filter(|slot| slot.member != local_member)
         .map(|slot| {
-            let peer = Arc::clone(peer);
-            let member = slot.member.clone();
-            let peer_address = slot.peer_address.clone();
-            let payload = record_json.clone();
-            Box::pin(async move {
-                let _ = peer
-                    .call_member_extension(member, peer_address, PEER_REGISTER.to_owned(), payload)
-                    .await;
-            }) as BoxedFuture<()>
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_REGISTER.to_owned(),
+                record_json.clone(),
+            )
         })
         .collect();
-    let _ = join_all_bounded(pending).await;
+    let _ = join_all_slots(pending).await;
     Ok(())
 }
 
@@ -2813,7 +2851,7 @@ async fn launch_partitions(
     // Phase 1: prepare every Partition member concurrently before starting any
     // Partition so an early-starting Partition cannot exhaust a tight
     // `partitioned_crawl` Limit while another member is still being prepared.
-    let prepare_pending: Vec<BoxedFuture<Result<(), CallError>>> = map
+    let prepare_pending: Vec<_> = map
         .slots
         .iter()
         .map(|slot| {
@@ -2830,29 +2868,19 @@ async fn launch_partitions(
             };
             let payload =
                 serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
-            let peer = Arc::clone(peer);
-            let member = slot.member.clone();
-            let peer_address = slot.peer_address.clone();
-            Box::pin(async move {
-                let _ = peer
-                    .call_member_extension(
-                        member,
-                        peer_address,
-                        PEER_PREPARE_MEMBER.to_owned(),
-                        payload,
-                    )
-                    .await?;
-                Ok(())
-            }) as BoxedFuture<Result<(), CallError>>
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_PREPARE_MEMBER.to_owned(),
+                payload,
+            )
         })
         .collect();
-    for result in join_all_bounded(prepare_pending).await {
-        result?;
-    }
+    let _ = try_join_all_slots(prepare_pending).await?;
 
     // Phase 2: start all prepared Partitions concurrently without bare
     // `tokio::spawn` so every Partition enters `open_crawl_run` together.
-    let pending: Vec<BoxedFuture<Result<StartedPartition, CallError>>> = map
+    let pending: Vec<_> = map
         .slots
         .iter()
         .map(|slot| {
@@ -2866,28 +2894,15 @@ async fn launch_partitions(
             }
             let rpc_params =
                 serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
-            let peer = Arc::clone(peer);
-            let member = slot.member.clone();
-            let peer_address = slot.peer_address.clone();
-            let started = StartedPartition {
-                partition: slot.partition,
-                run_id: slot.run_id.clone(),
-                member: slot.member.clone(),
-            };
-            Box::pin(async move {
-                let _ = peer
-                    .call_member_rpc(
-                        member,
-                        peer_address,
-                        CRAWL_START.name.to_owned(),
-                        rpc_params,
-                    )
-                    .await?;
-                Ok::<StartedPartition, CallError>(started)
-            }) as BoxedFuture<Result<StartedPartition, CallError>>
+            peer.call_member_rpc(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                CRAWL_START.name.to_owned(),
+                rpc_params,
+            )
         })
         .collect();
-    let results = join_all_bounded(pending).await;
+    let results = join_all_slots(pending).await;
 
     collect_launched_partitions(peer, &map.slots, results).await
 }
@@ -2895,16 +2910,20 @@ async fn launch_partitions(
 async fn collect_launched_partitions(
     peer: &Arc<dyn GroupPeer>,
     slots: &[PartitionSlot],
-    results: Vec<Result<StartedPartition, CallError>>,
+    results: Vec<Result<Value, CallError>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let mut started_partitions = Vec::with_capacity(slots.len());
     let mut succeeded_slots = Vec::with_capacity(slots.len());
     let mut first_error = None;
     for (res, slot) in results.into_iter().zip(slots) {
         match res {
-            Ok(started) => {
+            Ok(_) => {
                 succeeded_slots.push(slot);
-                started_partitions.push(started);
+                started_partitions.push(StartedPartition {
+                    partition: slot.partition,
+                    run_id: slot.run_id.clone(),
+                    member: slot.member.clone(),
+                });
             }
             Err(error) => {
                 if first_error.is_none() {
@@ -3507,4 +3526,39 @@ fn generate_crawl_id(now: SystemTime) -> RunId {
     let value = u64::from_le_bytes(bytes);
     RunId::parse(&format!("pc-{value:016x}"))
         .expect("invariant: valid generated Partitioned crawl ID")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, pending, ready};
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use super::try_join_all_slots;
+
+    type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
+
+    #[test]
+    fn try_join_all_slots_short_circuits_on_first_error() {
+        let token = Arc::new(());
+        let held = Arc::clone(&token);
+        let futures: Vec<SlotFuture> = vec![
+            Box::pin(async move {
+                pending::<()>().await;
+                drop(held);
+                Ok(0)
+            }),
+            Box::pin(ready(Err("slot-1 failed"))),
+        ];
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = pin!(try_join_all_slots(futures)).poll(&mut cx);
+        assert_eq!(poll, Poll::Ready(Err("slot-1 failed")));
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "pending sibling future must be dropped on short-circuit"
+        );
+    }
 }

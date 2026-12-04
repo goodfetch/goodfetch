@@ -16,6 +16,7 @@ use goodfetch_engine::user_store::{UserStore, UserStoreError};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler, kept_by_the_daemon};
 use goodfetch_protocol::group::ControlStateMode;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED;
 use goodfetch_protocol::schedule::{
     DEFAULT_PREVIEW_COUNT, MAX_PREVIEW_COUNT, SCHEDULE_CAP_EXCEEDED, SCHEDULE_CREATE,
     SCHEDULE_DELETE, SCHEDULE_EXISTS, SCHEDULE_GET, SCHEDULE_INFO, SCHEDULE_LIST,
@@ -266,6 +267,11 @@ fn definition_refusal(error: definition::DefinitionError, context: &CallContext)
         definition::DefinitionError::CapExceeded(refused) => {
             CallError::new(&SCHEDULE_CAP_EXCEEDED, refused.message, &refused.details)
         }
+        definition::DefinitionError::ReplayNotAllowed => CallError::new(
+            &REPLAY_NOT_ALLOWED,
+            "A Schedule's target may not set `cache.mode` to `replay`; set `revalidate` or `off` instead.",
+            &(),
+        ),
     }
 }
 

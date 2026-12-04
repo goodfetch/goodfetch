@@ -19,8 +19,6 @@
 //!   `"browser"`), never `human_pause_declined`;
 //! - a Client acting for a model (`mcp`) observes nothing during the pause
 //!   while the program's own code reads and receives events normally.
-//!
-//! Covers: command:page.pause
 #![expect(
     clippy::disallowed_types,
     reason = "tests connect to debugged Chrome WebSocket to simulate external tab close (ADR 0060)"

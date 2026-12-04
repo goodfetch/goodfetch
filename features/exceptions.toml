@@ -78,12 +78,6 @@ reason = "`just quick`, `just pre-merge` and `just release` list the parts they 
 link = "ci/pre-merge.sh"
 
 [[exception]]
-feature = "story:1-106"
-evidence = "none"
-reason = "Not built: no M1 ticket runs a pull request's new and changed tests 20 times yet (TESTING.md, Before merge). The order is already random and seeded from the tree under test; the 20 runs need their own ticket under spec #130."
-link = "https://github.com/goodfetch/goodfetch/issues/130"
-
-[[exception]]
 feature = "story:1-109"
 evidence = "check"
 reason = "xtask features check (in just lint) enforces Feature coverage over every Feature in inventory.json, and ci/mutants.sh (just mutants) reports surviving mutants in changed code (completed in #321)."

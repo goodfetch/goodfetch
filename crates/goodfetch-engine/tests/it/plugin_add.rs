@@ -174,3 +174,21 @@ fn a_plugin_installed_that_the_lockfile_does_not_pin_is_refused() {
     assert_eq!(requests, []);
     assert!(!second.exists());
 }
+
+/// A Plugin bundle that cannot be unpacked (not a valid tar archive) is
+/// refused whole with `plugin_artifact_refused`, leaving the store and
+/// lockfile untouched.
+///
+/// Covers: story:7-5, error:plugin_artifact_refused
+#[test]
+fn a_malformed_plugin_bundle_is_refused_with_plugin_artifact_refused() {
+    let env = TestEnv::new();
+    let artifact = Artifact::of(gzip(b"not a tar archive"), TAR_GZIP_MEDIA_TYPE);
+    let lockfile = lockfile(&env, "project");
+
+    let [(refused, _requests)]: [_; 1] = add(&env, &artifact, &[&lockfile]).try_into().unwrap();
+
+    assert_eq!(refused.unwrap_err().code(), "plugin_artifact_refused");
+    assert!(!lockfile.exists());
+    assert!(!store(&env).exists());
+}

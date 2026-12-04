@@ -1,3 +1,8 @@
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
+
 use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use rstest::rstest;
 

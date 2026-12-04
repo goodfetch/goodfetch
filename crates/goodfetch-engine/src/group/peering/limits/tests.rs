@@ -2,6 +2,10 @@
 //! Lead Daemon behavior, 10-minute token check cache, and group erasure
 //! broadcasts over loopback mutual TLS (ADRs 0041, 0046 and 0055, issue 258).
 #![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
+#![expect(
     clippy::disallowed_methods,
     reason = "loopback tests write Lead Daemon files and run blocking Charging calls on test threads"
 )]

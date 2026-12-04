@@ -15,7 +15,7 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
 use goodfetch_test_support::{
-    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, capturing,
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, TestEnv, capturing,
 };
 use serde_json::{Map, Value, json};
 
@@ -185,6 +185,7 @@ fn flooded() -> Flooded {
 /// Covers: error:page_events_lost
 #[test]
 fn a_page_that_fell_behind_is_closed_with_page_events_lost() {
+    let _env = TestEnv::new();
     let Flooded {
         navigation,
         later,

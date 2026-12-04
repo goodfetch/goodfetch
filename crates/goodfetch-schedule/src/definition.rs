@@ -140,6 +140,7 @@ pub(crate) enum DefinitionError {
     LimitsInvalid(String),
     Settings(SettingsError),
     CapExceeded(CapExceeded),
+    ReplayNotAllowed,
 }
 
 /// Everything [`check`] reads from its caller, with no I/O and no clock.
@@ -190,6 +191,9 @@ pub(crate) fn check(
         .map_err(DefinitionError::ZoneUnknown)?;
     if let Some(limits) = &definition.limits {
         limits.check().map_err(DefinitionError::LimitsInvalid)?;
+    }
+    if target_sets_cache_replay(&definition.target) {
+        return Err(DefinitionError::ReplayNotAllowed);
     }
 
     let schedule_values =
@@ -388,6 +392,27 @@ fn limit_label(limit: &RunLimit) -> String {
         Some(currency) => format!("`{}` ({currency})", limit.usage_kind),
         None => format!("`{}`", limit.usage_kind),
     }
+}
+
+/// Whether `target`'s `settings` sets `cache.mode` to `"replay"`, in either
+/// dotted (`"cache.mode"`) or nested (`"cache": { "mode": "replay" }`) form.
+fn target_sets_cache_replay(target: &ScheduleTarget) -> bool {
+    let settings = match target {
+        ScheduleTarget::Recipe(recipe) => recipe.settings.as_ref(),
+        ScheduleTarget::Run(run) => run.settings.as_ref(),
+    };
+    let Some(settings) = settings else {
+        return false;
+    };
+    if settings.get("cache.mode").and_then(Value::as_str) == Some("replay") {
+        return true;
+    }
+    settings
+        .get("cache")
+        .and_then(Value::as_object)
+        .and_then(|cache| cache.get("mode"))
+        .and_then(Value::as_str)
+        == Some("replay")
 }
 
 #[cfg(test)]

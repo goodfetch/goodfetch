@@ -722,3 +722,27 @@ fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
         "{pipe_out:?}"
     );
 }
+
+/// Under `--json` and in a non-terminal pipe/script, `plugin remove` is refused
+/// with `person_required` and exit `4`, before any engine call.
+///
+/// Covers: story:7-5, command:plugin.remove
+#[test]
+fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
+    let env = TestEnv::new();
+
+    let json_out = cli(&env, COLLIE)
+        .args(["plugin", "remove", "kettle", "--json"])
+        .run()
+        .unwrap();
+    let failed: Value = serde_json::from_str(&json_out.stdout).unwrap();
+    assert_eq!(json_out.exit, Some(4), "{json_out:?}");
+    assert_eq!(failed["error"]["code"], json!("person_required"));
+
+    let pipe_out = cli(&env, COLLIE)
+        .args(["plugin", "remove", "kettle"])
+        .stdin("y\n")
+        .run()
+        .unwrap();
+    assert_eq!(pipe_out.exit, Some(4), "{pipe_out:?}");
+}

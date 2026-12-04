@@ -3,6 +3,10 @@
 //! forwarding, Live view single-use token redirect and peer relay, headroom
 //! reporting, and `_meta` Trace context propagation (ADRs 0055, 0056, 0132,
 //! 0140 and 0149, issue 244).
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;

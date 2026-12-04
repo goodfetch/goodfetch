@@ -13,13 +13,6 @@
 # - Must be empty (zero entries) before 0.1.0 and every subsequent release.
 
 [[failure]]
-runner = "features-audit"
-id = "pre-merge-unreached-declarations"
-issue = "#4263"
-recorded_at = "2026-11-30"
-reason = "Pre-existing features-audit error[unreached] declarations in pre-merge captured in D9 diagnostic baseline."
-
-[[failure]]
 runner = "semver-checks"
 id = "rust goodfetch-collie constructible_struct_adds_field"
 issue = "#4261"

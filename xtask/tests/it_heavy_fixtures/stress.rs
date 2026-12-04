@@ -3,8 +3,8 @@
 //! 50 times (lightweight) or 20 times (heavy). `xtask stress select` compares each runner's listing of the
 //! fixture workspace at its head with the listing at the base; the runners
 //! list the tests for real.
-//! This spec's stories stay outside the Feature inventory (#325, Out of
-//! Scope), so the module declares no Feature.
+//!
+//! Covers: story:1-106
 
 use std::path::Path;
 

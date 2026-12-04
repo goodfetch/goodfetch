@@ -988,3 +988,33 @@ fn crawl_start_recording_replays_a_recorded_crawl_offline() {
         report.output
     );
 }
+
+/// `crawl-request kept-responses` reaches the Foxhound CLI and reports a
+/// structured error when no matching Run exists.
+///
+/// Covers: command:crawl-request.kept-responses
+#[test]
+fn crawl_request_kept_responses_cli_refuses_unknown_run() {
+    let env = TestEnv::new();
+
+    let failed = cli(&env, FOXHOUND)
+        .args([
+            "crawl-request",
+            "kept-responses",
+            "--run-id",
+            "missing-run",
+            "--lease-epoch",
+            "1",
+            "req-1",
+            "--attached",
+            "--json",
+        ])
+        .json("CommandFailed")
+        .unwrap();
+    assert_ne!(failed.output.exit, Some(0), "{}", failed.output);
+    assert!(
+        failed.documents[0]["error"]["code"].is_string(),
+        "{}",
+        failed.output
+    );
+}

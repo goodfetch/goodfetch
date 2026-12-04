@@ -663,7 +663,7 @@ fn delisted_plugin_stays_installable_by_exact_digest_and_joins_no_revocation() {
 /// verifies the signature and freshness against the injected trust root
 /// through the engine's own HTTP client.
 ///
-/// Covers: story:7-8
+/// Covers: story:7-8, setting:plugin.index.url
 #[test]
 fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
     let env = TestEnv::new();

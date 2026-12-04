@@ -1445,6 +1445,7 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
 /// Covers: operation:page.route, operation:route.fulfill
 #[test]
 fn a_page_route_fulfills_its_request_and_counts_on_c5_answers_and_fetch_messages() {
+    let _env = goodfetch_test_support::TestEnv::new();
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let metrics = Metrics::none();
     let Counted {

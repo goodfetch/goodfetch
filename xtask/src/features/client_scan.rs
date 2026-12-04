@@ -93,8 +93,10 @@ fn is_playwright_file(name: &str) -> bool {
 }
 
 fn is_python_test_file(name: &str) -> bool {
-    name == "conftest.py"
-        || (name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")))
+    let is_py = Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+    name == "conftest.py" || (is_py && (name.starts_with("test_") || name.ends_with("_test.py")))
 }
 
 /// Scans Vitest test source (`*.test.*`) for `tags: ["kind:name", ...]` arrays

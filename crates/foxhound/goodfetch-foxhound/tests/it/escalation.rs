@@ -16,6 +16,10 @@
 //! Each crawl's Label samples one request (`fetch.sample.count: 1`) on a
 //! page the tiers serve alike, so its later requests run on `http` under
 //! `auto`, not as samples, whose browser run would hide the move.
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};

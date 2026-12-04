@@ -420,7 +420,7 @@ fn download(
         Some(mirror) => format!("{}{}", mirror.trim_end_matches('/'), path_of(url)),
         None => url.as_str().to_owned(),
     };
-    let response = match ureq::get(&source).call() {
+    let response = match crate::http::shared_agent().get(&source).call() {
         Ok(response) => response,
         Err(ureq::Error::StatusCode(404)) => {
             return Ok(Some(Finding::new(

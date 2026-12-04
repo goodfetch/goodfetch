@@ -117,7 +117,8 @@ pub(crate) fn check_currency(root: &Path, args: &CurrencyArguments) -> Result<Ex
                 format!("reading Chrome known-good versions {}", resolved.display())
             })?
         }
-        None => ureq::get(CHROME_FOR_TESTING_URL)
+        None => crate::http::shared_agent()
+            .get(CHROME_FOR_TESTING_URL)
             .call()
             .with_context(|| format!("fetching {CHROME_FOR_TESTING_URL}"))?
             .body_mut()

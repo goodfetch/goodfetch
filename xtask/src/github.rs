@@ -5,6 +5,8 @@
 use anyhow::{Context as _, Result};
 use serde::de::DeserializeOwned;
 
+use crate::http;
+
 /// The arguments of every command that reads or writes GitHub.
 #[derive(clap::Args)]
 #[group(skip)]
@@ -79,7 +81,10 @@ impl Api<'_> {
 
     fn find_accepting<T: DeserializeOwned>(&self, path: &str, accept: &str) -> Result<Option<T>> {
         let url = self.url(path);
-        match self.headers_accepting(ureq::get(&url), accept).call() {
+        match self
+            .headers_accepting(http::shared_agent().get(&url), accept)
+            .call()
+        {
             Ok(mut response) => response
                 .body_mut()
                 .read_json()
@@ -95,7 +100,7 @@ impl Api<'_> {
     /// with a redirect to its storage, which ureq follows without the token.
     pub(crate) fn download(&self, path: &str, maximum: u64) -> Result<Vec<u8>> {
         let url = self.url(path);
-        self.headers_accepting(ureq::get(&url), "application/octet-stream")
+        self.headers_accepting(http::shared_agent().get(&url), "application/octet-stream")
             .call()
             .with_context(|| format!("downloading {url}"))?
             .body_mut()
@@ -124,7 +129,7 @@ impl Api<'_> {
     /// there; GitHub answers with no body.
     pub(crate) fn delete(&self, path: &str) -> Result<()> {
         let url = self.url(path);
-        self.headers(ureq::delete(&url))
+        self.headers(http::shared_agent().delete(&url))
             .call()
             .with_context(|| format!("deleting {url}"))?;
         Ok(())
@@ -136,9 +141,10 @@ impl Api<'_> {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let agent = http::shared_agent();
         let request = match method {
-            Write::Post => ureq::post(url),
-            Write::Patch => ureq::patch(url),
+            Write::Post => agent.post(url),
+            Write::Patch => agent.patch(url),
         };
         self.headers(request)
             .send_json(body)

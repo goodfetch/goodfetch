@@ -477,7 +477,8 @@ impl Luci<'_> {
     /// pRPC starts with `)]}'` against cross-site script inclusion.
     fn call<T: DeserializeOwned>(&self, method: &str, request: &Value) -> Result<T> {
         let url = format!("{}/prpc/{method}", self.url.trim_end_matches('/'));
-        let text = ureq::post(&url)
+        let text = crate::http::shared_agent()
+            .post(&url)
             .header("Accept", "application/json")
             .header("User-Agent", "goodfetch-xtask")
             .send_json(request)

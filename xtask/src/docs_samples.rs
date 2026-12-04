@@ -92,6 +92,11 @@ pub(crate) enum Command {
         /// `manifest.json` must report.
         #[arg(long)]
         expected_product: Vec<String>,
+        /// Restrict completeness checks to these runners (e.g. `vitest`,
+        /// `pytest`, `rustdoc`, `trycmd`, `rmcp`). When omitted, every
+        /// `(runner, product)` in `manifest.json` must report.
+        #[arg(long)]
+        expected_runner: Vec<String>,
     },
     /// Compares extracted runnable docs samples between a base commit and head
     /// commit (`N5`, spec `#4339` / `#4344`), printing `key=value` counts per
@@ -139,6 +144,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             require_runner_counts,
             expected_run_id,
             expected_product,
+            expected_runner,
         } => verify::check_manifest(
             &environment.root,
             manifest.as_deref(),
@@ -150,6 +156,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                     || (expected_run_id.is_some() && !expected_product.iter().any(|p| p == "none")),
                 expected_run_id: expected_run_id.as_deref(),
                 expected_products: expected_product,
+                expected_runners: expected_runner,
             },
         ),
         Command::Changed {

@@ -1333,6 +1333,16 @@ test suite *packages:
               docs_check_args+=(--runner-counts "$count_file")
             fi
           done
+          if $non_rust_only; then
+            if $typescript && $vitest_given; then
+              docs_check_args+=(--expected-runner vitest)
+            fi
+            if $python; then
+              docs_check_args+=(--expected-runner pytest)
+            fi
+          elif $rust_only; then
+            docs_check_args+=(--expected-runner rustdoc --expected-runner trycmd --expected-runner rmcp)
+          fi
           if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
             docs_check_args+=(--expected-run-id "$GOODFETCH_DOCS_SAMPLES_RUN_ID")
             if [[ -n "${GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS:-}" ]]; then

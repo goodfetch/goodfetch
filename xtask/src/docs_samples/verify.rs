@@ -50,6 +50,7 @@ pub(super) struct RunnerCountOptions<'a> {
     pub(super) require_counts: bool,
     pub(super) expected_run_id: Option<&'a str>,
     pub(super) expected_products: &'a [String],
+    pub(super) expected_runners: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -126,6 +127,7 @@ fn collect_runner_count_paths(options: &RunnerCountOptions<'_>) -> Result<Vec<Pa
 fn expected_counts_by_runner(
     manifest: &Manifest,
     expected_products: &[String],
+    expected_runners: &[String],
 ) -> BTreeMap<(String, String), usize> {
     let expected_filter: Option<BTreeSet<&str>> = if expected_products.is_empty() {
         None
@@ -138,10 +140,20 @@ fn expected_counts_by_runner(
                 .collect(),
         )
     };
+    let expected_runner_filter: Option<BTreeSet<&str>> = if expected_runners.is_empty() {
+        None
+    } else {
+        Some(expected_runners.iter().map(String::as_str).collect())
+    };
     let mut expected_by_runner: BTreeMap<(String, String), usize> = BTreeMap::new();
     for sample in &manifest.samples {
         if let Some(ref allowed) = expected_filter
             && !allowed.contains(sample.product.as_str())
+        {
+            continue;
+        }
+        if let Some(ref allowed_runners) = expected_runner_filter
+            && !allowed_runners.contains(sample.runner.as_str())
         {
             continue;
         }
@@ -180,7 +192,11 @@ fn check_runner_counts(
         }
         return Ok(0);
     }
-    let expected_by_runner = expected_counts_by_runner(manifest, options.expected_products);
+    let expected_by_runner = expected_counts_by_runner(
+        manifest,
+        options.expected_products,
+        options.expected_runners,
+    );
 
     let mut runner_checks = 0usize;
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -376,6 +392,7 @@ mod tests {
                 require_counts: true,
                 expected_run_id: Some("run-1"),
                 expected_products: &expected_collie,
+                expected_runners: &[],
             },
             &mut findings,
         )
@@ -397,6 +414,7 @@ mod tests {
                 require_counts: true,
                 expected_run_id: Some("run-2"),
                 expected_products: &expected_collie,
+                expected_runners: &[],
             },
             &mut stale_findings,
         )
@@ -407,6 +425,74 @@ mod tests {
                 .any(|f| f.kind == "docs-samples-runner-run-id"),
             "expected run_id mismatch finding, got {} findings",
             stale_findings.len()
+        );
+    }
+
+    #[test]
+    fn check_runner_counts_honors_expected_runner_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest {
+            samples: vec![
+                sample("rustdoc", "collie"),
+                sample("vitest", "collie"),
+                sample("pytest", "collie"),
+            ],
+        };
+        std::fs::write(
+            dir.path().join("vitest-collie.json"),
+            r#"{"runner":"vitest","product":"collie","count":1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pytest-collie.json"),
+            r#"{"runner":"pytest","product":"collie","count":1}"#,
+        )
+        .unwrap();
+
+        // Scoped to non-Rust runners: passes without rustdoc report.
+        let non_rust = vec!["vitest".to_owned(), "pytest".to_owned()];
+        let mut findings = Vec::new();
+        let checked = check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: None,
+                expected_products: &[],
+                expected_runners: &non_rust,
+            },
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(checked, 2);
+        assert!(
+            findings.is_empty(),
+            "expected no findings when scoped to vitest+pytest, got {}",
+            findings.len()
+        );
+
+        // Unscoped (full run): still demands rustdoc report.
+        let mut unscoped_findings = Vec::new();
+        check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: None,
+                expected_products: &[],
+                expected_runners: &[],
+            },
+            &mut unscoped_findings,
+        )
+        .unwrap();
+        assert!(
+            unscoped_findings
+                .iter()
+                .any(|f| f.kind == "docs-samples-runner-count" && f.subject == "rustdoc:collie"),
+            "unscoped run must still demand rustdoc:collie, got {} findings",
+            unscoped_findings.len()
         );
     }
 }

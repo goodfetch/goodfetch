@@ -145,11 +145,17 @@ fn stand_ins(workspace: &Workspace) -> PathBuf {
     let folder = workspace.path().join("stand-in");
     std::fs::create_dir_all(&folder).unwrap();
     let lock = workspace.path().join(".claude/worktrees/fuzz-nightly.lock");
+    write_cargo_stand_in(&folder, &lock);
+    write_gh_stand_in(&folder);
+    folder
+}
+
+fn write_cargo_stand_in(folder: &Path, lock: &Path) {
     let cargo = format!(
         r#"#!/bin/sh
 token=none
 if [ -n "${{GITHUB_TOKEN:-}}${{GH_TOKEN:-}}" ]; then token=token; fi
-echo "cargo $*|$token|$HOME|$PWD|${{RUSTFLAGS:-}}" >>"{calls}"
+echo "cargo $*|$token|$HOME|$PWD|${{RUSTFLAGS:-}}|${{TMPDIR:-}}" >>"{calls}"
 [ "$2" = fuzz ] || exit 0
 command=$3
 shift 3
@@ -157,21 +163,30 @@ target=""
 corpus=""
 artifacts=""
 exact=""
+is_replay=0
 while [ $# -gt 0 ]; do
   case $1 in
     --fuzz-dir | --target-dir) shift ;;
     -artifact_prefix=*) artifacts=${{1#-artifact_prefix=}} ;;
     -exact_artifact_path=*) exact=${{1#-exact_artifact_path=}} ;;
+    -runs=0) is_replay=1 ;;
     -*) ;;
     *) if [ -z "$target" ]; then target=$1; elif [ -z "$corpus" ]; then corpus=$1; fi ;;
   esac
   shift
 done
 case $command in
+  build)
+    if [ -f "{failing_build}" ] && grep -qxF "$(basename "$PWD")" "{failing_build}"; then
+      exit 1
+    fi
+    ;;
   run)
     mkdir -p "$corpus"
-    : >"$corpus/grown-1"
-    : >"$corpus/grown-2"
+    if [ "$is_replay" -eq 0 ]; then
+      : >"$corpus/grown-1"
+      : >"$corpus/grown-2"
+    fi
     if [ -f "{holding}" ] && grep -qxF "$target" "{holding}"; then
       trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{stopped}"; echo $held >"{stopped}-$target"; exit 143' TERM
       echo $$ >"{held}"
@@ -184,19 +199,33 @@ case $command in
       exit 1
     fi
     ;;
+  cmin)
+    if [ -f "{cmin_holding}" ] && grep -qxF "$target" "{cmin_holding}"; then
+      trap 'exit 143' TERM
+      echo $$ >"{cmin_held}-$target"
+      while [ -f "{cmin_hold}" ]; do sleep 0.02; done
+    fi
+    ;;
   tmin) printf '{shrunk}' >"$exact" ;;
 esac
 "#,
         calls = folder.join("calls").display(),
+        failing_build = folder.join("failing-build").display(),
         holding = folder.join("holding").display(),
         held = folder.join("held").display(),
         hold = folder.join("hold").display(),
+        cmin_holding = folder.join("cmin-holding").display(),
+        cmin_held = folder.join("cmin-held").display(),
+        cmin_hold = folder.join("cmin-hold").display(),
         stopped = folder.join("stopped").display(),
         crashing = folder.join("crashing").display(),
         lock = lock.display(),
         shrunk = SHRUNK,
     );
     write_executable(&folder.join("cargo"), &cargo);
+}
+
+fn write_gh_stand_in(folder: &Path) {
     let gh = format!(
         r#"#!/bin/sh
 token=none
@@ -233,7 +262,6 @@ esac
         folder = folder.display(),
     );
     write_executable(&folder.join("gh"), &gh);
-    folder
 }
 
 /// A clone of a private fuzzing repository, a local bare one, with one commit.
@@ -1386,4 +1414,311 @@ fn untrusted_passes_mold_linker_flags_on_linux_x86_64_while_preserving_credentia
             "did not expect mold RUSTFLAGS without mold on PATH: {call}"
         );
     }
+}
+
+/// Invalid `GOODFETCH_FUZZ_MODE` fails closed with exit code `2` and an
+/// actionable diagnostic on both `--dry-run` and live invocations.
+#[test]
+fn invalid_fuzz_mode_exits_with_code_2() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/fuzz-nightly.sh");
+
+    for args in [&["--dry-run"][..], &["origin/main"][..]] {
+        let out = Command::new(&script)
+            .args(args)
+            .current_dir(repo_root)
+            .env("GOODFETCH_FUZZ_MODE", "bogus")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for args={args:?}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("GOODFETCH_FUZZ_MODE") && stderr.contains("bogus"),
+            "expected diagnostic naming GOODFETCH_FUZZ_MODE, got:\n{stderr}"
+        );
+    }
+}
+
+/// `GOODFETCH_FUZZ_MODE=replay` runs each target deterministically with
+/// `-runs=0` (no `-max_total_time`), skips `cmin`, never pushes corpora even
+/// with a private clone, and still fails closed on crashes.
+#[test]
+fn replay_mode_runs_with_runs_zero_skips_cmin_and_push_and_fails_on_crash() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let (bare, _clone) = fuzzing_clone(&workspace);
+    let toolchain = pinned_toolchain();
+
+    // Passing replay run.
+    let output = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_MODE", "replay")])
+        .output()
+        .unwrap();
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+    assert_eq!(night.code, Some(0), "{}", night.log);
+
+    let runs = night.calls_of(&format!("cargo +{toolchain} fuzz run "));
+    assert_eq!(runs.len(), 3, "{:?}", night.calls);
+    for call in &runs {
+        assert!(call.contains(" -runs=0 "), "expected -runs=0 in {call}");
+        assert!(
+            !call.contains("-max_total_time="),
+            "did not expect -max_total_time in replay call: {call}"
+        );
+    }
+    assert!(
+        night
+            .calls_of(&format!("cargo +{toolchain} fuzz cmin "))
+            .is_empty(),
+        "replay mode must skip cmin: {:?}",
+        night.calls
+    );
+    assert!(
+        night
+            .results
+            .contains(" fuzz=pass targets=3 seconds=0 grew=0/3 corpora=local (replay mode)\n"),
+        "{}",
+        night.results
+    );
+    let pushed_corpus = Command::new("git")
+        .args([
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "cat-file",
+            "-e",
+            "main:corpus",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!pushed_corpus, "replay mode must not push corpora");
+
+    // Crashing replay run fails closed.
+    std::fs::remove_file(stand_in.join("calls")).unwrap();
+    std::fs::write(stand_in.join("crashing"), "two\n").unwrap();
+    let crash_out = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_MODE", "replay")])
+        .output()
+        .unwrap();
+    let crash_night = night_ended(&workspace, &stand_in, crash_out.status.code());
+    assert_eq!(crash_night.code, Some(1), "{}", crash_night.log);
+    assert!(
+        crash_night.results.contains(" fuzz=crash (two: "),
+        "{}",
+        crash_night.results
+    );
+}
+
+/// `GOODFETCH_FUZZ_MODE=quick` defaults to 600s per target when
+/// `GOODFETCH_FUZZ_TARGET_SECONDS` is unset, skips `cmin`, and still checks
+/// crashes and pushes grown corpora.
+#[test]
+fn quick_mode_defaults_to_600s_skips_cmin_and_pushes_corpora() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let (bare, _clone) = fuzzing_clone(&workspace);
+    let toolchain = pinned_toolchain();
+
+    let output = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_MODE", "quick")])
+        .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
+        .output()
+        .unwrap();
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+    assert_eq!(night.code, Some(0), "{}", night.log);
+
+    let runs = night.calls_of(&format!("cargo +{toolchain} fuzz run "));
+    assert_eq!(runs.len(), 3, "{:?}", night.calls);
+    for call in &runs {
+        assert_eq!(target_and_limit(call).1, "600", "{call}");
+    }
+    assert!(
+        night
+            .calls_of(&format!("cargo +{toolchain} fuzz cmin "))
+            .is_empty(),
+        "quick mode must skip cmin: {:?}",
+        night.calls
+    );
+    assert!(
+        night
+            .results
+            .contains(" fuzz=pass targets=3 seconds=600 grew=3/3 corpora=pushed\n"),
+        "{}",
+        night.results
+    );
+    let pushed = Command::new("git")
+        .args([
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "cat-file",
+            "-e",
+            "main:corpus/a/one/grown-1",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(pushed, "quick mode must push grown corpora");
+}
+
+/// `deep` mode runs `cargo fuzz cmin` in parallel across `lanes` with isolated
+/// per-target `TMPDIR` folders under `$night/tmp/`.
+#[test]
+fn deep_mode_runs_cmin_in_parallel_with_isolated_temp_dirs() {
+    let workspace = fuzz_repository_with_targets(&["t1", "t2", "t3", "t4", "t5"]);
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("cmin-hold"), "").unwrap();
+    std::fs::write(stand_in.join("cmin-holding"), "t1\n").unwrap();
+
+    let mut running = Started::spawn(
+        job(
+            &workspace,
+            &stand_in,
+            &[
+                ("GOODFETCH_FUZZ_MODE", "deep"),
+                ("GOODFETCH_FUZZ_CORES", "2"),
+            ],
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null()),
+    );
+
+    let calls_path = stand_in.join("calls");
+    until("t2..t5 cmin dispatched while t1 cmin is held", || {
+        let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
+        [" t2 ", " t3 ", " t4 ", " t5 "].iter().all(|needle| {
+            calls
+                .lines()
+                .any(|line| line.contains(" fuzz cmin ") && line.contains(needle))
+        })
+    });
+
+    std::fs::remove_file(stand_in.join("cmin-hold")).unwrap();
+    let code = running.wait().code();
+    let night = night_ended(&workspace, &stand_in, code);
+    assert_eq!(night.code, Some(0), "{}", night.log);
+
+    let toolchain = pinned_toolchain();
+    let cmin_calls = night.calls_of(&format!("cargo +{toolchain} fuzz cmin "));
+    assert_eq!(cmin_calls.len(), 5, "{cmin_calls:?}");
+    let mut tmpdirs: Vec<String> = cmin_calls
+        .iter()
+        .map(|call| call.split('|').nth(5).unwrap_or("").to_owned())
+        .collect();
+    for tmp in &tmpdirs {
+        assert!(
+            tmp.contains("/tmp/cmin-pool-"),
+            "expected isolated per-target TMPDIR under $night/tmp/, got: {tmp}"
+        );
+    }
+    tmpdirs.sort();
+    tmpdirs.dedup();
+    assert_eq!(tmpdirs.len(), 5, "each target must get a unique TMPDIR");
+}
+
+/// When both a target crash AND a crate build failure occur in the same run,
+/// `results.txt` records both without masking the build failure, and the script
+/// exits non-zero.
+#[test]
+fn crash_and_build_failure_are_both_recorded_in_results() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("crashing"), "one\n").unwrap();
+    std::fs::write(stand_in.join("failing-build"), "b\n").unwrap();
+
+    let night = night(&workspace, &stand_in);
+
+    assert_eq!(night.code, Some(1), "{}", night.log);
+    assert!(
+        night.results.contains(" fuzz=crash (one: ")
+            && night.results.contains(" fail (build of crates/b/fuzz) "),
+        "expected both crash and build failure in results.txt, got:\n{}",
+        night.results
+    );
+}
+
+/// Pre-build cargo registry readability check fixes caller-owned 0600 crate
+/// files so `fuzz_user` can read them, and fails closed with an actionable
+/// message when `fuzz_user` still cannot read `$CARGO_HOME/registry/src`.
+#[test]
+fn pre_build_cargo_registry_readability_check_fixes_owned_files_and_fails_closed_when_unreadable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    write_executable(&stand_in.join("setfacl"), "#!/bin/sh\nexit 0\n");
+    write_isolated_sudo(&stand_in);
+
+    let cargo_home = workspace.path().join("home/.cargo");
+    let cargo_home_str = cargo_home.display().to_string();
+    let crate_dir = cargo_home.join("registry/src/index/fnv-1.0.7");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    let lib_rs = crate_dir.join("lib.rs");
+    std::fs::write(&lib_rs, "// fnv\n").unwrap();
+    std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Case 1: caller-owned 0600 file is fixed to world-readable before build.
+    let ok_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("CARGO_HOME", &cargo_home_str),
+        ],
+    )
+    .output()
+    .unwrap();
+    let ok_night = night_ended(&workspace, &stand_in, ok_out.status.code());
+    assert_eq!(ok_night.code, Some(0), "{}", ok_night.log);
+    let fixed_mode = std::fs::metadata(&lib_rs).unwrap().permissions().mode();
+    assert_ne!(
+        fixed_mode & 0o004,
+        0,
+        "expected lib.rs to become world-readable, mode={fixed_mode:o}"
+    );
+
+    // Case 2: `fuzz_user` cannot read `$CARGO_HOME/registry/src` -> fails closed before build.
+    std::fs::remove_file(stand_in.join("calls")).unwrap();
+    write_executable(
+        &stand_in.join("sudo"),
+        r#"#!/bin/sh
+while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
+[ "$1" = -- ] && shift
+for arg in "$@"; do
+  case "$arg" in
+    *hosts.yml|*git-credentials|*.env|*/registry/src) exit 1 ;;
+  esac
+done
+exec "$@"
+"#,
+    );
+    let fail_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("CARGO_HOME", &cargo_home_str),
+        ],
+    )
+    .output()
+    .unwrap();
+    let fail_night = night_ended(&workspace, &stand_in, fail_out.status.code());
+    assert_eq!(fail_night.code, Some(1), "{}", fail_night.log);
+    assert!(
+        fail_night.calls_of("cargo ").is_empty(),
+        "must not start cargo builds when registry is unreadable: {:?}",
+        fail_night.calls
+    );
+    assert!(
+        fail_night
+            .results
+            .contains(" fuzz=fail (cargo registry not readable by goodfetch-fuzz)"),
+        "{}",
+        fail_night.results
+    );
 }

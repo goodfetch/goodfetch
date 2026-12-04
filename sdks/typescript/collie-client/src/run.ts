@@ -374,6 +374,15 @@ function hostIn<Id>(
     }
     if (saveOnEnd !== undefined) {
       await saveOnEnd(signal);
+    } else if (
+      value === undefined &&
+      operation === "run.report" &&
+      saysEnded(result) &&
+      run.saveRecordingOnEnd !== undefined
+    ) {
+      const saveOnReport = run.saveRecordingOnEnd;
+      run.saveRecordingOnEnd = undefined;
+      await saveOnReport(signal);
     }
     return result;
   };

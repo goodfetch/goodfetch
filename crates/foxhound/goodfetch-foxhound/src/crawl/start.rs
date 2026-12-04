@@ -13,7 +13,7 @@ use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
 };
 use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
-use goodfetch_protocol::run::{RunId, Tags};
+use goodfetch_protocol::run::{Recording, RunId, Tags};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 
 use super::{Crawl, CrawlId, CrawlRun, code_free_params};
@@ -206,6 +206,16 @@ impl StartCrawl {
         self
     }
 
+    /// Sets the Response recording the crawl replays or records (ADR 0105):
+    /// an input of the Run, so a start that names the Run again with
+    /// another fails with `run_conflict`.
+    pub fn recording(mut self, recording: Recording) -> Self {
+        if let Ok(params) = &mut self.params {
+            params.recording = Some(recording);
+        }
+        self
+    }
+
     /// Offers this Connection's handler to a live crawl another Connection
     /// started, as each of `workers=N` handler processes does (ADR 0024): the
     /// engine leases the crawl's work items to it as `crawl_request.handle`
@@ -261,10 +271,16 @@ impl IntoFuture for StartCrawl {
             params.project = connection.project().cloned();
             requests.open(&connection)?;
             let detached = params.detached;
-            Ok(connection.start_held_with(
+            let recording = params.recording.take();
+            Ok(connection.start_held_with_recording(
                 CRAWL_START.name,
-                params,
+                recording,
                 detached,
+                move |recording, recording_bytes| {
+                    params.recording = recording;
+                    params.recording_bytes = recording_bytes;
+                    params
+                },
                 |started: CrawlStarted| (started.started, started.seeds),
             ))
         });

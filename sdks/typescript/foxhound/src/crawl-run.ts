@@ -213,9 +213,10 @@ export class CrawlRun extends Run {
     crawl: Crawl | undefined,
     crawlHost: CrawlHost,
     detached = false,
+    recordPath?: string,
   ) {
     // Its report and progress are a crawl's (ADR 0120).
-    super(crawlRunHost(host), started, detached);
+    super(crawlRunHost(host), started, detached, recordPath);
     // A crawl's Run takes the `crawl` operations beside a Run's (ADR 0099).
     alsoInNamespace(this, "crawl");
     this.#crawl = crawl;

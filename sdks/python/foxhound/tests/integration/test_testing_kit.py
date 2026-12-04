@@ -10,8 +10,10 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import anyio
 import anyio.to_thread
@@ -23,7 +25,8 @@ from goodfetch_collie_client.generated.errors import (
     ResponseNotRecordedError,
     SettingInvalidError,
 )
-from goodfetch_foxhound import AsyncCrawl, Crawl, seed
+from goodfetch_collie_client.generated.models import Recording, RecordingMode
+from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, Crawl, seed
 from goodfetch_foxhound.generated.errors import (
     LabelUnhandledError,
     LabelUnknownError,
@@ -36,13 +39,15 @@ from goodfetch_foxhound.testing import (
     TestEngine,
 )
 from goodfetch_test_support import Product as ToolProduct
-from goodfetch_test_support import Way, three_ways
+from goodfetch_test_support import ProvingGround, Way, judge_task, three_ways
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from goodfetch_foxhound import AsyncCrawlContext, CrawlContext
+    from goodfetch_foxhound.generated.models import CrawlRunReport
+    from goodfetch_foxhound.generated.settings import CrawlSettings
 
 pytestmark = pytest.mark.parametrize("product", [ToolProduct.FOXHOUND])
 
@@ -393,3 +398,213 @@ async def test_engine_closes_connection_and_removes_home(
     assert not await anyio.Path(home).exists()
     with pytest.raises(ClosedError):
         await conn.start()
+
+
+@pytest.fixture
+def proving_ground_seed() -> int:
+    """Proving Ground seed matching the catalog crawl tests."""
+    return 1467
+
+
+@pytest.mark.covers("story:11-1115", "story:11-1116")
+@three_ways
+async def test_replays_recorded_catalog_crawl_offline_without_politeness_delay(
+    way: Way,
+    env: Mapping[str, str],
+    proving_ground: ProvingGround,
+    tmp_path: Path,
+) -> None:
+    """Proving Ground catalog crawl records once and replays offline with 0 requests."""
+    start = await anyio.to_thread.run_sync(proving_ground.start_url, "catalog/1")
+    warc_path = tmp_path / f"catalog-{way.value}.warc"
+    resolve = {host: [addr] for host, addr in proving_ground.resolve.items()}
+    live_settings: CrawlSettings = {
+        "fetch": {"tier": "http"},
+        "network": {"resolve": resolve},
+        "egress": {"private_ranges": list(resolve)},
+        "crawl": {"handler": {"concurrency": 1}},
+        "politeness": {"domain": {"delay": timedelta(milliseconds=300)}},
+    }
+    replay_settings: CrawlSettings = {
+        "fetch": {"tier": "http"},
+        "crawl": {"handler": {"concurrency": 1}},
+        "politeness": {"domain": {"delay": timedelta(seconds=2)}},
+    }
+
+    live_catalog = AsyncCatalog()
+    live_records: list[object] = []
+    live_start = time.monotonic()
+    async with AsyncFoxhound.connect(env=env) as foxhound:
+        live_run = await foxhound.start_crawl(
+            live_catalog.crawl,
+            seeds=[seed(start, live_catalog.listing)],
+            recording=Recording(mode=RecordingMode.record, path=str(warc_path)),
+            settings=live_settings,
+        )
+        live_report = await live_run.finish()
+        live_elapsed = time.monotonic() - live_start
+        assert live_report.lifecycle == "finished"
+        async with live_run.records(live_catalog.products) as read:
+            live_records = [rec.value async for rec in read]
+
+    live_obs = len(
+        cast(
+            "list[object]",
+            (await anyio.to_thread.run_sync(proving_ground.observations))["requests"],
+        )
+    )
+    assert live_obs > 0
+    answer = await anyio.to_thread.run_sync(
+        judge_task, proving_ground, "catalog/1", live_records
+    )
+    assert answer.outcome == "verified", answer
+
+    if way is Way.SYNC:
+
+        def _sync_replay() -> tuple[CrawlRunReport, list[object], float]:
+            sync_catalog = Catalog()
+            with TestEngine.start(env=env) as engine:
+                t0 = time.monotonic()
+                run = engine.connection.start_crawl(
+                    sync_catalog.crawl,
+                    seeds=[seed(start, sync_catalog.listing)],
+                    recording=Recording(mode=RecordingMode.replay, path=str(warc_path)),
+                    settings=replay_settings,
+                )
+                report = run.finish()
+                elapsed = time.monotonic() - t0
+                with run.records(sync_catalog.products) as read:
+                    records: list[object] = [rec.value for rec in read]
+                return report, records, elapsed
+
+        replay_report, replay_records, replay_elapsed = await anyio.to_thread.run_sync(
+            _sync_replay
+        )
+    else:
+        replay_catalog = AsyncCatalog()
+        async with AsyncTestEngine.start(env=env) as engine:
+            t0 = time.monotonic()
+            replay_run = await engine.connection.start_crawl(
+                replay_catalog.crawl,
+                seeds=[seed(start, replay_catalog.listing)],
+                recording=Recording(mode=RecordingMode.replay, path=str(warc_path)),
+                settings=replay_settings,
+            )
+            replay_report = await replay_run.finish()
+            replay_elapsed = time.monotonic() - t0
+            async with replay_run.records(replay_catalog.products) as read:
+                replay_records = [rec.value async for rec in read]
+
+    after_obs = len(
+        cast(
+            "list[object]",
+            (await anyio.to_thread.run_sync(proving_ground.observations))["requests"],
+        )
+    )
+    assert after_obs == live_obs
+    assert replay_records == live_records
+    assert replay_report.lifecycle == "finished"
+    rec_report = replay_report.recording
+    assert rec_report is not None
+    assert rec_report.mode == "replay"
+    assert list(rec_report.misses or []) == []
+    assert rec_report.responses_used >= 1
+    assert rec_report.recorded_from is not None
+    assert rec_report.recorded_to is not None
+    assert rec_report.written_by
+    assert replay_elapsed < live_elapsed
+    assert replay_elapsed < 2.0
+
+
+@pytest.mark.covers("story:11-1115", "story:11-1116")
+@pytest.mark.anyio
+async def test_empty_default_replay_missing_url_nearest_and_old_recording_report(
+    env: Mapping[str, str], tmp_path: Path
+) -> None:
+    """Empty default replay, missing URL nearest match, and old recording metadata."""
+    old_warc = tmp_path / "old.warc"
+    old_warc.write_bytes(
+        b"WARC/1.1\r\n"
+        b"WARC-Type: warcinfo\r\n"
+        b"WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000301>\r\n"
+        b"WARC-Date: 2020-01-05T09:00:00Z\r\n"
+        b"Content-Type: application/warc-fields\r\n"
+        b"Content-Length: 23\r\n\r\n"
+        b"software: goodfetch/0.1\r\n\r\n"
+        b"WARC/1.1\r\n"
+        b"WARC-Type: response\r\n"
+        b"WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000302>\r\n"
+        b"WARC-Date: 2020-01-05T09:00:01Z\r\n"
+        b"WARC-Target-URI: https://shop.test/items?id=1\r\n"
+        b"Content-Type: application/http; msgtype=response\r\n"
+        b"Content-Length: 53\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>\r\n\r\n"
+    )
+
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    pages = crawl.dataset("pages")
+
+    @crawl.handle(page)
+    async def _handle(ctx: AsyncCrawlContext[None]) -> None:
+        await ctx.push(pages, {"url": ctx.request.url})
+
+    async with AsyncTestEngine.start(env=env) as engine:
+        # 1. Default empty replay on AsyncTestEngine fails any site.
+        empty_run = await engine.connection.start_crawl(
+            crawl,
+            seeds=[seed("https://unreachable.test/page", page)],
+            settings={"fetch": {"tier": "http"}},
+        )
+        empty_report = await empty_run.finish()
+        assert empty_report.recording is not None
+        assert "GET https://unreachable.test/page" in list(
+            empty_report.recording.misses or []
+        )
+        async with empty_run.outcomes() as out_stream:
+            empty_outcomes = [item.root async for item in out_stream]
+        assert len(empty_outcomes) == 1
+        assert empty_outcomes[0].kind == "failed"
+        assert empty_outcomes[0].error.code == "response_not_recorded"
+        assert empty_outcomes[0].error.details is not None
+        assert empty_outcomes[0].error.details["method"] == "GET"
+        assert empty_outcomes[0].error.details["url"] == "https://unreachable.test/page"
+
+        # 2. Old 2020 recording is reported (not failed), and query-diff missing URL
+        #    fails response_not_recorded with method, url, and nearest.
+        replay_run = await engine.connection.start_crawl(
+            crawl,
+            seeds=[
+                seed("https://shop.test/items?id=1", page),
+                seed("https://shop.test/items?id=2", page),
+            ],
+            recording=Recording(mode=RecordingMode.replay, path=str(old_warc)),
+            settings={"fetch": {"tier": "http"}},
+        )
+        replay_report = await replay_run.finish()
+        assert replay_report.lifecycle == "finished"
+        assert replay_report.recording is not None
+        assert replay_report.recording.responses_used == 1
+        assert replay_report.recording.written_by == "goodfetch/0.1"
+        expected_at = datetime(2020, 1, 5, 9, 0, 1, tzinfo=UTC)
+        assert replay_report.recording.recorded_from == expected_at
+        assert replay_report.recording.recorded_to == expected_at
+        assert "GET https://shop.test/items?id=2" in list(
+            replay_report.recording.misses or []
+        )
+
+        async with replay_run.outcomes() as out_stream:
+            outcomes = [item.root async for item in out_stream]
+        ok = next(
+            o for o in outcomes if o.request.url == "https://shop.test/items?id=1"
+        )
+        assert ok.kind == "succeeded"
+        missing = next(
+            o for o in outcomes if o.request.url == "https://shop.test/items?id=2"
+        )
+        assert missing.kind == "failed"
+        assert missing.error.code == "response_not_recorded"
+        assert missing.error.details is not None
+        assert missing.error.details["method"] == "GET"
+        assert missing.error.details["url"] == "https://shop.test/items?id=2"
+        assert missing.error.details["nearest"] == ["https://shop.test/items?id=1"]

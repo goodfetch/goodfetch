@@ -97,7 +97,7 @@ use crate::invariants::Invariants;
 use crate::labels;
 use crate::outcomes;
 use crate::partition::{MembershipWriter, PartitionRouter, PartitionStartOptions};
-use crate::policy::domain_policy;
+use crate::policy::crawl_domain_policy;
 use crate::push;
 use crate::redeclare::Redeclared;
 use crate::retry;
@@ -890,7 +890,6 @@ async fn start_with_options(
         avoid_trap_links.clone(),
     )?
     .with_partition_router(unpacked.router.clone());
-    let egress = domain_policy(settings.resolved())?;
     let existing_seeds = schema_unchanged(
         &context,
         run_id.as_ref(),
@@ -910,6 +909,7 @@ async fn start_with_options(
         &context,
     )
     .await?;
+    let egress = crawl_domain_policy(settings.resolved(), replayed.is_some())?;
     let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
     let hooks = params.hooks;

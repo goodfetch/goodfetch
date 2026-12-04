@@ -51,6 +51,7 @@ from goodfetch_collie_client.generated.models import (
     PageAttempt,
     PageResponse,
     Product,
+    RecordingMode,
     RunFinishParams,
     RunParams,
     RunStarted,
@@ -149,6 +150,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         KeyValueStoreAttempt,
         PageId,
+        Recording,
         RunId,
         SessionId,
     )
@@ -258,6 +260,7 @@ class AsyncCrawlRun(AsyncRun):
         *,
         seeds: list[Enqueued] | None = None,
         detached: bool = False,
+        record_path: str | None = None,
         hold: bool = True,
     ) -> None:
         """Takes its Connection, its start's answer, its crawl and the crawls' Runs.
@@ -265,7 +268,9 @@ class AsyncCrawlRun(AsyncRun):
         A code-free crawl has no crawl of the program's, and a `detached`
         start's Run outlives its program (ADR 0102).
         """
-        super().__init__(connection, started, detached=detached)
+        super().__init__(
+            connection, started, detached=detached, record_path=record_path
+        )
         self._client = connection
         self._crawl = crawl
         self._crawls = crawls
@@ -2091,6 +2096,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -2115,6 +2121,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -2130,6 +2137,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> CrawlRun:
@@ -2147,8 +2155,10 @@ class CrawlRuns:
             None if isinstance(crawl, CrawlDeclaration | CrawlExtraction) else crawl
         )
 
-        def opened(started: RunStarted, seeds: list[Enqueued]) -> AsyncCrawlRun:
-            run = self._opened(served, detached, started, seeds)
+        def opened(
+            started: RunStarted, seeds: list[Enqueued], record_path: str | None
+        ) -> AsyncCrawlRun:
+            run = self._opened(served, detached, started, seeds, record_path)
             threaded.append(CrawlRun(loop, run))
             return run
 
@@ -2161,6 +2171,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -2169,7 +2180,7 @@ class CrawlRuns:
     async def _start(
         self,
         crawl: AsyncCrawl | Crawl | CodeFreeCrawl,
-        opened: Callable[[RunStarted, list[Enqueued]], AsyncCrawlRun],
+        opened: Callable[[RunStarted, list[Enqueued], str | None], AsyncCrawlRun],
         *,
         seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None,
@@ -2177,6 +2188,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -2217,6 +2229,19 @@ class CrawlRuns:
             fields["limits"] = run_limits
         if settings is not None:
             fields["settings"] = settings_on_wire(settings)
+        prepared_recording, recording_bytes = await self._connection.prepare_recording(
+            recording
+        )
+        if prepared_recording is not None:
+            fields["recording"] = prepared_recording
+        if recording_bytes is not None:
+            fields["recording_bytes"] = recording_bytes
+        record_path = (
+            prepared_recording.path
+            if prepared_recording is not None
+            and prepared_recording.mode == RecordingMode.record
+            else None
+        )
         # The start carries the project file `connect()` read (ADR 0083).
         project = self._connection.project
         if project is not None:
@@ -2249,7 +2274,7 @@ class CrawlRuns:
             run = await self._connection.start_run(
                 "crawl.start",
                 start_crawl,
-                lambda started: opened(started, started_seeds),
+                lambda started: opened(started, started_seeds, record_path),
             )
         except BaseException:
             if pool is not None:
@@ -2302,9 +2327,16 @@ class CrawlRuns:
         detached: bool,
         started: RunStarted,
         seeds: list[Enqueued],
+        record_path: str | None = None,
     ) -> AsyncCrawlRun:
         return AsyncCrawlRun(
-            self._connection, started, crawl, self, seeds=seeds, detached=detached
+            self._connection,
+            started,
+            crawl,
+            self,
+            seeds=seeds,
+            detached=detached,
+            record_path=record_path,
         )
 
     async def _read(self, scope: anyio.CancelScope, ended: anyio.Event) -> None:

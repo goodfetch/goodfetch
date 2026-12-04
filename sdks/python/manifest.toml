@@ -4740,6 +4740,16 @@ words = ["enable", "empty", "replay", "by", "default"]
 form = "read"
 
 [[member]]
+package = "goodfetch_collie_client.connection"
+receiver = "ClientConnection"
+member = "prepare_recording"
+entry = "none"
+reason = "Reads a replay recording file or applies `TestEngine`'s empty replay default for a Product's Run start (ADR 0105)."
+only = "Internal runtime helper for Product packages (`goodfetch_foxhound`)."
+words = ["prepare", "recording"]
+form = "read"
+
+[[member]]
 package = "goodfetch_collie_client.run"
 receiver = "AsyncRun"
 member = "save_recording"

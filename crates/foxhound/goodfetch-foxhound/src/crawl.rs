@@ -21,7 +21,9 @@ use std::sync::atomic::Ordering;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
-use goodfetch_collie_client::{BoxError, ClientConnection, Error, EventStream, HandlerCall, Run};
+use goodfetch_collie_client::{
+    Answer, BoxError, ClientConnection, Error, EventStream, HandlerCall, Run,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlRequestHandled,
     CrawlStartParams, HANDLER_FAILED, HandlerFailedDetails, HandlerSkip, LABEL_DUPLICATE,
@@ -347,7 +349,7 @@ impl<'a> Crawl<'a> {
             run_id: run_id.clone(),
         };
         let declared: Arc<[String]> = self.declared().into();
-        let mut report = run.ended();
+        let mut report = run.report().no_timeout().into_future();
         let mut extra_serves = FuturesUnordered::new();
         for _ in 1..run.workers {
             let connection = run.connection.clone();
@@ -373,7 +375,7 @@ impl<'a> Crawl<'a> {
         };
         drop(loops);
         drop(extra_serves);
-        ended
+        ended.map(Answer::into_inner)
     }
 
     /// One serving loop polling `run.requests` and driving attempts until the

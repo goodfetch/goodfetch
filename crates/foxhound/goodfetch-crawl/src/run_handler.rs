@@ -67,7 +67,7 @@ use crate::crawl_run::CrawlRun;
 use crate::delivery;
 use crate::invariants::Invariants;
 use crate::labels;
-use crate::policy::domain_policy;
+use crate::policy::crawl_domain_policy;
 use crate::run_state::admission::{self, Enqueue, Link};
 use crate::run_state::{Ask, Message, Question};
 use crate::serving::{Crawls, Opened};
@@ -257,7 +257,7 @@ async fn run_handler(
         url: params.url.clone(),
         label: params.label.clone(),
     };
-    let egress = domain_policy(settings.resolved())?;
+    let egress = crawl_domain_policy(settings.resolved(), true)?;
     let init_labels = params.labels.clone();
     let init_datasets = datasets.clone();
     let init_invariants = invariants.clone();

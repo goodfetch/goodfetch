@@ -9,19 +9,28 @@
 )]
 
 use std::collections::BTreeMap;
+use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_foxhound::settings::{Settings, fetch};
+use goodfetch_foxhound::settings::{Settings, egress, fetch, politeness};
 use goodfetch_foxhound::testing::{
     AttemptEnd, HandlerInput, SavedResponse, StagedKeyValueWrite, TestEngine, TestEngineOptions,
 };
 use goodfetch_foxhound::{
-    Crawl, CrawlContext, DatasetDeclaration, ErrorCode, FetchTier, FieldLocator, FieldTransform,
-    LabelDeclaration, ListField, PageField, Schema, Seed, SkipReason, ValueField, error_code,
-    schemars,
+    ConnectOptions, Crawl, CrawlContext, DatasetDeclaration, ErrorCode, FetchTier, FieldLocator,
+    FieldTransform, Foxhound, LabelDeclaration, ListField, PageField, Recording, Schema, Seed,
+    SkipReason, ValueField, blocking, error_code, schemars,
 };
-use goodfetch_test_support::{TestEnv, real_time_runtime};
+use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::result_document::OracleOutcome;
+use goodfetch_protocol::run::Lifecycle;
+use goodfetch_test_support::{
+    ProvingGround, ReceivedRequests, TestEnv, ToolStatus, real_time_runtime,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+
+use super::catalog::{SEED as CATALOG_SEED, TASK as CATALOG_TASK, catalog, judged, products_json};
+use super::crawl::options as site_connect_options;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 struct Product {
@@ -537,5 +546,293 @@ fn test_engine_closes_connection_and_removes_temporary_home_on_close_and_drop() 
             !dropped_home.exists(),
             "temporary home should be removed on drop"
         );
+    });
+}
+
+/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+#[test]
+fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, CATALOG_SEED).unwrap();
+    let start = site.start_url(CATALOG_TASK).unwrap();
+    let recording_dir = tempfile::tempdir().unwrap();
+    let warc_path = recording_dir.path().join("catalog.warc");
+    let warc_str = warc_path.to_string_lossy().into_owned();
+
+    let (live_records, live_elapsed, live_requests) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(site_connect_options(&env, &site))
+            .await
+            .unwrap();
+        let (crawl, listing) = catalog();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .recording(Recording::record(&warc_str))
+            .settings(Settings::new().set(politeness::domain::DELAY, Duration::from_millis(300)))
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let elapsed = report
+            .report
+            .ended_at
+            .duration_since(report.report.started_at)
+            .unwrap_or_default();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+
+        let mut records = Vec::new();
+        let mut read = run.records(&products_json());
+        while let Some(record) = read.next().await {
+            records.push(record.unwrap().value);
+        }
+        foxhound.close().await.unwrap();
+        let observed = ReceivedRequests::of(&site.observations().unwrap())
+            .every()
+            .count();
+        (records, elapsed, observed)
+    });
+    assert!(live_requests > 0, "live recording must hit Proving Ground");
+    assert_eq!(
+        judged(&site, ToolStatus::Success, &live_records).outcome,
+        OracleOutcome::Verified
+    );
+
+    // Replay the whole crawl offline on TestEngine with a large Politeness delay:
+    // Proving Ground observes zero new requests, Records match identically,
+    // recording.misses is empty, and Politeness delay is bypassed.
+    let (replay_report, replay_records, replay_elapsed) = real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let (crawl, listing) = catalog();
+        let run = engine
+            .connection()
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .recording(Recording::replay(&warc_str))
+            .settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(politeness::domain::DELAY, Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let elapsed = report
+            .report
+            .ended_at
+            .duration_since(report.report.started_at)
+            .unwrap_or_default();
+
+        let mut records = Vec::new();
+        let mut read = run.records(&products_json());
+        while let Some(record) = read.next().await {
+            records.push(record.unwrap().value);
+        }
+        engine.close().await.unwrap();
+        (report, records, elapsed)
+    });
+
+    let after_requests = ReceivedRequests::of(&site.observations().unwrap())
+        .every()
+        .count();
+    assert_eq!(
+        after_requests, live_requests,
+        "Proving Ground must observe zero requests during replay"
+    );
+    assert_eq!(replay_report.report.lifecycle, Lifecycle::Finished);
+    assert_eq!(replay_records, live_records);
+    let rec = replay_report
+        .report
+        .recording
+        .as_ref()
+        .expect("recording report");
+    assert_eq!(rec.mode, "replay");
+    assert!(rec.misses.is_empty(), "expected empty misses: {rec:?}");
+    assert!(rec.responses_used >= 1, "{rec:?}");
+    assert!(rec.recorded_from.is_some(), "{rec:?}");
+    assert!(rec.recorded_to.is_some(), "{rec:?}");
+    assert!(rec.written_by.is_some(), "{rec:?}");
+    assert!(
+        replay_elapsed < live_elapsed && replay_elapsed < Duration::from_secs(2),
+        "replay ({replay_elapsed:?}) must bypass Politeness delay and beat live ({live_elapsed:?})"
+    );
+
+    // Blocking StartCrawl::recording replays the same WARC completely offline.
+    let blocking_foxhound = blocking::Foxhound::connect(
+        ConnectOptions::default()
+            .environment(env.env_os())
+            .settings(
+                Settings::new()
+                    .set(egress::OFFLINE, true)
+                    .set(fetch::TIER, fetch::Tier::Http),
+            ),
+    )
+    .unwrap();
+    let mut blocking_crawl = blocking::Crawl::new();
+    let blocking_listing = blocking_crawl.label::<()>("listing").unwrap();
+    let blocking_urls = blocking_crawl.dataset::<Value>("urls").unwrap();
+    let blocking_urls_h = blocking_urls.clone();
+    blocking_crawl
+        .handle(&blocking_listing, move |ctx: blocking::CrawlContext<()>| {
+            ctx.push(&blocking_urls_h, &json!({ "url": ctx.url() }))?;
+            Ok(())
+        })
+        .unwrap();
+    let blocking_run = blocking_foxhound
+        .start_crawl(&blocking_crawl, [Seed::new(&start, &blocking_listing, ())])
+        .recording(Recording::replay(&warc_str))
+        .send()
+        .unwrap();
+    let blocking_report = blocking_crawl.serve(&blocking_run).unwrap();
+    blocking_foxhound.close().unwrap();
+    assert_eq!(blocking_report.report.lifecycle, Lifecycle::Finished);
+    assert!(
+        blocking_report
+            .report
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.misses.is_empty() && r.responses_used >= 1)
+    );
+    let after_blocking = ReceivedRequests::of(&site.observations().unwrap())
+        .every()
+        .count();
+    assert_eq!(after_blocking, live_requests);
+}
+
+/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+#[test]
+fn test_engine_empty_default_replay_missing_url_nearest_and_old_recording_report() {
+    let env = TestEnv::new();
+    let recording_dir = tempfile::tempdir().unwrap();
+    let old_warc = recording_dir.path().join("old.warc");
+    let warc_body = concat!(
+        "WARC/1.1\r\n",
+        "WARC-Type: warcinfo\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000101>\r\n",
+        "WARC-Date: 2020-01-05T09:00:00Z\r\n",
+        "Content-Type: application/warc-fields\r\n",
+        "Content-Length: 23\r\n\r\n",
+        "software: goodfetch/0.1\r\n\r\n",
+        "WARC/1.1\r\n",
+        "WARC-Type: response\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000102>\r\n",
+        "WARC-Date: 2020-01-05T09:00:01Z\r\n",
+        "WARC-Target-URI: https://shop.test/items?id=1\r\n",
+        "Content-Type: application/http; msgtype=response\r\n",
+        "Content-Length: 53\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>\r\n\r\n",
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&old_warc, warc_body).unwrap();
+    let old_warc_str = old_warc.to_string_lossy().into_owned();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let pages = crawl.dataset::<Value>("pages").unwrap();
+        let pages_h = pages.clone();
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let pages = pages_h.clone();
+                async move {
+                    ctx.push(&pages, &json!({ "url": ctx.url() })).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        // 1. Default empty replay on TestEngine: no recording named fails any site with response_not_recorded.
+        let empty_run = engine
+            .connection()
+            .start_crawl(
+                &crawl,
+                [Seed::new("https://unreachable.test/page", &page, ())],
+            )
+            .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http))
+            .await
+            .unwrap();
+        let empty_report = crawl.serve(&empty_run).await.unwrap();
+        assert!(
+            empty_report.report.recording.as_ref().is_some_and(|r| r
+                .misses
+                .contains(&"GET https://unreachable.test/page".to_owned())),
+            "{empty_report:?}"
+        );
+        let mut empty_outcomes = Vec::new();
+        let mut stream = empty_run.outcomes();
+        while let Some(item) = stream.next().await {
+            empty_outcomes.push(item.unwrap());
+        }
+        assert_eq!(empty_outcomes.len(), 1);
+        let Ending::Failed { error: empty_err } = &empty_outcomes[0].ending else {
+            panic!("expected failed outcome, got {:?}", empty_outcomes[0]);
+        };
+        assert_eq!(empty_err.code, ErrorCode::RESPONSE_NOT_RECORDED.as_str());
+        assert_eq!(empty_err.details["method"], json!("GET"));
+        assert_eq!(
+            empty_err.details["url"],
+            json!("https://unreachable.test/page")
+        );
+
+        // 2. Old 2020 recording is reported (never failed), and missing URL with same host+path
+        //    different query fails response_not_recorded naming method, url and nearest.
+        let replay_run = engine
+            .connection()
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new("https://shop.test/items?id=1", &page, ()),
+                    Seed::new("https://shop.test/items?id=2", &page, ()),
+                ],
+            )
+            .recording(Recording::replay(&old_warc_str))
+            .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http))
+            .await
+            .unwrap();
+        let replay_report = crawl.serve(&replay_run).await.unwrap();
+        assert_eq!(replay_report.report.lifecycle, Lifecycle::Finished);
+        let rec = replay_report
+            .report
+            .recording
+            .as_ref()
+            .expect("recording report");
+        assert_eq!(rec.responses_used, 1);
+        assert_eq!(rec.written_by.as_deref(), Some("goodfetch/0.1"));
+        // 2020-01-05T09:00:01Z == 1_578_214_801s since UNIX_EPOCH (old recording reported, not failed).
+        let expected_at = UNIX_EPOCH + Duration::from_secs(1_578_214_801);
+        assert_eq!(rec.recorded_from, Some(expected_at));
+        assert_eq!(rec.recorded_to, Some(expected_at));
+        assert!(
+            rec.misses
+                .contains(&"GET https://shop.test/items?id=2".to_owned()),
+            "{rec:?}"
+        );
+
+        let mut outcomes = Vec::new();
+        let mut out_stream = replay_run.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        let ok = outcomes
+            .iter()
+            .find(|o| o.request.url == "https://shop.test/items?id=1")
+            .expect("recorded item outcome");
+        assert!(matches!(ok.ending, Ending::Succeeded { .. }), "{ok:?}");
+        let missing = outcomes
+            .iter()
+            .find(|o| o.request.url == "https://shop.test/items?id=2")
+            .expect("missing item outcome");
+        let Ending::Failed { error: err } = &missing.ending else {
+            panic!("expected failed outcome, got {missing:?}");
+        };
+        assert_eq!(err.code, ErrorCode::RESPONSE_NOT_RECORDED.as_str());
+        assert_eq!(err.details["method"], json!("GET"));
+        assert_eq!(err.details["url"], json!("https://shop.test/items?id=2"));
+        assert_eq!(
+            err.details["nearest"],
+            json!(["https://shop.test/items?id=1"])
+        );
+
+        engine.close().await.unwrap();
     });
 }

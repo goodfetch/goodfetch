@@ -11,8 +11,9 @@
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::egress::Policy;
+use goodfetch_engine::egress::{InvalidEntry, Policy};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_protocol::egress::{EGRESS_BLOCKED_DOMAINS, EVERY_HOST};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_HANDLER_CONCURRENCY, CRAWL_RETRY_ENGINE_PANICKED, CRAWL_RETRY_HANDLER_FAILED,
     CRAWL_RETRY_MAX, TIMEOUT_HANDLER,
@@ -74,6 +75,23 @@ impl CrawlPolicy {
     }
 }
 
+fn invalid_domain_policy(invalid: &InvalidEntry) -> CallError {
+    CallError::new(
+        &SETTING_INVALID,
+        format!(
+            "`{}` holds `{}`, which is no host",
+            invalid.setting, invalid.entry
+        ),
+        &SettingInvalidDetails {
+            key: invalid.setting.to_owned(),
+            layer: None,
+            reason: format!("`{}` is no host", invalid.entry),
+            limit: None,
+            fix: None,
+        },
+    )
+}
+
 /// The Run's domain policy, `egress.allowed_domains` and
 /// `egress.blocked_domains` as `resolved` holds them, which the Frontier
 /// judges every seed and enqueue by (ADRs 0017 and 0093).
@@ -82,29 +100,46 @@ impl CrawlPolicy {
 ///
 /// `setting_invalid` for an entry that is no host.
 pub(crate) fn domain_policy(resolved: &Resolved) -> Result<Policy, CallError> {
-    Policy::of(resolved).map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: None,
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
+    Policy::of(resolved).map_err(|invalid| invalid_domain_policy(&invalid))
+}
+
+/// The Run's domain policy for a crawl: when `replaying` a Response recording
+/// (ADR 0105), no request leaves the machine (every request is answered from
+/// the recording or fails `response_not_recorded`), so `egress.allowed_domains`
+/// (such as `TestEngine`'s empty allow-list) does not drop seeds or enqueues
+/// before replay can judge them; `egress.blocked_domains` and invalid host
+/// entries are still checked.
+///
+/// # Errors
+///
+/// `setting_invalid` for an entry that is no host.
+pub(crate) fn crawl_domain_policy(
+    resolved: &Resolved,
+    replaying: bool,
+) -> Result<Policy, CallError> {
+    let policy = domain_policy(resolved)?;
+    if !replaying {
+        return Ok(policy);
+    }
+    let blocked: Vec<String> = resolved
+        .value(&EGRESS_BLOCKED_DOMAINS)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    Policy::new(&[EVERY_HOST], &blocked).map_err(|invalid| invalid_domain_policy(&invalid))
 }
 
 /// The domain policy of the crawl `run_id`, resumed under `resolved`; one
 /// that cannot be read, which its start would have refused, admits no seed
 /// or enqueue, and is logged.
-pub(crate) fn resumed_domain_policy(resolved: &Resolved, run_id: &RunId) -> Policy {
-    domain_policy(resolved).unwrap_or_else(|error| {
+pub(crate) fn resumed_domain_policy(
+    resolved: &Resolved,
+    run_id: &RunId,
+    replaying: bool,
+) -> Policy {
+    crawl_domain_policy(resolved, replaying).unwrap_or_else(|error| {
         tracing::error!(error = error.message(), %run_id, "the resumed crawl's domain policy could not be read: it admits no seed or enqueue");
         Policy::new(&[] as &[&str], &[] as &[&str])
             .expect("invariant: an empty domain policy reads")

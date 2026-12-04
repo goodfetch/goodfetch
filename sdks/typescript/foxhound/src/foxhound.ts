@@ -20,6 +20,7 @@ import type {
   Money,
   RawCallOptions,
   RawParams,
+  Recording,
   Run,
   RunView,
   Schedules,
@@ -125,6 +126,8 @@ export interface StartCrawlOptions {
    * 0093).
    */
   readonly settings?: CrawlSettings | undefined;
+  /** The Response recording the crawl replays or records (ADR 0105). */
+  readonly recording?: Recording | undefined;
   /**
    * Spreads the crawl's handlers across `count` Node processes (default 1,
    * ADR 0024): `{ count, module, export? }` forks `count - 1` extra Node
@@ -411,6 +414,8 @@ export class Foxhound implements Connection {
     const settings = settingsOnWire(options.settings);
     const limits = limitList(options.limits);
     const detached = options.detached === true;
+    const prepared = await this.#connection.prepareRecording(options.recording);
+    const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
     // The start carries the project file `connect()` read (ADR 0083).
     const project = this.#connection.project();
     const params: CrawlStartParams = {
@@ -421,6 +426,8 @@ export class Foxhound implements Connection {
       ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
       ...(limits.length === 0 ? {} : { limits }),
       ...(settings === undefined ? {} : { settings }),
+      ...(prepared.recording === undefined ? {} : { recording: prepared.recording }),
+      ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
       ...(project === undefined ? {} : { project }),
       ...(detached ? { detached } : {}),
     };
@@ -432,7 +439,7 @@ export class Foxhound implements Connection {
       "crawl.start",
       () => this.#operations.crawlStart(params),
       (host, started) => {
-        const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached);
+        const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached, recordPath);
         this.#crawlRuns.set(run.id(), run);
         return run;
       },

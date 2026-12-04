@@ -3041,3 +3041,30 @@ journey = false
 not_journey = "part"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1115
+title = "As a developer, I want `startCrawl(crawl, { seeds, recording: { mode: \"replay\", path } })` on the test engine to answer every request from the recording, with an empty recording when none is named, a request it lacks failing `response_not_recorded` with method, URL and the nearest recorded URLs, and the report's `recording.misses` empty on success, so that a test that would reach the network fails saying which address (ADR 0105; P55)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1116
+title = "As a developer, I want a replay to take no Politeness slot, delay or backoff, and the report's `recording` to give `recordedFrom`, `recordedTo` and the writing engine, age reported and never a failure, a refresh being a reviewed `record` Run, so that tests are fast and a stale recording is visible (ADRs 0086, 0105; K07)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1117
+title = "As a developer, I want a test engine to have no Model provider unless I register one, a model call failing `model_not_configured`, `settings: { plan: { frozen: true } }` to fail a missing step with `plan_step_missing`, and the Scripted model's `scriptedExtraction(data)` to answer an extraction, so that no test calls a real model (ADRs 0091, 0105; P03)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"

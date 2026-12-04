@@ -336,6 +336,12 @@ class ClientConnection:
         """Marks this Connection as belonging to a `TestEngine` (ADR 0105)."""
         self._default_empty_replay = True
 
+    async def prepare_recording(
+        self, recording: Recording | None
+    ) -> tuple[Recording | None, str | None]:
+        """Reads a replay recording's bytes or applies `TestEngine`'s empty default."""
+        return await _prepare_recording(recording, self._default_empty_replay)
+
     @classmethod
     async def open(
         cls,

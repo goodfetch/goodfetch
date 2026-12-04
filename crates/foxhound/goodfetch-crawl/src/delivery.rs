@@ -1852,7 +1852,11 @@ pub(crate) async fn resume(
             parts
         }
     };
-    let egress = resumed_domain_policy(settings.resolved(), browser.identity.id());
+    let replaying = context
+        .engine()
+        .recordings()
+        .is_replaying(browser.identity.id());
+    let egress = resumed_domain_policy(settings.resolved(), browser.identity.id(), replaying);
     let invariants = invariants.with_partition_router(crawls.router(browser.identity.id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     let code_free = CodeFree::of(code_free, &crawls, &tiers, &browser.identity);

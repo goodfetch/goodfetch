@@ -7,6 +7,7 @@ import { access, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   Crawl,
+  Foxhound,
   LabelUnhandledError,
   LabelUnknownError,
   PayloadInvalidError,
@@ -14,10 +15,19 @@ import {
   SettingInvalidError,
   ClosedError,
   seed,
+  type CrawlRequestOutcome,
+  type CrawlSettings,
+  type DatasetRecord,
 } from "@goodfetch/foxhound";
 import { fromWire } from "@goodfetch/collie-client/runtime";
 import { TestEngine, type AttemptEnd } from "@goodfetch/foxhound/testing";
-import { failure, test } from "@goodfetch/test-support";
+import {
+  failure,
+  judgeTask,
+  provingGroundObservations,
+  taskStartUrl,
+  test,
+} from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 import { z } from "zod";
 import { foxhoundWire } from "../src/generated/wire.ts";
@@ -286,3 +296,195 @@ describe("Foxhound testing kit (TestEngine and runHandler)", { tags: ["hermetic"
     },
   );
 });
+
+describe(
+  "Foxhound testing kit (whole-crawl Response recording replay)",
+  { tags: ["hermetic"] },
+  () => {
+    test.override("product", "foxhound");
+    test.override("provingGroundSeed", 1467);
+    test.override("withBrowser", false);
+
+    test(
+      "replays a recorded Proving Ground catalog crawl offline with zero requests, identical Records, empty misses and no Politeness delay",
+      { tags: ["attached", "story:11-1115", "story:11-1116"] },
+      async ({ env, testEnv, provingGround }) => {
+        const start = await taskStartUrl(provingGround, "catalog/1");
+        const warcPath = join(testEnv.home, "catalog.warc");
+        const resolve: Record<string, readonly string[]> = {};
+        for (const [host, address] of Object.entries(provingGround.resolve)) {
+          resolve[host] = [address];
+        }
+        const liveSettings: CrawlSettings = {
+          fetch: { tier: "http" },
+          network: { resolve },
+          egress: { privateRanges: Object.keys(resolve) },
+          crawl: { handler: { concurrency: 1 } },
+          politeness: { domain: { delay: 300 } },
+        };
+
+        const liveRecords: object[] = [];
+        let liveElapsedMs = 0;
+        {
+          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
+          await using foxhound = await Foxhound.connect({ env });
+          const liveStart = performance.now();
+          const run = await foxhound.startCrawl(catalog, {
+            seeds: [seed(start, listing)],
+            recording: { mode: "record", path: warcPath },
+            settings: liveSettings,
+          });
+          const report = await run.finish();
+          liveElapsedMs = performance.now() - liveStart;
+          expect(report.lifecycle).toBe("finished");
+          for await (const record of run.records(products)) {
+            liveRecords.push((record as DatasetRecord<object>).value);
+          }
+        }
+        const liveObs = (await provingGroundObservations(provingGround)).requests.length;
+        expect(liveObs).toBeGreaterThan(0);
+        expect(
+          (await judgeTask(provingGround, { task: "catalog/1", records: liveRecords })).outcome,
+        ).toBe("verified");
+
+        await using engine = await TestEngine.start({ env });
+        const replayStart = performance.now();
+        const replayRun = await engine.connection.startCrawl(catalog, {
+          seeds: [seed(start, listing)],
+          recording: { mode: "replay", path: warcPath },
+          settings: {
+            fetch: { tier: "http" },
+            crawl: { handler: { concurrency: 1 } },
+            politeness: { domain: { delay: 2000 } },
+          },
+        });
+        const replayReport = await replayRun.finish();
+        const replayElapsedMs = performance.now() - replayStart;
+        const replayRecords: object[] = [];
+        for await (const record of replayRun.records(products)) {
+          replayRecords.push((record as DatasetRecord<object>).value);
+        }
+
+        const afterObs = (await provingGroundObservations(provingGround)).requests.length;
+        expect(afterObs).toBe(liveObs);
+        expect(replayReport.lifecycle).toBe("finished");
+        expect(replayRecords).toEqual(liveRecords);
+        expect(replayReport.recording).toMatchObject({
+          mode: "replay",
+        });
+        expect(replayReport.recording?.misses ?? []).toEqual([]);
+        expect(replayReport.recording?.responsesUsed ?? 0).toBeGreaterThanOrEqual(1);
+        expect(replayReport.recording?.recordedFrom).toBeInstanceOf(Date);
+        expect(replayReport.recording?.recordedTo).toBeInstanceOf(Date);
+        expect(replayReport.recording?.writtenBy).toBeTruthy();
+        expect(replayElapsedMs).toBeLessThan(liveElapsedMs);
+        expect(replayElapsedMs).toBeLessThan(2000);
+      },
+    );
+
+    test(
+      "defaults to empty replay on TestEngine, reports missing URL nearest match and old recording metadata without failing",
+      { tags: ["attached", "story:11-1115", "story:11-1116"] },
+      async ({ env, testEnv }) => {
+        const oldWarc = join(testEnv.home, "old.warc");
+        await writeFile(
+          oldWarc,
+          [
+            "WARC/1.1",
+            "WARC-Type: warcinfo",
+            "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000201>",
+            "WARC-Date: 2020-01-05T09:00:00Z",
+            "Content-Type: application/warc-fields",
+            "Content-Length: 23",
+            "",
+            "software: goodfetch/0.1",
+            "",
+            "WARC/1.1",
+            "WARC-Type: response",
+            "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000202>",
+            "WARC-Date: 2020-01-05T09:00:01Z",
+            "WARC-Target-URI: https://shop.test/items?id=1",
+            "Content-Type: application/http; msgtype=response",
+            "Content-Length: 53",
+            "",
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/html",
+            "",
+            "<p>ok</p>",
+            "",
+            "",
+          ].join("\r\n"),
+        );
+
+        const crawl = new Crawl();
+        const page = crawl.label("page");
+        const pages = crawl.dataset("pages");
+        crawl.handle(page, async (ctx) => {
+          await ctx.push(pages, { url: ctx.request.url });
+        });
+
+        await using engine = await TestEngine.start({ env });
+
+        // 1. Default empty replay on TestEngine fails any site with response_not_recorded.
+        const emptyRun = await engine.connection.startCrawl(crawl, {
+          seeds: [seed("https://unreachable.test/page", page)],
+          settings: { fetch: { tier: "http" } },
+        });
+        const emptyReport = await emptyRun.finish();
+        expect(emptyReport.recording?.misses).toContain("GET https://unreachable.test/page");
+        const emptyOutcomes: CrawlRequestOutcome[] = [];
+        for await (const outcome of emptyRun.outcomes()) emptyOutcomes.push(outcome);
+        expect(emptyOutcomes).toHaveLength(1);
+        expect(emptyOutcomes[0]).toMatchObject({
+          kind: "failed",
+          error: {
+            code: "response_not_recorded",
+            details: { method: "GET", url: "https://unreachable.test/page" },
+          },
+        });
+
+        // 2. Old 2020 recording is reported (never failed), and same-host+path query diff
+        //    fails response_not_recorded with method, url, and nearest.
+        const replayRun = await engine.connection.startCrawl(crawl, {
+          seeds: [
+            seed("https://shop.test/items?id=1", page),
+            seed("https://shop.test/items?id=2", page),
+          ],
+          recording: { mode: "replay", path: oldWarc },
+          settings: { fetch: { tier: "http" } },
+        });
+        const replayReport = await replayRun.finish();
+        expect(replayReport.lifecycle).toBe("finished");
+        expect(replayReport.recording).toMatchObject({
+          mode: "replay",
+          responsesUsed: 1,
+          writtenBy: "goodfetch/0.1",
+        });
+        expect(replayReport.recording?.recordedFrom?.toISOString()).toBe(
+          "2020-01-05T09:00:01.000Z",
+        );
+        expect(replayReport.recording?.recordedTo?.toISOString()).toBe("2020-01-05T09:00:01.000Z");
+        expect(replayReport.recording?.misses).toContain("GET https://shop.test/items?id=2");
+
+        const outcomes: CrawlRequestOutcome[] = [];
+        for await (const outcome of replayRun.outcomes()) outcomes.push(outcome);
+        expect(outcomes.find((o) => o.request.url === "https://shop.test/items?id=1")?.kind).toBe(
+          "succeeded",
+        );
+        expect(
+          outcomes.find((o) => o.request.url === "https://shop.test/items?id=2"),
+        ).toMatchObject({
+          kind: "failed",
+          error: {
+            code: "response_not_recorded",
+            details: {
+              method: "GET",
+              url: "https://shop.test/items?id=2",
+              nearest: ["https://shop.test/items?id=1"],
+            },
+          },
+        });
+      },
+    );
+  },
+);

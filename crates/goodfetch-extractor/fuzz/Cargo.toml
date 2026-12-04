@@ -10,14 +10,14 @@ name = "goodfetch-extractor-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
+workspace = "../../../fuzz"
 
 [package.metadata]
 cargo-fuzz = true
 
-[workspace]
-
 [dependencies]
 goodfetch-extractor = { path = ".." }
+goodfetch-fuzz-union = { path = "../../../fuzz/union" }
 libfuzzer-sys = "0.4.10"
 
 [[bin]]
@@ -33,12 +33,3 @@ path = "fuzz_targets/stream_differential.rs"
 test = false
 doc = false
 bench = false
-
-# Goodfetch's forks of `dom_smoothie`, `rs-trafilatura` and the two crates
-# rs-trafilatura reads trees with, as the workspace's `[patch.crates-io]`
-# carries them.
-[patch.crates-io]
-dom_smoothie = { path = "../../../vendor/dom_smoothie" }
-html-cleaning = { path = "../../../vendor/html-cleaning" }
-quick_html2md = { path = "../../../vendor/quick_html2md" }
-rs-trafilatura = { path = "../../../vendor/rs-trafilatura" }

@@ -341,7 +341,13 @@ async fn verify_last_five_kinds<
 /// Covers: plugin-kind:browser, plugin-kind:challenge, plugin-kind:code,
 /// plugin-kind:decision, plugin-kind:extract, plugin-kind:model,
 /// plugin-kind:notification, plugin-kind:proxy, plugin-kind:search,
-/// plugin-kind:secret
+/// plugin-kind:secret, error:browser_backend_unavailable,
+/// error:browser_handler_failed, error:challenge_handler_failed,
+/// error:challenge_solver_unavailable, error:code_handler_failed,
+/// error:code_source_unavailable, error:decision_handler_failed,
+/// error:decision_provider_unavailable, error:model_handler_failed,
+/// error:search_handler_failed, error:search_provider_unavailable,
+/// error:secret_handler_failed
 #[test]
 fn every_collie_plugin_kind_stream_enforces_single_reader_drop_unavailable_and_fail_box_error() {
     let (network, mut lines, mut writer) = scripted();

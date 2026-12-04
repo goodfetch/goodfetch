@@ -324,7 +324,7 @@ fn the_http_listener_port_default_follows_the_product_version(
 /// refused from code with `setting_not_applicable`, naming both the user
 /// configuration and Operator policy files (ADRs 0017, 0027, 0028, 0067, 0098).
 ///
-/// Covers: story:11-258, story:11-221, setting:mcp.oauth.issuer, setting:mcp.oauth.audience, error:setting_not_applicable
+/// Covers: story:11-258, story:11-221, setting:http_listener.address, setting:mcp.oauth.issuer, setting:mcp.oauth.audience, error:setting_not_applicable
 #[rstest]
 #[case::enabled("http_listener.enabled", serde_json::json!(true))]
 #[case::address("http_listener.address", serde_json::json!("127.0.0.1"))]

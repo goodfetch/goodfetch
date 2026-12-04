@@ -511,7 +511,7 @@ fn block_on_without_executor<F: std::future::Future>(future: F) -> F::Output {
 /// - a call dropped unanswered fails `page.formats` with `extractor_unavailable` (retryable);
 /// - dropping the stream mid-Run holds no call open (subsequent call fails promptly with `extractor_unavailable`).
 ///
-/// Covers: story:7-74, error:setting_invalid, error:extractor_unavailable
+/// Covers: story:7-74, setting:browser.backend, setting:challenge.solver, setting:search.provider, error:setting_invalid, error:extractor_unavailable
 #[test]
 fn rust_extractor_requests_event_stream_and_drop_unavailable() {
     let env = TestEnv::new();
@@ -609,7 +609,7 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
 /// `extract_requests`, running, and closing all complete on a bare
 /// `std::thread` with no Tokio runtime entered (the executor-free check).
 ///
-/// Covers: story:7-74
+/// Covers: story:7-74, setting:browser.backend, setting:challenge.solver, setting:search.provider
 #[test]
 fn rust_handler_event_stream_is_executor_free() {
     let env = TestEnv::new();

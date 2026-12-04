@@ -400,7 +400,7 @@ async fn wait_for_cached_limits(node: &GroupNode, expected: usize) {
 /// statements (`E3`), while taking a Slice costs 1 SQLite transaction on the
 /// Lead Daemon.
 ///
-/// Covers: story:3-112, story:3-115
+/// Covers: story:3-112, story:3-115, event:group.lead_reachability_changed
 #[test]
 fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
     let runtime = real_time_runtime();
@@ -598,7 +598,7 @@ fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
 /// - the last pushed Operator policy still applies;
 /// - `group.lead_reachability_changed` is published on transitions.
 ///
-/// Covers: story:3-112, story:3-115
+/// Covers: story:3-112, story:3-115, event:group.lead_reachability_changed
 #[test]
 fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
     let runtime = real_time_runtime();

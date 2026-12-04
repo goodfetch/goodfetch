@@ -274,8 +274,7 @@ fn plugin_add_shows_everything_granted_before_writing_the_approval(
 /// results from the cached Plugin index, and `plugin index import --json` is
 /// refused with `person_required` (exit 4) naming `plugin index import`.
 ///
-/// Covers: story:7-1, story:7-9, command:plugin.search
-// Covers: operation:plugin.index_import
+/// Covers: story:7-1, story:7-9, command:plugin.search, command:plugin.index.import
 #[test]
 fn plugin_search_lists_index_and_index_import_requires_a_person() {
     let env = TestEnv::new();
@@ -580,7 +579,7 @@ fn plugin_update_prints_digest_signer_and_diff_once_in_pty(
 /// refused with `person_required` and exit `4`, its `fix` naming `plugin
 /// update`, before any engine call.
 ///
-/// Covers: story:7-11, story:7-12, operation:plugin.update
+/// Covers: story:7-11, story:7-12, command:plugin.update
 #[test]
 fn plugin_update_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();

@@ -189,7 +189,7 @@ fn test_manifest(name: &str) -> PluginManifest {
 /// `plugin_index_stale` and leaves the stored index and last-seen version
 /// untouched.
 ///
-/// Covers: story:7-8, story:7-115
+/// Covers: story:7-8, story:7-115, error:plugin_index_stale
 #[test]
 fn index_refuses_bad_signature_untrusted_signer_stale_version_and_expired() {
     let env = TestEnv::new();
@@ -390,7 +390,7 @@ fn spawn_hello_peer(owner: &TaskOwner, mut peer: InMemoryPeer) {
 /// starts with `plugin_revoked`, and records `plugin_revoked` in the Audit
 /// log.
 ///
-/// Covers: story:7-8
+/// Covers: story:7-8, error:plugin_revoked
 #[test]
 fn revoked_digest_stops_running_instance_refuses_start_and_audits() {
     let env = TestEnv::new();

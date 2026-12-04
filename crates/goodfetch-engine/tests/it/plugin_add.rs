@@ -67,7 +67,7 @@ fn pins(path: &Path) -> PluginLockfile {
 /// lockfile it makes, its folder with it; adding it again answers the same
 /// without a pull.
 ///
-/// Covers: story:7-5
+/// Covers: story:7-5, error:plugin_installed
 #[test]
 fn a_plugin_added_is_installed_and_pinned_and_a_repeat_pulls_nothing() {
     let env = TestEnv::new();
@@ -119,7 +119,7 @@ fn a_plugin_added_is_installed_and_pinned_and_a_repeat_pulls_nothing() {
 /// `plugin_digest_mismatch` before anything is pulled, and the lockfile
 /// and the store stay as they were.
 ///
-/// Covers: story:7-81
+/// Covers: story:7-81, error:plugin_digest_mismatch, format:plugin-lockfile
 #[test]
 fn a_lockfile_pinning_another_digest_refuses_the_add_before_any_pull() {
     let env = TestEnv::new();
@@ -159,7 +159,7 @@ fn a_lockfile_pinning_another_digest_refuses_the_add_before_any_pull() {
 /// with `plugin_installed`, without a pull, and that lockfile is not
 /// written.
 ///
-/// Covers: story:7-5
+/// Covers: story:7-5, error:plugin_installed
 #[test]
 fn a_plugin_installed_that_the_lockfile_does_not_pin_is_refused() {
     let env = TestEnv::new();

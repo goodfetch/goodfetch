@@ -302,7 +302,7 @@ async fn run_add_checked(
 /// Operator policy digest override, returns its verified signer identity,
 /// and records the signer identity in `goodfetch-plugins.lock`.
 ///
-/// Covers: story:7-7
+/// Covers: story:7-7, error:plugin_attestation_invalid
 #[test]
 fn toy_plugin_with_matching_attestation_installs_and_records_signer_in_lockfile() {
     let env = TestEnv::new();
@@ -356,7 +356,7 @@ fn toy_plugin_with_matching_attestation_installs_and_records_signer_in_lockfile(
 /// with `plugin_attestation_invalid` (leaving the store and lockfile
 /// untouched), unless Operator policy allows its exact digest.
 ///
-/// Covers: story:7-7
+/// Covers: story:7-7, error:plugin_attestation_invalid
 #[test]
 fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_digest() {
     let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
@@ -465,7 +465,7 @@ fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_
 /// (`missing`) even when Operator policy allows a different digest, and
 /// installs once Operator policy allows its exact digest.
 ///
-/// Covers: story:7-7
+/// Covers: story:7-7, error:plugin_attestation_invalid
 #[test]
 fn unattested_plugin_refused_unless_operator_policy_allows_exact_digest() {
     let (_, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
@@ -540,7 +540,7 @@ fn unattested_plugin_refused_unless_operator_policy_allows_exact_digest() {
 /// given with an exact digest; an exact bare index name resolves from the
 /// index and installs with its signer recorded.
 ///
-/// Covers: story:7-6
+/// Covers: story:7-6, error:plugin_name_ambiguous
 #[test]
 fn one_letter_look_alike_refused_without_exact_digest_and_installs_with_one() {
     let env = TestEnv::new();

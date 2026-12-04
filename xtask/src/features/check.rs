@@ -6,11 +6,11 @@
 //! needs. A file that breaks its schema fails it too.
 //!
 //! The Quick suite runs it without the runners' listings, which start
-//! processes: it then reads Rust's, the Journeys' and the conformance
-//! cases' declarations, and only notes a generated Feature none of them
-//! declares, since a Vitest, Playwright or pytest test may. The Pre-merge
-//! suite runs it with the listings (`just features-tests`), where such a
-//! Feature fails it.
+//! processes: it reads Rust's, the Journeys' and the conformance cases'
+//! declarations, plus an in-process static scan of TypeScript (Vitest tags,
+//! Playwright `covers` annotations) and Python (`pytest.mark.covers`) test
+//! files, so a generated Feature with zero declarations across all three
+//! languages fails immediately instead of waiting for `just features-tests`.
 //!
 //! The inventory's staleness is `xtask codegen --check`'s, which regenerates
 //! it. A matrix row without a milestone is not checked yet: no ticket has
@@ -21,6 +21,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use super::client_scan;
 use super::files::{
     self, AreasFile, ExceptionsFile, Feature, Inventory, Kind, RowsFile, Status, StoryFile,
     Unreadable,
@@ -79,10 +80,15 @@ pub(crate) fn check(
         .map(|feature| (feature.id.as_str(), feature))
         .collect();
     declared(&features, declarations, &mut findings);
-    let tested: BTreeSet<&str> = declarations
+    let static_client_features = match read {
+        Declarations::All => BTreeSet::new(),
+        Declarations::WithoutListings => client_scan::features(root)?,
+    };
+    let mut tested: BTreeSet<&str> = declarations
         .iter()
         .map(|declaration| declaration.feature.as_str())
         .collect();
+    tested.extend(static_client_features.iter().map(String::as_str));
     let excepted = exceptions
         .as_ref()
         .map(|file| excepted(file, &features, &tested, &mut findings))
@@ -96,14 +102,11 @@ pub(crate) fn check(
         &mut untested,
         &mut findings,
     );
-    let notes = match read {
-        Declarations::All => {
-            findings.append(&mut untested);
-            Vec::new()
-        }
-        Declarations::WithoutListings => untested,
-    };
-    Ok(Verdict { findings, notes })
+    findings.append(&mut untested);
+    Ok(Verdict {
+        findings,
+        notes: Vec::new(),
+    })
 }
 
 /// A file's value, or a `schema` finding when it breaks its schema.

@@ -743,7 +743,7 @@ fn run_export_refuses_a_path_it_cannot_write_whole(
 /// layer that set it, the built-in default, user configuration or a flag,
 /// before any crawl starts, in either mode.
 ///
-/// Covers: story:11-1132, command:config.explain
+/// Covers: story:11-1132, command:config.explain, setting:politeness.ip.concurrency
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]

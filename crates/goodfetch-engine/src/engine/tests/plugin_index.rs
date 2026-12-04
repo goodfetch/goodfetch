@@ -110,7 +110,7 @@ fn hello_msg(surface: &str) -> Value {
 /// badly signed or expired indexes with `plugin_index_stale`, and refuses a
 /// non-person surface with `person_required`.
 ///
-/// Covers: story:7-9
+/// Covers: story:7-9, operation:plugin.index_import
 #[test]
 fn plugin_index_import_accepts_fresh_refuses_stale_or_bad_signature_and_is_audited() {
     let env = TestEnv::new();
@@ -222,7 +222,7 @@ fn plugin_index_import_accepts_fresh_refuses_stale_or_bad_signature_and_is_audit
 /// kinds, signer identity and conformance results from the imported index,
 /// supporting optional `query` and `kind` filters.
 ///
-/// Covers: story:7-1
+/// Covers: story:7-1, operation:plugin.search
 #[test]
 fn plugin_search_lists_kinds_signer_and_conformance_results_on_every_surface() {
     let env = TestEnv::new();

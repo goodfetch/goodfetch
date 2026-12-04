@@ -12,6 +12,7 @@
 mod adapter;
 mod audit;
 mod check;
+mod client_scan;
 mod command;
 mod contract;
 mod covers;

@@ -778,7 +778,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
 /// Frontier nothing: pending pages on the Label are not merged on the
 /// discarded lesson (issue 1775).
 ///
-/// Covers: story:6-216, setting:fetch.tier
+/// Covers: story:6-216, setting:fetch.tier, setting:run_state.batch.per_attempt
 #[test]
 fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     let env = TestEnv::new();

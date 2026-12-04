@@ -187,6 +187,11 @@ case $command in
       crate_tag=$(basename "$PWD")
       : >"$target_dir/release/deps/libgoodfetch_engine-$crate_tag.rlib"
     fi
+    if [ -f "{emit_engine_rlib_fixed}" ] && [ -n "$target_dir" ]; then
+      mkdir -p "$target_dir/release/deps"
+      fixed_tag=$(cat "{emit_engine_rlib_fixed}")
+      : >"$target_dir/release/deps/libgoodfetch_engine-$fixed_tag.rlib"
+    fi
     ;;
   run)
     mkdir -p "$corpus"
@@ -202,7 +207,8 @@ case $command in
       trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{stopped}"; echo $held >"{stopped}-$target"; exit 143' TERM
       echo $$ >"{held}"
       echo $$ >"{held}-$target"
-      while [ -f "{hold}" ]; do sleep 0.02; done
+      ticks=0
+      while [ -f "{hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
     fi
     if [ -f "{crashing}" ] && grep -qxF "$target" "{crashing}"; then
       mkdir -p "$artifacts"
@@ -211,10 +217,16 @@ case $command in
     fi
     ;;
   cmin)
-    if [ -f "{cmin_holding}" ] && grep -qxF "$target" "{cmin_holding}"; then
+    if [ -f "{cmin_ignore_term}" ] && grep -qxF "$target" "{cmin_ignore_term}"; then
+      trap '' TERM
+      echo $$ >"{cmin_held}-$target"
+      ticks=0
+      while [ -f "{cmin_hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
+    elif [ -f "{cmin_holding}" ] && grep -qxF "$target" "{cmin_holding}"; then
       trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{cmin_stopped}-$target"; exit 143' TERM
       echo $$ >"{cmin_held}-$target"
-      while [ -f "{cmin_hold}" ]; do sleep 0.02; done
+      ticks=0
+      while [ -f "{cmin_hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
     fi
     ;;
   tmin) printf '{shrunk}' >"$exact" ;;
@@ -223,10 +235,12 @@ esac
         calls = folder.join("calls").display(),
         failing_build = folder.join("failing-build").display(),
         emit_engine_rlibs = folder.join("emit-engine-rlibs").display(),
+        emit_engine_rlib_fixed = folder.join("emit-engine-rlib-fixed").display(),
         slow_unit = folder.join("slow-unit").display(),
         holding = folder.join("holding").display(),
         held = folder.join("held").display(),
         hold = folder.join("hold").display(),
+        cmin_ignore_term = folder.join("cmin-ignore-term").display(),
         cmin_holding = folder.join("cmin-holding").display(),
         cmin_held = folder.join("cmin-held").display(),
         cmin_hold = folder.join("cmin-hold").display(),
@@ -257,7 +271,8 @@ case $command in
   "issue create")
     if [ -f "{folder}/gh-hold" ]; then
       echo $$ >"{folder}/gh-held"
-      while [ -f "{folder}/gh-hold" ]; do sleep 0.02; done
+      ticks=0
+      while [ -f "{folder}/gh-hold" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
     fi
     n=$(( $(cat "{count}" 2>/dev/null || echo 0) + 1 ))
     echo $n >"{count}"
@@ -322,8 +337,13 @@ impl Night {
 /// `GOODFETCH_FUZZ_USER`), and its home is the workspace's `home/`.
 fn job(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &str)]) -> Command {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/fuzz-nightly.sh");
-    let mut command = workspace.command(script);
+    let mut command = workspace.command("perl");
     command
+        .args([
+            "-e",
+            "$SIG{$_} = \"DEFAULT\" for qw(HUP INT TERM); exec { $ARGV[0] } @ARGV or die $!;",
+        ])
+        .arg(script)
         .arg("origin/main")
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("HOME", workspace.path().join("home"))
@@ -907,24 +927,124 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     );
 }
 
+fn assert_setfacl_acl_boundaries(setfacl_calls: &[&str], logs_prefix: &str, home_str: &str) {
+    let x_call = setfacl_calls
+        .iter()
+        .find(|call| call.contains("u:goodfetch-fuzz:x"))
+        .unwrap_or_else(|| panic!("expected :x setfacl call, got: {setfacl_calls:?}"));
+    let x_targets: Vec<&str> = x_call.split_whitespace().skip(3).collect();
+    assert!(
+        x_targets.iter().any(|p| p.ends_with("/target/fuzz")),
+        "expected target/fuzz in :x setfacl targets: {x_targets:?}"
+    );
+    assert!(
+        x_targets.iter().any(|p| p.ends_with("/target/fuzz/shared")),
+        "expected target/fuzz/shared in :x setfacl targets: {x_targets:?}"
+    );
+
+    let k_call = setfacl_calls
+        .iter()
+        .find(|call| call.starts_with("setfacl -k "))
+        .unwrap_or_else(|| panic!("expected setfacl -k call, got: {setfacl_calls:?}"));
+    let k_targets: Vec<&str> = k_call.split_whitespace().skip(2).collect();
+    assert!(
+        k_targets.iter().any(|p| p.ends_with("/target/fuzz"))
+            && k_targets.iter().any(|p| p.ends_with("/target/fuzz/shared")),
+        "expected setfacl -k on target/fuzz and target/fuzz/shared: {k_targets:?}"
+    );
+    assert!(
+        setfacl_calls
+            .iter()
+            .any(|c| c.starts_with("setfacl -b ") && c.contains("/target/fuzz/state")),
+        "expected setfacl -b on target/fuzz/state: {setfacl_calls:?}"
+    );
+    assert!(
+        setfacl_calls
+            .iter()
+            .any(|c| c.starts_with("setfacl -b ") && c.contains("/.cmin-done-")),
+        "expected setfacl -b on $logs/.cmin-done-<day>: {setfacl_calls:?}"
+    );
+
+    let rwx_call = setfacl_calls
+        .iter()
+        .find(|call| call.contains("u:goodfetch-fuzz:rwx,d:u:goodfetch-fuzz:rwx"))
+        .unwrap_or_else(|| panic!("expected rwx setfacl call, got: {setfacl_calls:?}"));
+    let rwx_targets: Vec<&str> = rwx_call.split_whitespace().skip(3).collect();
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|p| p.starts_with(logs_prefix) && p.ends_with("/home")),
+        "expected $night/home in setfacl rwx targets: {rwx_targets:?}"
+    );
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|p| p.starts_with(logs_prefix) && p.ends_with("/tmp")),
+        "expected $night/tmp in setfacl rwx targets: {rwx_targets:?}"
+    );
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|p| p.contains("/target/fuzz/shared/")),
+        "expected keyed $shared_target_dir in setfacl rwx targets: {rwx_targets:?}"
+    );
+    for forbidden in ["/target/fuzz", "/target/fuzz/shared", "crates/c/fuzz"] {
+        assert!(
+            !rwx_targets.iter().any(|p| p.ends_with(forbidden)),
+            "forbidden path {forbidden} must not be in setfacl rwx targets: {rwx_targets:?}"
+        );
+    }
+    assert!(
+        !rwx_targets.contains(&"fuzz"),
+        "virtual workspace fuzz/ must not be in setfacl rwx targets: {rwx_targets:?}"
+    );
+
+    for call in setfacl_calls {
+        for arg in call.split_whitespace().skip(2) {
+            assert!(
+                arg != home_str && !arg.starts_with(&format!("{home_str}/")),
+                "setfacl must never be invoked on $HOME: {call}"
+            );
+            assert!(
+                !arg.contains("hosts.yml") && !arg.contains(".env"),
+                "setfacl must never be invoked on credential files: {call}"
+            );
+        }
+    }
+}
+
 #[test]
 fn fuzz_nightly_grants_acl_on_night_home_and_tmp() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let workspace = fuzz_repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "fuzz/Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"../crates/a/fuzz\"]\n",
+    );
+    workspace.git(&["add", "fuzz/Cargo.toml"]);
+    workspace.git(&[
+        "commit",
+        "--quiet",
+        "--message",
+        "Add virtual fuzz workspace",
+    ]);
+    workspace.git(&["switch", "--quiet", "change"]);
     let stand_in = stand_ins(&workspace);
 
     let home = workspace.path().join("home");
     let gh_config = home.join(".config/gh");
     std::fs::create_dir_all(&gh_config).unwrap();
-    let hosts_yml = gh_config.join("hosts.yml");
-    std::fs::write(&hosts_yml, "github.com:\n  oauth_token: test-fixture\n").unwrap();
-    let env_file = workspace.path().join(".env");
-    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+    std::fs::write(
+        gh_config.join("hosts.yml"),
+        "github.com:\n  oauth_token: test-fixture\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join(".env"), "SECRET=1\n").unwrap();
 
     let setfacl = format!(
-        r#"#!/bin/sh
-echo "setfacl $*" >>"{calls}"
-exit 0
-"#,
+        "#!/bin/sh\necho \"setfacl $*\" >>\"{calls}\"\nexit 0\n",
         calls = stand_in.join("calls").display(),
     );
     write_executable(&stand_in.join("setfacl"), &setfacl);
@@ -938,7 +1058,6 @@ exit 0
     .output()
     .unwrap();
     let night = night_ended(&workspace, &stand_in, output.status.code());
-
     assert_eq!(night.code, Some(0), "{}", night.log);
 
     let setfacl_calls = night.calls_of("setfacl ");
@@ -947,54 +1066,92 @@ exit 0
         "expected setfacl invocations under GOODFETCH_FUZZ_USER=goodfetch-fuzz; calls: {:?}",
         night.calls
     );
-
     let logs_dir = workspace.path().join("logs");
     let logs_prefix = format!("{}/", logs_dir.display());
-    let home_str = home.display().to_string();
+    assert_setfacl_acl_boundaries(&setfacl_calls, &logs_prefix, &home.display().to_string());
 
-    let rwx_call = setfacl_calls
-        .iter()
-        .find(|call| call.contains("u:goodfetch-fuzz:rwx,d:u:goodfetch-fuzz:rwx"))
-        .unwrap_or_else(|| panic!("expected rwx setfacl call, got: {setfacl_calls:?}"));
-    let rwx_targets: Vec<&str> = rwx_call.split_whitespace().skip(3).collect();
+    let state_dir = workspace
+        .path()
+        .join(".claude/worktrees/fuzz-nightly/target/fuzz/state");
+    let mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode,
+        0o700,
+        "expected 0700 on {}, got {mode:o}",
+        state_dir.display()
+    );
+    let lingering_cmin_done = std::fs::read_dir(&logs_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(".cmin-done-"));
+    assert!(
+        !lingering_cmin_done,
+        "expected .cmin-done-<day> to be cleaned on EXIT"
+    );
+}
 
-    assert!(
-        rwx_targets
-            .iter()
-            .any(|path| path.starts_with(&logs_prefix) && path.ends_with("/home")),
-        "expected $night/home in setfacl rwx targets: {rwx_targets:?}"
-    );
-    assert!(
-        rwx_targets
-            .iter()
-            .any(|path| path.starts_with(&logs_prefix) && path.ends_with("/tmp")),
-        "expected $night/tmp in setfacl rwx targets: {rwx_targets:?}"
-    );
-    assert!(
-        rwx_targets
-            .iter()
-            .any(|path| path.ends_with("/target/fuzz/shared")),
-        "expected $shared_target_root in setfacl rwx targets: {rwx_targets:?}"
-    );
-    assert!(
-        rwx_targets
-            .iter()
-            .any(|path| path.contains("/target/fuzz/shared/")),
-        "expected keyed $shared_target_dir in setfacl rwx targets: {rwx_targets:?}"
-    );
+/// `#2564`: a symlink planted at `target/fuzz/shared` or `target/fuzz/state`
+/// must fail closed before `find`, `mkdir`, `setfacl`, or `cargo` runs.
+#[rstest::rstest]
+#[case::shared("target/fuzz/shared")]
+#[case::state("target/fuzz/state")]
+fn symlink_at_fuzz_work_paths_fails_closed_before_setfacl(#[case] rel_symlink: &str) {
+    use std::os::unix::fs::symlink;
 
-    for call in &setfacl_calls {
-        for arg in call.split_whitespace().skip(3) {
-            assert!(
-                arg != home_str && !arg.starts_with(&format!("{home_str}/")),
-                "setfacl must never be invoked on $HOME: {call}"
-            );
-            assert!(
-                !arg.contains("hosts.yml") && !arg.contains(".env"),
-                "setfacl must never be invoked on credential files: {call}"
-            );
-        }
-    }
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let setfacl = format!(
+        "#!/bin/sh\necho \"setfacl $*\" >>\"{calls}\"\nexit 0\n",
+        calls = stand_in.join("calls").display(),
+    );
+    write_executable(&stand_in.join("setfacl"), &setfacl);
+    write_isolated_sudo(&stand_in);
+
+    // Prime the worktree once, then replace `rel_symlink` with a symlink to a victim dir.
+    let prime = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_STAGE", "build")])
+        .output()
+        .unwrap();
+    assert_eq!(prime.status.code(), Some(0));
+    let _ = std::fs::remove_file(stand_in.join("calls"));
+
+    let victim = workspace.path().join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let target_path = workspace
+        .path()
+        .join(".claude/worktrees/fuzz-nightly")
+        .join(rel_symlink);
+    std::fs::remove_dir_all(&target_path).unwrap();
+    symlink(&victim, &target_path).unwrap();
+
+    let out = job(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")],
+    )
+    .output()
+    .unwrap();
+    let night = night_ended(&workspace, &stand_in, out.status.code());
+    assert_eq!(
+        night.code,
+        Some(1),
+        "expected symlink rejection for {rel_symlink}:\n{}",
+        night.log
+    );
+    assert!(
+        night.results.contains("fail (symlink at "),
+        "expected symlink failure in results.txt for {rel_symlink}:\n{}",
+        night.results
+    );
+    assert!(
+        night.calls_of("setfacl ").is_empty(),
+        "setfacl must never run when {rel_symlink} is a symlink: {:?}",
+        night.calls
+    );
+    assert!(
+        night.calls_of("cargo ").is_empty(),
+        "cargo must never run when {rel_symlink} is a symlink: {:?}",
+        night.calls
+    );
 }
 
 /// Fixture repository with one fuzz crate holding `targets`.
@@ -2275,13 +2432,33 @@ fn assert_missing_built_state_fails_stage_run(
     stand_in: &Path,
     shared_root: &Path,
 ) {
-    let active_key_dir = std::fs::read_dir(shared_root)
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // `.built-state` must NOT live inside `goodfetch-fuzz`-writable `target/fuzz/shared/<key>/`.
+    let leaked_in_shared = std::fs::read_dir(shared_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().join(".built-state").exists());
+    assert!(
+        !leaked_in_shared,
+        ".built-state must not live under shared target root"
+    );
+
+    let state_dir = shared_root.parent().unwrap().join("state");
+    let mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode,
+        0o700,
+        "expected 0700 on {}, got {mode:o}",
+        state_dir.display()
+    );
+    let state_file = std::fs::read_dir(&state_dir)
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.join(".built-state").is_file())
-        .expect("expected active cache_key dir with .built-state");
-    std::fs::remove_file(active_key_dir.join(".built-state")).unwrap();
+        .find(|path| path.extension().is_some_and(|ext| ext == "built-state"))
+        .expect("expected <cache_key>.built-state under target/fuzz/state");
+    std::fs::remove_file(&state_file).unwrap();
     let missing_out = job(workspace, stand_in, &[("GOODFETCH_FUZZ_STAGE", "run")])
         .output()
         .unwrap();
@@ -2519,5 +2696,190 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     assert!(
         stray_stderr.contains("stray") && stray_stderr.contains("crates/a/fuzz/Cargo.lock"),
         "expected stray lock diagnostic, got:\n{stray_stderr}"
+    );
+}
+
+/// `cmin_watchdog` SIGKILL escalation: when a hung `cmin` child ignores
+/// `SIGTERM`, `cmin_target` exits immediately on `SIGTERM` (leaving no
+/// `$done_file`), the parent must NOT kill the active watchdog early, and the
+/// watchdog escalates to `SIGKILL` cleanly leaving zero orphan PGIDs.
+#[test]
+fn cmin_watchdog_escalates_to_sigkill_on_sigterm_ignoring_cmin_child() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("cmin-hold"), "").unwrap();
+    std::fs::write(stand_in.join("cmin-ignore-term"), "one\n").unwrap();
+
+    let output = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_MODE", "deep"),
+            ("GOODFETCH_FUZZ_CMIN_TARGET_SECONDS", "1"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let _ = std::fs::remove_file(stand_in.join("cmin-hold"));
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+
+    assert_eq!(night.code, Some(0), "{}", night.log);
+    assert!(
+        night.log.contains("warning: cmin of a/one exceeded 1s"),
+        "expected watchdog warning in log:\n{}",
+        night.log
+    );
+    let pid_one = std::fs::read_to_string(stand_in.join("cmin-held-one"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(
+        !runs(&pid_one),
+        "SIGTERM-ignoring cmin child {pid_one} survived watchdog SIGKILL escalation"
+    );
+    assert!(!job_lock(&workspace).exists());
+    assert!(
+        workspace.path().join("logs/corpus/a/one/grown-1").is_file()
+            && workspace.path().join("logs/corpus/a/one/grown-2").is_file(),
+        "expected a/one corpus to stay unpruned after watchdog SIGKILL"
+    );
+}
+
+/// Warm-cache 1-engine-unit check + `manifest_hash`: on an unchanged warm
+/// cache, adding a second `libgoodfetch_engine-*.rlib` fails closed (and
+/// ignores symlinks); changing a workspace crate `Cargo.toml` changes
+/// `manifest_hash` without changing `cache_key`, selectively unlinking only
+/// old regular engine `.rlib`s while preserving unrelated cached deps.
+#[test]
+fn warm_cache_engine_rlib_drift_fails_closed_and_manifest_hash_cleans_engine_only() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = fuzz_repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "crates/goodfetch-engine/Cargo.toml",
+        b"[package]\nname = \"goodfetch-engine\"\nversion = \"0.1.0\"\n",
+    );
+    workspace.git(&["add", "crates/goodfetch-engine/Cargo.toml"]);
+    workspace.git(&["commit", "--quiet", "--message", "Add engine manifest"]);
+    workspace.git(&["switch", "--quiet", "change"]);
+    let stand_in = stand_ins(&workspace);
+
+    // 1. Cold build emitting unified `HASH_A`.
+    std::fs::write(stand_in.join("emit-engine-rlib-fixed"), "HASH_A").unwrap();
+    let first_out = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_STAGE", "build")])
+        .output()
+        .unwrap();
+    let first = night_ended(&workspace, &stand_in, first_out.status.code());
+    assert_eq!(first.code, Some(0), "{}", first.log);
+
+    let shared_root = workspace
+        .path()
+        .join(".claude/worktrees/fuzz-nightly/target/fuzz/shared");
+    let key_dir = std::fs::read_dir(&shared_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("expected active cache_key dir");
+    let deps_dir = key_dir.join("release/deps");
+    let keep_dep = deps_dir.join("libduckdb_sys-keep.rlib");
+    std::fs::write(&keep_dep, b"warm-dep").unwrap();
+    let outside = workspace.path().join("outside-rlib-target");
+    std::fs::write(&outside, b"do-not-delete").unwrap();
+    symlink(&outside, deps_dir.join("libgoodfetch_engine-symlink.rlib")).unwrap();
+
+    // 2. Warm rerun emitting `HASH_B` alongside existing `HASH_A` -> 2 unique rlibs -> fail closed.
+    std::fs::write(stand_in.join("emit-engine-rlib-fixed"), "HASH_B").unwrap();
+    let second_out = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_STAGE", "build")])
+        .output()
+        .unwrap();
+    let second = night_ended(&workspace, &stand_in, second_out.status.code());
+    assert_eq!(second.code, Some(1), "{}", second.log);
+    assert!(
+        second
+            .results
+            .ends_with(" fuzz=fail (multiple goodfetch-engine units (2))\n"),
+        "expected warm-cache drift failure:\n{}",
+        second.results
+    );
+
+    // 3. Edit `crates/goodfetch-engine/Cargo.toml` -> `manifest_hash` changes while `cache_key` stays warm.
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "crates/goodfetch-engine/Cargo.toml",
+        b"[package]\nname = \"goodfetch-engine\"\nversion = \"0.1.1\"\n",
+    );
+    workspace.git(&["add", "crates/goodfetch-engine/Cargo.toml"]);
+    workspace.git(&["commit", "--quiet", "--message", "Bump engine manifest"]);
+    workspace.git(&["switch", "--quiet", "change"]);
+    std::fs::write(stand_in.join("emit-engine-rlib-fixed"), "HASH_C").unwrap();
+
+    let third_out = job(&workspace, &stand_in, &[("GOODFETCH_FUZZ_STAGE", "build")])
+        .output()
+        .unwrap();
+    let third = night_ended(&workspace, &stand_in, third_out.status.code());
+    assert_eq!(third.code, Some(0), "{}", third.log);
+    assert!(
+        key_dir.is_dir(),
+        "cache_key dir must remain warm across engine manifest edit"
+    );
+    assert!(
+        keep_dep.is_file(),
+        "non-engine cached dep must survive manifest_hash cleanup"
+    );
+    assert!(outside.is_file(), "symlink target must never be unlinked");
+    assert!(!deps_dir.join("libgoodfetch_engine-HASH_A.rlib").exists());
+    assert!(!deps_dir.join("libgoodfetch_engine-HASH_B.rlib").exists());
+    assert!(deps_dir.join("libgoodfetch_engine-HASH_C.rlib").is_file());
+}
+
+/// CLI `--stage all` must override an exported `GOODFETCH_FUZZ_STAGE=build`
+/// across the script's self-re-exec into the archived commit's `ci/`.
+#[test]
+fn cli_stage_all_overrides_exported_goodfetch_fuzz_stage_on_reexec() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/fuzz-nightly.sh");
+
+    let out = workspace
+        .command("perl")
+        .args([
+            "-e",
+            "$SIG{$_} = \"DEFAULT\" for qw(HUP INT TERM); exec { $ARGV[0] } @ARGV or die $!;",
+        ])
+        .arg(&script)
+        .args(["--stage", "all", "origin/main"])
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env("HOME", workspace.path().join("home"))
+        .env("GOODFETCH_FUZZ_USER", "")
+        .env("GOODFETCH_FUZZ_LOG", workspace.path().join("logs"))
+        .env(
+            "GOODFETCH_FUZZ_REPOSITORY",
+            workspace.path().join("fuzzing"),
+        )
+        .env("GOODFETCH_FUZZ_SECONDS", "60")
+        .env("GOODFETCH_FUZZ_CORES", "2")
+        .env("GOODFETCH_FUZZ_STAGE", "build")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("CARGO_HOME")
+        .env_remove("RUSTUP_HOME")
+        .output()
+        .unwrap();
+    let night = night_ended(&workspace, &stand_in, out.status.code());
+
+    assert_eq!(night.code, Some(0), "{}", night.log);
+    assert!(
+        night.results.contains(" fuzz=pass targets=3 "),
+        "expected full fuzz=pass (not build-pass) when --stage all overrides GOODFETCH_FUZZ_STAGE=build:\n{}",
+        night.results
+    );
+    let toolchain = pinned_toolchain();
+    assert_eq!(
+        night
+            .calls_of(&format!("cargo +{toolchain} fuzz run "))
+            .len(),
+        3
     );
 }

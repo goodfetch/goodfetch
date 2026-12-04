@@ -207,7 +207,9 @@ impl PageLife {
     /// Transitions the page from `Open` to `Spare` when released back to its
     /// Session (ADR 0143, ADR 0146).
     pub(crate) fn release_to_spare(&self) -> Result<PageEffect, CallError> {
-        self.apply_event(PageEvent::Release)
+        let effect = self.apply_event(PageEvent::Release)?;
+        self.shared.request.send_modify(|r| r.lease = None);
+        Ok(effect)
     }
 
     /// Transitions a `Spare` page back to `Open` when its Session's next
@@ -334,6 +336,7 @@ impl PageLife {
         work: impl Future<Output = Result<T, CallError>>,
     ) -> Result<T, CallError> {
         let _in_flight = InFlight::new(&self.shared.calls);
+        let mut request = self.shared.request.subscribe();
         let admitted = self.admit(event).await?;
         let mut navigated = match admitted {
             Admitted::Navigation(number) => Some(Navigated {
@@ -355,7 +358,7 @@ impl PageLife {
                     }
                     Ok(answer)
                 }
-                Err(error) => Err(self.withheld(self.settled(error).await)),
+                Err(error) => Err(self.settled(error, &mut request).await),
             },
             Some(error) = ending(&mut ended) => Err(error),
         }
@@ -537,22 +540,30 @@ impl PageLife {
     /// The code a call that failed with `error` raises: what ended its page,
     /// when the failure was the page going (`page_crashed` from the driver, or
     /// `closed` when the page's owner stopped concurrently with the page's
-    /// ending) and its end is known in time.
-    async fn settled(&self, error: CallError) -> CallError {
-        if error.code() != PAGE_CRASHED.name && error.code() != CLOSED.name {
+    /// ending) and its end is known in time. When the page moved to another
+    /// request or became `Spare` while the call ran, `error` is returned
+    /// without waiting for a later request's end or checking its lease.
+    async fn settled(
+        &self,
+        error: CallError,
+        request: &mut watch::Receiver<LifeRequest>,
+    ) -> CallError {
+        if matches!(request.has_changed(), Ok(true)) {
             return error;
         }
-        self.ending_or(error).await
-    }
-
-    /// What ended the page, once it is known in time, else `error`: the
-    /// code a call raises that learnt otherwise that its page went, such as
-    /// a wait whose page's events ended.
-    pub(crate) async fn ending_or(&self, error: CallError) -> CallError {
+        if error.code() != PAGE_CRASHED.name && error.code() != CLOSED.name {
+            return self.withheld(error);
+        }
         let mut ended = self.shared.ended.subscribe();
-        match tokio::time::timeout(ENDING_WAIT, ending(&mut ended)).await {
-            Ok(Some(ending)) => ending,
-            Ok(None) | Err(_) => error,
+        tokio::select! {
+            biased;
+            Ok(()) = request.changed() => error,
+            waited = tokio::time::timeout(ENDING_WAIT, ending(&mut ended)) => {
+                self.withheld(match waited {
+                    Ok(Some(ending)) => ending,
+                    Ok(None) | Err(_) => error,
+                })
+            }
         }
     }
 

@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::{Evaluated, World};
@@ -300,14 +299,7 @@ impl Pages {
         }
         let page = self.opened(page_id, Some(context)).await?;
         page.life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
-                match armed.await {
-                    Err(error) if error.code() == CLOSED.name => {
-                        Err(page.life.ending_or(error).await)
-                    }
-                    answered => answered,
-                }
-            })
+            .call(PageEvent::read(context.surface().acts_for_model()), armed)
             .await
     }
 

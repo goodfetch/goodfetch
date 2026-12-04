@@ -42,7 +42,7 @@ struct Seen {
     closed_first: bool,
 }
 
-/// The root-event flood (20,000 session-less events) followed by `reply`.
+/// The root-event flood ([`FLOOD`] session-less events) followed by `reply`.
 fn flood_with_reply(reply: Value) -> Vec<Value> {
     let event = json!({
         "method": "Animation.animationCanceled",

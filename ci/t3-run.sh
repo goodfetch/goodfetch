@@ -257,13 +257,18 @@ results_dir=${GOODFETCH_RESULTS_DIR:-$common/goodfetch-test-results}
 export GOODFETCH_RESULTS_DIR="$results_dir"
 mkdir -p "$results_dir"
 
+t3_active_cmd_pid=""
+t3_install_signal_trap() {
+  trap 'interrupted=true; if [[ -n ${t3_active_cmd_pid:-} ]]; then kill -TERM "$t3_active_cmd_pid" 2>/dev/null || true; fi' INT TERM
+}
+
 if [[ -n $run_phase_only ]]; then
   # Single-phase execution invoked by `xtask gate t3 schedule`: skip global
   # disk check, cgroup re-exec, quiet-share lock, artifact `rm -rf`, and
   # startup builds (the parent scheduler already prepared them).
   interrupted=false
   active_phase=""
-  trap 'interrupted=true' INT TERM
+  t3_install_signal_trap
   trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi' EXIT
 
   commit=${GOODFETCH_GATE_RUNTIME_T3_COMMIT:-$(git rev-parse --verify HEAD)}
@@ -330,7 +335,7 @@ else
   gate_acquire_quiet_share_lock "t3-run:$mode" "$common"
   interrupted=false
   active_phase=""
-  trap 'interrupted=true' INT TERM
+  t3_install_signal_trap
   trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi; gate_release_quiet_share_lock' EXIT
 
   commit=$(git rev-parse --verify HEAD)
@@ -368,7 +373,11 @@ else
   else
     echo "Resume: enabled (L1+L2 deterministic sub-blocks + same-commit PhaseCheckpoint)"
   fi
-  echo "Phases: ${phases[*]}"
+  if [[ $schedule == serial ]]; then
+    echo "Phases: ${phases[*]}"
+  else
+    echo "Phases: resolved by xtask gate t3 schedule --schedule $schedule (pass --print-plan for details)"
+  fi
   if [[ -n $last_green ]]; then
     echo "Last green T3: $last_green"
   else
@@ -762,11 +771,24 @@ t3_run_cmd() {
   local kill_after_s="${T3_CMD_KILL_AFTER_S:-30}"
   local timeout_bin=""
   timeout_bin=$(command -v timeout || command -v gtimeout || true)
+  local cmd_pid="" rc=0
+  t3_install_signal_trap
   if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && [[ -n $timeout_bin ]]; then
-    "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@"
+    "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@" &
   else
-    "$@"
+    "$@" &
   fi
+  cmd_pid=$!
+  t3_active_cmd_pid=$cmd_pid
+  if $interrupted; then
+    kill -TERM "$cmd_pid" 2>/dev/null || true
+  fi
+  wait "$cmd_pid" || rc=$?
+  while $interrupted && kill -0 "$cmd_pid" 2>/dev/null; do
+    wait "$cmd_pid" || rc=$?
+  done
+  t3_active_cmd_pid=""
+  return "$rc"
 }
 
 print_phase_summary_table() {
@@ -1265,6 +1287,12 @@ run_ts_python() {
     wait "$vt_pid" || vt_rc=$?
     wait "$pw_pid" || pw_rc=$?
     wait "$py_pid" || py_rc=$?
+    if $interrupted; then
+      kill -TERM "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+      while kill -0 "$vt_pid" 2>/dev/null || kill -0 "$pw_pid" 2>/dev/null || kill -0 "$py_pid" 2>/dev/null; do
+        wait "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+      done
+    fi
 
     if ((vt_rc != 0)); then
       status=$vt_rc
@@ -1493,13 +1521,21 @@ run_daemon_soak() {
 log_fuzz_cgroup_placement() {
   local stage_label=$1
   local fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
-  local self_cg="" fuzz_cg=""
+  local self_cg="" fuzz_cg="" cg_status=""
   if [[ -r /proc/self/cgroup ]]; then
     self_cg=$(tr '\n' ' ' </proc/self/cgroup | sed 's/[[:space:]]*$//')
   fi
   if [[ -n $fuzz_user ]] && [[ $(uname -s) == Linux ]] && command -v sudo >/dev/null 2>&1; then
     if fuzz_cg=$(sudo -n -u "$fuzz_user" -- cat /proc/self/cgroup 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//'); then
-      echo "T3 fuzz cgroup check ($stage_label): user=$fuzz_user cgroup=${fuzz_cg:-unknown} parent=${self_cg:-unknown}"
+      if [[ -n $self_cg && $fuzz_cg == "$self_cg" ]]; then
+        cg_status="match"
+      else
+        cg_status="mismatch"
+      fi
+      echo "T3 fuzz cgroup check ($stage_label): user=$fuzz_user status=$cg_status cgroup=${fuzz_cg:-unknown} parent=${self_cg:-unknown}"
+      if [[ $cg_status != match ]]; then
+        echo "warning: T3 fuzz cgroup mismatch ($stage_label): user=$fuzz_user cgroup=${fuzz_cg:-unknown} parent=${self_cg:-unknown}" >&2
+      fi
     else
       echo "T3 fuzz cgroup check ($stage_label): user=$fuzz_user probe unavailable (parent=${self_cg:-unknown})"
     fi
@@ -1837,11 +1873,16 @@ if [[ $schedule != serial ]]; then
   fi
   sched_pid=""
   trap 'interrupted=true; if [[ -n ${sched_pid:-} ]]; then kill -TERM "$sched_pid" 2>/dev/null || true; fi' INT TERM
-  "$GOODFETCH_XTASK_BIN" "${sched_args[@]}" &
+  "$GOODFETCH_XTASK_BIN" "${sched_args[@]}" 8>&- &
   sched_pid=$!
+  if $interrupted; then
+    kill -TERM "$sched_pid" 2>/dev/null || true
+  fi
   wait "$sched_pid" || verdict=$?
   if $interrupted; then
-    wait "$sched_pid" 2>/dev/null || true
+    while kill -0 "$sched_pid" 2>/dev/null; do
+      wait "$sched_pid" 2>/dev/null || true
+    done
     if ((verdict == 0)); then
       verdict=143
     fi
@@ -1885,7 +1926,7 @@ if ((verdict == 0)); then
 fi
 
 if [[ $schedule == serial ]]; then
-  echo "T3 safety net ($mode) failed at $commit; failing phases: ${failed_phases[*]}" >&2
+  echo "T3 safety net ($mode) failed at $commit; failing phases: ${failed_phases[*]:-none}" >&2
 else
   echo "T3 safety net ($mode, schedule=$schedule) failed at $commit (exit $verdict)" >&2
 fi

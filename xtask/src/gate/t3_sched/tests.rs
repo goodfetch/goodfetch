@@ -861,3 +861,93 @@ fn snapshot_phase_junit_files_moves_expected_reports_and_removes_originals() {
     assert!(!vitest_xml.exists());
     assert!(junit_dir.join("ts-python/vitest/report.xml").is_file());
 }
+
+#[test]
+fn phase_boundary_expansion_preserves_explicit_timeout_overrides() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.global_timeout_override_s = Some(777);
+    let lane_m_perf_scaled = scale_lane_m_timeout_seconds(6000, 8);
+    input
+        .per_phase_timeout_overrides_s
+        .insert("perf".to_owned(), lane_m_perf_scaled);
+    input
+        .per_phase_timeout_overrides_s
+        .insert("fuzz-run".to_owned(), 1234);
+
+    let plan = build_t3_plan(&input).unwrap();
+    let lane_t_node = plan.nodes.iter().find(|n| n.name == "nextest-t3").unwrap();
+    let perf_node = plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let fuzz_node = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+
+    assert!(lane_t_node.has_timeout_override);
+    assert!(perf_node.has_timeout_override);
+    assert!(fuzz_node.has_timeout_override);
+
+    // 1) Lane T expands when Lane M core phases are done.
+    let expanded_t = resolve_runtime_grant(&plan, lane_t_node, &["nextest-t3"], None);
+    assert!(expanded_t.expanded);
+    assert_eq!(expanded_t.timeout_s, 777);
+
+    // 2) Lane M expands when Lane T is done, even when explicit override equals scaled timeout.
+    let expanded_m = resolve_runtime_grant(&plan, perf_node, &["perf"], None);
+    assert!(expanded_m.expanded);
+    assert_eq!(expanded_m.timeout_s, lane_m_perf_scaled);
+
+    // 3) Folded `fuzz-run` expands un-folded when `constrained-shuffled` already completed.
+    let expanded_fuzz = resolve_runtime_grant(&plan, fuzz_node, &["fuzz-run"], None);
+    assert!(expanded_fuzz.expanded);
+    assert!(!expanded_fuzz.folded);
+    assert_eq!(expanded_fuzz.timeout_s, 1234);
+}
+
+#[test]
+fn fuzz_build_holds_git_common_and_fuzz_worktree_tokens() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let build = plan.nodes.iter().find(|n| n.name == "fuzz-build").unwrap();
+    assert!(build.tokens.contains(&ExclusiveToken::FuzzWorktree));
+    assert!(build.tokens.contains(&ExclusiveToken::GitCommon));
+}
+
+#[test]
+fn non_linux_fallback_reports_cgroup_unavailability_before_zero_mem_available() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.cgroup_cpuset_available = false;
+    input.cgroup_unavailable_reason = Some("cgroup v2 cpuset delegation is Linux-only".to_owned());
+    input.mem_available_gib = 0;
+
+    let plan = build_t3_plan(&input).unwrap();
+    assert_eq!(plan.effective_schedule, ScheduleMode::Serial);
+    assert!(
+        plan.fallback_notes[0].contains("cgroup v2 cpuset delegation is Linux-only"),
+        "expected Linux-only cpuset note, got: {:?}",
+        plan.fallback_notes
+    );
+}
+
+#[test]
+fn constrained_target_cpus_clamped_to_resolved_grant_cores() {
+    let mut input = base_input(12, ScheduleMode::Lanes);
+    input.lane_m_override = Some(LaneMOverride::Count(8));
+    let plan = build_t3_plan(&input).unwrap();
+    let constrained = plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .unwrap();
+    let grant = resolve_runtime_grant(&plan, constrained, &["constrained-shuffled", "perf"], None);
+    assert_eq!(grant.cores, 4);
+    assert_eq!(grant.constrained_cpus, Some(4));
+}
+
+#[test]
+fn ensure_valid_commit_label_handles_multibyte_utf8_safely() {
+    assert_eq!(
+        super::ensure_valid_commit_label("abcdef1234567890"),
+        "abcdef1234"
+    );
+    assert_eq!(
+        super::ensure_valid_commit_label("éééééééééééé"),
+        "éééééééééé"
+    );
+    assert_eq!(super::ensure_valid_commit_label("short"), "short");
+}

@@ -3,10 +3,11 @@
 //!   scope isolation (probed up front; clean fallback to `serial` when
 //!   unavailable — no `taskset -c` fallback).
 //! - Own Unix process group per phase via `crate::child_cargo::set_own_process_group`.
-//! - `SIGTERM`/`SIGINT` teardown killing every active process group (including
-//!   `sudo -n -u <fuzz_user>` for fuzz phases), removing `target/stress-base`
-//!   when `heavy-stress` was active, snapshotting JUnit XML for every active
-//!   node into `target/t3-junit/<phase>/`, and releasing the quiet-share lock.
+//! - `SIGTERM`/`SIGINT` teardown signaling every active process group (with
+//!   per-node grace windows — 360 s for fuzz phases, 5 s default — and
+//!   `systemctl --user kill -s KILL --kill-who=all` scope escalation), removing
+//!   `target/stress-base` and snapshotting JUnit XML strictly after child exit,
+//!   flushing interrupted deferred records, and releasing the quiet-share lock.
 //! - Live `perf` output tee detecting `goodfetch-perf-tail-active <=2` and
 //!   narrowing `perf`'s scope via `systemctl --user set-property` at most once.
 //! - Strictly serialized deferred `phase-record` (`subblocks.tsv`),
@@ -22,7 +23,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -36,8 +37,8 @@ use super::{
     ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
     check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
     execute_t3_plan, exit_code_from_status, format_realized_order, parse_mem_available_gib,
-    parse_optional_pos_u64_env, parse_optional_u64_env, parse_psi_some_avg10_hundredths,
-    read_lane_m_override, read_memory_high_env, read_veto_policy, render_plan,
+    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
+    read_veto_policy, render_plan,
 };
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -46,9 +47,11 @@ use crate::gate::dag::{
     StepExecutionRequest,
 };
 use crate::gate::t3_common::{T3Mode, no_resume_enabled};
-use crate::{git, output};
+use crate::{git, output, sweep_target};
 
 const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
+const HOST_PROBE_TTL: Duration = Duration::from_secs(1);
+const PERF_TEE_SHUTDOWN_DRAIN: Duration = Duration::from_millis(250);
 
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -175,21 +178,21 @@ fn holder_path_for(lock_path: &Path) -> PathBuf {
 struct ActiveNode {
     phase: String,
     pgid: i32,
+    unit_name: Option<String>,
     is_fuzz: bool,
+    grace: Duration,
 }
 
 struct ActiveNodeRegistry {
     nodes: Mutex<BTreeMap<String, ActiveNode>>,
     terminating: AtomicBool,
+    terminated: AtomicBool,
     fuzz_user: String,
-    grace: Duration,
-    root: PathBuf,
-    target_root: PathBuf,
-    junit_dir: PathBuf,
+    grace_override: Option<Duration>,
 }
 
 impl ActiveNodeRegistry {
-    fn new(root: PathBuf, target_root: PathBuf, junit_dir: PathBuf, grace: Duration) -> Self {
+    fn new(grace_override: Option<Duration>) -> Self {
         let fuzz_user = match std::env::var("GOODFETCH_FUZZ_USER") {
             Ok(val) => val,
             Err(_) => "goodfetch-fuzz".to_owned(),
@@ -197,26 +200,46 @@ impl ActiveNodeRegistry {
         Self {
             nodes: Mutex::new(BTreeMap::new()),
             terminating: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
             fuzz_user,
-            grace,
-            root,
-            target_root,
-            junit_dir,
+            grace_override,
         }
     }
 
-    fn register(&self, phase: &str, pgid: i32) {
+    fn grace_for(&self, spec: &T3NodeSpec) -> Duration {
+        if let Some(override_grace) = self.grace_override {
+            return override_grace;
+        }
+        if matches!(spec.name.as_str(), "fuzz-build" | "fuzz-run" | "fuzz-32") {
+            Duration::from_secs(spec.kill_after_s)
+        } else {
+            Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS)
+        }
+    }
+
+    fn register(&self, phase: &str, pgid: i32, unit_name: Option<String>, grace: Duration) {
         let is_fuzz = matches!(phase, "fuzz-build" | "fuzz-run" | "fuzz-32");
         let entry = ActiveNode {
             phase: phase.to_owned(),
             pgid,
+            unit_name,
             is_fuzz,
+            grace,
         };
-        self.nodes
-            .lock()
-            .expect("invariant: active nodes lock not poisoned")
-            .insert(phase.to_owned(), entry.clone());
-        if self.terminating.load(Ordering::SeqCst) {
+        let (terminating, terminated) = {
+            let mut map = self
+                .nodes
+                .lock()
+                .expect("invariant: active nodes lock not poisoned");
+            map.insert(phase.to_owned(), entry.clone());
+            (
+                self.terminating.load(Ordering::SeqCst),
+                self.terminated.load(Ordering::SeqCst),
+            )
+        };
+        if terminated {
+            self.signal_entry(&entry, false);
+        } else if terminating {
             self.signal_entry(&entry, true);
         }
     }
@@ -229,43 +252,76 @@ impl ActiveNodeRegistry {
     }
 
     fn terminate_all(&self) {
-        self.terminating.store(true, Ordering::SeqCst);
-        let snapshot: Vec<ActiveNode> = self
-            .nodes
+        {
+            let _guard = self
+                .nodes
+                .lock()
+                .expect("invariant: active nodes lock not poisoned");
+            self.terminating.store(true, Ordering::SeqCst);
+        }
+        let mut tracked: BTreeMap<String, (ActiveNode, Instant)> = BTreeMap::new();
+        let mut handled: BTreeMap<String, i32> = BTreeMap::new();
+        loop {
+            let pending_new = self.collect_untracked_nodes(&tracked, &handled);
+            for entry in pending_new {
+                self.signal_entry(&entry, true);
+                let deadline = Instant::now() + entry.grace;
+                tracked.insert(entry.phase.clone(), (entry, deadline));
+            }
+            if tracked.is_empty() {
+                let guard = self
+                    .nodes
+                    .lock()
+                    .expect("invariant: active nodes lock not poisoned");
+                let has_more = guard
+                    .values()
+                    .any(|node| handled.get(&node.phase) != Some(&node.pgid));
+                if !has_more {
+                    self.terminated.store(true, Ordering::SeqCst);
+                    break;
+                }
+                drop(guard);
+                continue;
+            }
+            let now = Instant::now();
+            let mut finished = Vec::new();
+            for (phase, (entry, deadline)) in &tracked {
+                let pgid_alive = signals::signal_group(entry.pgid, 0);
+                if !pgid_alive {
+                    if entry.unit_name.as_deref().is_some_and(is_scope_active) {
+                        self.signal_entry(entry, false);
+                    }
+                    finished.push((phase.clone(), entry.pgid));
+                } else if now >= *deadline {
+                    self.signal_entry(entry, false);
+                    finished.push((phase.clone(), entry.pgid));
+                }
+            }
+            for (phase, pgid) in finished {
+                tracked.remove(&phase);
+                handled.insert(phase, pgid);
+            }
+            if !tracked.is_empty() {
+                let only_fuzz = tracked.values().all(|(entry, _)| entry.is_fuzz);
+                std::thread::sleep(Duration::from_millis(if only_fuzz { 100 } else { 50 }));
+            }
+        }
+    }
+
+    fn collect_untracked_nodes(
+        &self,
+        tracked: &BTreeMap<String, (ActiveNode, Instant)>,
+        handled: &BTreeMap<String, i32>,
+    ) -> Vec<ActiveNode> {
+        self.nodes
             .lock()
             .expect("invariant: active nodes lock not poisoned")
             .values()
+            .filter(|node| {
+                !tracked.contains_key(&node.phase) && handled.get(&node.phase) != Some(&node.pgid)
+            })
             .cloned()
-            .collect();
-        for entry in &snapshot {
-            self.signal_entry(entry, true);
-        }
-        let deadline = Instant::now() + self.grace;
-        while Instant::now() < deadline {
-            let any_alive = snapshot.iter().any(|entry| self.is_group_alive(entry));
-            if !any_alive {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        for entry in &snapshot {
-            if self.is_group_alive(entry) {
-                self.signal_entry(entry, false);
-            }
-        }
-        for entry in &snapshot {
-            if entry.phase == "heavy-stress" {
-                let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
-            }
-            if entry.phase != "junit-scan" {
-                snapshot_phase_junit_files(
-                    &entry.phase,
-                    &self.root,
-                    &self.target_root,
-                    &self.junit_dir,
-                );
-            }
-        }
+            .collect()
     }
 
     fn is_terminating(&self) -> bool {
@@ -278,75 +334,61 @@ impl ActiveNodeRegistry {
         #[cfg(not(unix))]
         let sig = if term { 15 } else { 9 };
         let _ = signals::signal_group(entry.pgid, sig);
-        if entry.is_fuzz && !self.fuzz_user.is_empty() && entry.pgid > 0 {
-            let sig_name = if term { "-TERM" } else { "-KILL" };
-            let target = format!("-{}", entry.pgid);
-            let _ = Command::new("sudo")
-                .args(["-n", "-u", &self.fuzz_user, "kill", sig_name, "--", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if !term {
+            if let Some(ref unit) = entry.unit_name {
+                kill_scope_unit(unit);
+            } else if entry.is_fuzz && !self.fuzz_user.is_empty() && entry.pgid > 0 {
+                let target = format!("-{}", entry.pgid);
+                let _ = Command::new("sudo")
+                    .args(["-n", "-u", &self.fuzz_user, "kill", "-KILL", "--", &target])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
-    }
-
-    fn is_group_alive(&self, entry: &ActiveNode) -> bool {
-        if signals::signal_group(entry.pgid, 0) {
-            return true;
-        }
-        if entry.is_fuzz && !self.fuzz_user.is_empty() && entry.pgid > 0 {
-            let target = format!("-{}", entry.pgid);
-            return Command::new("sudo")
-                .args(["-n", "-u", &self.fuzz_user, "kill", "-0", "--", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-        }
-        false
     }
 }
+
+fn kill_scope_unit(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "kill", "-s", "KILL", "--kill-who=all", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn is_scope_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+type CachedHostMetrics = (Instant, Option<u64>, Option<u64>, Option<u64>);
 
 struct HostResourceProbe {
     started: Instant,
     target_root: PathBuf,
     lane_psi_cache: Mutex<BTreeMap<Lane, (Instant, u32)>>,
-    override_lane_cgroup_t: Option<PathBuf>,
-    override_lane_cgroup_m: Option<PathBuf>,
+    cached_host_sample: Mutex<Option<CachedHostMetrics>>,
 }
 
 impl HostResourceProbe {
     fn new(started: Instant, target_root: PathBuf) -> Self {
-        let override_lane_cgroup_t = std::env::var("GOODFETCH_GATE_RUNTIME_T3_LANE_T_CGROUP_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        let override_lane_cgroup_m = std::env::var("GOODFETCH_GATE_RUNTIME_T3_LANE_M_CGROUP_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
         Self {
             started,
             target_root,
             lane_psi_cache: Mutex::new(BTreeMap::new()),
-            override_lane_cgroup_t,
-            override_lane_cgroup_m,
+            cached_host_sample: Mutex::new(None),
         }
     }
 
     fn read_lane_psi(&self, lane: Lane) -> Option<u32> {
-        let explicit_dir = match lane {
-            Lane::T => self.override_lane_cgroup_t.as_deref(),
-            Lane::M => self.override_lane_cgroup_m.as_deref(),
-            Lane::Exclusive => None,
-        };
-        if let Some(dir) = explicit_dir
-            && let Ok(text) = std::fs::read_to_string(dir.join("memory.pressure"))
-            && let Some(val) = parse_psi_some_avg10_hundredths(&text)
-        {
-            return Some(val);
-        }
         // Only consult this lane's own recently observed scope cgroup PSI —
         // NEVER fall back to system-wide `/proc/pressure/memory`.
         let guard = self
@@ -358,16 +400,36 @@ impl HostResourceProbe {
             .filter(|(at, _)| at.elapsed() <= LANE_PSI_FRESHNESS)
             .map(|(_, val)| *val)
     }
+
+    fn read_host_metrics(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mut guard = self
+            .cached_host_sample
+            .lock()
+            .expect("invariant: cached_host_sample lock not poisoned");
+        if let Some((at, mem, root_gb, target_gb)) = *guard
+            && at.elapsed() < HOST_PROBE_TTL
+        {
+            return (mem, root_gb, target_gb);
+        }
+        let mem_available_gib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| parse_mem_available_gib(&text));
+        let free_root_disk_gb = free_disk_gib(Path::new("/"));
+        let free_target_disk_gb = free_disk_gib(&existing_ancestor(&self.target_root));
+        *guard = Some((
+            Instant::now(),
+            mem_available_gib,
+            free_root_disk_gb,
+            free_target_disk_gb,
+        ));
+        (mem_available_gib, free_root_disk_gb, free_target_disk_gb)
+    }
 }
 
 impl ResourceProbe for HostResourceProbe {
     fn sample(&self, lane: Lane) -> ResourceSample {
-        let mem_available_gib = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| parse_mem_available_gib(&text));
+        let (mem_available_gib, free_root_disk_gb, free_target_disk_gb) = self.read_host_metrics();
         let lane_psi_some_avg10_hundredths = self.read_lane_psi(lane);
-        let free_root_disk_gb = df_free_gib(Path::new("/"));
-        let free_target_disk_gb = df_free_gib(&existing_ancestor(&self.target_root));
         ResourceSample {
             mem_available_gib,
             lane_psi_some_avg10_hundredths,
@@ -447,6 +509,8 @@ struct TimingSummaryRow {
 struct PhaseTimingState {
     start_utc: String,
     end_utc: String,
+    elapsed_secs: u64,
+    exit_code: i32,
     log_file: PathBuf,
     defer_record_file: PathBuf,
     meta_file: PathBuf,
@@ -552,6 +616,9 @@ impl SystemdPhaseRunner {
         cmd.env("GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR", &self.junit_dir);
         cmd.env("GOODFETCH_GATE_RUNTIME_T3_META_DIR", &self.meta_dir);
         cmd.env("GOODFETCH_GATE_RUNTIME_T3_LOGS_DIR", &self.logs_dir);
+        if let Some(ref unit) = unit_name {
+            cmd.env("GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT", unit);
+        }
         if let Some(ref lg) = self.last_green {
             cmd.env("GOODFETCH_GATE_RUNTIME_T3_LAST_GREEN", lg);
         }
@@ -586,27 +653,66 @@ impl SystemdPhaseRunner {
         let Ok(raw) = std::fs::read_to_string(defer_file) else {
             return;
         };
+        let mut all_ok = true;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             match serde_json::from_str::<DeferredRecord>(trimmed) {
-                Ok(entry) => self.apply_deferred_record(phase, &entry),
+                Ok(entry) => {
+                    if !self.apply_deferred_record(phase, &entry) {
+                        all_ok = false;
+                    }
+                }
                 Err(err) => {
+                    all_ok = false;
                     output::error(&format!(
                         "warning: ignoring malformed deferred record line for {phase}: {err}"
                     ));
                 }
             }
         }
-        let _ = std::fs::remove_file(defer_file);
+        if all_ok {
+            let _ = std::fs::remove_file(defer_file);
+        } else {
+            output::error(&format!(
+                "warning: retaining deferred record file {} for {phase} after record failure",
+                defer_file.display()
+            ));
+        }
     }
 
-    fn apply_deferred_record(&self, phase: &str, entry: &DeferredRecord) {
+    fn apply_deferred_record(&self, phase: &str, entry: &DeferredRecord) -> bool {
         let mut cmd = self.build_deferred_record_command(entry);
         match cmd.output() {
-            Ok(out) if out.status.success() => {}
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let recorded = kv_output_value(&stdout, "recorded");
+                let reason = kv_output_value(&stdout, "reason");
+                match recorded {
+                    Some("true") => true,
+                    Some(other) => {
+                        if !self.no_resume {
+                            let detail = reason.unwrap_or("unknown reason");
+                            output::error(&format!(
+                                "warning: serialized record skipped for T3 phase {phase} (recorded={other}): {detail}"
+                            ));
+                            return false;
+                        }
+                        true
+                    }
+                    None => {
+                        if !self.no_resume {
+                            output::error(&format!(
+                                "warning: serialized record for T3 phase {phase} returned unexpected output: {}",
+                                stdout.trim()
+                            ));
+                        }
+                        false
+                    }
+                }
+            }
             Ok(out) => {
                 let code = out.status.code().unwrap_or(1);
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -614,12 +720,37 @@ impl SystemdPhaseRunner {
                     "warning: serialized record for T3 phase {phase} failed (exit {code}): {}",
                     stderr.trim()
                 ));
+                false
             }
             Err(err) => {
                 output::error(&format!(
                     "warning: failed spawning xtask for serialized record of {phase}: {err}"
                 ));
+                false
             }
+        }
+    }
+
+    fn flush_unrecorded_phases(&self) {
+        let leftover: BTreeMap<String, PhaseTimingState> = {
+            let mut guard = self
+                .phase_states
+                .lock()
+                .expect("invariant: phase_states lock not poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for (phase, state) in leftover {
+            self.flush_deferred_records(&state.defer_record_file, &phase);
+            let _ = std::fs::remove_file(&state.meta_file);
+            self.append_timing_line(&TimingRecord {
+                phase: &phase,
+                start_utc: &state.start_utc,
+                end_utc: &state.end_utc,
+                duration_s: state.elapsed_secs,
+                exit_code: state.exit_code,
+                log_file: Some(&state.log_file),
+                meta: &state.meta,
+            });
         }
     }
 
@@ -721,32 +852,24 @@ impl SystemdPhaseRunner {
     }
 
     fn append_timing_line(&self, rec: &TimingRecord<'_>) {
-        let log_json = match rec.log_file {
-            Some(path) => serde_json::to_string(&path.display().to_string())
-                .unwrap_or_else(|_| "null".to_owned()),
-            None => "null".to_owned(),
-        };
-        let cg_json = if rec.meta.cgroup_json.is_empty() {
-            "null"
-        } else {
-            &rec.meta.cgroup_json
-        };
-        let mem_json = if rec.meta.memory_stat_json.is_empty() {
-            "null"
-        } else {
-            &rec.meta.memory_stat_json
-        };
-        let line = format!(
-            "{{\"phase\":\"{}\",\"commit\":\"{}\",\"start_utc\":\"{}\",\"end_utc\":\"{}\",\"duration_s\":{},\"exit_code\":{},\"reused\":{},\"skipped\":{},\"log_file\":{log_json},\"cgroup\":{cg_json},\"memory_stat\":{mem_json}}}\n",
-            rec.phase,
-            self.commit,
-            rec.start_utc,
-            rec.end_utc,
-            rec.duration_s,
-            rec.exit_code,
-            rec.meta.reused,
-            rec.meta.skipped
-        );
+        let cgroup = serde_json::from_str::<serde_json::Value>(&rec.meta.cgroup_json)
+            .unwrap_or(serde_json::Value::Null);
+        let memory_stat = serde_json::from_str::<serde_json::Value>(&rec.meta.memory_stat_json)
+            .unwrap_or(serde_json::Value::Null);
+        let payload = serde_json::json!({
+            "phase": rec.phase,
+            "commit": self.commit,
+            "start_utc": rec.start_utc,
+            "end_utc": rec.end_utc,
+            "duration_s": rec.duration_s,
+            "exit_code": rec.exit_code,
+            "reused": rec.meta.reused,
+            "skipped": rec.meta.skipped,
+            "log_file": rec.log_file.map(|path| path.display().to_string()),
+            "cgroup": cgroup,
+            "memory_stat": memory_stat,
+        });
+        let line = format!("{payload}\n");
         if let Some(parent) = self.timings_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -813,24 +936,12 @@ impl SystemdPhaseRunner {
         ));
         output::line(&format!("Timings JSONL: {}", self.timings_file.display()));
     }
-}
-
-impl PhaseRunner for SystemdPhaseRunner {
-    fn run_phase(
-        &self,
-        request: &StepExecutionRequest,
+    fn log_phase_start(
         spec: &T3NodeSpec,
         grant: &ResolvedNodeGrant,
-        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
-    ) -> Result<PhaseExecOutput, FatalGateError> {
-        let start_utc = utc_now_iso();
-        let started = Instant::now();
-        let log_file = self.logs_dir.join(format!("{}.log", spec.name));
-        let defer_file = self.meta_dir.join(format!("defer-{}.jsonl", spec.name));
-        let meta_file = self.meta_dir.join(format!("meta-{}.kv", spec.name));
-        let _ = std::fs::remove_file(&defer_file);
-        let _ = std::fs::remove_file(&meta_file);
-
+        start_utc: &str,
+        log_file: &Path,
+    ) {
         let fuzz_note = grant
             .fuzz_target_seconds
             .map_or_else(String::new, |s| format!(", fuzz_target_s={s}"));
@@ -850,17 +961,60 @@ impl PhaseRunner for SystemdPhaseRunner {
             grant.timeout_s,
             log_file.display()
         ));
+    }
+
+    fn spawn_phase_process(
+        &self,
+        cmd: &mut Command,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        unit_name: Option<String>,
+        log_file: &Path,
+        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+    ) -> Result<i32, FatalGateError> {
+        let grace = self.active.grace_for(spec);
+        if spec.name == "perf" {
+            let narrow_unit = unit_name.clone();
+            spawn_and_tee_perf(
+                cmd,
+                log_file,
+                &spec.name,
+                unit_name,
+                grace,
+                &self.active,
+                || {
+                    let narrowed = Self::narrow_perf_scope(narrow_unit.as_deref(), grant);
+                    on_perf_tail(narrowed);
+                },
+            )
+        } else {
+            spawn_logged(cmd, log_file, &spec.name, unit_name, grace, &self.active)
+        }
+    }
+}
+
+impl PhaseRunner for SystemdPhaseRunner {
+    fn run_phase(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+    ) -> Result<PhaseExecOutput, FatalGateError> {
+        let start_utc = utc_now_iso();
+        let started = Instant::now();
+        let log_file = self.logs_dir.join(format!("{}.log", spec.name));
+        let defer_file = self.meta_dir.join(format!("defer-{}.jsonl", spec.name));
+        let meta_file = self.meta_dir.join(format!("meta-{}.kv", spec.name));
+        let _ = std::fs::remove_file(&defer_file);
+        let _ = std::fs::remove_file(&meta_file);
+
+        Self::log_phase_start(spec, grant, &start_utc, &log_file);
 
         let (mut cmd, unit_name) =
             self.build_command(request, spec, grant, &defer_file, &meta_file);
-        let raw_exit_status = if spec.name == "perf" {
-            spawn_and_tee_perf(&mut cmd, &log_file, &spec.name, &self.active, || {
-                let narrowed = Self::narrow_perf_scope(unit_name.as_deref(), grant);
-                on_perf_tail(narrowed);
-            })?
-        } else {
-            spawn_logged(&mut cmd, &log_file, &spec.name, &self.active)?
-        };
+        let raw_exit_status =
+            self.spawn_phase_process(&mut cmd, spec, grant, unit_name, &log_file, on_perf_tail)?;
 
         let interrupted = self.active.is_terminating() || self.stop_signal().is_some();
         if spec.name == "heavy-stress" {
@@ -895,6 +1049,8 @@ impl PhaseRunner for SystemdPhaseRunner {
                 PhaseTimingState {
                     start_utc,
                     end_utc,
+                    elapsed_secs,
+                    exit_code: raw_exit_status,
                     log_file: log_file.clone(),
                     defer_record_file: defer_file,
                     meta_file,
@@ -993,8 +1149,13 @@ fn spawn_logged(
     cmd: &mut Command,
     log_file: &Path,
     phase: &str,
+    unit_name: Option<String>,
+    grace: Duration,
     active: &ActiveNodeRegistry,
 ) -> Result<i32, FatalGateError> {
+    if active.is_terminating() {
+        return Ok(143);
+    }
     let out_file = File::create(log_file).map_err(|err| FatalGateError {
         exit_code: 1,
         message: format!("creating log file {}: {err}", log_file.display()),
@@ -1005,24 +1166,92 @@ fn spawn_logged(
     })?;
     cmd.stdout(Stdio::from(out_file));
     cmd.stderr(Stdio::from(err_file));
+    if active.is_terminating() {
+        return Ok(143);
+    }
     let mut child = cmd.spawn().map_err(|err| FatalGateError {
         exit_code: 1,
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid);
+    active.register(phase, pgid, unit_name, grace);
     let status = wait_child(&mut child, phase)?;
     active.unregister(phase);
     Ok(status)
+}
+
+enum TeeSignal {
+    Marker,
+    ChildExited,
+}
+
+fn spawn_tee_thread<R: std::io::Read + Send + 'static>(
+    reader: R,
+    log: &Arc<Mutex<File>>,
+    seen: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<TeeSignal>,
+    done: &Arc<(Mutex<usize>, Condvar)>,
+) -> std::thread::JoinHandle<()> {
+    let log = Arc::clone(log);
+    let seen = Arc::clone(seen);
+    let tx = tx.clone();
+    let done = Arc::clone(done);
+    std::thread::spawn(move || {
+        tee_stream(reader, &log, &seen, &tx);
+        let (lock, cv) = &*done;
+        let mut count = lock.lock().expect("invariant: tee done lock not poisoned");
+        *count += 1;
+        cv.notify_all();
+    })
+}
+
+fn drain_tee_threads(
+    handles: Vec<std::thread::JoinHandle<()>>,
+    done: &Arc<(Mutex<usize>, Condvar)>,
+    expected: usize,
+    terminating: bool,
+) {
+    if !terminating {
+        for handle in handles {
+            let _ = handle.join();
+        }
+        return;
+    }
+    let (lock, cv) = &**done;
+    let deadline = Instant::now() + PERF_TEE_SHUTDOWN_DRAIN;
+    let mut count = lock.lock().expect("invariant: tee done lock not poisoned");
+    while *count < expected {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, timeout) = cv
+            .wait_timeout(count, remaining)
+            .expect("invariant: tee done lock not poisoned");
+        count = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    if *count >= expected {
+        drop(count);
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
     cmd: &mut Command,
     log_file: &Path,
     phase: &str,
+    unit_name: Option<String>,
+    grace: Duration,
     active: &ActiveNodeRegistry,
     on_marker: F,
 ) -> Result<i32, FatalGateError> {
+    if active.is_terminating() {
+        return Ok(143);
+    }
     let file = Arc::new(Mutex::new(File::create(log_file).map_err(|err| {
         FatalGateError {
             exit_code: 1,
@@ -1031,52 +1260,72 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
     })?));
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    if active.is_terminating() {
+        return Ok(143);
+    }
     let mut child = cmd.spawn().map_err(|err| FatalGateError {
         exit_code: 1,
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid);
+    active.register(phase, pgid, unit_name, grace);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let seen = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let (tx, rx) = mpsc::channel::<TeeSignal>();
+    let mut handles = Vec::new();
+    let mut spawned = 0usize;
+    if let Some(out) = stdout {
+        spawned += 1;
+        handles.push(spawn_tee_thread(out, &file, &seen, &tx, &done));
+    }
+    if let Some(err) = stderr {
+        spawned += 1;
+        handles.push(spawn_tee_thread(err, &file, &seen, &tx, &done));
+    }
     let status = std::thread::scope(|scope| {
         let on_marker = &on_marker;
-        if let Some(out) = stdout {
-            let file_c = Arc::clone(&file);
-            let seen_c = Arc::clone(&seen);
-            scope.spawn(move || tee_stream(out, &file_c, &seen_c, on_marker));
-        }
-        if let Some(err) = stderr {
-            let file_c = Arc::clone(&file);
-            let seen_c = Arc::clone(&seen);
-            scope.spawn(move || tee_stream(err, &file_c, &seen_c, on_marker));
-        }
-        wait_child(&mut child, phase)
+        scope.spawn(move || {
+            while let Ok(sig) = rx.recv() {
+                match sig {
+                    TeeSignal::Marker => on_marker(),
+                    TeeSignal::ChildExited => break,
+                }
+            }
+        });
+        let waited = wait_child(&mut child, phase);
+        active.unregister(phase);
+        drain_tee_threads(handles, &done, spawned, active.is_terminating());
+        let _ = tx.send(TeeSignal::ChildExited);
+        waited
     })?;
-    active.unregister(phase);
     Ok(status)
 }
 
-fn tee_stream<R: std::io::Read, F: Fn()>(
+fn tee_stream<R: std::io::Read>(
     reader: R,
     log: &Mutex<File>,
     seen: &AtomicBool,
-    on_marker: &F,
+    tx: &mpsc::Sender<TeeSignal>,
 ) {
     let mut buf = BufReader::new(reader);
-    let mut line = String::new();
+    let mut bytes = Vec::new();
+    let marker = PERF_TAIL_ACTIVE_MARKER.as_bytes();
     loop {
-        line.clear();
-        match buf.read_line(&mut line) {
+        bytes.clear();
+        match buf.read_until(b'\n', &mut bytes) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if let Ok(mut fh) = log.lock() {
-                    let _ = fh.write_all(line.as_bytes());
+                    let _ = fh.write_all(&bytes);
                 }
-                if line.contains(PERF_TAIL_ACTIVE_MARKER) && !seen.swap(true, Ordering::SeqCst) {
-                    on_marker();
+                if !marker.is_empty()
+                    && bytes.windows(marker.len()).any(|w| w == marker)
+                    && !seen.swap(true, Ordering::SeqCst)
+                {
+                    let _ = tx.send(TeeSignal::Marker);
                 }
             }
         }
@@ -1222,6 +1471,24 @@ pub(super) fn snapshot_phase_junit_files(
     }
 }
 
+fn move_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let tmp = dst.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        UNIT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::copy(src, &tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
 fn move_nextest_profile_junit(root: &Path, target_root: &Path, profile: &str, dest: &Path) {
     let candidates = [
         target_root.join("nextest").join(profile).join("junit.xml"),
@@ -1231,10 +1498,8 @@ fn move_nextest_profile_junit(root: &Path, target_root: &Path, profile: &str, de
         if !report.is_file() {
             continue;
         }
-        if std::fs::create_dir_all(dest).is_ok()
-            && std::fs::copy(&report, dest.join(format!("nextest-{profile}.xml"))).is_ok()
-        {
-            let _ = std::fs::remove_file(&report);
+        if std::fs::create_dir_all(dest).is_ok() {
+            let _ = move_file_atomic(&report, &dest.join(format!("nextest-{profile}.xml")));
         }
     }
 }
@@ -1253,9 +1518,8 @@ fn move_dir_junits(src_dir: &Path, dest: &Path) {
         let target = dest.join(rel);
         if let Some(parent) = target.parent()
             && std::fs::create_dir_all(parent).is_ok()
-            && std::fs::copy(&report, &target).is_ok()
         {
-            let _ = std::fs::remove_file(&report);
+            let _ = move_file_atomic(&report, &target);
         }
     }
 }
@@ -1331,20 +1595,17 @@ fn detect_granted_cpus(cli_cpus: Option<&str>) -> Result<CpuSet> {
     CpuSet::zero_to(count.max(1))
 }
 
+fn kv_output_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then_some(v.trim())
+    })
+}
+
 fn read_self_cgroup_effective_cpus() -> Option<CpuSet> {
     let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = raw
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))?
-        .trim()
-        .trim_start_matches('/');
-    let dir = if rel.is_empty() {
-        PathBuf::from("/sys/fs/cgroup")
-    } else {
-        Path::new("/sys/fs/cgroup").join(rel)
-    };
-    let spec = std::fs::read_to_string(dir.join("cpuset.cpus.effective")).ok()?;
-    CpuSet::parse(spec.trim()).ok()
+    let limits = crate::gate::budget::read_linux_cgroup_limits(Path::new("/sys/fs/cgroup"), &raw);
+    CpuSet::from_cpus(limits.effective_cpus?)
 }
 
 fn detect_mem_available_gib(cli_override: Option<u64>) -> u64 {
@@ -1369,20 +1630,10 @@ fn detect_mem_available_gib(cli_override: Option<u64>) -> u64 {
     0
 }
 
-fn df_free_gib(path: &Path) -> Option<u64> {
-    let out = Command::new("df").args(["-Pk"]).arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let avail_kib: u64 = text
-        .lines()
-        .nth(1)?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()?;
-    Some(avail_kib / 1_048_576)
+fn free_disk_gib(path: &Path) -> Option<u64> {
+    sweep_target::free_bytes(path)
+        .ok()
+        .map(|bytes| bytes / 1_073_741_824)
 }
 
 fn existing_ancestor(path: &Path) -> PathBuf {
@@ -1526,10 +1777,12 @@ pub(super) fn run_schedule_cli(
     let summary = match execute_t3_plan(&plan, Arc::clone(&executor)) {
         Ok(s) => s,
         Err(fatal) => {
+            executor.runner.flush_unrecorded_phases();
             output::error(&format!("error: T3 scheduler aborted: {}", fatal.message));
             return Ok(exit_code_from_status(fatal.exit_code));
         }
     };
+    executor.runner.flush_unrecorded_phases();
 
     let realized = executor.realized_order();
     output::line(&format!(
@@ -1607,19 +1860,23 @@ fn build_systemd_runner(
         None => std::env::current_exe().context("resolving current xtask executable")?,
     };
     let gate_vars = match &args.gate_vars_file {
-        Some(path) => std::fs::read_to_string(environment.path(path)).unwrap_or_default(),
+        Some(path) => {
+            let resolved = environment.path(path);
+            std::fs::read_to_string(&resolved)
+                .with_context(|| format!("reading gate vars file {}", resolved.display()))?
+        }
         None => String::new(),
     };
     let gate_key = std::env::var("GOODFETCH_GATE_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let grace_ms = parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS")?
-        .unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS);
+    let grace_override = parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS")?
+        .map(Duration::from_millis);
 
     Ok(SystemdPhaseRunner {
         root: root.to_path_buf(),
         target_dir: args.target_dir.clone(),
-        target_root: target_root.clone(),
+        target_root,
         records: records.to_path_buf(),
         commit,
         mode: plan.mode,
@@ -1634,15 +1891,10 @@ fn build_systemd_runner(
         phase_runner,
         xtask_bin,
         logs_dir,
-        junit_dir: junit_dir.clone(),
+        junit_dir,
         meta_dir,
         timings_file,
-        active: ActiveNodeRegistry::new(
-            root.to_path_buf(),
-            target_root,
-            junit_dir,
-            Duration::from_millis(grace_ms),
-        ),
+        active: ActiveNodeRegistry::new(grace_override),
         phase_states: Mutex::new(BTreeMap::new()),
         summary_rows: Mutex::new(Vec::new()),
     })

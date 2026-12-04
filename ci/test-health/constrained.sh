@@ -163,6 +163,21 @@ if $t3_mode; then
     systemd_props+=(-p "AllowedCPUs=$allowed_cpus")
   fi
 
+  if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT:-} && $(uname -s) == Linux ]] &&
+    command -v systemctl >/dev/null 2>&1; then
+    set_props=(
+      "CPUQuota=${cpu_quota}%"
+      "MemoryAccounting=yes"
+      "MemoryHigh=${reduced_mem_gb}G"
+    )
+    if [[ -n $allowed_cpus ]]; then
+      set_props+=("AllowedCPUs=$allowed_cpus")
+    fi
+    if systemctl --user set-property --runtime "$GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT" "${set_props[@]}" 2>/dev/null; then
+      exec just "${just_args[@]}"
+    fi
+  fi
+
   if [[ $(uname -s) == Linux ]] && command -v systemd-run >/dev/null 2>&1 &&
     systemd-run --user --scope --quiet \
       "${systemd_props[@]}" \

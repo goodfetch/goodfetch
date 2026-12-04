@@ -1170,3 +1170,381 @@ fn t3_run_sh_run_phase_emits_deferred_records_meta_and_honors_fuzz_checkpoint_co
         "{calls}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn write_real_sigterm_stand_ins(fx: &RunPhaseFixture, pids_dir: &Path, systemd_log: &Path) {
+    write_executable(
+        &fx.stand_in.join("systemd-run"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+             if [ \"$#\" -gt 0 ]; then shift; fi\n\
+             exec \"$@\"\n",
+            log = systemd_log.display(),
+        ),
+    );
+    write_executable(
+        &fx.root.join("ci/fuzz-nightly.sh"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             sleep 60 &\n\
+             gp=$!\n\
+             printf '%s\\n' \"$gp\" >\"{pids}/fuzz-build.pid\"\n\
+             wait \"$gp\"\n",
+            pids = pids_dir.display(),
+        ),
+    );
+    write_executable(
+        &fx.stand_in.join("xtask"),
+        "#!/usr/bin/env bash\n\
+         if [[ $1 == gate && $2 == phase-checkpoint && $3 == check ]]; then\n\
+           printf 'hit=false\\nrestored_junit_files=0\\n'\n\
+         elif [[ $1 == gate && $2 == t3 && $3 == phase-plan ]]; then\n\
+           printf 'action=reuse\\nreason=cached\\n'\n\
+         else\n\
+           printf 'recorded=true\\n'\n\
+         fi\n",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_real_sigterm_scheduler(
+    fx: &RunPhaseFixture,
+    timings: &Path,
+    lock_path: &Path,
+) -> std::process::Child {
+    let commit_out = Command::new("git")
+        .current_dir(&fx.root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .unwrap();
+    let commit = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_owned();
+    let mut cmd = Command::new(xtask_bin());
+    cmd.current_dir(&fx.root)
+        .args([
+            "gate",
+            "t3",
+            "schedule",
+            "--mode",
+            "disjoint-cores",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "deep",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &commit,
+            "--timings-file",
+            timings.to_str().unwrap(),
+            "--phase-runner",
+            fx.root.join("ci/t3-run.sh").to_str().unwrap(),
+            "--xtask-bin",
+            fx.stand_in.join("xtask").to_str().unwrap(),
+            "--quiet-share-lock",
+            lock_path.to_str().unwrap(),
+        ])
+        .env("PATH", path_with_stand_in(&fx.stand_in))
+        .env("JUST", fx.stand_in.join("just"))
+        .env("GOODFETCH_FUZZ_USER", "")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0");
+    strip_gate_runtime_env(&mut cmd);
+    cmd.env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS", "1500");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_through_real_t3_run_sh_timeout_reaps_grandchildren_and_frees_lock() {
+    let fx = setup_run_phase_fixture();
+    let pids_dir = fx.root.join("grandchild-pids");
+    let lock_path = fx.root.join("quiet-share.lock");
+    let timings = fx.root.join("t3-timings.jsonl");
+    let systemd_log = fx.root.join("systemd-run.log");
+    std::fs::create_dir_all(&pids_dir).unwrap();
+    write_real_sigterm_stand_ins(&fx, &pids_dir, &systemd_log);
+
+    let child = spawn_real_sigterm_scheduler(&fx, &timings, &lock_path);
+
+    let gp_file = pids_dir.join("fuzz-build.pid");
+    assert!(
+        wait_for_file(&gp_file, Duration::from_secs(15)),
+        "real ci/t3-run.sh fuzz-build phase did not start grandchild within 15s"
+    );
+    let gp_pid: u32 = std::fs::read_to_string(&gp_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(is_pid_alive(gp_pid));
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && is_pid_alive(gp_pid) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !is_pid_alive(gp_pid),
+        "grandchild under GNU timeout survived SIGTERM"
+    );
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(lock_file.try_lock().is_ok(), "quiet-share lock still held");
+
+    let timings_text = std::fs::read_to_string(&timings).unwrap_or_default();
+    assert!(
+        timings_text.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|v| v["phase"] == "fuzz-build")
+        }),
+        "interrupted fuzz-build timing row was not flushed:\n{timings_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
+    let fx = setup_run_phase_fixture();
+    let fd8_marker = fx.root.join("fd8-check.txt");
+    let fd8_xtask = fx.stand_in.join("fd8-xtask.sh");
+    write_executable(
+        &fx.stand_in.join("just"),
+        "#!/usr/bin/env bash\n\
+         for arg in \"$@\"; do\n\
+           if [[ $arg == _test-nextest-prepare ]]; then\n\
+             meta_dir=${!#}\n\
+             mkdir -p \"$meta_dir\"\n\
+             printf 't3\\n' >\"$meta_dir/profile.txt\"\n\
+             printf 'dev\\n' >\"$meta_dir/cargo-profile.txt\"\n\
+           fi\n\
+         done\n\
+         exit 0\n",
+    );
+    write_executable(
+        &fd8_xtask,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [[ $1 == gate && $2 == t3 && $3 == schedule ]]; then\n\
+               if [[ -e /proc/$$/fd/8 ]]; then\n\
+                 printf 'LEAKED\\n' >\"{marker}\"\n\
+                 exit 1\n\
+               fi\n\
+               printf 'CLOSED\\n' >\"{marker}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            marker = fd8_marker.display(),
+        ),
+    );
+    let mut fd8_cmd = Command::new("bash");
+    fd8_cmd
+        .current_dir(&fx.root)
+        .args([
+            "ci/t3-run.sh",
+            "--mode",
+            "quiet-window",
+            "--schedule",
+            "lanes",
+            "--fuzz",
+            "off",
+            "--no-resume",
+            "--records",
+        ])
+        .arg(&fx.records)
+        .env("PATH", path_with_stand_in(&fx.stand_in))
+        .env("JUST", fx.stand_in.join("just"))
+        .env("GOODFETCH_XTASK_BIN", &fd8_xtask)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_CGROUP", "off");
+    strip_gate_runtime_env(&mut fd8_cmd);
+    fd8_cmd
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_CGROUP", "off");
+    let fd8_out = fd8_cmd.output().unwrap();
+    assert!(
+        fd8_out.status.success(),
+        "fd8 check run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fd8_out.stdout),
+        String::from_utf8_lossy(&fd8_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fd8_marker)
+            .unwrap_or_default()
+            .trim(),
+        "CLOSED",
+        "FD 8 quiet-share lock leaked into xtask child"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_perf_stderr_marker_handles_non_utf8_and_narrows_scope_once() {
+    let fx = setup_scheduler_fixture();
+    let systemctl_log = fx.root.join("systemctl.log");
+    let phase_runner = fx.stand_in.join("perf-tail-runner.sh");
+
+    write_executable(
+        &fx.stand_in.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [[ $1 == --user && $2 == is-active ]]; then\n\
+               exit 3\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             exit 0\n",
+            log = systemctl_log.display(),
+        ),
+    );
+    write_executable(
+        &phase_runner,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         phase=\"\"\n\
+         while [[ $# -gt 0 ]]; do\n\
+           case \"$1\" in\n\
+             --run-phase) phase=$2; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         if [[ $phase == perf ]]; then\n\
+           printf 'binary-line: \\377\\376 non-utf8\\n' >&2\n\
+           printf 'goodfetch-perf-tail-active <=2 (active=2)\\n' >&2\n\
+           printf 'goodfetch-perf-tail-active <=2 (active=1)\\n' >&2\n\
+         fi\n",
+    );
+
+    let out = schedule_command(
+        &fx,
+        &[
+            "--mode",
+            "quiet-window",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "off",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &fx.commit,
+            "--timings-file",
+            fx.timings.to_str().unwrap(),
+            "--phase-runner",
+            phase_runner.to_str().unwrap(),
+            "--no-resume",
+        ],
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr:\n{stderr}");
+
+    let sc_log = std::fs::read_to_string(&systemctl_log).unwrap_or_default();
+    let set_prop_lines: Vec<&str> = sc_log
+        .lines()
+        .filter(|line| line.contains("set-property"))
+        .collect();
+    assert_eq!(
+        set_prop_lines.len(),
+        1,
+        "expected single-shot systemctl set-property call, got:\n{sc_log}"
+    );
+    assert!(
+        set_prop_lines[0].contains("--user set-property goodfetch-t3-")
+            && set_prop_lines[0].contains("-perf.scope AllowedCPUs=30-31"),
+        "unexpected systemctl set-property args: {}",
+        set_prop_lines[0]
+    );
+
+    let perf_log_bytes =
+        std::fs::read(fx.records.join("t3-logs").join(&fx.commit).join("perf.log")).unwrap();
+    assert!(
+        perf_log_bytes.windows(2).any(|w| w == [0xff, 0xfe]),
+        "raw non-UTF-8 bytes should be preserved in perf.log"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn constrained_t3_updates_existing_scope_in_place_without_nested_systemd_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let stand_in = dir.path().join("stand-in");
+    let systemd_log = dir.path().join("systemd.log");
+    let systemctl_log = dir.path().join("systemctl.log");
+    let just_env_log = dir.path().join("just-env.log");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    write_constrained_stand_ins(&stand_in, &systemd_log, &just_env_log);
+    write_executable(
+        &stand_in.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             exit 0\n",
+            log = systemctl_log.display(),
+        ),
+    );
+
+    let script = repo_root().join("ci/test-health/constrained.sh");
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .args(["--t3"])
+        .env("PATH", path_with_stand_in(&stand_in))
+        .env("GOODFETCH_ORDER_SEED", "42");
+    strip_gate_runtime_env(&mut cmd);
+    cmd.env(
+        "GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT",
+        "goodfetch-t3-123-0-constrained-shuffled.scope",
+    )
+    .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
+    .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sc_txt = std::fs::read_to_string(&systemctl_log).unwrap_or_default();
+    assert!(
+        sc_txt.contains(
+            "--user set-property --runtime goodfetch-t3-123-0-constrained-shuffled.scope CPUQuota=800% MemoryAccounting=yes"
+        ) && sc_txt.contains("AllowedCPUs=0-7"),
+        "expected in-place set-property, got:\n{sc_txt}"
+    );
+    assert!(
+        !systemd_log.exists(),
+        "must not spawn nested sibling systemd-run scope when T3 scope unit is set"
+    );
+}

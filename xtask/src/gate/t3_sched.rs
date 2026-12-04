@@ -196,6 +196,16 @@ impl CpuSet {
         Self::range(0, count - 1)
     }
 
+    /// Wraps a non-empty list of CPU indices into a sorted, deduplicated set.
+    pub(super) fn from_cpus(cpus: Vec<usize>) -> Option<Self> {
+        let deduped: Vec<usize> = cpus
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (!deduped.is_empty()).then_some(Self { cpus: deduped })
+    }
+
     /// Parses Linux cpuset syntax such as `"0-23"`, `"24-31"`, or `"0-7,16-23"`.
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
@@ -424,6 +434,7 @@ pub(crate) struct T3NodeSpec {
     pub(crate) expected_disk_growth_gb: u64,
     pub(crate) base_timeout_s: u64,
     pub(crate) scaled_timeout_s: u64,
+    pub(crate) has_timeout_override: bool,
     pub(crate) kill_after_s: u64,
     pub(crate) planned_cpus: CpuSet,
     pub(crate) pre_skipped_reason: Option<String>,
@@ -729,6 +740,7 @@ pub(crate) fn constrained_target_cpus(host_cpus: usize) -> usize {
 
 /// Parses `some avg10=<float>` from a Linux cgroup v2 `memory.pressure` file
 /// into exact hundredths of a percent (e.g. `4.28` -> `428`).
+#[cfg(test)]
 pub(crate) fn parse_psi_some_avg10_hundredths(text: &str) -> Option<u32> {
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("some ") else {
@@ -839,7 +851,7 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
         "perf" => meta_spec(name, &[T::TargetRelease, T::GitCommon], 6, 6, 6000, 30),
         "daemon-soak" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 4, 1, 2400, 30),
         "fuzz-32" => meta_spec(name, &[T::FuzzWorktree, T::ExclusiveHost], 8, 8, 9000, 360),
-        "fuzz-build" => meta_spec(name, &[T::FuzzWorktree], 6, 6, 1800, 360),
+        "fuzz-build" => meta_spec(name, &[T::FuzzWorktree, T::GitCommon], 6, 6, 1800, 360),
         "fuzz-run" => meta_spec(name, &[T::FuzzWorktree], 8, 2, 9000, 360),
         "swarm-dst-proptest" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 6, 1, 1800, 30),
         "heavy-stress" => meta_spec(
@@ -963,14 +975,14 @@ fn resolve_lane_split(
     })
 }
 
-fn resolve_timeout(meta: &PhaseMeta, input: &PlanInput, computed_s: u64) -> u64 {
+fn resolve_timeout(meta: &PhaseMeta, input: &PlanInput, computed_s: u64) -> (u64, bool) {
     if let Some(&explicit) = input.per_phase_timeout_overrides_s.get(meta.name) {
-        return explicit;
+        return (explicit, true);
     }
     if let Some(global) = input.global_timeout_override_s {
-        return global;
+        return (global, true);
     }
-    computed_s
+    (computed_s, false)
 }
 
 /// Builds a complete, validated [`T3SchedulePlan`] from `input`.
@@ -985,14 +997,6 @@ pub(crate) fn build_t3_plan(input: &PlanInput) -> Result<T3SchedulePlan> {
             input.requested_schedule.as_str()
         ));
         ScheduleMode::Serial
-    } else if input.mem_available_gib < input.min_two_lane_mem_gib {
-        fallback_notes.push(format!(
-            "falling back from `{}` to `serial`: MemAvailable={} GiB < minimum two-lane reservation {} GiB",
-            input.requested_schedule.as_str(),
-            input.mem_available_gib,
-            input.min_two_lane_mem_gib
-        ));
-        ScheduleMode::Serial
     } else if !input.cgroup_cpuset_available {
         let detail = input
             .cgroup_unavailable_reason
@@ -1001,6 +1005,14 @@ pub(crate) fn build_t3_plan(input: &PlanInput) -> Result<T3SchedulePlan> {
         fallback_notes.push(format!(
             "falling back from `{}` to `serial`: {detail}",
             input.requested_schedule.as_str()
+        ));
+        ScheduleMode::Serial
+    } else if input.mem_available_gib < input.min_two_lane_mem_gib {
+        fallback_notes.push(format!(
+            "falling back from `{}` to `serial`: MemAvailable={} GiB < minimum two-lane reservation {} GiB",
+            input.requested_schedule.as_str(),
+            input.mem_available_gib,
+            input.min_two_lane_mem_gib
         ));
         ScheduleMode::Serial
     } else if input.requested_schedule == ScheduleMode::LanesFold && total_cpus < MIN_FOLD_CPUS {
@@ -1053,7 +1065,8 @@ fn build_serial_nodes(input: &PlanInput) -> Vec<T3NodeSpec> {
         let meta = phase_meta(name);
         let pre_skipped_reason = (name == "fuzz-32" && input.fuzz_mode == FuzzScope::Off)
             .then(|| "fuzz-32 skipped (--fuzz=off / --skip-fuzz)".to_owned());
-        let timeout = resolve_timeout(&meta, input, meta.base_timeout_s);
+        let (scaled_timeout_s, has_timeout_override) =
+            resolve_timeout(&meta, input, meta.base_timeout_s);
         let mut tokens = meta.tokens.to_vec();
         if !tokens.contains(&ExclusiveToken::ExclusiveHost) {
             tokens.push(ExclusiveToken::ExclusiveHost);
@@ -1066,7 +1079,8 @@ fn build_serial_nodes(input: &PlanInput) -> Vec<T3NodeSpec> {
             anon_reservation_gib: meta.anon_gib,
             expected_disk_growth_gb: meta.disk_growth_gb,
             base_timeout_s: meta.base_timeout_s,
-            scaled_timeout_s: timeout,
+            scaled_timeout_s,
+            has_timeout_override,
             kill_after_s: meta.kill_after_s,
             planned_cpus: input.universe.clone(),
             pre_skipped_reason,
@@ -1109,6 +1123,8 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         if is_fold_constrained && !lane_m_disjoint_from_fold {
             deps.push(lane_m_tail.to_owned());
         }
+        let (scaled_timeout_s, has_timeout_override) =
+            resolve_timeout(&meta, input, meta.base_timeout_s);
         nodes.push(T3NodeSpec {
             name: name.to_owned(),
             lane: Lane::T,
@@ -1117,7 +1133,8 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             anon_reservation_gib: meta.anon_gib,
             expected_disk_growth_gb: meta.disk_growth_gb,
             base_timeout_s: meta.base_timeout_s,
-            scaled_timeout_s: resolve_timeout(&meta, input, meta.base_timeout_s),
+            scaled_timeout_s,
+            has_timeout_override,
             kill_after_s: meta.kill_after_s,
             planned_cpus,
             pre_skipped_reason: None,
@@ -1133,6 +1150,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         let scaled = scale_lane_m_timeout_seconds(meta.base_timeout_s, split.lane_m.len());
         let pre_skipped_reason = (name == "fuzz-build" && input.fuzz_mode == FuzzScope::Off)
             .then(|| "fuzz-build skipped (--fuzz=off / --skip-fuzz)".to_owned());
+        let (scaled_timeout_s, has_timeout_override) = resolve_timeout(&meta, input, scaled);
         nodes.push(T3NodeSpec {
             name: name.to_owned(),
             lane: Lane::M,
@@ -1141,7 +1159,8 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             anon_reservation_gib: meta.anon_gib,
             expected_disk_growth_gb: meta.disk_growth_gb,
             base_timeout_s: meta.base_timeout_s,
-            scaled_timeout_s: resolve_timeout(&meta, input, scaled),
+            scaled_timeout_s,
+            has_timeout_override,
             kill_after_s: meta.kill_after_s,
             planned_cpus: split.lane_m.clone(),
             pre_skipped_reason,
@@ -1176,6 +1195,8 @@ fn append_tail_nodes(
                 .map(|base| scale_fuzz_target_seconds(base, total_cpus, fold_fuzz.len()));
         let scaled_timeout =
             scale_fuzz_target_seconds(fuzz_meta.base_timeout_s, total_cpus, fold_fuzz.len());
+        let (scaled_timeout_s, has_timeout_override) =
+            resolve_timeout(&fuzz_meta, input, scaled_timeout);
         nodes.push(T3NodeSpec {
             name: "fuzz-run".to_owned(),
             lane: Lane::M,
@@ -1184,7 +1205,8 @@ fn append_tail_nodes(
             anon_reservation_gib: fuzz_meta.anon_gib,
             expected_disk_growth_gb: fuzz_meta.disk_growth_gb,
             base_timeout_s: fuzz_meta.base_timeout_s,
-            scaled_timeout_s: resolve_timeout(&fuzz_meta, input, scaled_timeout),
+            scaled_timeout_s,
+            has_timeout_override,
             kill_after_s: fuzz_meta.kill_after_s,
             planned_cpus: fold_fuzz,
             pre_skipped_reason: fuzz_skipped,
@@ -1194,6 +1216,8 @@ fn append_tail_nodes(
     } else {
         let mut tokens = fuzz_meta.tokens.to_vec();
         tokens.push(ExclusiveToken::ExclusiveHost);
+        let (scaled_timeout_s, has_timeout_override) =
+            resolve_timeout(&fuzz_meta, input, fuzz_meta.base_timeout_s);
         nodes.push(T3NodeSpec {
             name: "fuzz-run".to_owned(),
             lane: Lane::Exclusive,
@@ -1202,7 +1226,8 @@ fn append_tail_nodes(
             anon_reservation_gib: fuzz_meta.anon_gib,
             expected_disk_growth_gb: fuzz_meta.disk_growth_gb,
             base_timeout_s: fuzz_meta.base_timeout_s,
-            scaled_timeout_s: resolve_timeout(&fuzz_meta, input, fuzz_meta.base_timeout_s),
+            scaled_timeout_s,
+            has_timeout_override,
             kill_after_s: fuzz_meta.kill_after_s,
             planned_cpus: split.universe.clone(),
             pre_skipped_reason: fuzz_skipped,
@@ -1212,6 +1237,8 @@ fn append_tail_nodes(
     }
 
     let scan_meta = phase_meta("junit-scan");
+    let (scan_timeout_s, scan_has_override) =
+        resolve_timeout(&scan_meta, input, scan_meta.base_timeout_s);
     nodes.push(T3NodeSpec {
         name: "junit-scan".to_owned(),
         lane: Lane::Exclusive,
@@ -1220,7 +1247,8 @@ fn append_tail_nodes(
         anon_reservation_gib: scan_meta.anon_gib,
         expected_disk_growth_gb: scan_meta.disk_growth_gb,
         base_timeout_s: scan_meta.base_timeout_s,
-        scaled_timeout_s: resolve_timeout(&scan_meta, input, scan_meta.base_timeout_s),
+        scaled_timeout_s: scan_timeout_s,
+        has_timeout_override: scan_has_override,
         kill_after_s: scan_meta.kill_after_s,
         planned_cpus: split.universe.clone(),
         pre_skipped_reason: None,
@@ -1272,34 +1300,34 @@ pub(crate) fn resolve_runtime_grant(
         Lane::T | Lane::Exclusive => plan.lane_t_memory_high,
         Lane::M => plan.lane_m_memory_high,
     };
-    let Some(split) = &plan.split else {
-        return static_universe_grant(plan, spec, constrained_cpus, memory_high);
+    let mut grant = if let Some(split) = &plan.split
+        && spec.lane != Lane::Exclusive
+    {
+        let remaining_set: BTreeSet<&str> = remaining_nodes.iter().copied().collect();
+        resolve_fold_grant(
+            plan,
+            split,
+            spec,
+            &remaining_set,
+            constrained_cpus,
+            memory_high,
+        )
+        .unwrap_or_else(|| {
+            resolve_lane_expansion_grant(
+                plan,
+                split,
+                spec,
+                &remaining_set,
+                perf_narrowed_cpus,
+                constrained_cpus,
+                memory_high,
+            )
+        })
+    } else {
+        static_universe_grant(plan, spec, constrained_cpus, memory_high)
     };
-    if spec.lane == Lane::Exclusive {
-        return static_universe_grant(plan, spec, constrained_cpus, memory_high);
-    }
-
-    let remaining_set: BTreeSet<&str> = remaining_nodes.iter().copied().collect();
-    if let Some(fold_grant) = resolve_fold_grant(
-        plan,
-        split,
-        spec,
-        &remaining_set,
-        constrained_cpus,
-        memory_high,
-    ) {
-        return fold_grant;
-    }
-
-    resolve_lane_expansion_grant(
-        plan,
-        split,
-        spec,
-        &remaining_set,
-        perf_narrowed_cpus,
-        constrained_cpus,
-        memory_high,
-    )
+    grant.constrained_cpus = grant.constrained_cpus.map(|c| c.min(grant.cores.max(1)));
+    grant
 }
 
 fn static_universe_grant(
@@ -1370,7 +1398,11 @@ fn resolve_fold_grant(
         return Some(ResolvedNodeGrant {
             cpus: split.universe.clone(),
             cores: split.universe.len(),
-            timeout_s: spec.base_timeout_s,
+            timeout_s: if spec.has_timeout_override {
+                spec.scaled_timeout_s
+            } else {
+                spec.base_timeout_s
+            },
             kill_after_s: spec.kill_after_s,
             fuzz_target_seconds: plan.caller_fuzz_target_seconds,
             expanded: true,
@@ -1409,10 +1441,15 @@ fn resolve_lane_expansion_grant(
     match spec.lane {
         Lane::T => {
             if !lane_m_core_active {
+                let expanded_timeout = if spec.has_timeout_override {
+                    spec.scaled_timeout_s
+                } else {
+                    spec.base_timeout_s
+                };
                 return ResolvedNodeGrant {
                     cpus: split.universe.clone(),
                     cores: host_cpus,
-                    timeout_s: spec.base_timeout_s,
+                    timeout_s: expanded_timeout,
                     kill_after_s: spec.kill_after_s,
                     fuzz_target_seconds: None,
                     expanded: true,
@@ -1452,12 +1489,10 @@ fn resolve_lane_expansion_grant(
         }
         Lane::M => {
             if !lane_t_active {
-                let expanded_timeout = if spec.scaled_timeout_s
-                    == scale_lane_m_timeout_seconds(spec.base_timeout_s, split.lane_m.len())
-                {
-                    scale_lane_m_timeout_seconds(spec.base_timeout_s, host_cpus)
-                } else {
+                let expanded_timeout = if spec.has_timeout_override {
                     spec.scaled_timeout_s
+                } else {
+                    scale_lane_m_timeout_seconds(spec.base_timeout_s, host_cpus)
                 };
                 return ResolvedNodeGrant {
                     cpus: split.universe.clone(),
@@ -1899,24 +1934,12 @@ fn populate_phase_env(
             cores_str.clone(),
         ),
         (
-            "GOODFETCH_GATE_RUNTIME_T3_HOST_CPUS".to_owned(),
-            host_cpus_str.clone(),
-        ),
-        (
             "GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S".to_owned(),
             grant.timeout_s.to_string(),
         ),
         (
             "GOODFETCH_GATE_RUNTIME_T3_KILL_AFTER_S".to_owned(),
             grant.kill_after_s.to_string(),
-        ),
-        (
-            "GOODFETCH_GATE_RUNTIME_T3_EXPANDED".to_owned(),
-            if grant.expanded { "1" } else { "0" }.to_owned(),
-        ),
-        (
-            "GOODFETCH_GATE_RUNTIME_T3_FOLDED".to_owned(),
-            if grant.folded { "1" } else { "0" }.to_owned(),
         ),
         (
             "GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT".to_owned(),
@@ -2194,11 +2217,10 @@ fn exit_code_from_status(code: i32) -> ExitCode {
 }
 
 fn ensure_valid_commit_label(commit: &str) -> &str {
-    if commit.len() >= 10 {
-        &commit[..10]
-    } else {
-        commit
-    }
+    commit
+        .char_indices()
+        .nth(10)
+        .map_or(commit, |(idx, _)| &commit[..idx])
 }
 
 fn check_print_plan_or_records(args: &ScheduleArguments) -> Result<()> {

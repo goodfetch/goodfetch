@@ -90,6 +90,10 @@ enum Products {
     Both,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Selection stores independent orthogonal T2/gate path-gating predicates"
+)]
 pub(crate) struct Selection {
     jobs: BTreeSet<Job>,
     /// The changed crates and their dependants, with the crates whose tests
@@ -915,62 +919,27 @@ impl Selection {
     }
 
     /// Whether `t2-suite` runs Playwright (`B8`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by gate::dag_exec in Spec S2a+C4 follow-up commit"
-        )
-    )]
     pub(crate) const fn runs_playwright_in_t2(&self) -> bool {
         self.t2_playwright
     }
 
     /// Whether `t2-suite` runs Pytest `test_*_attached.py` Chromium tests (`B3`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by gate::dag_exec in Spec S2a+C4 follow-up commit"
-        )
-    )]
     pub(crate) const fn runs_pytest_attached_in_t2(&self) -> bool {
         self.pytest_t2_attached
     }
 
     /// Whether `t2-suite` runs `conformance/mcp` TS/Python suites (`B7`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by gate::dag_exec in Spec S2a+C4 follow-up commit"
-        )
-    )]
     pub(crate) const fn runs_mcp_conformance_in_t2(&self) -> bool {
         self.mcp_conformance_t2
     }
 
     /// Whether `Form::T2` runs `docker-sinks` (`C4` / `P1-11`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by gate::dag_exec in Spec S2a+C4 follow-up commit"
-        )
-    )]
     pub(crate) const fn runs_docker_sinks_in_t2(&self) -> bool {
         self.t2_docker_sinks
     }
 
     /// Whether `Form::T2` runs the tight `[profile.browser]` Rust browser
     /// canary (`C4` / `P1-11`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by gate::dag_exec in Spec S2a+C4 follow-up commit"
-        )
-    )]
     pub(crate) const fn runs_rust_browser_canary_in_t2(&self) -> bool {
         self.rust_browser_canary
     }

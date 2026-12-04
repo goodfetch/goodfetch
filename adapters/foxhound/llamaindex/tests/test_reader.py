@@ -67,23 +67,44 @@ def _run_llamaindex(
     return result
 
 
+@pytest.fixture(scope="module")
+def _unit_batch_results() -> dict[str, dict[str, Any]]:
+    """Run all 5 isolated LlamaIndex unit cases in a single `uv run` process."""
+    batch = _run_llamaindex("unit-batch")
+    results: dict[str, dict[str, Any]] = batch["results"]
+    return results
+
+
+def _assert_batch_case(results: dict[str, dict[str, Any]], key: str) -> None:
+    outcome = results[key]
+    assert outcome["ok"] is True, (
+        f"llamaindex case `{key}` failed: {outcome.get('error')}"
+    )
+
+
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
-def test_sync_reader_subclasses_base_reader_and_protects_provenance() -> None:
+def test_sync_reader_subclasses_base_reader_and_protects_provenance(
+    _unit_batch_results: dict[str, dict[str, Any]],
+) -> None:
     """Sync `lazy_load_data` yields Documents, cancels after 2, keeps provenance."""
-    _run_llamaindex("unit-lazy-sync")
+    _assert_batch_case(_unit_batch_results, "unit-lazy-sync")
 
 
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_async_reader_cancels_after_two_records_on_scripted_engine(
     backend: str,
+    _unit_batch_results: dict[str, dict[str, Any]],
 ) -> None:
     """Async `aiter_data` cancels after 2 Documents on both asyncio and trio."""
-    _run_llamaindex("unit-lazy-async", {"backend": backend})
+    _assert_batch_case(_unit_batch_results, f"unit-lazy-async:{backend}")
 
 
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
-def test_aiter_data_offloads_sync_client_and_detects_async(backend: str) -> None:
+def test_aiter_data_offloads_sync_client_and_detects_async(
+    backend: str,
+    _unit_batch_results: dict[str, dict[str, Any]],
+) -> None:
     """`aiter_data` offloads sync clients and detects async via `open_crawl_run`."""
-    _run_llamaindex("unit-offload", {"backend": backend})
+    _assert_batch_case(_unit_batch_results, f"unit-offload:{backend}")

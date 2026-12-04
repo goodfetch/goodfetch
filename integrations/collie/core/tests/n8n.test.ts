@@ -102,7 +102,7 @@ function makeExecuteContext(options: {
 describe("@goodfetch/n8n-nodes-collie", () => {
   test(
     "passes official strict n8n-node lint (zero runtime deps, verified-node cloud rules)",
-    { tags: ["story:11-249"] },
+    { tags: ["hermetic", "story:11-249"] },
     () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -132,7 +132,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
 
   test(
     "maps every Error code in Collie's catalog to a NodeOperationError with code, group, and fix",
-    { tags: ["story:11-249"] },
+    { tags: ["hermetic", "story:11-249"] },
     () => {
       const catalog = readJson(
         join(REPO_ROOT, "crates", "goodfetch-protocol", "generated", "collie.json"),
@@ -175,6 +175,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
     "executes all four actions without sending unknown recipe.start fields and surfaces refused errors with fix",
     {
       tags: [
+        "hermetic",
         "story:11-249",
         "integration:n8n/start-recipe",
         "integration:n8n/start-catalog-run",
@@ -304,7 +305,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
 
   test(
     "trigger fails closed without stored secret, preserves secret on idempotent re-subscribe, verifies HMAC, and deduplicates",
-    { tags: ["story:11-249", "integration:n8n/notification"] },
+    { tags: ["hermetic", "story:11-249", "integration:n8n/notification"] },
     async () => {
       const trigger = new GoodfetchCollieTrigger();
       const staticData: IDataObject = {};
@@ -440,7 +441,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
 
   test(
     "n8n-scanner Live check passes locally using real n8n-node lint and flags runtime deps",
-    { tags: ["story:11-249"] },
+    { tags: ["hermetic", "story:11-249"] },
     async () => {
       const localOutcome = await runN8nScanner({ localOnly: true, packageDir: N8N_PACKAGE_ROOT });
       expect(localOutcome.exitCode).toBe(0);
@@ -463,7 +464,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
 
   test(
     "verifyStandardWebhookSignature enforces webhook-id, integer timestamp, secret prefix, canonical base64, and v2a Ed25519 parity",
-    { tags: ["story:11-249"] },
+    { tags: ["hermetic", "story:11-249"] },
     async () => {
       const secretRaw = Buffer.from("0123456789abcdef0123456789abcdef").toString("base64");
       const secret = `whsec_${secretRaw}`;

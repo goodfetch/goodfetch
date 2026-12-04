@@ -1262,21 +1262,31 @@ test suite *packages:
             vitest_empty_guard=(--passWithNoTests=false)
           fi
           vitest_tier=()
-          if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 && -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
-            vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
+          vitest_t2_env=()
+          if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 ]]; then
+            vitest_t2_env+=(GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS=1)
+            if [[ "${GOODFETCH_T2_SKIP_MCP_CONFORMANCE:-0}" == 1 ]]; then
+              vitest_t2_env+=(GOODFETCH_T2_SKIP_MCP_CONFORMANCE=1)
+            fi
+            if [[ -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
+              vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
+            fi
           fi
           rc=0
           if [[ ${#resume_vitest_args[@]} -gt 0 ]]; then
             if $resume_vitest_has_pos; then
-              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              env ${vitest_t2_env[@]+"${vitest_t2_env[@]}"} pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
             else
-              pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+              env ${vitest_t2_env[@]+"${vitest_t2_env[@]}"} pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} "${resume_vitest_args[@]}" ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
             fi
           else
-            pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+            env ${vitest_t2_env[@]+"${vitest_t2_env[@]}"} pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
           fi
           evidence_capture_runner vitest "$rc" target/junit/vitest.xml
           [[ $rc -eq 0 ]] || runner_failed Vitest "$rc"
+        fi
+        if [[ "{{ suite }}" == t2 && ${#select_playwright[@]} -eq 0 && "${GOODFETCH_T2_SKIP_PLAYWRIGHT:-0}" == 1 ]]; then
+          playwright_runs=false
         fi
         if $playwright_runs; then
           [[ -z "$evidence_dir" ]] || rm -f target/junit/playwright.xml
@@ -1299,11 +1309,24 @@ test suite *packages:
         fi
         if $python; then
           [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+          pytest_t2_ignores=()
+          if [[ "{{ suite }}" == t2 && ${#select_pytest[@]} -eq 0 ]]; then
+            pytest_t2_ignores+=(
+              --ignore-glob='*/tests/journeys/*'
+              --ignore-glob='**/test_*_docs_samples.py'
+            )
+            if [[ "${GOODFETCH_T2_SKIP_PYTEST_ATTACHED:-0}" == 1 ]]; then
+              pytest_t2_ignores+=(--ignore-glob='**/test_*_attached.py')
+            fi
+            if [[ "${GOODFETCH_T2_SKIP_MCP_CONFORMANCE:-0}" == 1 ]]; then
+              pytest_t2_ignores+=(--ignore=conformance/mcp)
+            fi
+          fi
           rc=0
           if [[ ${#resume_pytest_args[@]} -gt 0 ]]; then
-            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" "${resume_pytest_args[@]}" ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest_t2_ignores[@]+"${pytest_t2_ignores[@]}"} "${resume_pytest_args[@]}" ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
           else
-            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest_t2_ignores[@]+"${pytest_t2_ignores[@]}"} ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
           fi
           if [[ $rc -eq 5 ]]; then
             if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
@@ -1317,7 +1340,8 @@ test suite *packages:
           evidence_capture_runner pytest "$rc" target/junit/pytest.xml
           [[ $rc -eq 0 ]] || runner_failed pytest "$rc"
         fi
-        if [[ "${GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-0}" != 1 ]] \
+        if [[ "{{ suite }}" != t2 ]] \
+          && [[ "${GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-0}" != 1 ]] \
           && [[ -z "${GOODFETCH_DOCS_SAMPLES_DEFER_CHECK:-}" ]] \
           && [[ -z "${GOODFETCH_TEST_SELECTION:-}" ]] \
           && ! $vitest_only && ! $playwright_only && ! $pytest_only \
@@ -2030,3 +2054,52 @@ _kennel all="":
 _visual-elsewhere:
     @mkdir -p target
     @echo "visual projects: skipped, they run only in the pinned Playwright image (CI's visual job, ADR 0073)" >>target/skipped.txt
+
+# Path-gated T2 Rust real-Chromium browser canary (`C4` / `P1-11`): runs 4
+# targeted `[profile.browser]` integration tests when `crates/goodfetch-page/`,
+# `crates/goodfetch-cdp/`, or `crates/goodfetch-engine/src/hooks*` change.
+t2-browser-canary:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export GOODFETCH_TEST_SUITE=pre-merge
+    if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+      export GOODFETCH_TEST_TOOLS
+    elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    else
+      {{ just_executable() }} {{ _just_xtask }} _test-tools
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    fi
+    export GOODFETCH_TEST_RESULT_DOCUMENTS="$PWD/target/result-documents"
+    export GOODFETCH_TEST_CASE_LOGS="$PWD/target/case-logs"
+    exclusions=$({{ _xtask }} quarantine exclude)
+    skips=$(ci/nextest-skips.sh "$exclusions")
+    skip_nextest=()
+    while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    filter='(package(=goodfetch-page) & binary(=it) & (test(=page_navigation::a_goto_the_pages_own_navigation_supersedes_is_interrupted) | test(=cdp_session::cdp_session_frames_are_bound_to_lease_check) | test(=cdp_session::cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blocks_secrets))) | (package(=goodfetch-collie) & binary(=it) & test(=hooks::settings_named_hooks_run_in_layer_order_and_set_cookie_around_navigation))'
+    INSTA_UPDATE=no cargo nextest run --profile browser --cargo-profile {{ test_profile }} \
+      -p goodfetch-page -p goodfetch-collie -E "$filter" ${skip_nextest[@]+"${skip_nextest[@]}"}
+
+# Path-gated T2 Docker sinks suite (`C4` / `P1-11`): runs `[profile.container]`
+# tests for `goodfetch-sink` and `goodfetch-foxhound` only when
+# `crates/foxhound/sinks/` or `crates/foxhound/goodfetch-sink/` change.
+t2-docker-sinks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export GOODFETCH_TEST_SUITE=pre-merge
+    if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+      export GOODFETCH_TEST_TOOLS
+    elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    else
+      {{ just_executable() }} {{ _just_xtask }} _test-tools
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    fi
+    export GOODFETCH_TEST_RESULT_DOCUMENTS="$PWD/target/result-documents"
+    export GOODFETCH_TEST_CASE_LOGS="$PWD/target/case-logs"
+    exclusions=$({{ _xtask }} quarantine exclude)
+    skips=$(ci/nextest-skips.sh "$exclusions")
+    skip_nextest=()
+    while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    INSTA_UPDATE=no cargo nextest run --profile container --cargo-profile {{ test_profile }} \
+      -p goodfetch-sink -p goodfetch-foxhound ${skip_nextest[@]+"${skip_nextest[@]}"}

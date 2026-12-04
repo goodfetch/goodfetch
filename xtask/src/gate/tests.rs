@@ -3541,6 +3541,7 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
         "tlc",
         "miri",
         "loom",
+        "docs-samples-changed",
         "t2-suite",
         "stress",
         "smoke-journeys",
@@ -4605,8 +4606,9 @@ fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_a
     assert!(t2_names.contains(&"docs-site-build"));
     assert!(t2_names.contains(&"docs-site-links"));
     assert!(t2_names.contains(&"docs-site-axe"));
-    assert!(!t2_names.contains(&"docs-samples-changed"));
+    assert!(t2_names.contains(&"docs-samples-changed"));
     assert!(!t2_names.contains(&"lint-documents"));
+    assert_eq!(Step::T2Suite.covered_by(), Some(Step::PreMerge));
 
     let all_names: Vec<&str> = entries(Form::All).iter().map(|entry| entry.name).collect();
     assert!(all_names.contains(&"docs-site-build"));

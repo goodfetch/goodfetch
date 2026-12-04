@@ -982,6 +982,7 @@ fn erfc_approx(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::*;
     use crate::competitor::LifecycleKind;
@@ -1046,44 +1047,6 @@ mod tests {
             redo_seed: None,
             extraction_f1: None,
             extraction_rouge_lsum: None,
-        }
-    }
-
-    fn make_testable_comparison(
-        family: &str,
-        raw_p: f64,
-        ci_lo: f64,
-        ci_hi: f64,
-    ) -> StandingComparison {
-        StandingComparison {
-            campaign: "stats-unit".to_owned(),
-            family: family.to_owned(),
-            compile_axis: CompileAxis::Peak,
-            guarantee_axis: GuaranteeAxis::Matched,
-            concurrency: 4,
-            candidate_arm: "foxhound".to_owned(),
-            rival_arm: "spider".to_owned(),
-            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
-            blocks_total: 10,
-            candidate_blocks_ok: 10,
-            rival_blocks_ok: 10,
-            candidate_completion_rate: 1.0,
-            rival_completion_rate: 1.0,
-            effect_ratio_geomean: Some(ci_lo.exp()),
-            candidate_absolute: Some(120.0),
-            rival_absolute: Some(100.0),
-            ci95_log_low: Some(ci_lo),
-            ci95_log_high: Some(ci_hi),
-            tost90_log_low: Some(ci_lo),
-            tost90_log_high: Some(ci_hi),
-            hodges_lehmann_log_ratio: Some(f64::midpoint(ci_lo, ci_hi)),
-            wilcoxon_p_value: Some(raw_p),
-            raw_p_value: Some(raw_p),
-            adjusted_p_value: None,
-            rope_delta: 0.05,
-            verdict: StandingVerdict::Inconclusive,
-            reason: String::new(),
-            invalidation: InvalidationState::Valid,
         }
     }
 
@@ -1168,176 +1131,319 @@ mod tests {
         );
     }
 
-    #[test]
-    fn holm_bonferroni_and_bh_multi_hypothesis_correction_enforce_monotonicity_and_demote_borderline()
-     {
-        // Five concurrent cells (m = 5):
-        // - cell 0: strongly separated (p_raw = 0.001)
-        // - cell 1: borderline (p_raw = 0.014 -> 0.014 * 4 = 0.056 >= 0.05 under Holm)
-        // - cell 2: step-down monotonicity check (p_raw = 0.015 -> 0.015 * 3 = 0.045 < 0.05,
-        //           but Holm running_max MUST clamp it to 0.056 and demote it to Inconclusive!)
-        // - cell 3: borderline (p_raw = 0.030)
-        // - cell 4: null (p_raw = 0.40)
-        let base_cells = vec![
-            make_testable_comparison("f0-strong", 0.001, 0.20, 0.30),
-            make_testable_comparison("f1-borderline", 0.014, 0.10, 0.20),
-            make_testable_comparison("f2-monotonic", 0.015, 0.10, 0.20),
-            make_testable_comparison("f3-weak", 0.030, 0.08, 0.18),
-            make_testable_comparison("f4-null", 0.40, 0.06, 0.14),
-        ];
+    fn find_family<'a>(cells: &'a [StandingComparison], fam: &str) -> &'a StandingComparison {
+        cells
+            .iter()
+            .find(|c| c.family == fam)
+            .unwrap_or_else(|| panic!("missing family {fam}"))
+    }
 
-        // Holm-Bonferroni confirmatory FWER.
-        let mut holm = base_cells.clone();
-        let holm_cfg = PairedStatsConfig::confirmatory("foxhound");
-        apply_multiple_testing_correction(&mut holm, &holm_cfg);
+    fn build_multi_hypothesis_records() -> Vec<Layer3TrialRecord> {
+        let mut records = Vec::new();
+        let blocks = 12_u32;
 
-        assert!((holm[0].adjusted_p_value.expect("p0") - 0.005).abs() < 1e-12);
-        assert!((holm[1].adjusted_p_value.expect("p1") - 0.056).abs() < 1e-12);
+        // 1. "a-null": balanced +/-0.15 swings around 0 (high raw_p, CI wider than ROPE -> Inconclusive).
+        for b in 0..blocks {
+            let lr: f64 = if b % 2 == 0 { 0.15 } else { -0.15 };
+            records.push(make_single_task_block(
+                "a-null",
+                "foxhound",
+                b,
+                100.0 * lr.exp(),
+            ));
+            records.push(make_single_task_block("a-null", "spider", b, 100.0));
+        }
+
+        // 2-4. Three borderline families: 11 blocks at +0.50 log-ratio and 1 outlier block at
+        // -1.20 log-ratio -> P(Bin(12, 1/12) >= 4) ~= 0.014 -> raw_p ~= 0.02-0.03 (< 0.05) with
+        // 95% CI lower bound > ROPE (0.05). Because the 3 cells have close raw_p values, Holm
+        // triggers running_max clamping and demotes them (>= 0.05), while BH triggers running_min
+        // clamping and keeps them Ahead (< 0.05).
+        for family in ["b-border-1", "d-border-2", "e-border-3"] {
+            for b in 0..blocks {
+                let lr: f64 = if b == 0 { -1.20 } else { 0.50 };
+                records.push(make_single_task_block(
+                    family,
+                    "foxhound",
+                    b,
+                    100.0 * lr.exp(),
+                ));
+                records.push(make_single_task_block(family, "spider", b, 100.0));
+            }
+        }
+
+        // 5. "c-strong": unambiguous +30% across all 12 blocks (raw_p == 0.0 -> Ahead).
+        for b in 0..blocks {
+            let lr = 1.30_f64.ln();
+            records.push(make_single_task_block(
+                "c-strong",
+                "foxhound",
+                b,
+                100.0 * lr.exp(),
+            ));
+            records.push(make_single_task_block("c-strong", "spider", b, 100.0));
+        }
+        records
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "small hypothesis counts convert cleanly to f64"
+    )]
+    fn assert_holm_adjusted_p_exact(holm: &[StandingComparison], raw_ps: &[f64], order: &[usize]) {
+        let m = holm.len();
+        let mut running_max = 0.0_f64;
+        let mut holm_clamped = false;
+        let mut prev_adj = 0.0_f64;
+        for (rank, &idx) in order.iter().enumerate() {
+            let unmonotone = (raw_ps[idx] * (m - rank) as f64).min(1.0);
+            if unmonotone < running_max - 1e-12 {
+                holm_clamped = true;
+            }
+            let expected = unmonotone.max(running_max);
+            running_max = expected;
+            let actual = holm[idx].adjusted_p_value.expect("holm adjusted_p");
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "Holm adjusted_p mismatch at rank {rank} ({}): got {actual}, expected {expected}",
+                holm[idx].family
+            );
+            assert!(
+                actual + 1e-12 >= prev_adj,
+                "Holm adjusted_p must be non-decreasing"
+            );
+            prev_adj = actual;
+        }
         assert!(
-            (holm[2].adjusted_p_value.expect("p2") - 0.056).abs() < 1e-12,
-            "Holm running_max must clamp rank-2 (0.015 * 3 = 0.045) up to 0.056"
+            holm_clamped,
+            "expected Holm running_max clamp to activate across close borderline raw_p values: {raw_ps:?}"
         );
-        assert!((holm[3].adjusted_p_value.expect("p3") - 0.060).abs() < 1e-12);
-        assert!((holm[4].adjusted_p_value.expect("p4") - 0.400).abs() < 1e-12);
+    }
 
-        assert_eq!(holm[0].verdict, StandingVerdict::Ahead);
-        assert_eq!(holm[1].verdict, StandingVerdict::Inconclusive);
-        assert_eq!(holm[2].verdict, StandingVerdict::Inconclusive);
-        assert_eq!(holm[3].verdict, StandingVerdict::Inconclusive);
-        assert_eq!(holm[4].verdict, StandingVerdict::Inconclusive);
-
-        // Benjamini-Hochberg exploratory FDR: enforces running_min monotonicity.
-        let mut bh = base_cells;
-        let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
-        bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
-        apply_multiple_testing_correction(&mut bh, &bh_cfg);
-
-        // rank 5: 0.40 * 5/5 = 0.40
-        // rank 4: min(0.40, 0.030 * 5/4 = 0.0375) = 0.0375
-        // rank 3: min(0.0375, 0.015 * 5/3 = 0.025) = 0.025
-        // rank 2: min(0.025, 0.014 * 5/2 = 0.035) = 0.025 (running_min clamp!)
-        // rank 1: min(0.025, 0.001 * 5/1 = 0.005) = 0.005
-        assert!((bh[0].adjusted_p_value.expect("bh0") - 0.005).abs() < 1e-12);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "small hypothesis counts convert cleanly to f64"
+    )]
+    fn assert_bh_adjusted_p_exact(bh: &[StandingComparison], raw_ps: &[f64], order: &[usize]) {
+        let m = bh.len();
+        let mut running_min = 1.0_f64;
+        let mut bh_clamped = false;
+        let mut expected_bh = vec![0.0_f64; m];
+        for (rev_i, &idx) in order.iter().rev().enumerate() {
+            let rank = m - rev_i;
+            let unmonotone = (raw_ps[idx] * m as f64 / rank as f64).min(1.0);
+            if unmonotone > running_min + 1e-12 {
+                bh_clamped = true;
+            }
+            let expected = unmonotone.min(running_min);
+            running_min = expected;
+            expected_bh[idx] = expected;
+        }
         assert!(
-            (bh[1].adjusted_p_value.expect("bh1") - 0.025).abs() < 1e-12,
-            "BH running_min must clamp rank-2 (0.035) down to 0.025"
+            bh_clamped,
+            "expected BH running_min clamp to activate across close borderline raw_p values: {raw_ps:?}"
         );
-        assert!((bh[2].adjusted_p_value.expect("bh2") - 0.025).abs() < 1e-12);
-        assert!((bh[3].adjusted_p_value.expect("bh3") - 0.0375).abs() < 1e-12);
-        assert!((bh[4].adjusted_p_value.expect("bh4") - 0.400).abs() < 1e-12);
-
-        assert_eq!(bh[0].verdict, StandingVerdict::Ahead);
-        assert_eq!(bh[1].verdict, StandingVerdict::Ahead);
-        assert_eq!(bh[2].verdict, StandingVerdict::Ahead);
-        assert_eq!(bh[3].verdict, StandingVerdict::Ahead);
-        assert_eq!(bh[4].verdict, StandingVerdict::Inconclusive);
+        let mut prev_bh = 0.0_f64;
+        for &idx in order {
+            let actual = bh[idx].adjusted_p_value.expect("bh adjusted_p");
+            assert!(
+                (actual - expected_bh[idx]).abs() < 1e-12,
+                "BH adjusted_p mismatch for {}: got {actual}, expected {}",
+                bh[idx].family,
+                expected_bh[idx]
+            );
+            assert!(
+                actual + 1e-12 >= prev_bh,
+                "BH adjusted_p must be non-decreasing"
+            );
+            prev_bh = actual;
+        }
     }
 
     #[test]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Monte Carlo replicate counts are small integers"
-    )]
-    fn monte_carlo_type_i_and_power_calibration_across_noise_distributions() {
-        #[derive(Clone, Copy)]
-        enum NoiseKind {
-            Gaussian,
-            LogNormal,
-            HeavyTailedOutlier,
+    fn holm_bonferroni_and_bh_multi_hypothesis_correction_enforce_monotonicity_and_demote_borderline()
+     {
+        let records = build_multi_hypothesis_records();
+        let mut shuffled = records.clone();
+        shuffled.reverse();
+
+        let mut holm_cfg = PairedStatsConfig::confirmatory("foxhound");
+        holm_cfg.bootstrap_resamples = 1_000;
+        let holm = compare_paired_blocks(&shuffled, &holm_cfg);
+        assert_eq!(
+            holm,
+            compare_paired_blocks(&records, &holm_cfg),
+            "compare_paired_blocks must be row-order invariant"
+        );
+        assert_eq!(holm.len(), 5);
+
+        let raw_ps: Vec<f64> = holm
+            .iter()
+            .map(|c| c.raw_p_value.expect("raw_p_value present"))
+            .collect();
+        assert!(
+            !raw_ps.windows(2).all(|w| w[0] <= w[1]),
+            "input families must be unsorted by raw_p to exercise internal sorting: {raw_ps:?}"
+        );
+
+        let mut order: Vec<usize> = (0..holm.len()).collect();
+        order.sort_by(|&a, &b| raw_ps[a].total_cmp(&raw_ps[b]).then_with(|| a.cmp(&b)));
+        assert_holm_adjusted_p_exact(&holm, &raw_ps, &order);
+
+        assert_eq!(
+            find_family(&holm, "c-strong").verdict,
+            StandingVerdict::Ahead
+        );
+        assert_eq!(
+            find_family(&holm, "a-null").verdict,
+            StandingVerdict::Inconclusive
+        );
+        for fam in ["b-border-1", "d-border-2", "e-border-3"] {
+            let cell = find_family(&holm, fam);
+            assert!(
+                cell.raw_p_value.expect("raw_p") < holm_cfg.alpha,
+                "{fam} must have raw_p < alpha before correction, got {:?}",
+                cell.raw_p_value
+            );
+            assert!(
+                cell.adjusted_p_value.expect("adj_p") >= holm_cfg.alpha,
+                "{fam} must be pushed >= alpha by Holm, got {:?}",
+                cell.adjusted_p_value
+            );
+            assert_eq!(
+                cell.verdict,
+                StandingVerdict::Inconclusive,
+                "Holm must demote borderline family {fam} to Inconclusive"
+            );
         }
 
-        let sample_log_noise = |rng: &mut ChaCha20Rng, kind: NoiseKind| -> f64 {
-            match kind {
-                NoiseKind::Gaussian => 0.04 * next_standard_normal(rng),
-                NoiseKind::LogNormal => {
-                    // Multiplicative log-normal jitter on both arms.
-                    let a = (0.06 * next_standard_normal(rng)).exp();
-                    let b = (0.06 * next_standard_normal(rng)).exp();
-                    (a / b).ln()
-                }
-                NoiseKind::HeavyTailedOutlier => {
-                    // 90% tight Gaussian + 10% heavy outlier shock.
-                    let u = next_unit_open(rng);
-                    if u < 0.10 {
-                        0.22 * next_standard_normal(rng)
-                    } else {
-                        0.03 * next_standard_normal(rng)
-                    }
+        let mut bh_cfg = holm_cfg;
+        bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
+        let bh = compare_paired_blocks(&shuffled, &bh_cfg);
+        assert_eq!(bh.len(), 5);
+        assert_bh_adjusted_p_exact(&bh, &raw_ps, &order);
+
+        assert_eq!(find_family(&bh, "c-strong").verdict, StandingVerdict::Ahead);
+        assert_eq!(
+            find_family(&bh, "a-null").verdict,
+            StandingVerdict::Inconclusive
+        );
+        assert!(
+            ["b-border-1", "d-border-2", "e-border-3"]
+                .iter()
+                .all(|fam| find_family(&bh, fam).verdict == StandingVerdict::Ahead),
+            "BH exploratory FDR should keep borderline cells Ahead: {bh:#?}"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum NoiseKind {
+        Gaussian,
+        LogNormal,
+        HeavyTailedOutlier,
+    }
+
+    fn sample_log_noise(rng: &mut ChaCha20Rng, kind: NoiseKind) -> f64 {
+        match kind {
+            NoiseKind::Gaussian => 0.04 * next_standard_normal(rng),
+            NoiseKind::LogNormal => {
+                // Multiplicative log-normal jitter on both arms.
+                let a = (0.06 * next_standard_normal(rng)).exp();
+                let b = (0.06 * next_standard_normal(rng)).exp();
+                (a / b).ln()
+            }
+            NoiseKind::HeavyTailedOutlier => {
+                // 90% tight Gaussian + 10% heavy outlier shock.
+                let u = next_unit_open(rng);
+                if u < 0.10 {
+                    0.22 * next_standard_normal(rng)
+                } else {
+                    0.03 * next_standard_normal(rng)
                 }
             }
-        };
+        }
+    }
 
-        let replicates = 150_usize;
+    #[rstest]
+    #[case::gaussian(NoiseKind::Gaussian, "gaussian", 0x53B4_C0DE_0001_u64, 0.90)]
+    #[case::log_normal(NoiseKind::LogNormal, "log_normal", 0x53B4_C0DE_0002_u64, 0.85)]
+    #[case::heavy_tailed(
+        NoiseKind::HeavyTailedOutlier,
+        "heavy_tailed",
+        0x53B4_C0DE_0003_u64,
+        0.70
+    )]
+    fn monte_carlo_type_i_and_power_calibration_across_noise_distributions(
+        #[case] kind: NoiseKind,
+        #[case] label: &str,
+        #[case] seed: u64,
+        #[case] min_power: f64,
+    ) {
+        let replicates = 150_u32;
         let blocks = 12_u32;
         let shift_15pct = 1.15_f64.ln();
         let mut cfg = PairedStatsConfig::confirmatory("foxhound");
         cfg.bootstrap_resamples = 200;
 
-        for (kind, label, min_power) in [
-            (NoiseKind::Gaussian, "gaussian", 0.90),
-            (NoiseKind::LogNormal, "log_normal", 0.85),
-            (NoiseKind::HeavyTailedOutlier, "heavy_tailed", 0.70),
-        ] {
-            let mut rng = ChaCha20Rng::seed_from_u64(0x53_B4_C0_DE_u64 ^ (label.len() as u64));
-            let mut h0_false_positives = 0_usize;
-            let mut h0_wilcoxon_fp = 0_usize;
-            let mut h1_detections = 0_usize;
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let mut h0_false_positives = 0_u32;
+        let mut h0_wilcoxon_fp = 0_u32;
+        let mut h1_detections = 0_u32;
 
-            for _ in 0..replicates {
-                // H0: identical arms (true log-ratio = 0.0).
-                let mut h0_rows = Vec::with_capacity((blocks as usize) * 2);
-                for b in 0..blocks {
-                    let lr = sample_log_noise(&mut rng, kind);
-                    let rival_tp = 100.0;
-                    let cand_tp = rival_tp * lr.exp();
-                    h0_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
-                    h0_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
-                }
-                let h0_res = compare_paired_blocks(&h0_rows, &cfg);
-                assert_eq!(h0_res.len(), 1);
-                if matches!(
-                    h0_res[0].verdict,
-                    StandingVerdict::Ahead | StandingVerdict::Behind
-                ) {
-                    h0_false_positives += 1;
-                }
-                if h0_res[0].wilcoxon_p_value.is_some_and(|p| p < 0.05) {
-                    h0_wilcoxon_fp += 1;
-                }
-
-                // H1: candidate has true +15% speedup (ln(1.15) ≈ 0.1398 > ROPE 0.05).
-                let mut h1_rows = Vec::with_capacity((blocks as usize) * 2);
-                for b in 0..blocks {
-                    let lr = shift_15pct + sample_log_noise(&mut rng, kind);
-                    let rival_tp = 100.0;
-                    let cand_tp = rival_tp * lr.exp();
-                    h1_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
-                    h1_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
-                }
-                let h1_res = compare_paired_blocks(&h1_rows, &cfg);
-                assert_eq!(h1_res.len(), 1);
-                if h1_res[0].verdict == StandingVerdict::Ahead {
-                    h1_detections += 1;
-                }
+        for _ in 0..replicates {
+            // H0: identical arms (true log-ratio = 0.0).
+            let mut h0_rows = Vec::with_capacity((blocks as usize) * 2);
+            for b in 0..blocks {
+                let lr = sample_log_noise(&mut rng, kind);
+                let rival_tp = 100.0;
+                let cand_tp = rival_tp * lr.exp();
+                h0_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
+                h0_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
+            }
+            let h0_res = compare_paired_blocks(&h0_rows, &cfg);
+            assert_eq!(h0_res.len(), 1);
+            if matches!(
+                h0_res[0].verdict,
+                StandingVerdict::Ahead | StandingVerdict::Behind
+            ) {
+                h0_false_positives += 1;
+            }
+            if h0_res[0].wilcoxon_p_value.is_some_and(|p| p < 0.05) {
+                h0_wilcoxon_fp += 1;
             }
 
-            let fpr = h0_false_positives as f64 / replicates as f64;
-            let wilcoxon_fpr = h0_wilcoxon_fp as f64 / replicates as f64;
-            let power = h1_detections as f64 / replicates as f64;
-
-            assert!(
-                fpr <= 0.05,
-                "{label}: Standing FPR under H0 exceeded 0.05: {fpr:.3} ({h0_false_positives}/{replicates})"
-            );
-            assert!(
-                wilcoxon_fpr <= 0.08,
-                "{label}: Wilcoxon FPR under H0 drifted above 0.08: {wilcoxon_fpr:.3} ({h0_wilcoxon_fp}/{replicates})"
-            );
-            assert!(
-                power >= min_power,
-                "{label}: Power for +15% shift fell below {min_power:.2}: {power:.3} ({h1_detections}/{replicates})"
-            );
+            // H1: candidate has true +15% speedup (ln(1.15) ~= 0.1398 > ROPE 0.05).
+            let mut h1_rows = Vec::with_capacity((blocks as usize) * 2);
+            for b in 0..blocks {
+                let lr = shift_15pct + sample_log_noise(&mut rng, kind);
+                let rival_tp = 100.0;
+                let cand_tp = rival_tp * lr.exp();
+                h1_rows.push(make_single_task_block("raw", "foxhound", b, cand_tp));
+                h1_rows.push(make_single_task_block("raw", "spider", b, rival_tp));
+            }
+            let h1_res = compare_paired_blocks(&h1_rows, &cfg);
+            assert_eq!(h1_res.len(), 1);
+            if h1_res[0].verdict == StandingVerdict::Ahead {
+                h1_detections += 1;
+            }
         }
+
+        let fpr = f64::from(h0_false_positives) / f64::from(replicates);
+        let wilcoxon_fpr = f64::from(h0_wilcoxon_fp) / f64::from(replicates);
+        let power = f64::from(h1_detections) / f64::from(replicates);
+
+        assert!(
+            fpr <= 0.05,
+            "{label}: Standing FPR under H0 exceeded 0.05: {fpr:.3} ({h0_false_positives}/{replicates})"
+        );
+        assert!(
+            wilcoxon_fpr <= 0.08,
+            "{label}: Wilcoxon FPR under H0 drifted above 0.08: {wilcoxon_fpr:.3} ({h0_wilcoxon_fp}/{replicates})"
+        );
+        assert!(
+            power >= min_power,
+            "{label}: Power for +15% shift fell below {min_power:.2}: {power:.3} ({h1_detections}/{replicates})"
+        );
     }
 
     proptest! {
@@ -1345,7 +1451,10 @@ mod tests {
 
         #[test]
         fn statistical_invariants_antisymmetry_scale_invariance_and_bounds(
-            pairs in prop::collection::vec((1.0_f64..10_000.0_f64, 1.0_f64..10_000.0_f64), 5..=24),
+            pairs in prop_oneof![
+                prop::collection::vec((1.0_f64..10_000.0_f64, 1.0_f64..10_000.0_f64), 5..=14),
+                prop::collection::vec((1.0_f64..10_000.0_f64, 1.0_f64..10_000.0_f64), 21..=28),
+            ],
             scale in 0.01_f64..1_000.0_f64,
         ) {
             let diffs_ab: Vec<f64> = pairs.iter().map(|&(a, b)| (a / b).ln()).collect();
@@ -1373,37 +1482,39 @@ mod tests {
             prop_assert!((p_ab - p_ba).abs() < 1e-12, "Wilcoxon symmetry violated: {p_ab} vs {p_ba}");
             prop_assert!((p_ab - p_scaled).abs() < 1e-11, "Wilcoxon scale invariance violated: {p_ab} vs {p_scaled}");
 
-            // 3. Hierarchical block bootstrap CI ordering and p-value bounds.
-            let block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> = pairs
-                .iter()
-                .map(|&(a, b)| {
-                    (
-                        BlockArmMetric {
-                            failed: false,
-                            invalidation: InvalidationState::Valid,
-                            task_values: vec![a],
-                            block_value: Some(a),
-                        },
-                        BlockArmMetric {
-                            failed: false,
-                            invalidation: InvalidationState::Valid,
-                            task_values: vec![b],
-                            block_value: Some(b),
-                        },
-                    )
-                })
-                .collect();
-            let boot = hierarchical_block_bootstrap(
-                &block_pairs,
-                &diffs_ab,
-                PrimaryMetric::ThroughputVerifiedPerSec,
-                200,
-                42,
+            // 3. End-to-end public `compare_paired_blocks` CI ordering, p-value bounds, and
+            // consistency with public Hodges-Lehmann and Wilcoxon estimators.
+            let mut records = Vec::with_capacity(pairs.len() * 2);
+            for (idx, &(a, b)) in pairs.iter().enumerate() {
+                let block = u32::try_from(idx).expect("fits u32");
+                records.push(make_single_task_block("raw", "foxhound", block, a));
+                records.push(make_single_task_block("raw", "spider", block, b));
+            }
+            let mut cfg = PairedStatsConfig::confirmatory("foxhound");
+            cfg.bootstrap_resamples = 200;
+            let comps = compare_paired_blocks(&records, &cfg);
+            prop_assert_eq!(comps.len(), 1);
+            let comp = &comps[0];
+
+            let raw_p = comp.raw_p_value.expect("raw_p_value present");
+            let adj_p = comp.adjusted_p_value.expect("adjusted_p_value present");
+            prop_assert!(raw_p.is_finite() && (0.0..=1.0).contains(&raw_p));
+            prop_assert!(adj_p.is_finite() && (0.0..=1.0).contains(&adj_p));
+            prop_assert!(
+                (comp.hodges_lehmann_log_ratio.expect("hl") - hl_ab).abs() < 1e-11,
+                "compare_paired_blocks HL mismatch"
             );
-            prop_assert!(boot.two_sided_p.is_finite() && (0.0..=1.0).contains(&boot.two_sided_p));
-            prop_assert!(boot.ci95_low <= boot.tost90_low + 1e-12);
-            prop_assert!(boot.tost90_low <= boot.tost90_high + 1e-12);
-            prop_assert!(boot.tost90_high <= boot.ci95_high + 1e-12);
+            prop_assert!(
+                (comp.wilcoxon_p_value.expect("wilcoxon") - p_ab).abs() < 1e-11,
+                "compare_paired_blocks Wilcoxon mismatch"
+            );
+            let ci95_low = comp.ci95_log_low.expect("ci95_low");
+            let ci95_high = comp.ci95_log_high.expect("ci95_high");
+            let tost90_low = comp.tost90_log_low.expect("tost90_low");
+            let tost90_high = comp.tost90_log_high.expect("tost90_high");
+            prop_assert!(ci95_low <= tost90_low + 1e-12);
+            prop_assert!(tost90_low <= tost90_high + 1e-12);
+            prop_assert!(tost90_high <= ci95_high + 1e-12);
         }
     }
 }

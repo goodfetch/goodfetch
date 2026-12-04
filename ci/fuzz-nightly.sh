@@ -172,9 +172,17 @@ compute_fuzz_schedule() {
     rounds=$rounds_without_oversub
   fi
   if [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
+    if [[ ! $GOODFETCH_FUZZ_TARGET_SECONDS =~ ^[1-9][0-9]*$ ]]; then
+      echo "error: GOODFETCH_FUZZ_TARGET_SECONDS must be a positive integer (got '$GOODFETCH_FUZZ_TARGET_SECONDS')" >&2
+      return 1
+    fi
     share=$GOODFETCH_FUZZ_TARGET_SECONDS
   else
     share=$((seconds / rounds_without_oversub))
+  fi
+  if ((share < 1)); then
+    echo "error: computed per-target fuzz share must be at least 1 second (got $share from seconds=$seconds, rounds=$rounds_without_oversub)" >&2
+    return 1
   fi
 }
 
@@ -199,7 +207,7 @@ if $dry_run; then
     cores=${GOODFETCH_FUZZ_CORES:-4}
   fi
   seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
-  compute_fuzz_schedule
+  compute_fuzz_schedule || exit 1
   echo "fuzz_dry_run=pass"
   echo "fuzz_user=${fuzz_user:-current-user}"
   echo "priority=$priority"
@@ -377,7 +385,7 @@ if ((count == 0)); then
   result fail "targets=0"
   exit 1
 fi
-compute_fuzz_schedule
+compute_fuzz_schedule || exit 1
 echo "== $count targets, $lanes at once ($rounds round(s)), $share seconds each, on $toolchain"
 
 # Each crate builds sequentially into one shared `--target-dir` with
@@ -443,8 +451,18 @@ for ((i = 0; i < count; i++)); do
     finished_pid=""
     if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
       wait -n -p finished_pid "${active_groups[@]}" || true
-    else
+    elif ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3))); then
       wait -n || true
+    else
+      sleep 0.05
+      running_jobs=$(jobs -rp)
+      running_jobs=" ${running_jobs//$'\n'/ } "
+      for pid in "${active_groups[@]}"; do
+        if [[ $running_jobs != *" $pid "* ]]; then
+          wait "$pid" 2>/dev/null || true
+          finished_pid=$pid
+        fi
+      done
     fi
     prune_active_groups "$finished_pid"
   done

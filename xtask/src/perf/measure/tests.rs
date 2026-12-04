@@ -108,14 +108,20 @@ fn cargo_bench_batches_unifies_targets_and_isolates_collie_from_foxhound() {
     let target_dir = workspace_root.join("target");
     let batch_args = |targets: &[&str]| -> Vec<Vec<String>> {
         let owned: Vec<String> = targets.iter().map(|t| (*t).to_owned()).collect();
-        cargo_bench_batches(OsStr::new("cargo"), workspace_root, &target_dir, &owned)
-            .into_iter()
-            .map(|(_, cmd)| {
-                cmd.get_args()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect()
-            })
-            .collect()
+        cargo_bench_batches(
+            OsStr::new("cargo"),
+            workspace_root,
+            &target_dir,
+            &owned,
+            false,
+        )
+        .into_iter()
+        .map(|(_, cmd)| {
+            cmd.get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        })
+        .collect()
     };
 
     // Symmetric library bench sets stay in 1 unified batch.
@@ -307,7 +313,7 @@ printf '{"job":"fast2"}\n'"#,
     ];
 
     let mut tail_events = Vec::new();
-    let completed = run_pool(jobs, 2, Some(&mut |active| tail_events.push(active)))
+    let completed = run_pool(jobs, 2, true, Some(&mut |active| tail_events.push(active)))
         .expect("wait-any pool must launch fast2 while slow is still running");
 
     assert_eq!(completed.len(), 3);
@@ -396,8 +402,59 @@ printf '{"target":"%s","parallel":%s}\n' "$5" "$GUNGRAUN_PARALLEL""#,
     ];
 
     let completed =
-        run_pool(jobs, budget, None).expect("token pool must never exceed global budget");
+        run_pool(jobs, budget, false, None).expect("token pool must never exceed global budget");
     assert_eq!(completed.len(), 4);
+}
+
+/// Tail emission gates on `pool.used_tokens <= 2` (not `running.len() <= 2`):
+/// two 8-token jobs (`used_tokens = 16`) must NOT fire early at `t = 0`, and
+/// instead emit once at loop drain (`active = 0`). When `emit_tail = false`,
+/// zero tail events fire.
+#[test]
+fn tail_marker_gates_on_used_tokens_and_emits_once_at_drain() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let make_8tok_job = |index: usize, side: PoolSide| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.03; printf '{\"ok\":true}\\n'"]);
+        PoolJob {
+            side,
+            target: "goodfetch-frontier/heap".to_owned(),
+            priority: 0,
+            tokens: 8,
+            part: temp.path().join(format!("{index}.jsonl")),
+            what: format!("heap job {index}"),
+            command: cmd,
+        }
+    };
+
+    let jobs = vec![
+        make_8tok_job(0, PoolSide::Base),
+        make_8tok_job(1, PoolSide::Head),
+    ];
+    let mut tail_events = Vec::new();
+    let completed = run_pool(jobs, 16, true, Some(&mut |active| tail_events.push(active)))
+        .expect("two 8-token jobs must succeed");
+    assert_eq!(completed.len(), 2);
+    assert_eq!(
+        tail_events,
+        vec![0],
+        "used_tokens=16 (2x8) must not fire early; must emit once at drain with active=0"
+    );
+
+    let suppressed_jobs = vec![make_8tok_job(2, PoolSide::Admission)];
+    let mut suppressed_events = Vec::new();
+    let completed = run_pool(
+        suppressed_jobs,
+        16,
+        false,
+        Some(&mut |active| suppressed_events.push(active)),
+    )
+    .expect("suppressed pool must succeed");
+    assert_eq!(completed.len(), 1);
+    assert!(
+        suppressed_events.is_empty(),
+        "emit_tail=false must emit zero tail events: {suppressed_events:?}"
+    );
 }
 
 #[test]

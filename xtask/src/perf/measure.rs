@@ -39,14 +39,14 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{base_console, gate_key, git, metadata, output};
+use crate::{base_console, child_cargo, gate_key, git, metadata, output};
 
 use super::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
@@ -54,7 +54,7 @@ use super::budget;
 use super::gungraun;
 use super::protocol;
 use super::reference;
-use super::reference_cache::{self, CacheEntry, HostFingerprint, Lookup, TreePosition};
+use super::reference_cache::{self, CacheEntry, CacheHits, HostFingerprint, Lookup, TreePosition};
 
 /// The output folder, under the workspace's `target/`.
 pub(crate) const OUT: &str = "target/perf";
@@ -88,13 +88,11 @@ const FRONTIER_HEAP_TARGET: &str = "goodfetch-frontier/heap";
 const FRONTIER_HEAP_MAX_PARALLEL: usize = 8;
 /// Shadow-mode mismatch tolerance in basis points (`50` = `0.50%`).
 const SHADOW_TOLERANCE_BASIS_POINTS: u64 = 50;
-/// Active-process threshold at which the measurement pool announces its tail.
+/// Active-token threshold at which the measurement pool announces its tail.
 pub(crate) const TAIL_ACTIVE_THRESHOLD: usize = 2;
-/// Stderr marker emitted once when `pending.is_empty() && running.len() <= 2`.
+/// Stderr marker emitted once when `pending.is_empty() && used_tokens <= 2`
+/// (or at loop drain if the final job held more than 2 tokens).
 pub(crate) const TAIL_ACTIVE_MARKER: &str = "goodfetch-perf-tail-active <=2";
-
-/// Sentinel prefix distinguishing sibling cancellation from a root build error.
-const CANCELLED_PREFIX: &str = "cancelled after sibling build failure: ";
 
 /// Options controlling `xtask perf build` walkback and host-local caching
 /// (amended ADR 0071, #4161 / W2-C).
@@ -282,8 +280,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let (base_cached_targets, base_build_targets) =
         partition_cached_base_targets(&cache_path, &commit, &base_targets, &fingerprint, shadow);
 
-    let head_build_started = SystemTime::now();
-    let reference = if granted_cores >= PARALLEL_BUILD_MIN_CORES {
+    let (reference, head_stdout) = if granted_cores >= PARALLEL_BUILD_MIN_CORES {
         build_trees_parallel(
             cargo,
             root,
@@ -312,12 +309,8 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
         )?
     };
 
-    let head_executable_hashes = hash_head_executables(
-        &head_packages,
-        &target_directory,
-        targets,
-        head_build_started,
-    )?;
+    let head_executable_hashes =
+        hash_head_executables_from_messages(&head_packages, root, targets, &head_stdout)?;
 
     let plan = Plan {
         base: commit,
@@ -401,9 +394,9 @@ fn build_trees_serial(
     cache_path: &Path,
     fingerprint: &HostFingerprint,
     shadow: bool,
-) -> Result<Option<Reference>> {
+) -> Result<(Option<Reference>, Vec<u8>)> {
     let never_cancel = AtomicBool::new(false);
-    build_batches(
+    let head_stdout = build_batches(
         "head",
         cargo,
         root,
@@ -411,6 +404,7 @@ fn build_trees_serial(
         head_targets,
         None,
         &never_cancel,
+        true,
     )?;
     build_side(
         cargo,
@@ -424,7 +418,7 @@ fn build_trees_serial(
         &never_cancel,
     )?;
     let Some(ref_commit) = ref_commit else {
-        return Ok(None);
+        return Ok((None, head_stdout));
     };
     let prepared = check_reference_cache(
         cargo,
@@ -448,7 +442,7 @@ fn build_trees_serial(
             &never_cancel,
         )?;
     }
-    Ok(Some(prepared))
+    Ok((Some(prepared), head_stdout))
 }
 
 /// Builds `[head]`, `[base]`, and uncached `[reference]` concurrently when
@@ -470,7 +464,7 @@ fn build_trees_parallel(
     fingerprint: &HostFingerprint,
     granted_cores: usize,
     shadow: bool,
-) -> Result<Option<Reference>> {
+) -> Result<(Option<Reference>, Vec<u8>)> {
     let prepared_ref = ref_commit
         .map(|commit| {
             check_reference_cache(
@@ -497,12 +491,11 @@ fn build_trees_parallel(
     let ref_target_dir = target_directory.join(REFERENCE_TARGET);
     let ref_tree = reference_tree(root);
 
-    let results = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(active_trees);
-        if build_head {
-            let cancel_ref = &cancel;
-            handles.push(scope.spawn(move || {
-                record_cancel_on_err(
+    let (head_res, other_results) = std::thread::scope(|scope| {
+        let cancel_ref = &cancel;
+        let head_handle = build_head.then(|| {
+            scope.spawn(move || {
+                child_cargo::record_cancel_on_err(
                     cancel_ref,
                     build_batches(
                         "head",
@@ -512,23 +505,24 @@ fn build_trees_parallel(
                         head_targets,
                         per_tree_jobs,
                         cancel_ref,
+                        true,
                     ),
                 )
-            }));
-        }
+            })
+        });
+        let mut handles = Vec::with_capacity(active_trees);
         if build_base {
-            let cancel_ref = &cancel;
-            let base_dir_ref = &base_target_dir;
+            let base_side = Side {
+                name: "base",
+                tree: base_tree,
+                target_directory: &base_target_dir,
+            };
             handles.push(scope.spawn(move || {
-                record_cancel_on_err(
+                child_cargo::record_cancel_on_err(
                     cancel_ref,
                     build_side(
                         cargo,
-                        &Side {
-                            name: "base",
-                            tree: base_tree,
-                            target_directory: base_dir_ref,
-                        },
+                        &base_side,
                         base_build_targets,
                         per_tree_jobs,
                         cancel_ref,
@@ -537,19 +531,17 @@ fn build_trees_parallel(
             }));
         }
         if let Some(reference) = prepared_ref.as_ref().filter(|_| build_ref) {
-            let cancel_ref = &cancel;
-            let ref_dir_ref = &ref_target_dir;
-            let ref_tree_ref = &ref_tree;
+            let ref_side = Side {
+                name: "reference",
+                tree: &ref_tree,
+                target_directory: &ref_target_dir,
+            };
             handles.push(scope.spawn(move || {
-                record_cancel_on_err(
+                child_cargo::record_cancel_on_err(
                     cancel_ref,
                     build_side(
                         cargo,
-                        &Side {
-                            name: "reference",
-                            tree: ref_tree_ref,
-                            target_directory: ref_dir_ref,
-                        },
+                        &ref_side,
                         &reference.targets,
                         per_tree_jobs,
                         cancel_ref,
@@ -557,31 +549,36 @@ fn build_trees_parallel(
                 )
             }));
         }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect::<Vec<_>>()
+        (
+            head_handle.map(join_scoped),
+            handles.into_iter().map(join_scoped).collect::<Vec<_>>(),
+        )
     });
+    let (head_stdout, head_err) = match head_res {
+        Some(Ok(stdout)) => (stdout, None),
+        Some(Err(err)) => (Vec::new(), Some(err)),
+        None => (Vec::new(), None),
+    };
+    let mut results = Vec::with_capacity(other_results.len() + usize::from(head_err.is_some()));
+    if let Some(err) = head_err {
+        results.push(Err(err));
+    }
+    results.extend(other_results);
     first_root_build_error(results)?;
-    Ok(prepared_ref)
+    Ok((prepared_ref, head_stdout))
 }
 
-fn record_cancel_on_err(cancel: &AtomicBool, result: Result<()>) -> Result<()> {
-    if result.is_err() {
-        cancel.store(true, Ordering::Release);
-    }
-    result
+fn join_scoped<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn first_root_build_error(results: Vec<Result<()>>) -> Result<()> {
     let mut first_cancel_err = None;
     for res in results {
         if let Err(err) = res {
-            if err.to_string().starts_with(CANCELLED_PREFIX) {
+            if child_cargo::is_cancelled_error(&err) {
                 if first_cancel_err.is_none() {
                     first_cancel_err = Some(err);
                 }
@@ -653,106 +650,112 @@ fn check_reference_cache(
     })
 }
 
-/// Finds and hashes each compiled head bench executable unambiguously via Cargo's
-/// `<target_directory>/release/deps/<bench>-<hash>.d` dep-info files.
-fn hash_head_executables(
+/// Parses Cargo `--message-format=json-render-diagnostics` output from head
+/// bench builds and hashes each selected compiled bench executable.
+fn hash_head_executables_from_messages(
     packages: &[metadata::Package],
-    target_directory: &Path,
+    root: &Path,
     targets: &[String],
-    build_started: SystemTime,
+    stdout: &[u8],
 ) -> Result<BTreeMap<String, String>> {
-    let deps_dir = target_directory.join("release").join("deps");
-    if targets.is_empty() || !deps_dir.is_dir() {
+    if targets.is_empty() || stdout.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut src_by_target: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for package in packages {
-        for target in &package.targets {
-            if target.kind.iter().any(|kind| kind == "bench") {
-                src_by_target.insert(
-                    format!("{}/{}", package.name, target.name),
-                    target.src_path.clone(),
-                );
-            }
-        }
-    }
+    let selected: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let (src_to_target, unique_name_to_target) = build_head_target_index(packages, root);
     let mut hashes = BTreeMap::new();
-    for target in targets {
-        let Some((_, bench)) = target.split_once('/') else {
+    for message in child_cargo::messages(stdout)? {
+        if message.reason != "compiler-artifact" {
             continue;
-        };
-        let Some(src_path) = src_by_target.get(target) else {
-            continue;
-        };
-        if let Some(exe) = find_bench_executable(&deps_dir, bench, src_path, build_started) {
-            let digest = reference_cache::sha256_file(&exe)?;
-            hashes.insert(target.clone(), digest);
         }
+        let Some(executable) = message.executable.as_deref() else {
+            continue;
+        };
+        let Some(target) = message.target.as_ref() else {
+            continue;
+        };
+        if !target.kind.iter().any(|kind| kind == "bench") {
+            continue;
+        }
+        let Some(resolved) = resolve_head_target(
+            target.src_path.as_deref(),
+            &target.name,
+            root,
+            &src_to_target,
+            &unique_name_to_target,
+        ) else {
+            continue;
+        };
+        if !selected.contains(resolved.as_str()) {
+            continue;
+        }
+        let digest = reference_cache::sha256_file(executable)?;
+        hashes.insert(resolved, digest);
     }
     Ok(hashes)
 }
 
-fn find_bench_executable(
-    deps_dir: &Path,
-    bench: &str,
-    src_path: &Path,
-    build_started: SystemTime,
-) -> Option<PathBuf> {
-    let prefix = format!("{}-", bench.replace('-', "_"));
-    let src_str = src_path.to_string_lossy();
-    let src_canonical = std::fs::canonicalize(src_path).ok();
-    let src_canonical_str = src_canonical
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned());
-    let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
-    let entries = std::fs::read_dir(deps_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".d") else {
-            continue;
-        };
-        let Some(hash) = stem.strip_prefix(&prefix) else {
-            continue;
-        };
-        if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let Ok(dep_info) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let matches_src = dep_info.contains(src_str.as_ref())
-            || src_canonical_str
-                .as_deref()
-                .is_some_and(|canon| dep_info.contains(canon));
-        if !matches_src {
-            continue;
-        }
-        let exe = deps_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            continue;
-        }
-        let modified = std::fs::metadata(&exe)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((exe, modified));
-    }
-    match candidates.as_slice() {
-        [(exe, _)] => Some(exe.clone()),
-        [] => None,
-        many => {
-            // Multiple feature-hash binaries exist: only trust a unique one
-            // written during this build; otherwise fail closed (uncached).
-            let fresh: Vec<&PathBuf> = many
-                .iter()
-                .filter(|(_, mtime)| *mtime >= build_started)
-                .map(|(exe, _)| exe)
-                .collect();
-            (fresh.len() == 1).then(|| fresh[0].clone())
+fn build_head_target_index(
+    packages: &[metadata::Package],
+    root: &Path,
+) -> (BTreeMap<PathBuf, String>, BTreeMap<String, Option<String>>) {
+    let root_canon = std::fs::canonicalize(root).ok();
+    let mut src_to_target = BTreeMap::new();
+    let mut unique_name_to_target: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for package in packages {
+        for target in &package.targets {
+            if !target.kind.iter().any(|kind| kind == "bench") {
+                continue;
+            }
+            let full = format!("{}/{}", package.name, target.name);
+            src_to_target.insert(target.src_path.clone(), full.clone());
+            if let Ok(rel) = target.src_path.strip_prefix(root) {
+                src_to_target.insert(rel.to_path_buf(), full.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(&target.src_path) {
+                src_to_target.insert(canon.clone(), full.clone());
+                if let Some(ref root_c) = root_canon
+                    && let Ok(rel) = canon.strip_prefix(root_c)
+                {
+                    src_to_target.insert(rel.to_path_buf(), full.clone());
+                }
+            }
+            unique_name_to_target
+                .entry(target.name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(full));
         }
     }
+    (src_to_target, unique_name_to_target)
+}
+
+fn resolve_head_target(
+    src_path: Option<&Path>,
+    bench_name: &str,
+    root: &Path,
+    src_to_target: &BTreeMap<PathBuf, String>,
+    unique_name_to_target: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(path) = src_path {
+        if let Some(target) = src_to_target.get(path) {
+            return Some(target.clone());
+        }
+        let joined = if path.is_relative() {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        if let Some(target) = src_to_target.get(&joined) {
+            return Some(target.clone());
+        }
+        if let Ok(canon) = std::fs::canonicalize(&joined)
+            && let Some(target) = src_to_target.get(&canon)
+        {
+            return Some(target.clone());
+        }
+        return None;
+    }
+    unique_name_to_target.get(bench_name).and_then(Clone::clone)
 }
 
 /// Moves the kept worktree at `tree` to `commit`, leaving none of an
@@ -840,6 +843,7 @@ fn build_side(
             &mut fetch,
             &format!("cargo fetch in the {}", side.name),
             cancel,
+            false,
         )?;
         // A side that predates the Console's removal builds its own Console
         // first (issue 2516).
@@ -849,6 +853,7 @@ fn build_side(
                 &mut base_console::install(side.tree),
                 &format!("installing the {}'s packages", side.name),
                 cancel,
+                false,
             )?;
             let mut console = base_console::build(cargo, side.tree, side.target_directory);
             if let Some(jobs) = cargo_build_jobs {
@@ -859,10 +864,11 @@ fn build_side(
                 &mut console,
                 &format!("building the {}'s Console", side.name),
                 cancel,
+                false,
             )?;
         }
     }
-    build_batches(
+    let _ = build_batches(
         side.name,
         cargo,
         side.tree,
@@ -870,11 +876,19 @@ fn build_side(
         targets,
         cargo_build_jobs,
         cancel,
-    )
+        false,
+    )?;
+    Ok(())
 }
 
 /// Runs batched `cargo bench --no-run` commands for `side` so all selected
-/// bench targets compile and thin-LTO-link in parallel.
+/// bench targets compile and thin-LTO-link in parallel. When `capture_json`
+/// is `true`, passes `--message-format=json-render-diagnostics` and returns
+/// the concatenated JSON lines from stdout.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched bench builder forwards cargo, side paths, job cap, cancel flag, and json capture"
+)]
 fn build_batches(
     side: &str,
     cargo: &OsStr,
@@ -883,34 +897,44 @@ fn build_batches(
     targets: &[String],
     cargo_build_jobs: Option<usize>,
     cancel: &AtomicBool,
-) -> Result<()> {
-    for (label, mut command) in cargo_bench_batches(cargo, folder, target_directory, targets) {
+    capture_json: bool,
+) -> Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    for (label, mut command) in
+        cargo_bench_batches(cargo, folder, target_directory, targets, capture_json)
+    {
         if let Some(jobs) = cargo_build_jobs {
             command.env("CARGO_BUILD_JOBS", jobs.to_string());
         }
-        run_side_command(
+        let chunk = run_side_command(
             side,
             &mut command,
             &format!("building the {side}'s {label}"),
             cancel,
+            capture_json,
         )?;
+        captured.extend_from_slice(&chunk);
     }
-    Ok(())
+    Ok(captured)
 }
 
 /// Runs `command` for `side`, writing each line of its stdout and stderr as
-/// `[side] <line>` to the same stream, aborting and killing its process group
+/// `[side] <line>` to the same stream (capturing JSON lines starting with `{`
+/// when `capture_json` is `true`), aborting and killing its process group
 /// immediately when `cancel` is signalled by a failing sibling build.
 fn run_side_command(
     side: &str,
     command: &mut Command,
     what: &str,
     cancel: &AtomicBool,
-) -> Result<()> {
+    capture_json: bool,
+) -> Result<Vec<u8>> {
     if cancel.load(Ordering::Acquire) {
-        bail!("{CANCELLED_PREFIX}{what}");
+        return Err(anyhow::Error::new(child_cargo::CancelledError(
+            what.to_owned(),
+        )));
     }
-    set_own_process_group(command);
+    child_cargo::set_own_process_group(command);
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -918,42 +942,61 @@ fn run_side_command(
         .with_context(|| format!("{what}: starting"))?;
     let stdout = child.stdout.take().expect("invariant: stdout is piped");
     let stderr = child.stderr.take().expect("invariant: stderr is piped");
-    let (status, relayed_stdout, relayed_stderr) = std::thread::scope(|scope| {
-        let relayed_stdout = scope.spawn(|| relay(stdout, side, output::line));
-        let relayed_stderr = scope.spawn(|| relay(stderr, side, output::error));
-        let status = wait_cancellable(&mut child, cancel, what);
-        let relayed_stdout = relayed_stdout
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        let relayed_stderr = relayed_stderr
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (status, relayed_stdout, relayed_stderr)
-    });
-    let status = status?;
-    relayed_stdout.with_context(|| format!("{what}: reading its stdout"))?;
-    relayed_stderr.with_context(|| format!("{what}: reading its stderr"))?;
+    let stdout_side = side.to_owned();
+    let stderr_side = side.to_owned();
+    let stdout_reader =
+        std::thread::spawn(move || relay_stdout(stdout, &stdout_side, capture_json));
+    let stderr_reader = std::thread::spawn(move || relay(stderr, &stderr_side, output::error));
+    let status = match child_cargo::wait_cancellable(&mut child, cancel, what) {
+        Ok(status) => status,
+        Err(err) => {
+            // On Unix, `wait_cancellable` already sent `SIGKILL` to the child's
+            // entire process group so stdout/stderr hit EOF immediately. On
+            // non-Unix, a grandchild may still hold the pipes open, so detach
+            // the reader threads to keep fail-fast cancellation non-blocking.
+            #[cfg(unix)]
+            {
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+            }
+            #[cfg(not(unix))]
+            {
+                drop(stdout_reader);
+                drop(stderr_reader);
+            }
+            return Err(err);
+        }
+    };
+    let captured = stdout_reader
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .with_context(|| format!("{what}: reading its stdout"))?;
+    stderr_reader
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .with_context(|| format!("{what}: reading its stderr"))?;
     if !status.success() {
         bail!("{what} failed with {status}");
     }
-    Ok(())
+    Ok(captured)
 }
 
-fn wait_cancellable(child: &mut Child, cancel: &AtomicBool, what: &str) -> Result<ExitStatus> {
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("{what}: waiting"))?
-        {
-            return Ok(status);
+/// Streams `from`, capturing JSON lines (starting with `{`) when
+/// `capture_json` is `true` and relaying non-JSON lines as `[side] <line>`.
+fn relay_stdout(from: impl Read, side: &str, capture_json: bool) -> std::io::Result<Vec<u8>> {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    let mut captured = Vec::new();
+    while from.read_until(b'\n', &mut line)? > 0 {
+        if capture_json && line.first() == Some(&b'{') {
+            captured.extend_from_slice(&line);
+        } else {
+            let text = String::from_utf8_lossy(&line);
+            output::line(&format!("[{side}] {}", text.trim_end_matches(['\n', '\r'])));
         }
-        if cancel.load(Ordering::Acquire) {
-            kill_process_group(child);
-            let _ = child.wait();
-            bail!("{CANCELLED_PREFIX}{what}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        line.clear();
     }
+    Ok(captured)
 }
 
 /// Writes each line `from` gives as `[side] <line>` through `write`, until
@@ -979,6 +1022,30 @@ struct PreparedRun {
     jobs: Vec<PoolJob>,
     cached_reference_entry: Option<Box<CacheEntry>>,
     head_clean_commit: Option<String>,
+    cache_hits: CacheHits,
+}
+
+fn load_run_plan(
+    root: &Path,
+    out: &Path,
+    options: &RunOptions<'_>,
+) -> Result<(Plan, PathBuf, HostFingerprint)> {
+    let plan: Plan = serde_json::from_slice(
+        &std::fs::read(out.join("plan.json"))
+            .context("reading target/perf/plan.json: run `xtask perf build` first")?,
+    )
+    .context("parsing target/perf/plan.json")?;
+    let cache_path = options
+        .reference_cache
+        .map(Path::to_path_buf)
+        .or_else(|| plan.reference_cache.clone())
+        .unwrap_or_else(|| reference_cache::default_path(&plan.target_directory));
+    let fingerprint = options
+        .fingerprint
+        .clone()
+        .or_else(|| plan.fingerprint.clone())
+        .unwrap_or_else(|| HostFingerprint::detect(root));
+    Ok((plan, cache_path, fingerprint))
 }
 
 /// Measures all uncached base, head, and pinned reference targets in ONE
@@ -990,22 +1057,8 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let budget = perf_jobs()?;
     let shadow = cache_shadow_enabled()?;
     let out = out(root);
-    let plan: Plan = serde_json::from_slice(
-        &std::fs::read(out.join("plan.json"))
-            .context("reading target/perf/plan.json: run `xtask perf build` first")?,
-    )
-    .context("parsing target/perf/plan.json")?;
+    let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
     let tree = base_tree(root);
-    let cache_path = options
-        .reference_cache
-        .map(Path::to_path_buf)
-        .or_else(|| plan.reference_cache.clone())
-        .unwrap_or_else(|| reference_cache::default_path(&plan.target_directory));
-    let fingerprint = options
-        .fingerprint
-        .clone()
-        .or_else(|| plan.fingerprint.clone())
-        .unwrap_or_else(|| HostFingerprint::detect(root));
 
     validate_shadow_build_state(&plan, shadow)?;
     let gungraun_root =
@@ -1025,7 +1078,17 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &parts_dir,
     )?;
 
-    let measured_parts = run_pool(std::mem::take(&mut prepared.jobs), budget, None)?;
+    let has_new_targets = plan
+        .head_targets
+        .iter()
+        .any(|target| !plan.base_targets.contains(target));
+    let main_had_jobs = !prepared.jobs.is_empty();
+    let measured_parts = run_pool(
+        std::mem::take(&mut prepared.jobs),
+        budget,
+        !has_new_targets,
+        None,
+    )?;
     let (newly_measured_base, newly_measured_head, newly_measured_ref) =
         merge_measured_parts(measured_parts, &mut prepared);
     std::fs::remove_dir_all(&parts_dir)
@@ -1049,7 +1112,18 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         .as_ref()
         .is_some_and(|r| !r.cached && is_clean_tree_at(&reference_tree(root), &r.commit));
 
-    let admission = admit(cargo, root, &plan, &base_report, &head_report, budget)?;
+    let admission = admit(
+        cargo,
+        root,
+        &plan,
+        &base_report,
+        &head_report,
+        budget,
+        has_new_targets,
+    )?;
+    if has_new_targets && admission.is_none() && main_had_jobs {
+        output::error(&format!("{TAIL_ACTIVE_MARKER} (active=0)"));
+    }
     let (size_reference, protocol_reference) = resolve_reference_aux_reports(
         root,
         &out,
@@ -1061,6 +1135,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &cache_path,
         &fingerprint,
         &plan,
+        &prepared.cache_hits,
         base_is_clean,
         ref_is_clean,
         prepared.head_clean_commit.as_deref(),
@@ -1163,6 +1238,7 @@ fn prepare_pool_run(
         jobs: Vec::new(),
         cached_reference_entry: None,
         head_clean_commit: clean_head_commit(root),
+        cache_hits: CacheHits::default(),
     };
     plan_base_jobs(
         cargo,
@@ -1230,6 +1306,11 @@ fn plan_base_jobs(
         match cached {
             Some(chunk) if !shadow => {
                 prepared.base_chunks.insert(target.clone(), chunk);
+                prepared.cache_hits.commit_targets.push((
+                    plan.base.clone(),
+                    target.clone(),
+                    TreePosition::Base,
+                ));
             }
             Some(chunk) => {
                 prepared
@@ -1287,23 +1368,46 @@ fn plan_head_jobs(
     prepared: &mut PreparedRun,
 ) {
     for (index, target) in plan.head_targets.iter().enumerate() {
-        let cached = plan
-            .head_executable_hashes
-            .get(target)
-            .and_then(|sha| {
-                reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
+        let exe_hit = plan.head_executable_hashes.get(target).and_then(|sha| {
+            reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
+                .map(|chunk| (sha.clone(), chunk))
+        });
+        let commit_hit = if exe_hit.is_none() {
+            prepared.head_clean_commit.as_deref().and_then(|sha| {
+                reference_cache::lookup_commit_target(
+                    cache_path,
+                    sha,
+                    target,
+                    TreePosition::Head,
+                    fingerprint,
+                )
+                .map(|chunk| (sha.to_owned(), chunk))
             })
-            .or_else(|| {
-                prepared.head_clean_commit.as_deref().and_then(|sha| {
-                    reference_cache::lookup_commit_target(
-                        cache_path,
-                        sha,
-                        target,
+        } else {
+            None
+        };
+        let cached = match (exe_hit, commit_hit) {
+            (Some((sha, chunk)), _) => {
+                if !shadow {
+                    prepared
+                        .cache_hits
+                        .head_executables
+                        .push((target.clone(), sha));
+                }
+                Some(chunk)
+            }
+            (None, Some((commit, chunk))) => {
+                if !shadow {
+                    prepared.cache_hits.commit_targets.push((
+                        commit,
+                        target.clone(),
                         TreePosition::Head,
-                        fingerprint,
-                    )
-                })
-            });
+                    ));
+                }
+                Some(chunk)
+            }
+            (None, None) => None,
+        };
         match cached {
             Some(chunk) if !shadow => {
                 prepared.head_chunks.insert(target.clone(), chunk);
@@ -1372,9 +1476,18 @@ fn plan_reference_jobs(
                 "drift.reference cache invalidated between `xtask perf build` and `xtask perf run` ({reason}); rerun `xtask perf build`"
             ),
         };
+        prepared
+            .cache_hits
+            .commit_sides
+            .push((reference.commit.clone(), TreePosition::Reference));
         for target in &reference.targets {
             if let Some(chunk) = entry.gungraun_by_target.get(target) {
                 prepared.ref_chunks.insert(target.clone(), chunk.clone());
+                prepared.cache_hits.commit_targets.push((
+                    reference.commit.clone(),
+                    target.clone(),
+                    TreePosition::Reference,
+                ));
             }
         }
         prepared.cached_reference_entry = Some(entry);
@@ -1393,6 +1506,11 @@ fn plan_reference_jobs(
         match cached {
             Some(chunk) if !shadow => {
                 prepared.ref_chunks.insert(target.clone(), chunk);
+                prepared.cache_hits.commit_targets.push((
+                    reference.commit.clone(),
+                    target.clone(),
+                    TreePosition::Reference,
+                ));
             }
             Some(chunk) => {
                 prepared
@@ -1545,6 +1663,7 @@ fn persist_cache_entries(
     cache_path: &Path,
     fingerprint: &HostFingerprint,
     plan: &Plan,
+    cache_hits: &CacheHits,
     base_is_clean: bool,
     ref_is_clean: bool,
     head_clean_commit: Option<&str>,
@@ -1554,6 +1673,7 @@ fn persist_cache_entries(
     size_reference: Option<&Path>,
     protocol_reference: Option<&Path>,
 ) -> Result<()> {
+    reference_cache::touch_used(cache_path, fingerprint, cache_hits)?;
     if !newly_measured_base.is_empty() && base_is_clean {
         reference_cache::merge_and_save_commit_side(
             cache_path,
@@ -1842,7 +1962,7 @@ impl TokenPool {
 
     fn spawn(&mut self, mut job: PoolJob) -> Result<()> {
         File::create(&job.part).with_context(|| format!("creating {}", job.part.display()))?;
-        set_own_process_group(&mut job.command);
+        child_cargo::set_own_process_group(&mut job.command);
         let child = spawn_measured(&mut job.command, &job.part, &job.what)?;
         self.used_tokens += job.tokens;
         self.running.push(RunningJob {
@@ -1884,23 +2004,26 @@ impl TokenPool {
 impl Drop for TokenPool {
     fn drop(&mut self) {
         for job in &mut self.running {
-            kill_process_group(&mut job.child);
+            child_cargo::kill_process_group(&mut job.child);
             let _ = job.child.wait();
         }
     }
 }
 
-/// Runs `jobs` in a single bounded wait-any token pool ordered longest-first,
-/// emitting [`TAIL_ACTIVE_MARKER`] (and calling `on_tail`) once when
-/// `pending.is_empty() && running.len() <= 2`.
+/// Runs `jobs` in a single bounded wait-any token pool ordered longest-first.
+/// When `emit_tail` is `true`, emits [`TAIL_ACTIVE_MARKER`] (and calls
+/// `on_tail`) once when `pending.is_empty() && used_tokens <= 2`, or once at
+/// loop drain (`active=0`) if the final running job held more than 2 tokens.
 fn run_pool(
     mut jobs: Vec<PoolJob>,
     budget: usize,
+    emit_tail: bool,
     mut on_tail: Option<&mut dyn FnMut(usize)>,
 ) -> Result<Vec<(PoolSide, String, String)>> {
     let budget = budget.max(1);
     jobs.sort_by_key(|job| job.priority);
     let mut pending: VecDeque<PoolJob> = jobs.into();
+    let had_jobs = !pending.is_empty();
     let mut pool = TokenPool::default();
     let mut completed = Vec::with_capacity(pending.len());
     let mut tail_emitted = false;
@@ -1912,13 +2035,14 @@ fn run_pool(
                 .expect("invariant: runnable index is within pending");
             pool.spawn(job)?;
         }
-        if !tail_emitted
+        if emit_tail
+            && !tail_emitted
             && pending.is_empty()
             && !pool.running.is_empty()
-            && pool.running.len() <= TAIL_ACTIVE_THRESHOLD
+            && pool.used_tokens <= TAIL_ACTIVE_THRESHOLD
         {
             tail_emitted = true;
-            let active = pool.running.len();
+            let active = pool.used_tokens;
             output::error(&format!("{TAIL_ACTIVE_MARKER} (active={active})"));
             if let Some(callback) = on_tail.as_deref_mut() {
                 callback(active);
@@ -1928,6 +2052,12 @@ fn run_pool(
             let chunk = std::fs::read_to_string(&part)
                 .with_context(|| format!("reading {}", part.display()))?;
             completed.push((side, target, chunk));
+        }
+    }
+    if emit_tail && had_jobs && !tail_emitted {
+        output::error(&format!("{TAIL_ACTIVE_MARKER} (active=0)"));
+        if let Some(callback) = on_tail {
+            callback(0);
         }
     }
     Ok(completed)
@@ -1969,7 +2099,7 @@ fn measure_at_once_with_workers(
             }
         })
         .collect();
-    let completed = run_pool(jobs, budget, None)?;
+    let completed = run_pool(jobs, budget, false, None)?;
     let by_target: BTreeMap<String, String> = completed
         .into_iter()
         .map(|(_, target, chunk)| (target, chunk))
@@ -2005,6 +2135,7 @@ fn admit(
     base_report: &Path,
     head_report: &Path,
     budget: usize,
+    emit_tail: bool,
 ) -> Result<Option<PathBuf>> {
     let new_benchmarks: BTreeSet<(String, String)> =
         gungraun::read_joined(&[base_report], &[head_report])?
@@ -2041,40 +2172,8 @@ fn admit(
             });
         }
     }
-    let _ = run_pool(jobs, budget, None)?;
+    let _ = run_pool(jobs, budget, emit_tail, None)?;
     Ok(Some(folder))
-}
-
-#[cfg(unix)]
-fn set_own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn set_own_process_group(_command: &mut Command) {}
-
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "terminates the entire child process group created by CommandExt::process_group(0)"
-)]
-fn kill_process_group(child: &mut Child) {
-    if let Ok(pgid) = i32::try_from(child.id())
-        && pgid > 0
-    {
-        // SAFETY: `pgid > 0` targets a child process group created by this
-        // process via `CommandExt::process_group(0)`.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut Child) {
-    let _ = child.kill();
 }
 
 /// Runs size-limit in `folder` (the head's workspace or the base's tree),
@@ -2231,6 +2330,7 @@ fn cargo_bench_batches(
     folder: &Path,
     target_directory: &Path,
     targets: &[String],
+    json_messages: bool,
 ) -> Vec<(String, Command)> {
     if targets.is_empty() {
         return Vec::new();
@@ -2260,6 +2360,7 @@ fn cargo_bench_batches(
                 target_directory,
                 &packages,
                 &benches,
+                json_messages,
             ));
         }
     }
@@ -2272,6 +2373,7 @@ fn cargo_bench_batch(
     target_directory: &Path,
     packages: &BTreeSet<&str>,
     benches: &BTreeSet<&str>,
+    json_messages: bool,
 ) -> (String, Command) {
     let mut command = cargo_command(cargo, folder, target_directory);
     command.args(["bench", "--locked"]);
@@ -2287,6 +2389,9 @@ fn cargo_bench_batch(
         command.args(["--bench", bench]);
     }
     command.arg("--no-run");
+    if json_messages {
+        command.arg("--message-format=json-render-diagnostics");
+    }
     let count = packages.len() * benches.len();
     let label = if count == 1 {
         let package = packages.iter().next().copied().unwrap_or_default();

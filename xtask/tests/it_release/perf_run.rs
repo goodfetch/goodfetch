@@ -95,6 +95,15 @@ fn admission_runs_several_runs_at_once_and_admits_on_all_20() {
 
     assert_eq!(outcome.findings(), vec![]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome
+            .stderr
+            .matches("goodfetch-perf-tail-active <=2")
+            .count(),
+        1,
+        "tail marker must fire exactly once even when admission runs:\n{}",
+        outcome.stderr
+    );
 }
 
 /// The targets the base and the head measure, each one benchmark.

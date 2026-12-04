@@ -45,14 +45,14 @@ use std::ffi::OsStr;
 use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::check::{self, Finding};
+use crate::child_cargo;
 use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
 use crate::perf::BENCH_FEATURE_UNIFIER_PACKAGE;
@@ -157,9 +157,6 @@ const CALLGRIND_NAMES_VARIABLE: &str = "GOODFETCH_CALLGRIND_NAMES";
 /// The folder, in the workspace's target folder, that the build setting
 /// [`CALLGRIND_NAMES_VARIABLE`] builds in, named after the `cfg`.
 const CALLGRIND_NAMES_FOLDER: &str = "goodfetch_callgrind_names";
-
-/// Sentinel prefix distinguishing sibling cancellation from a root build error.
-const CANCELLED_PREFIX: &str = "cancelled after sibling build failure: ";
 
 /// One counted row of the register.
 struct Row {
@@ -2662,9 +2659,10 @@ where
     let cancel = AtomicBool::new(false);
     let (res1, res2) = std::thread::scope(|scope| {
         let cancel_ref = &cancel;
-        let first_handle = scope.spawn(move || record_cancel_on_err(cancel_ref, first(cancel_ref)));
+        let first_handle =
+            scope.spawn(move || child_cargo::record_cancel_on_err(cancel_ref, first(cancel_ref)));
         let second_handle =
-            scope.spawn(move || record_cancel_on_err(cancel_ref, second(cancel_ref)));
+            scope.spawn(move || child_cargo::record_cancel_on_err(cancel_ref, second(cancel_ref)));
         let first_result = first_handle
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -2678,24 +2676,13 @@ where
         (Err(e1), Ok(_)) => Err(e1),
         (Ok(_), Err(e2)) => Err(e2),
         (Err(e1), Err(e2)) => {
-            if is_cancelled_error(&e1) && !is_cancelled_error(&e2) {
+            if child_cargo::is_cancelled_error(&e1) && !child_cargo::is_cancelled_error(&e2) {
                 Err(e2)
             } else {
                 Err(e1)
             }
         }
     }
-}
-
-fn record_cancel_on_err<T>(cancel: &AtomicBool, result: Result<T>) -> Result<T> {
-    if result.is_err() {
-        cancel.store(true, Ordering::Release);
-    }
-    result
-}
-
-fn is_cancelled_error(error: &anyhow::Error) -> bool {
-    error.to_string().starts_with(CANCELLED_PREFIX)
 }
 
 /// Runs `command`, streaming its stdout on a reader thread while waiting with
@@ -2707,9 +2694,11 @@ fn run_cancellable_stdout(
     what: &str,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     if cancel.load(Ordering::Acquire) {
-        bail!("{CANCELLED_PREFIX}{what}");
+        return Err(anyhow::Error::new(child_cargo::CancelledError(
+            what.to_owned(),
+        )));
     }
-    set_own_process_group(command);
+    child_cargo::set_own_process_group(command);
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -2720,7 +2709,7 @@ fn run_cancellable_stdout(
         let mut buf = Vec::new();
         stdout.read_to_end(&mut buf).map(|_| buf)
     });
-    let status = match wait_cancellable(&mut child, cancel, what) {
+    let status = match child_cargo::wait_cancellable(&mut child, cancel, what) {
         Ok(status) => status,
         Err(err) => {
             // On Unix, `wait_cancellable` already sent `SIGKILL` to the child's
@@ -2742,58 +2731,6 @@ fn run_cancellable_stdout(
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         .with_context(|| format!("{what}: reading stdout"))?;
     Ok((status, bytes))
-}
-
-fn wait_cancellable(child: &mut Child, cancel: &AtomicBool, what: &str) -> Result<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(err) => {
-                kill_process_group(child);
-                let _ = child.wait();
-                return Err(err).with_context(|| format!("{what}: waiting"));
-            }
-        }
-        if cancel.load(Ordering::Acquire) {
-            kill_process_group(child);
-            let _ = child.wait();
-            bail!("{CANCELLED_PREFIX}{what}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(unix)]
-fn set_own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn set_own_process_group(_command: &mut Command) {}
-
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "terminates the entire child process group created by CommandExt::process_group(0)"
-)]
-fn kill_process_group(child: &mut Child) {
-    if let Ok(pgid) = i32::try_from(child.id())
-        && pgid > 0
-    {
-        // SAFETY: `pgid > 0` targets a child process group created by this
-        // process via `CommandExt::process_group(0)`.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut Child) {
-    let _ = child.kill();
 }
 
 /// Builds every `BuildProfile::BenchCallgrindNames` family in `families`

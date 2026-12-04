@@ -174,18 +174,22 @@ fn the_bases_and_the_heads_bench_targets_build_batched_and_uncontended() {
             .collect()
     };
     let base_directory = format!("{target_directory}/perf-base");
-    let batched =
+    let base_batched =
         "bench --locked --package goodfetch-frontier --bench heap --bench instructions --no-run";
+    let head_batched = format!("{base_batched} --message-format=json-render-diagnostics");
     assert_eq!(
         started(&tree),
         vec![
             (base_directory.clone(), "fetch --locked".to_owned()),
-            (base_directory, batched.to_owned()),
+            (base_directory, base_batched.to_owned()),
         ]
     );
-    assert_eq!(started(&root), vec![(target_directory, batched.to_owned())]);
-    for side in ["base", "head"] {
-        let line = format!("[{side}] built {batched}");
+    assert_eq!(
+        started(&root),
+        vec![(target_directory, head_batched.clone())]
+    );
+    for (side, expected) in [("base", base_batched), ("head", head_batched.as_str())] {
+        let line = format!("[{side}] built {expected}");
         assert!(
             outcome.stderr.lines().any(|written| written == line),
             "no `{line}` in:\n{}",
@@ -252,7 +256,8 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
             .map(|logged| (logged.target_directory.as_str(), logged.args.as_str()))
             .collect()
     };
-    let bench = "bench --locked --package goodfetch-frontier --bench instructions --no-run";
+    let base_bench = "bench --locked --package goodfetch-frontier --bench instructions --no-run";
+    let head_bench = format!("{base_bench} --message-format=json-render-diagnostics");
     assert_eq!(
         started(&tree),
         vec![
@@ -262,7 +267,7 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
                 base_directory.as_str(),
                 "run --locked --package xtask -- console build"
             ),
-            (base_directory.as_str(), bench),
+            (base_directory.as_str(), base_bench),
         ]
     );
     assert_eq!(
@@ -270,7 +275,7 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
             .into_iter()
             .map(|(_, args)| args)
             .collect::<Vec<_>>(),
-        vec![bench]
+        vec![head_bench.as_str()]
     );
 }
 
@@ -984,13 +989,120 @@ fn perf_build_passes_bench_feature_unifier_package_when_present() {
         .filter(|entry| entry.event == "start" && entry.args.starts_with("bench "))
         .map(|entry| entry.args.as_str())
         .collect();
+    let base_expected = "bench --locked --package goodfetch-frontier --package goodfetch-crawl --bench instructions --no-run";
+    let head_expected = format!("{base_expected} --message-format=json-render-diagnostics");
     assert_eq!(bench_calls.len(), 2, "{logged:#?}");
-    for args in bench_calls {
-        assert_eq!(
-            args,
-            "bench --locked --package goodfetch-frontier --package goodfetch-crawl --bench instructions --no-run"
+    assert!(
+        bench_calls.contains(&base_expected) && bench_calls.contains(&head_expected.as_str()),
+        "expected base and head bench calls in {bench_calls:#?}"
+    );
+}
+
+/// `xtask perf build` passes `--message-format=json-render-diagnostics` on
+/// head bench builds, parses `compiler-artifact` messages via `target.src_path`
+/// (disambiguating identical bench names across crates), and records SHA-256
+/// executable digests in `target/perf/plan.json`.
+#[cfg(unix)]
+#[test]
+fn perf_build_records_head_executable_hashes_in_plan_json() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"crates/goodfetch-engine\", \"crates/foxhound/goodfetch-frontier\"]\n",
+    );
+    workspace.write(
+        "Cargo.lock",
+        b"version = 4\n\n[[package]]\nname = \"goodfetch-engine\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-frontier\"\nversion = \"0.0.0\"\n",
+    );
+    for (dir, pkg) in [
+        ("crates/goodfetch-engine", "goodfetch-engine"),
+        ("crates/foxhound/goodfetch-frontier", "goodfetch-frontier"),
+    ] {
+        workspace.write(
+            &format!("{dir}/Cargo.toml"),
+            format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[[bench]]\nname = \"instructions\"\nharness = false\n"
+            )
+            .as_bytes(),
         );
+        workspace.write(&format!("{dir}/src/lib.rs"), b"");
+        workspace.write(&format!("{dir}/benches/instructions.rs"), b"fn main() {}\n");
     }
+    workspace.write("ci/perf-reference.toml", b"");
+    let base = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-json");
+    std::fs::create_dir_all(&folder).unwrap();
+    let engine_exe = folder.join("engine-instructions");
+    let frontier_exe = folder.join("frontier-instructions");
+    std::fs::write(&engine_exe, b"engine-bench-binary").unwrap();
+    std::fs::write(&frontier_exe, b"frontier-bench-binary").unwrap();
+
+    let root = workspace.path().canonicalize().unwrap();
+    let engine_src = root.join("crates/goodfetch-engine/benches/instructions.rs");
+    let frontier_src = root.join("crates/foxhound/goodfetch-frontier/benches/instructions.rs");
+    let engine_msg = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "instructions", "kind": ["bench"], "src_path": engine_src },
+        "executable": engine_exe,
+    });
+    let frontier_msg = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "instructions", "kind": ["bench"], "src_path": frontier_src },
+        "executable": frontier_exe,
+    });
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$*" in
+  *--message-format=json-render-diagnostics*)
+    printf '%s\n' '{engine_msg}'
+    printf '%s\n' '{frontier_msg}'
+    ;;
+esac
+"#
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-engine/instructions goodfetch-frontier/instructions",
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("8")),
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let plan: Value =
+        serde_json::from_slice(&workspace.read("target/perf/plan.json").unwrap()).unwrap();
+    let hashes = plan["head_executable_hashes"]
+        .as_object()
+        .expect("plan.json must contain head_executable_hashes");
+    assert_eq!(hashes.len(), 2, "plan={plan:#}");
+    let engine_hash = hashes["goodfetch-engine/instructions"].as_str().unwrap();
+    let frontier_hash = hashes["goodfetch-frontier/instructions"].as_str().unwrap();
+    assert_eq!(engine_hash.len(), 64, "engine_hash={engine_hash}");
+    assert_eq!(frontier_hash.len(), 64, "frontier_hash={frontier_hash}");
+    assert_ne!(
+        engine_hash, frontier_hash,
+        "distinct bench binaries with identical bench name must produce distinct hashes"
+    );
 }
 
 /// On `>= 24` granted cores (`GOODFETCH_PERF_JOBS=24`), `[head]` and `[base]`

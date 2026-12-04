@@ -248,6 +248,23 @@ pub(crate) enum Lookup {
     Miss(&'static str),
 }
 
+/// Cache keys hit during a run whose `last_used_seq` should be bumped in one
+/// atomic write so LRU eviction never drops actively reused entries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CacheHits {
+    pub(crate) commit_targets: Vec<(String, String, TreePosition)>,
+    pub(crate) commit_sides: Vec<(String, TreePosition)>,
+    pub(crate) head_executables: Vec<(String, String)>,
+}
+
+impl CacheHits {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commit_targets.is_empty()
+            && self.commit_sides.is_empty()
+            && self.head_executables.is_empty()
+    }
+}
+
 enum StoreLoad {
     Loaded(CacheStore),
     Miss(&'static str),
@@ -654,6 +671,60 @@ fn save_head_executables_bounded(
     save_store(path, &store)
 }
 
+/// Bumps `last_used_seq` for every matching hit key in `hits` under
+/// `fingerprint` in one atomic save, keeping actively reused entries ahead of
+/// LRU eviction.
+pub(crate) fn touch_used(
+    path: &Path,
+    fingerprint: &HostFingerprint,
+    hits: &CacheHits,
+) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let StoreLoad::Loaded(mut store) = load_store(path) else {
+        return Ok(());
+    };
+    let seq = store.bump_seq();
+    let mut touched = false;
+    for record in &mut store.commit_targets {
+        if record.fingerprint == *fingerprint
+            && hits.commit_targets.iter().any(|(commit, target, pos)| {
+                record.commit == *commit && record.target == *target && record.tree_position == *pos
+            })
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    for record in &mut store.commit_sides {
+        if record.fingerprint == *fingerprint
+            && hits
+                .commit_sides
+                .iter()
+                .any(|(commit, pos)| record.commit == *commit && record.tree_position == *pos)
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    for record in &mut store.head_executables {
+        if record.fingerprint == *fingerprint
+            && hits
+                .head_executables
+                .iter()
+                .any(|(target, sha)| record.target == *target && record.exe_sha256 == *sha)
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    if touched {
+        save_store(path, &store)?;
+    }
+    Ok(())
+}
+
 /// Writes `store` atomically to `path` (via temp file + rename in the same
 /// directory) so concurrent or interrupted runs never observe partial JSON.
 fn save_store(path: &Path, store: &CacheStore) -> Result<()> {
@@ -792,56 +863,51 @@ mod tests {
         assert_eq!(parsed.callgrind_names, "");
     }
 
-    fn mutated_fingerprints(fp: &HostFingerprint) -> Vec<HostFingerprint> {
-        vec![
-            HostFingerprint {
-                cpu_model: "Intel Xeon".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                kernel: "Linux 6.12.0".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                rustc_version: "rustc 2.0.0".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                ci_image_digest: "goodfetch-ci:fedcba9876543210".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                valgrind_version: "valgrind-3.27.0".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                gungraun_runner_version: "gungraun-runner 0.21.0".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                glibc_version: "ldd (Ubuntu GLIBC 2.44) 2.44".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                tmpdir: "/var/tmp/custom".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                rustflags: "-C target-cpu=native".to_owned(),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                cargo_profile_bench: BTreeMap::from([(
-                    "CARGO_PROFILE_BENCH_LTO".to_owned(),
-                    "fat".to_owned(),
-                )]),
-                ..fp.clone()
-            },
-            HostFingerprint {
-                callgrind_names: "1".to_owned(),
-                ..fp.clone()
-            },
-        ]
+    #[rstest::rstest]
+    #[case::cpu_model(|fp: &mut HostFingerprint| fp.cpu_model = "Intel Xeon".to_owned())]
+    #[case::kernel(|fp: &mut HostFingerprint| fp.kernel = "Linux 6.12.0".to_owned())]
+    #[case::rustc_version(|fp: &mut HostFingerprint| fp.rustc_version = "rustc 2.0.0".to_owned())]
+    #[case::ci_image_digest(|fp: &mut HostFingerprint| fp.ci_image_digest = "goodfetch-ci:fedcba9876543210".to_owned())]
+    #[case::valgrind_version(|fp: &mut HostFingerprint| fp.valgrind_version = "valgrind-3.27.0".to_owned())]
+    #[case::gungraun_runner_version(|fp: &mut HostFingerprint| fp.gungraun_runner_version = "gungraun-runner 0.21.0".to_owned())]
+    #[case::glibc_version(|fp: &mut HostFingerprint| fp.glibc_version = "ldd (Ubuntu GLIBC 2.44) 2.44".to_owned())]
+    #[case::tmpdir(|fp: &mut HostFingerprint| fp.tmpdir = "/var/tmp/custom".to_owned())]
+    #[case::rustflags(|fp: &mut HostFingerprint| fp.rustflags = "-C target-cpu=native".to_owned())]
+    #[case::cargo_profile_bench(|fp: &mut HostFingerprint| {
+        fp.cargo_profile_bench
+            .insert("CARGO_PROFILE_BENCH_LTO".to_owned(), "fat".to_owned());
+    })]
+    #[case::callgrind_names(|fp: &mut HostFingerprint| fp.callgrind_names = "1".to_owned())]
+    fn cache_invalidates_on_changed_fingerprint_field(#[case] mutate: fn(&mut HostFingerprint)) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let fp = sample_fingerprint();
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-engine/instructions".to_owned(),
+                "{\"id\":\"bench\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut changed = fp;
+        mutate(&mut changed);
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &["goodfetch-engine/instructions".to_owned()],
+                &changed,
+            ),
+            Lookup::Miss("host fingerprint mismatch"),
+            "must invalidate on changed fingerprint {changed:?}"
+        );
     }
 
     #[test]
@@ -899,19 +965,6 @@ mod tests {
             ),
             Lookup::Hit(_)
         ));
-
-        for changed in mutated_fingerprints(&fp) {
-            assert_eq!(
-                lookup(
-                    &cache_path,
-                    "abc123",
-                    &["goodfetch-engine/instructions".to_owned()],
-                    &changed,
-                ),
-                Lookup::Miss("host fingerprint mismatch"),
-                "must invalidate on changed fingerprint {changed:?}"
-            );
-        }
 
         assert_eq!(
             lookup(
@@ -1055,6 +1108,73 @@ mod tests {
             .as_deref(),
             Some("{\"i\":3}\n"),
             "newest entry must remain"
+        );
+    }
+
+    #[test]
+    fn touch_used_preserves_hit_entry_past_eviction_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounded_path = dir.path().join("bounded-lru.json");
+        let fp = sample_fingerprint();
+        let target = "goodfetch-engine/instructions";
+        let seed = |commit: &str, pos: TreePosition, payload: &str| {
+            merge_and_save_commit_side_bounded(
+                &bounded_path,
+                commit,
+                pos,
+                &fp,
+                BTreeMap::from([(target.to_owned(), payload.to_owned())]),
+                BTreeSet::new(),
+                None,
+                None,
+                2,
+                2,
+                2,
+            )
+            .unwrap();
+        };
+
+        seed(
+            "commit-ref",
+            TreePosition::Reference,
+            "{\"side\":\"ref\"}\n",
+        );
+        seed("commit-old", TreePosition::Base, "{\"side\":\"old\"}\n");
+
+        // Touch commit-ref as a cache hit before inserting commit-new past the bound of 2.
+        touch_used(
+            &bounded_path,
+            &fp,
+            &CacheHits {
+                commit_targets: vec![(
+                    "commit-ref".to_owned(),
+                    target.to_owned(),
+                    TreePosition::Reference,
+                )],
+                commit_sides: vec![("commit-ref".to_owned(), TreePosition::Reference)],
+                head_executables: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        seed("commit-new", TreePosition::Base, "{\"side\":\"new\"}\n");
+
+        assert!(
+            matches!(
+                lookup(&bounded_path, "commit-ref", &[target.to_owned()], &fp),
+                Lookup::Hit(_)
+            ),
+            "touched pinned reference must survive LRU eviction"
+        );
+        assert_eq!(
+            lookup_commit_target(&bounded_path, "commit-old", target, TreePosition::Base, &fp),
+            None,
+            "untouched older base entry must be evicted instead"
+        );
+        assert_eq!(
+            lookup_commit_target(&bounded_path, "commit-new", target, TreePosition::Base, &fp)
+                .as_deref(),
+            Some("{\"side\":\"new\"}\n")
         );
     }
 

@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
-use super::{Check, Manifest, OUTPUT, Piece, blocks, pieces, render, sources};
+use super::{Check, Manifest, OUTPUT, Piece, Runner, blocks, pieces, render, sources};
 use crate::check::{self, Finding};
 use crate::output;
 
@@ -50,7 +50,7 @@ pub(super) struct RunnerCountOptions<'a> {
     pub(super) require_counts: bool,
     pub(super) expected_run_id: Option<&'a str>,
     pub(super) expected_products: &'a [String],
-    pub(super) expected_runners: &'a [String],
+    pub(super) expected_runners: &'a [Runner],
 }
 
 #[derive(Deserialize)]
@@ -127,7 +127,7 @@ fn collect_runner_count_paths(options: &RunnerCountOptions<'_>) -> Result<Vec<Pa
 fn expected_counts_by_runner(
     manifest: &Manifest,
     expected_products: &[String],
-    expected_runners: &[String],
+    expected_runners: &[Runner],
 ) -> BTreeMap<(String, String), usize> {
     let expected_filter: Option<BTreeSet<&str>> = if expected_products.is_empty() {
         None
@@ -143,7 +143,13 @@ fn expected_counts_by_runner(
     let expected_runner_filter: Option<BTreeSet<&str>> = if expected_runners.is_empty() {
         None
     } else {
-        Some(expected_runners.iter().map(String::as_str).collect())
+        Some(
+            expected_runners
+                .iter()
+                .copied()
+                .map(Runner::as_str)
+                .collect(),
+        )
     };
     let mut expected_by_runner: BTreeMap<(String, String), usize> = BTreeMap::new();
     for sample in &manifest.samples {
@@ -450,7 +456,7 @@ mod tests {
         .unwrap();
 
         // Scoped to non-Rust runners: passes without rustdoc report.
-        let non_rust = vec!["vitest".to_owned(), "pytest".to_owned()];
+        let non_rust = vec![Runner::Vitest, Runner::Pytest];
         let mut findings = Vec::new();
         let checked = check_runner_counts(
             &manifest,

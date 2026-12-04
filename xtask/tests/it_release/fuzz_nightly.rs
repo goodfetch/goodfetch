@@ -848,16 +848,90 @@ exit 0
 
 #[test]
 fn fuzz_nightly_grants_acl_on_night_home_and_tmp() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let script = std::fs::read_to_string(repo_root.join("ci/fuzz-nightly.sh")).unwrap();
-    let grants_line = script
-        .lines()
-        .find(|line| line.trim_start().starts_with("grants=("))
-        .expect("ci/fuzz-nightly.sh must define grants=(...) for setfacl");
-    assert!(
-        grants_line.contains("\"$night/home\"") && grants_line.contains("\"$night/tmp\""),
-        "ci/fuzz-nightly.sh grants must include \"$night/home\" and \"$night/tmp\" so goodfetch-fuzz can write TMPDIR/HOME: {grants_line}"
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+
+    let home = workspace.path().join("home");
+    let gh_config = home.join(".config/gh");
+    std::fs::create_dir_all(&gh_config).unwrap();
+    let hosts_yml = gh_config.join("hosts.yml");
+    std::fs::write(&hosts_yml, "github.com:\n  oauth_token: test-fixture\n").unwrap();
+    let env_file = workspace.path().join(".env");
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+
+    let setfacl = format!(
+        r#"#!/bin/sh
+echo "setfacl $*" >>"{calls}"
+exit 0
+"#,
+        calls = stand_in.join("calls").display(),
     );
+    write_executable(&stand_in.join("setfacl"), &setfacl);
+    write_executable(
+        &stand_in.join("sudo"),
+        r#"#!/bin/sh
+while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
+[ "$1" = -- ] && shift
+for arg in "$@"; do
+  case "$arg" in
+    *hosts.yml|*git-credentials|*.env) exit 1 ;;
+  esac
+done
+exec "$@"
+"#,
+    );
+
+    let output = job(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")],
+    )
+    .output()
+    .unwrap();
+    let night = night_ended(&workspace, &stand_in, output.status.code());
+
+    assert_eq!(night.code, Some(0), "{}", night.log);
+
+    let setfacl_calls = night.calls_of("setfacl ");
+    assert!(
+        !setfacl_calls.is_empty(),
+        "expected setfacl invocations under GOODFETCH_FUZZ_USER=goodfetch-fuzz; calls: {:?}",
+        night.calls
+    );
+
+    let logs_dir = workspace.path().join("logs");
+    let logs_prefix = format!("{}/", logs_dir.display());
+    let home_str = home.display().to_string();
+
+    let rwx_call = setfacl_calls
+        .iter()
+        .find(|call| call.contains("u:goodfetch-fuzz:rwx,d:u:goodfetch-fuzz:rwx"))
+        .unwrap_or_else(|| panic!("expected rwx setfacl call, got: {setfacl_calls:?}"));
+    let rwx_targets: Vec<&str> = rwx_call.split_whitespace().skip(3).collect();
+
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|path| path.starts_with(&logs_prefix) && path.ends_with("/home")),
+        "expected $night/home in setfacl rwx targets: {rwx_targets:?}"
+    );
+    assert!(
+        rwx_targets
+            .iter()
+            .any(|path| path.starts_with(&logs_prefix) && path.ends_with("/tmp")),
+        "expected $night/tmp in setfacl rwx targets: {rwx_targets:?}"
+    );
+
+    for call in &setfacl_calls {
+        for arg in call.split_whitespace().skip(3) {
+            assert!(
+                arg != home_str && !arg.starts_with(&format!("{home_str}/")),
+                "setfacl must never be invoked on $HOME: {call}"
+            );
+            assert!(
+                !arg.contains("hosts.yml") && !arg.contains(".env"),
+                "setfacl must never be invoked on credential files: {call}"
+            );
+        }
+    }
 }

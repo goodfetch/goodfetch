@@ -1,6 +1,9 @@
 //! The rules that turn a change's paths into the pull-request tier's
 //! selection, and the selection's `key=value` lines, which the workflow writes
 //! to its job outputs and `just` reads.
+//!
+//! Size: one cohesive concern — the pull-request selection rules, T2 path
+//! predicates, and `key=value` output formatter that `xtask affected` emits.
 
 use std::collections::BTreeSet;
 use std::fmt;

@@ -404,7 +404,10 @@ fn run_flake_filter(
     let base_seed = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or(1);
     let mut passed = 0_u32;
     for iteration in 1..=count {
-        let (order_seed, entropy_seed) = flake_check::iteration_seeds(base_seed, iteration);
+        let flake_check::IterationSeeds {
+            order_seed,
+            entropy_seed,
+        } = flake_check::iteration_seeds(base_seed, iteration);
         let code = execute_single_test(
             arguments,
             test,

@@ -1,0 +1,238 @@
+{
+  "error_objects": {
+    "protocol_parse_error": {
+      "code": -32700,
+      "data": {
+        "code": "parse_error",
+        "retryable": false
+      },
+      "message": "invalid JSON"
+    },
+    "setting_invalid_full": {
+      "code": -32001,
+      "data": {
+        "call_id": "call-7",
+        "call_log": [
+          "waiting for getByRole('button')",
+          "  locator resolved to <button>"
+        ],
+        "code": "setting_invalid",
+        "fix": "Pass a timeout of 1 ms or more.",
+        "limit": {
+          "key": "timeout",
+          "layer": "run",
+          "origin": "argument",
+          "value": 0
+        },
+        "observed": "a button that is disabled",
+        "operation": "page.goto",
+        "reason": "below_least",
+        "retryable": false,
+        "run_id": "run-3",
+        "target": "page.getByRole('button', { name: 'Buy' })",
+        "url": "https://shop.example/cart"
+      },
+      "message": "page.goto's timeout of 0 ms is below the least, 1 ms"
+    },
+    "unknown_future_page_error": {
+      "code": -32003,
+      "data": {
+        "code": "a_code_from_a_newer_engine",
+        "future_field": "kept",
+        "retryable": true
+      },
+      "message": "the page went away"
+    }
+  },
+  "error_responses": {
+    "null_id": {
+      "error": {
+        "code": -32700,
+        "data": {
+          "code": "parse_error",
+          "retryable": false
+        },
+        "message": "invalid JSON"
+      },
+      "id": null,
+      "jsonrpc": "2.0"
+    },
+    "numbered_id": {
+      "error": {
+        "code": -32001,
+        "data": {
+          "call_id": "call-7",
+          "call_log": [
+            "waiting for getByRole('button')",
+            "  locator resolved to <button>"
+          ],
+          "code": "setting_invalid",
+          "fix": "Pass a timeout of 1 ms or more.",
+          "limit": {
+            "key": "timeout",
+            "layer": "run",
+            "origin": "argument",
+            "value": 0
+          },
+          "observed": "a button that is disabled",
+          "operation": "page.goto",
+          "reason": "below_least",
+          "retryable": false,
+          "run_id": "run-3",
+          "target": "page.getByRole('button', { name: 'Buy' })",
+          "url": "https://shop.example/cart"
+        },
+        "message": "page.goto's timeout of 0 ms is below the least, 1 ms"
+      },
+      "id": 7,
+      "jsonrpc": "2.0"
+    }
+  },
+  "generated_by": "xtask codegen",
+  "live_view_engine_messages": {
+    "ended": {
+      "kind": "ended",
+      "reason": "session_closed"
+    },
+    "error": {
+      "error": {
+        "code": -32002,
+        "data": {
+          "code": "live_view_viewer_limit",
+          "limit": {
+            "key": "live_view.max_viewers",
+            "layer": "default",
+            "value": 10
+          },
+          "retryable": true
+        },
+        "message": "viewer limit reached"
+      },
+      "kind": "error"
+    },
+    "opened": {
+      "kind": "opened",
+      "session": "session-1",
+      "tier": "screencast"
+    },
+    "pause": {
+      "kind": "pause",
+      "reason": "confirm checkout"
+    },
+    "redirect": {
+      "kind": "redirect",
+      "owner": "worker-2",
+      "token": "golden-channel-token",
+      "url": "https://peer.example:7432"
+    },
+    "tabs": {
+      "kind": "tabs",
+      "shown": "page-1",
+      "tabs": [
+        {
+          "page": "page-1"
+        }
+      ]
+    }
+  },
+  "live_view_viewer_messages": {
+    "control_take": {
+      "act": "take",
+      "kind": "control"
+    },
+    "open": {
+      "kind": "open",
+      "screen": {
+        "device_pixel_ratio": 2.0,
+        "height": 720,
+        "width": 1280
+      },
+      "session": "session-1",
+      "token": "golden-channel-token"
+    },
+    "pause_decline": {
+      "answer": {
+        "answer": "decline",
+        "note": "not my account"
+      },
+      "kind": "pause"
+    },
+    "pause_done": {
+      "answer": {
+        "answer": "done"
+      },
+      "kind": "pause"
+    }
+  },
+  "pause_origins": {
+    "engine_approval": {
+      "by": "engine",
+      "step": "approval"
+    },
+    "engine_browser_offline": {
+      "by": "engine",
+      "step": "browser_offline"
+    },
+    "engine_challenge_ladder": {
+      "by": "engine",
+      "step": "challenge_ladder"
+    },
+    "engine_login_recovery": {
+      "by": "engine",
+      "step": "login_recovery"
+    },
+    "program": {
+      "by": "program"
+    }
+  },
+  "run_progress": {
+    "paused_live": {
+      "at": "2026-11-19T08:30:00.123Z",
+      "checkpoint_at": "2026-11-19T08:25:00Z",
+      "epoch": 2,
+      "last": false,
+      "lifecycle": "running",
+      "message": "waiting on verification",
+      "pauses": [
+        {
+          "deadline": "2026-11-19T08:40:00Z",
+          "page": "page-1",
+          "raised_by": {
+            "by": "program"
+          },
+          "reason": "confirm checkout",
+          "session": "session-1",
+          "since": "2026-11-19T08:28:00Z",
+          "until": "url matches /done"
+        },
+        {
+          "page": "page-2",
+          "raised_by": {
+            "by": "engine",
+            "step": "challenge_ladder"
+          },
+          "reason": "page check waiting",
+          "session": "session-1",
+          "since": "2026-11-19T08:29:00Z"
+        }
+      ],
+      "position": 3,
+      "queued": 4,
+      "run_id": "run-golden-1",
+      "writer": "live"
+    },
+    "stopped_absent": {
+      "at": "2026-11-19T08:40:00Z",
+      "epoch": 2,
+      "last": true,
+      "lifecycle": "stopped",
+      "pauses": [],
+      "position": 9,
+      "run_id": "run-golden-1",
+      "stop_reason": {
+        "kind": "timeout"
+      },
+      "writer": "none"
+    }
+  }
+}

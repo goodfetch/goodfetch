@@ -253,7 +253,7 @@ impl<'a> Registry<'a> {
         Self {
             url: url.trim_end_matches('/'),
             token,
-            agent: Agent::config_builder()
+            agent: crate::http::config_builder(crate::http::HttpTimeouts::DEFAULT)
                 .http_status_as_error(false)
                 .build()
                 .into(),

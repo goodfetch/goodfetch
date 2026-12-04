@@ -11,7 +11,7 @@ from typing import Final, Literal, Unpack
 
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
-from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -2033,6 +2033,18 @@ class SecretUnboundError(ProgramError):
         self.typed_details = details_of(SecretUnboundDetails, self.details)
 
 
+class SelectorInvalidError(ProgramError):
+    """A selector passed to `locator()` uses Playwright's other selector engines (`text=`, `role=`, `internal:`), a `>>` chain, or a Playwright CSS extension (`:has-text()`, `:visible`, `:nth-match()`), or is empty. `locator()` accepts standard CSS (including `:has()` and `:is()`) or XPath (`//`, `..`, `xpath=`); `fix` names the locator method to use instead."""
+
+    typed_details: SelectorInvalidDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="selector_invalid", group="program", retryable=False, **fields)
+        self.typed_details = details_of(SelectorInvalidDetails, self.details)
+
+
 class SessionBoundToMachineError(RefusedError):
     """The Run is bound to the machine its Session source is on, and this is another machine: its login would reach sites from a new IP under the same cookies. Resume it on its own machine, or serve its Session source through a Browser host."""
 
@@ -2171,6 +2183,18 @@ class TargetNotUniqueError(PageError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="target_not_unique", group="page", retryable=False, **fields)
         self.typed_details = details_of(TargetNotUniqueDetails, self.details)
+
+
+class TargetUnsupportedError(PageError):
+    """The element the locator matched is of the wrong kind for this action, after following a `<label>` to its control where the action follows it (for example, `fill` on a `<div>`, `select_option` on an `<input>`, `set_input_files` on a `<button>`, or `uncheck` on a radio button). Fails at once without waiting; `action`, `accepts` and `found` name what was asked, what the action takes and what matched."""
+
+    typed_details: TargetUnsupportedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="target_unsupported", group="page", retryable=False, **fields)
+        self.typed_details = details_of(TargetUnsupportedDetails, self.details)
 
 
 class TooManyCallsError(RefusedError):
@@ -2442,6 +2466,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "secret_provider_not_shared": SecretProviderNotSharedError,
     "secret_unavailable": SecretUnavailableError,
     "secret_unbound": SecretUnboundError,
+    "selector_invalid": SelectorInvalidError,
     "session_bound_to_machine": SessionBoundToMachineError,
     "session_export_open_failed": SessionExportOpenFailedError,
     "session_not_savable": SessionNotSavableError,
@@ -2454,6 +2479,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "site_preferences_refused": SitePreferencesRefusedError,
     "skill_install_refused": SkillInstallRefusedError,
     "target_not_unique": TargetNotUniqueError,
+    "target_unsupported": TargetUnsupportedError,
     "too_many_calls": TooManyCallsError,
     "too_many_redirects": TooManyRedirectsError,
     "upgrade_source_unsupported": UpgradeSourceUnsupportedError,

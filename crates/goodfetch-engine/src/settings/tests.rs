@@ -3029,6 +3029,44 @@ fn each_plugin_entry_names_whether_a_model_gave_it_across_the_layers() {
     );
 }
 
+/// Invalid `locator.test_id_attribute` names are rejected at every settings
+/// layer with `SettingsError::Invalid` naming that layer, while valid HTML
+/// attribute names are accepted.
+#[rstest]
+#[case::run(SettingsLayer::Run, "")]
+#[case::user_config(SettingsLayer::UserConfiguration, "data test")]
+#[case::operator_policy(SettingsLayer::OperatorPolicy, "data=id")]
+#[case::project_config(SettingsLayer::ProjectConfiguration, "bad>attr")]
+fn invalid_locator_test_id_attribute_is_rejected_at_every_layer(
+    #[case] layer: SettingsLayer,
+    #[case] bad_value: &str,
+) {
+    let error = Values::read(
+        layer,
+        &nested(json!({ "locator": { "test_id_attribute": bad_value } })),
+        Product::Collie,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SettingsError::Invalid {
+                ref key,
+                layer: Some(found_layer),
+                ..
+            } if key == "locator.test_id_attribute" && found_layer == layer
+        ),
+        "expected Invalid for locator.test_id_attribute at {layer:?}, got {error:?}"
+    );
+
+    let ok = Values::read(
+        layer,
+        &nested(json!({ "locator": { "test_id_attribute": "data-qa" } })),
+        Product::Collie,
+    );
+    assert!(ok.is_ok(), "valid HTML attribute name should succeed");
+}
+
 #[test]
 fn cached_keys_and_lazy_defaults_match_the_protocol_catalog() {
     let expected: Vec<(&'static Setting, Product)> = goodfetch_protocol::entries::MODULES

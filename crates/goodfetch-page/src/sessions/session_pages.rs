@@ -349,6 +349,10 @@ impl Sessions {
     /// `OpenPage`, governor `Permit`, `InBrowser`, or unwatched tab behind,
     /// and closes the target. Once the page commits to its Session's tables,
     /// nothing awaits before returning `Ok(Adopted)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "adopts an opened page into its Session, wiring owner, dialogs, events, and snapshotted settings"
+    )]
     pub(super) async fn take_in(&self, adopting: Adopting) -> Result<Adopted, CallError> {
         let Adopting {
             open,
@@ -415,6 +419,9 @@ impl Sessions {
         );
         unkept.disarm();
         self.keep_page_owner(page.clone(), owner.clone());
+        let test_id_attribute =
+            super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
+        let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
         let popup_driver = driver.clone();
         let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
@@ -423,6 +430,8 @@ impl Sessions {
             run,
             session: session.clone(),
             settings,
+            test_id_attribute,
+            action_force,
             driver,
             owner,
             life,

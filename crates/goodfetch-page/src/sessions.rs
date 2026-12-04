@@ -94,7 +94,8 @@ use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFI
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{NewSessionParams, SessionOpened};
 use goodfetch_protocol::page::{
-    BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS, PageId, PageOpened, SessionId,
+    ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS,
+    DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, SessionId,
 };
 use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, RunId};
 use goodfetch_protocol::setting_scopes;
@@ -677,6 +678,14 @@ pub(crate) struct OpenPageInner {
     pub(crate) session: SessionId,
     /// Its own settings, which it takes over its Session's and its Run's.
     pub(crate) settings: Values,
+    /// Resolved `locator.test_id_attribute` for this page, snapshotted once
+    /// when the page opened (page -> Session -> Run -> `"data-testid"`), so
+    /// locator reads never look up settings per call (ADRs 0085 and 0140).
+    pub(crate) test_id_attribute: Arc<str>,
+    /// Resolved `action.force` for this page, snapshotted once when the page
+    /// opened (page -> Session -> Run -> `false`), so locator actions never
+    /// look up settings per call (ADRs 0023, 0085 and 0140).
+    pub(crate) action_force: bool,
     pub(crate) driver: PageDriver,
     /// Its owner (ADR 0146), which a click's input passes through.
     pub(crate) owner: PageOwner,
@@ -3405,6 +3414,15 @@ impl Sessions {
 
     /// The page `page_id` this engine holds; `page_crashed` again for a
     /// crashed one a close released, else `closed`.
+    /// Returns the page's snapshotted `locator.test_id_attribute`, or the
+    /// default `"data-testid"` if the page is no longer open.
+    pub(crate) fn test_id_attribute(&self, page_id: &PageId) -> Arc<str> {
+        self.index.page(page_id).map_or_else(
+            || Arc::from(DEFAULT_TEST_ID_ATTRIBUTE),
+            |page| Arc::clone(&page.test_id_attribute),
+        )
+    }
+
     pub(crate) async fn page(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
         if let Some(page) = self.index.page(page_id) {
             return Ok(page);
@@ -3858,7 +3876,8 @@ fn own_settings(
             context,
         ));
     }
-    not_locked(values, run, "Session", context)
+    let values = not_locked(values, run, "Session", context)?;
+    Ok(values)
 }
 
 /// `values`, a scope's own settings, unless the Run's layers lock one of
@@ -3900,12 +3919,11 @@ fn not_locked(
     }
 }
 
-/// Reads a page's own `settings` (ADR 0083): `content.extractor`, the
-/// main-content step its formats read with, which it takes over its
-/// Session's and its Run's; `setting_locked` when the Run's layers lock
-/// it. Any other key is refused with `setting_not_applicable`, since no
-/// other setting takes effect on one page apart from its Session's yet,
-/// so none is ignored.
+/// Reads a page's own `settings` (ADR 0083): the page-scoped keys
+/// (`content.extractor`, `locator.test_id_attribute`, and `action.force`, per
+/// `setting_scopes`), which a page takes over its Session's and its Run's;
+/// `setting_locked` when the Run's layers lock one. Any other key is refused
+/// with `setting_not_applicable`, so none is silently ignored.
 fn page_settings(
     settings: &Map<String, Value>,
     run: &Arc<BrowserRun>,
@@ -3938,7 +3956,53 @@ fn page_settings(
             context,
         ));
     }
-    not_locked(values, run, "page", context)
+    let values = not_locked(values, run, "page", context)?;
+    Ok(values)
+}
+
+/// Resolves `locator.test_id_attribute` once from page -> Session -> Run ->
+/// default (`data-testid`), snapshotted onto `OpenPage`.
+pub(super) fn resolve_test_id_attribute(
+    page: &Values,
+    session: &Values,
+    identity: &RunIdentity,
+) -> Arc<str> {
+    fn pick(values: &Values) -> Option<&str> {
+        values
+            .get(LOCATOR_TEST_ID_ATTRIBUTE.name)
+            .and_then(Value::as_str)
+            .filter(|attr| goodfetch_engine::settings::is_valid_html_attribute(attr))
+    }
+    let resolved = pick(page)
+        .or_else(|| pick(session))
+        .or_else(|| {
+            identity
+                .settings()
+                .map(|settings| settings.resolved().get::<&str>(&LOCATOR_TEST_ID_ATTRIBUTE))
+                .filter(|attr| goodfetch_engine::settings::is_valid_html_attribute(attr))
+        })
+        .unwrap_or(DEFAULT_TEST_ID_ATTRIBUTE);
+    Arc::from(resolved)
+}
+
+/// Resolves `action.force` once from page -> Session -> Run -> default
+/// (`false`), snapshotted onto `OpenPage`.
+pub(super) fn resolve_action_force(
+    page: &Values,
+    session: &Values,
+    identity: &RunIdentity,
+) -> bool {
+    fn pick(values: &Values) -> Option<bool> {
+        values.get(ACTION_FORCE.name).and_then(Value::as_bool)
+    }
+    pick(page)
+        .or_else(|| pick(session))
+        .or_else(|| {
+            identity
+                .settings()
+                .map(|settings| settings.resolved().get::<bool>(&ACTION_FORCE))
+        })
+        .unwrap_or(false)
 }
 
 /// `values`, a Session's or a page's own settings, unless their

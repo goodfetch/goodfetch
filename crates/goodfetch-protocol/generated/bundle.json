@@ -495,6 +495,421 @@
       },
       "type": "object"
     },
+    "AriaRole": {
+      "description": "WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1).",
+      "oneOf": [
+        {
+          "const": "alert",
+          "description": "ARIA `alert` role.",
+          "type": "string"
+        },
+        {
+          "const": "alertdialog",
+          "description": "ARIA `alertdialog` role.",
+          "type": "string"
+        },
+        {
+          "const": "application",
+          "description": "ARIA `application` role.",
+          "type": "string"
+        },
+        {
+          "const": "article",
+          "description": "ARIA `article` role.",
+          "type": "string"
+        },
+        {
+          "const": "banner",
+          "description": "ARIA `banner` role.",
+          "type": "string"
+        },
+        {
+          "const": "blockquote",
+          "description": "ARIA `blockquote` role.",
+          "type": "string"
+        },
+        {
+          "const": "button",
+          "description": "ARIA `button` role.",
+          "type": "string"
+        },
+        {
+          "const": "caption",
+          "description": "ARIA `caption` role.",
+          "type": "string"
+        },
+        {
+          "const": "cell",
+          "description": "ARIA `cell` role.",
+          "type": "string"
+        },
+        {
+          "const": "checkbox",
+          "description": "ARIA `checkbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "ARIA `code` role.",
+          "type": "string"
+        },
+        {
+          "const": "columnheader",
+          "description": "ARIA `columnheader` role.",
+          "type": "string"
+        },
+        {
+          "const": "combobox",
+          "description": "ARIA `combobox` role.",
+          "type": "string"
+        },
+        {
+          "const": "complementary",
+          "description": "ARIA `complementary` role.",
+          "type": "string"
+        },
+        {
+          "const": "contentinfo",
+          "description": "ARIA `contentinfo` role.",
+          "type": "string"
+        },
+        {
+          "const": "definition",
+          "description": "ARIA `definition` role.",
+          "type": "string"
+        },
+        {
+          "const": "deletion",
+          "description": "ARIA `deletion` role.",
+          "type": "string"
+        },
+        {
+          "const": "dialog",
+          "description": "ARIA `dialog` role.",
+          "type": "string"
+        },
+        {
+          "const": "directory",
+          "description": "ARIA `directory` role.",
+          "type": "string"
+        },
+        {
+          "const": "document",
+          "description": "ARIA `document` role.",
+          "type": "string"
+        },
+        {
+          "const": "emphasis",
+          "description": "ARIA `emphasis` role.",
+          "type": "string"
+        },
+        {
+          "const": "feed",
+          "description": "ARIA `feed` role.",
+          "type": "string"
+        },
+        {
+          "const": "figure",
+          "description": "ARIA `figure` role.",
+          "type": "string"
+        },
+        {
+          "const": "form",
+          "description": "ARIA `form` role.",
+          "type": "string"
+        },
+        {
+          "const": "generic",
+          "description": "ARIA `generic` role.",
+          "type": "string"
+        },
+        {
+          "const": "grid",
+          "description": "ARIA `grid` role.",
+          "type": "string"
+        },
+        {
+          "const": "gridcell",
+          "description": "ARIA `gridcell` role.",
+          "type": "string"
+        },
+        {
+          "const": "group",
+          "description": "ARIA `group` role.",
+          "type": "string"
+        },
+        {
+          "const": "heading",
+          "description": "ARIA `heading` role.",
+          "type": "string"
+        },
+        {
+          "const": "img",
+          "description": "ARIA `img` role.",
+          "type": "string"
+        },
+        {
+          "const": "insertion",
+          "description": "ARIA `insertion` role.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "ARIA `link` role.",
+          "type": "string"
+        },
+        {
+          "const": "list",
+          "description": "ARIA `list` role.",
+          "type": "string"
+        },
+        {
+          "const": "listbox",
+          "description": "ARIA `listbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "listitem",
+          "description": "ARIA `listitem` role.",
+          "type": "string"
+        },
+        {
+          "const": "log",
+          "description": "ARIA `log` role.",
+          "type": "string"
+        },
+        {
+          "const": "main",
+          "description": "ARIA `main` role.",
+          "type": "string"
+        },
+        {
+          "const": "marquee",
+          "description": "ARIA `marquee` role.",
+          "type": "string"
+        },
+        {
+          "const": "math",
+          "description": "ARIA `math` role.",
+          "type": "string"
+        },
+        {
+          "const": "meter",
+          "description": "ARIA `meter` role.",
+          "type": "string"
+        },
+        {
+          "const": "menu",
+          "description": "ARIA `menu` role.",
+          "type": "string"
+        },
+        {
+          "const": "menubar",
+          "description": "ARIA `menubar` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitem",
+          "description": "ARIA `menuitem` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitemcheckbox",
+          "description": "ARIA `menuitemcheckbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitemradio",
+          "description": "ARIA `menuitemradio` role.",
+          "type": "string"
+        },
+        {
+          "const": "navigation",
+          "description": "ARIA `navigation` role.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "ARIA `none` role.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "ARIA `note` role.",
+          "type": "string"
+        },
+        {
+          "const": "option",
+          "description": "ARIA `option` role.",
+          "type": "string"
+        },
+        {
+          "const": "paragraph",
+          "description": "ARIA `paragraph` role.",
+          "type": "string"
+        },
+        {
+          "const": "presentation",
+          "description": "ARIA `presentation` role.",
+          "type": "string"
+        },
+        {
+          "const": "progressbar",
+          "description": "ARIA `progressbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "radio",
+          "description": "ARIA `radio` role.",
+          "type": "string"
+        },
+        {
+          "const": "radiogroup",
+          "description": "ARIA `radiogroup` role.",
+          "type": "string"
+        },
+        {
+          "const": "region",
+          "description": "ARIA `region` role.",
+          "type": "string"
+        },
+        {
+          "const": "row",
+          "description": "ARIA `row` role.",
+          "type": "string"
+        },
+        {
+          "const": "rowgroup",
+          "description": "ARIA `rowgroup` role.",
+          "type": "string"
+        },
+        {
+          "const": "rowheader",
+          "description": "ARIA `rowheader` role.",
+          "type": "string"
+        },
+        {
+          "const": "scrollbar",
+          "description": "ARIA `scrollbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "search",
+          "description": "ARIA `search` role.",
+          "type": "string"
+        },
+        {
+          "const": "searchbox",
+          "description": "ARIA `searchbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "separator",
+          "description": "ARIA `separator` role.",
+          "type": "string"
+        },
+        {
+          "const": "slider",
+          "description": "ARIA `slider` role.",
+          "type": "string"
+        },
+        {
+          "const": "spinbutton",
+          "description": "ARIA `spinbutton` role.",
+          "type": "string"
+        },
+        {
+          "const": "status",
+          "description": "ARIA `status` role.",
+          "type": "string"
+        },
+        {
+          "const": "strong",
+          "description": "ARIA `strong` role.",
+          "type": "string"
+        },
+        {
+          "const": "subscript",
+          "description": "ARIA `subscript` role.",
+          "type": "string"
+        },
+        {
+          "const": "superscript",
+          "description": "ARIA `superscript` role.",
+          "type": "string"
+        },
+        {
+          "const": "switch",
+          "description": "ARIA `switch` role.",
+          "type": "string"
+        },
+        {
+          "const": "tab",
+          "description": "ARIA `tab` role.",
+          "type": "string"
+        },
+        {
+          "const": "table",
+          "description": "ARIA `table` role.",
+          "type": "string"
+        },
+        {
+          "const": "tablist",
+          "description": "ARIA `tablist` role.",
+          "type": "string"
+        },
+        {
+          "const": "tabpanel",
+          "description": "ARIA `tabpanel` role.",
+          "type": "string"
+        },
+        {
+          "const": "term",
+          "description": "ARIA `term` role.",
+          "type": "string"
+        },
+        {
+          "const": "textbox",
+          "description": "ARIA `textbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "time",
+          "description": "ARIA `time` role.",
+          "type": "string"
+        },
+        {
+          "const": "timer",
+          "description": "ARIA `timer` role.",
+          "type": "string"
+        },
+        {
+          "const": "toolbar",
+          "description": "ARIA `toolbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "tooltip",
+          "description": "ARIA `tooltip` role.",
+          "type": "string"
+        },
+        {
+          "const": "tree",
+          "description": "ARIA `tree` role.",
+          "type": "string"
+        },
+        {
+          "const": "treegrid",
+          "description": "ARIA `treegrid` role.",
+          "type": "string"
+        },
+        {
+          "const": "treeitem",
+          "description": "ARIA `treeitem` role.",
+          "type": "string"
+        }
+      ]
+    },
     "Artifact": {
       "additionalProperties": false,
       "description": "A published file or package.",
@@ -3716,11 +4131,52 @@
     },
     "ClickParams": {
       "additionalProperties": false,
-      "description": "What `locator.click` takes: the locator whose element it clicks.",
+      "description": "What `locator.click` takes: the locator whose element it clicks, optional\nmouse button, click count, delay, and `force`.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The mouse button; none for the left button."
+        },
+        "click_count": {
+          "arrived_in": "0.1",
+          "description": "How many clicks, one after another; none for 1. At most 10.",
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds the button stays down at each click and between clicks;\nnone for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "locator": {
           "$ref": "#/$defs/Locator",
@@ -7485,6 +7941,55 @@
       ],
       "type": "object"
     },
+    "DblclickParams": {
+      "additionalProperties": false,
+      "description": "What `locator.dblclick` takes: the locator, optional mouse button, optional\npress/release delay, and `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The mouse button; none for the left button."
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds the button stays down at each click and between the\ntwo clicks; none for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator"
+      ],
+      "type": "object"
+    },
     "DeadlineExceededDetails": {
       "description": "What `deadline_exceeded` details.",
       "properties": {
@@ -8242,6 +8747,39 @@
         "size",
         "sha256",
         "written"
+      ],
+      "type": "object"
+    },
+    "DragToParams": {
+      "additionalProperties": false,
+      "description": "What `locator.drag_to` takes: the source locator, the drop target locator\non the same page, and optional `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The source locator to drag."
+        },
+        "target": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The destination locator on the same page to drop onto."
+        }
+      },
+      "required": [
+        "locator",
+        "target"
       ],
       "type": "object"
     },
@@ -10876,11 +11414,19 @@
     },
     "FillParams": {
       "additionalProperties": false,
-      "description": "What `locator.fill` takes: the locator whose field it fills, and the\ntext or Secret placeholder name.",
+      "description": "What `locator.fill` takes: the locator whose field it fills, the\ntext or Secret placeholder name, and optional `force`.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip visibility, enabled and editable checks while keeping\nuniqueness and target-kind validation, marking the action unguarded in\nProvenance (ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "locator": {
           "$ref": "#/$defs/Locator",
@@ -11001,6 +11547,33 @@
       "required": [
         "links",
         "label"
+      ],
+      "type": "object"
+    },
+    "ForceLocatorParams": {
+      "additionalProperties": false,
+      "description": "What a locator action taking only `locator` and optional `force` takes\n(`tap`, `hover`, `check`, `uncheck`, `clear`, `select_text`).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator"
       ],
       "type": "object"
     },
@@ -13094,6 +13667,35 @@
     },
     "InitScriptEnded": {
       "description": "What an init script's subscription answers when its page closes.",
+      "type": "object"
+    },
+    "InputFile": {
+      "additionalProperties": false,
+      "description": "One in-memory file passed to `locator.set_input_files` (ADR 0085).",
+      "properties": {
+        "content_base64": {
+          "arrived_in": "0.1",
+          "description": "The file's bytes encoded in standard Base64 (RFC 4648).",
+          "type": "string"
+        },
+        "mime_type": {
+          "arrived_in": "0.1",
+          "description": "The MIME type exposed on `File.type` (e.g. `\"text/plain\"`); empty when\nabsent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The file name exposed on `File.name` (e.g. `\"report.txt\"`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "content_base64"
+      ],
       "type": "object"
     },
     "InstallOutcome": {
@@ -16312,8 +16914,21 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries a root CSS\nselector (matching inside open shadow roots) and an optional ordered\nchain of composition steps resolved in one page read. Whether it reaches\ninside a closed shadow root depends on the browser (ADR 0121): a CSS\nselector reaches open roots only today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): CSS\nand `getBy*` reach open roots only today.",
       "properties": {
+        "by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocatorBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as\nthe root of this locator instead of `selector`."
+        },
         "page_id": {
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
@@ -16321,13 +16936,13 @@
         },
         "selector": {
           "arrived_in": "0.1",
-          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "description": "A CSS selector (piercing open shadow roots) or an XPath expression\n(`//`, `..` or `xpath=`, light DOM only). Empty when `by` is set.",
           "type": "string"
         },
         "steps": {
           "arrived_in": "0.1",
           "catalog_only": true,
-          "description": "Ordered composition steps applied after matching `selector` (ADR 0085).\nEmpty for a plain locator.",
+          "description": "Ordered composition steps applied after matching the root (ADR 0085).\nEmpty for a plain locator.",
           "items": {
             "$ref": "#/$defs/LocatorStep"
           },
@@ -16339,6 +16954,302 @@
         "selector"
       ],
       "type": "object"
+    },
+    "LocatorActionParams": {
+      "additionalProperties": false,
+      "description": "What `locator.focus`, `locator.blur` and\n`locator.scroll_into_view_if_needed` take: the locator alone.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator"
+      ],
+      "type": "object"
+    },
+    "LocatorBool": {
+      "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The boolean answer.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "LocatorBy": {
+      "description": "A Playwright semantic locator constructor (ADR 0085): `getByRole`,\n`getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`\nor `getByTestId`. All pierce open shadow roots, matching whitespace-\nnormalized case-insensitive substrings by default unless `exact` is `true`\n(except `test_id`, which matches the configured `locator.test_id_attribute`\nvalue exactly unless given a regex).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`getByRole(role, options?)`: matches elements by explicit or implicit\nARIA role and optional accessible name / state attributes.",
+          "properties": {
+            "checked": {
+              "arrived_in": "0.1",
+              "description": "Filters by checked state (`checkbox`, `radio`, `switch`, etc.).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "disabled": {
+              "arrived_in": "0.1",
+              "description": "Filters by disabled state (`:disabled` or `aria-disabled=\"true\"`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, `name` matches the whole normalized accessible name\ncase-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "expanded": {
+              "arrived_in": "0.1",
+              "description": "Filters by `aria-expanded` (or `<details open>` for `<summary>`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "include_hidden": {
+              "arrived_in": "0.1",
+              "description": "When `true`, includes elements normally hidden from the\naccessibility tree (`display: none`, `visibility: hidden`,\n`aria-hidden=\"true\"`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "role",
+              "type": "string"
+            },
+            "level": {
+              "arrived_in": "0.1",
+              "description": "Filters headings by level (`h1`–`h6` or `aria-level`).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Optional accessible name matcher."
+            },
+            "pressed": {
+              "arrived_in": "0.1",
+              "description": "Filters by `aria-pressed`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "role": {
+              "$ref": "#/$defs/AriaRole",
+              "arrived_in": "0.1",
+              "description": "The explicit or implicit WAI-ARIA role to match."
+            },
+            "selected": {
+              "arrived_in": "0.1",
+              "description": "Filters by selected state (`<option selected>` or `aria-selected`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByText(text, { exact? })`: matches the deepest elements whose\nnormalized text matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized text case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByLabel(text, { exact? })`: matches form controls associated with a\n`<label>`, `aria-labelledby`, or `aria-label` matching `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized label case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "label",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Label text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByPlaceholder(text, { exact? })`: matches elements whose\n`placeholder` attribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized placeholder\ncase-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "placeholder",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Placeholder text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByAltText(text, { exact? })`: matches elements whose `alt`\nattribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized alt text case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "alt_text",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Alt text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByTitle(text, { exact? })`: matches elements whose `title`\nattribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized title case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "title",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Title text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByTestId(testId)`: matches elements whose configured\n`locator.test_id_attribute` (`data-testid` by default) equals `test_id`\n(case-sensitively) or matches the regular expression.",
+          "properties": {
+            "kind": {
+              "const": "test_id",
+              "type": "string"
+            },
+            "test_id": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Exact test-id attribute value or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "test_id"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LocatorEvaluateAllParams": {
       "additionalProperties": false,
@@ -16385,22 +17296,50 @@
       "additionalProperties": false,
       "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
       "properties": {
+        "by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocatorBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085)."
+        },
         "selector": {
           "arrived_in": "0.1",
-          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "description": "A CSS selector or XPath expression; empty when `by` is set.",
           "type": "string"
         },
         "steps": {
           "arrived_in": "0.1",
-          "description": "Ordered composition steps applied after matching `selector`.",
+          "description": "Ordered composition steps applied after matching the root.",
           "items": {
             "$ref": "#/$defs/LocatorStep"
           },
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "LocatorQueryParams": {
+      "additionalProperties": false,
+      "description": "What a non-waiting locator question takes: the locator to check once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
       "required": [
-        "selector"
+        "locator"
       ],
       "type": "object"
     },
@@ -25096,11 +26035,29 @@
     },
     "PressParams": {
       "additionalProperties": false,
-      "description": "What `locator.press` takes: the locator whose element gets the key, and\nthe key.",
+      "description": "What `locator.press` takes: the locator whose element gets the key,\nthe key, optional press/release delay, and optional `force`.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds the key stays down before release; none for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip visibility and enabled checks while keeping uniqueness,\nmarking the action unguarded in Provenance (ADRs 0023 and 0085); absent\nfalls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "key": {
           "arrived_in": "0.1",
@@ -25116,6 +26073,57 @@
       "required": [
         "locator",
         "key"
+      ],
+      "type": "object"
+    },
+    "PressSequentiallyParams": {
+      "additionalProperties": false,
+      "description": "What `locator.press_sequentially` takes: the locator, the text or Secret\nplaceholder name to type character by character, optional per-key delay,\nand optional `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds between each key going down and coming up; none for\nno wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks while keeping uniqueness, marking\nthe action unguarded in Provenance (ADRs 0023 and 0085); absent falls\nback to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The text typed one character at a time; empty when `secret` is given.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "locator",
+        "text"
       ],
       "type": "object"
     },
@@ -33388,6 +34396,118 @@
       ],
       "type": "object"
     },
+    "SelectOption": {
+      "additionalProperties": false,
+      "description": "One `<option>` matcher passed to `locator.select_option` (ADR 0085):\nmatches by `value`, visible `label`, or zero-based `index`. Pass at least\none field; passing none fails with `invalid_params`.",
+      "properties": {
+        "index": {
+          "arrived_in": "0.1",
+          "description": "Match the `<option>` at this zero-based index in `select.options`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Match an `<option>` whose label equals this string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "Match an `<option>` whose `value` attribute equals this string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SelectOptionParams": {
+      "additionalProperties": false,
+      "description": "What `locator.select_option` takes: the locator, the options to select,\nand optional `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip visibility and enabled checks while keeping uniqueness\nand target-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        },
+        "values": {
+          "arrived_in": "0.1",
+          "description": "The options to select (by `value`, `label`, or `index`); an empty list\nclears the selection.",
+          "items": {
+            "$ref": "#/$defs/SelectOption"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "locator",
+        "values"
+      ],
+      "type": "object"
+    },
+    "SelectedOptions": {
+      "description": "What `locator.select_option` answers: the `value` strings of every\n`<option>` selected after the call.",
+      "properties": {
+        "values": {
+          "arrived_in": "0.1",
+          "description": "The selected option values, in document order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "type": "object"
+    },
+    "SelectorInvalidDetails": {
+      "description": "What `selector_invalid` details (ADR 0085): a selector passed to\n`locator()` that uses a Playwright selector engine, `>>` chain, or CSS\nextension outside CSS and XPath, with the method to use instead.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "The method or syntax to use instead (e.g. `getByText`, `getByRole`,\n`filter({ hasText })`, or `nth()`).",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the selector was rejected.",
+          "type": "string"
+        },
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "The selector string as passed by the caller.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
     "ServiceManager": {
       "description": "The OS's service manager a Daemon is installed with (ADR 0024).",
       "oneOf": [
@@ -34116,6 +35236,75 @@
     "SessionValue": {
       "description": "A cookie's or a storage item's value, which may be a login: its `Debug`\nnever shows it (STYLE.md), and only [`SessionValue::expose`] reads it.",
       "type": "string"
+    },
+    "SetCheckedParams": {
+      "additionalProperties": false,
+      "description": "What `locator.set_checked` takes: the locator, the desired checked state,\nand optional `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "checked": {
+          "arrived_in": "0.1",
+          "description": "Whether the control should end checked (`true`) or unchecked (`false`).",
+          "type": "boolean"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator",
+        "checked"
+      ],
+      "type": "object"
+    },
+    "SetInputFilesParams": {
+      "additionalProperties": false,
+      "description": "What `locator.set_input_files` takes: the locator, the files to attach\n(empty to clear), and optional `force`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "The files to set on the `<input type=\"file\">`; an empty list clears the\nselected files. Passing more than one file to an input without\n`multiple` fails at once with `target_unsupported`.",
+          "items": {
+            "$ref": "#/$defs/InputFile"
+          },
+          "type": "array"
+        },
+        "force": {
+          "arrived_in": "0.1",
+          "description": "Whether to skip the enabled check while keeping uniqueness and\ntarget-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator",
+        "files"
+      ],
+      "type": "object"
     },
     "SetLogLevelParams": {
       "additionalProperties": false,
@@ -37365,15 +38554,22 @@
       "properties": {
         "elapsed": {
           "arrived_in": "0.1",
-          "description": "How long the action waited, in milliseconds.",
+          "description": "How long the call waited, in milliseconds (`0` for non-waiting questions).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "limit": {
-          "$ref": "#/$defs/SettingLimit",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "arrived_in": "0.1",
-          "description": "The timeout's setting, its value in milliseconds and the layer that\nset it."
+          "description": "The timeout's setting, its value in milliseconds and the layer that\nset it; absent for non-waiting questions such as `isVisible()` and\n`isHidden()`, which raise `target_not_unique` at once without waiting."
         },
         "matches": {
           "arrived_in": "0.1",
@@ -37392,8 +38588,33 @@
       "required": [
         "target",
         "matches",
-        "limit",
         "elapsed"
+      ],
+      "type": "object"
+    },
+    "TargetUnsupportedDetails": {
+      "description": "What `target_unsupported` details (ADR 0085): an action called on an\nelement of the wrong kind, after following a `<label>` to its control where\nthe action follows it.",
+      "properties": {
+        "accepts": {
+          "arrived_in": "0.1",
+          "description": "What kind of element the action accepts.",
+          "type": "string"
+        },
+        "action": {
+          "arrived_in": "0.1",
+          "description": "The action that refused the target, such as `locator.fill`.",
+          "type": "string"
+        },
+        "found": {
+          "arrived_in": "0.1",
+          "description": "The element the locator matched (after following `<label>` when the\naction follows it), as its opening tag and text start.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "accepts",
+        "found"
       ],
       "type": "object"
     },
@@ -41549,6 +42770,16 @@
                 },
                 "type": "object"
               },
+              "action": {
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
               "admission": {
                 "additionalProperties": false,
                 "properties": {
@@ -44607,6 +45838,16 @@
                       "auto",
                       "screencast"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "locator": {
+                "additionalProperties": false,
+                "properties": {
+                  "test_id_attribute": {
+                    "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+                    "type": "string"
                   }
                 },
                 "type": "object"
@@ -48882,6 +50123,16 @@
                 },
                 "type": "object"
               },
+              "action": {
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
               "admission": {
                 "additionalProperties": false,
                 "properties": {
@@ -51940,6 +53191,16 @@
                       "auto",
                       "screencast"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "locator": {
+                "additionalProperties": false,
+                "properties": {
+                  "test_id_attribute": {
+                    "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+                    "type": "string"
                   }
                 },
                 "type": "object"
@@ -56811,6 +58072,16 @@
                 },
                 "type": "object"
               },
+              "action": {
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
               "admission": {
                 "additionalProperties": false,
                 "properties": {
@@ -59869,6 +61140,16 @@
                       "auto",
                       "screencast"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "locator": {
+                "additionalProperties": false,
+                "properties": {
+                  "test_id_attribute": {
+                    "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+                    "type": "string"
                   }
                 },
                 "type": "object"

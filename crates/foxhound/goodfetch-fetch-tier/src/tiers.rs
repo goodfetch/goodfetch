@@ -931,12 +931,15 @@ impl FetchTiers {
         else {
             return self.browser_links(locator, work).await;
         };
-        if !locator.steps.is_empty() {
-            if let Err(error) =
-                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
-            {
-                return Some(Err(LinksUnread::Page(error)));
-            }
+        if let Err(error) =
+            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        {
+            return Some(Err(LinksUnread::Page(error)));
+        }
+        if locator.by.is_some()
+            || !locator.steps.is_empty()
+            || goodfetch_page::locator::is_xpath(&locator.selector)
+        {
             return Some(Err(LinksUnread::Page(self.served.unserved(
                 &locator.page_id,
                 operation,
@@ -1108,22 +1111,30 @@ impl FetchTiers {
             goodfetch_page::locator::wrap_call_function(goodfetch_frontier::trap_links::READ)
         });
         let pages = self.served.browser()?;
-        if !locator.steps.is_empty()
-            && let Err(error) =
-                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        if let Err(error) =
+            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
         {
             return Some(Err(LinksUnread::Page(error)));
         }
-        // Checked through the engine's cache, so a Run's pages compile the
-        // selector once between them (#1884's C2-3).
-        if let Err(invalid) = document::matcher(&locator.selector, work) {
+        // Checked through the engine's cache for plain CSS selectors, so a Run's
+        // pages compile the selector once between them (#1884's C2-3). `getBy*`
+        // constructors and XPath expressions resolve directly in `resolve.js`.
+        if locator.by.is_none()
+            && !goodfetch_page::locator::is_xpath(&locator.selector)
+            && let Err(invalid) = document::matcher(&locator.selector, work)
+        {
             return Some(Err(LinksUnread::Selector(invalid)));
         }
         let answer = match pages
             .read(
                 &locator.page_id,
                 &READ_SCRIPT,
-                goodfetch_frontier::trap_links::read_params(&locator.selector, &locator.steps),
+                goodfetch_frontier::trap_links::read_params(
+                    &locator.selector,
+                    locator.by.as_ref(),
+                    &locator.steps,
+                    None,
+                ),
                 CosmeticSelectors::Include,
                 CRAWL_REQUEST_LINKS.name,
             )

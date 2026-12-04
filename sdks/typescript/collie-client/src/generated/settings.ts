@@ -16,6 +16,14 @@ import {
  * that `undefined` is never a value.
  */
 export interface Settings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -531,6 +539,14 @@ export interface Settings {
      * `live_view.hiding`.
      */
     readonly hiding?: "auto" | "off" | "always";
+  };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
   };
   readonly network?: {
     /**
@@ -1100,6 +1116,14 @@ export interface Settings {
  * that `undefined` is never a value.
  */
 export interface RunSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -1595,6 +1619,14 @@ export interface RunSettings {
      * `live_view.hiding`.
      */
     readonly hiding?: "auto" | "off" | "always";
+  };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
   };
   readonly network?: {
     /**
@@ -2158,6 +2190,14 @@ export interface RunSettings {
  * that `undefined` is never a value.
  */
 export interface SessionSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly browser?: {
     /**
      * The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
@@ -2322,6 +2362,14 @@ export interface SessionSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * Emulated network conditions (`offline`, `latency` in milliseconds, optional `download_bytes_per_second` and `upload_bytes_per_second`) applied to every page of the Session; `null` by default. Chromium only: set outside Chromium it raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
@@ -2484,6 +2532,14 @@ export interface SessionSettings {
  * that `undefined` is never a value.
  */
 export interface PageSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly content?: {
     /**
      * The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
@@ -2491,6 +2547,14 @@ export interface PageSettings {
      * `content.extractor`.
      */
     readonly extractor?: string;
+  };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
   };
 }
 
@@ -2501,6 +2565,9 @@ export interface PageSettings {
 const SPELLING: Spelling = {
   accounts: ["accounts", {
     enabled: "enabled",
+  }],
+  action: ["action", {
+    force: "force",
   }],
   admission: ["admission", {
     maxRequestsPerMinute: "max_requests_per_minute",
@@ -2686,6 +2753,9 @@ const SPELLING: Spelling = {
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
+  }],
+  locator: ["locator", {
+    testIdAttribute: "test_id_attribute",
   }],
   log: ["log", {
     file: ["file", {

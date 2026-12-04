@@ -28,8 +28,8 @@ use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID}
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
-    BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS, CONTENT_EXTRACTOR,
-    LIVE_VIEW_HIDING,
+    ACTION_FORCE, BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS,
+    CONTENT_EXTRACTOR, LIVE_VIEW_HIDING, LOCATOR_TEST_ID_ATTRIBUTE,
 };
 use crate::secrets::code_sources::CODE_SOURCES;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
@@ -112,8 +112,9 @@ pub const LABEL_SETTINGS: [&Setting; 25] = [
 /// `timeout` (ADR 0080), the connection and a Run for `session.source`,
 /// which opening a Session takes as its `source` (ADR 0092), down to the
 /// Session for what a Session sets for itself, and down to the page for
-/// the content extractor; the connection and a Run for the rest. A crawl's
-/// Label also sets [`LABEL_SETTINGS`].
+/// the content extractor, `locator.test_id_attribute` and `action.force`;
+/// the connection and a Run for the rest. A crawl's Label also sets
+/// [`LABEL_SETTINGS`].
 pub fn of(setting: &Setting) -> &'static [SettingScope] {
     let name = setting.name;
     let label = label_sets(name);
@@ -123,6 +124,8 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
         &[Connection]
     } else if name == CONTENT_EXTRACTOR.name {
         &[Connection, Run, Label, Session, Page]
+    } else if name == LOCATOR_TEST_ID_ATTRIBUTE.name || name == ACTION_FORCE.name {
+        &[Connection, Run, Session, Page]
     } else if SESSION_SETTINGS.iter().any(|setting| setting.name == name)
         || fixed_for_the_session(name)
     {

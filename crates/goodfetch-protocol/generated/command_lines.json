@@ -494,6 +494,74 @@
           {
             "commands": [],
             "name": "press"
+          },
+          {
+            "commands": [],
+            "name": "dblclick"
+          },
+          {
+            "commands": [],
+            "name": "tap"
+          },
+          {
+            "commands": [],
+            "name": "hover"
+          },
+          {
+            "commands": [],
+            "name": "check"
+          },
+          {
+            "commands": [],
+            "name": "uncheck"
+          },
+          {
+            "commands": [],
+            "name": "set-checked"
+          },
+          {
+            "commands": [],
+            "name": "drag-to"
+          },
+          {
+            "commands": [],
+            "name": "clear"
+          },
+          {
+            "commands": [],
+            "name": "press-sequentially"
+          },
+          {
+            "commands": [],
+            "name": "select-option"
+          },
+          {
+            "commands": [],
+            "name": "select-text"
+          },
+          {
+            "commands": [],
+            "name": "set-input-files"
+          },
+          {
+            "commands": [],
+            "name": "focus"
+          },
+          {
+            "commands": [],
+            "name": "blur"
+          },
+          {
+            "commands": [],
+            "name": "scroll-into-view-if-needed"
+          },
+          {
+            "commands": [],
+            "name": "is-visible"
+          },
+          {
+            "commands": [],
+            "name": "is-hidden"
           }
         ],
         "name": "locator"
@@ -1171,6 +1239,74 @@
           {
             "commands": [],
             "name": "press"
+          },
+          {
+            "commands": [],
+            "name": "dblclick"
+          },
+          {
+            "commands": [],
+            "name": "tap"
+          },
+          {
+            "commands": [],
+            "name": "hover"
+          },
+          {
+            "commands": [],
+            "name": "check"
+          },
+          {
+            "commands": [],
+            "name": "uncheck"
+          },
+          {
+            "commands": [],
+            "name": "set-checked"
+          },
+          {
+            "commands": [],
+            "name": "drag-to"
+          },
+          {
+            "commands": [],
+            "name": "clear"
+          },
+          {
+            "commands": [],
+            "name": "press-sequentially"
+          },
+          {
+            "commands": [],
+            "name": "select-option"
+          },
+          {
+            "commands": [],
+            "name": "select-text"
+          },
+          {
+            "commands": [],
+            "name": "set-input-files"
+          },
+          {
+            "commands": [],
+            "name": "focus"
+          },
+          {
+            "commands": [],
+            "name": "blur"
+          },
+          {
+            "commands": [],
+            "name": "scroll-into-view-if-needed"
+          },
+          {
+            "commands": [],
+            "name": "is-visible"
+          },
+          {
+            "commands": [],
+            "name": "is-hidden"
           }
         ],
         "name": "locator"

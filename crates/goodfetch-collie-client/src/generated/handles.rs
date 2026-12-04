@@ -1526,11 +1526,14 @@ impl Page {
     }
 
     /// A locator (ADR 0085): what an action looks for on a page, resolved
-    /// again at each use, never a handle on an element. Carries a root CSS
-    /// selector (matching inside open shadow roots) and an optional ordered
-    /// chain of composition steps resolved in one page read. Whether it reaches
-    /// inside a closed shadow root depends on the browser (ADR 0121): a CSS
-    /// selector reaches open roots only today.
+    /// again at each use, never a handle on an element. Carries either a root CSS
+    /// selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+    /// `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+    /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+    /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+    /// ordered chain of composition steps resolved in one page read. Whether it
+    /// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
+    /// and `getBy*` reach open roots only today.
     ///
     /// Built without a call (ADR 0099).
     #[must_use]
@@ -1539,6 +1542,7 @@ impl Page {
             host: self.host.child(::goodfetch_protocol::page::Locator {
                 page_id: self.host.id().clone(),
                 selector: selector.into(),
+                by: None,
                 steps: <Vec<::goodfetch_protocol::page::LocatorStep>>::default(),
             }),
         }
@@ -1606,6 +1610,74 @@ impl Locator {
         self.host.raw(operation, "locator", "locator")
     }
 
+    /// Blurs the element the locator matches once it is attached and unique (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn blur(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::LocatorActionParams,
+    > {
+        crate::markers::warn("locator.blur", true, None);
+        self.host.call(
+            "locator.blur",
+            ::goodfetch_protocol::page::actions::LocatorActionParams {
+                locator: self.host.id().clone(),
+            },
+        )
+    }
+
+    /// Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn check(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.check", true, None);
+        self.host.call(
+            "locator.check",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
+    }
+
+    /// Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn clear(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.clear", true, None);
+        self.host.call(
+            "locator.clear",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
+    }
+
     /// Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1624,6 +1696,60 @@ impl Locator {
             "locator.click",
             ::goodfetch_protocol::page::ClickParams {
                 locator: self.host.id().clone(),
+                button: None,
+                click_count: None,
+                delay: None,
+                force: None,
+            },
+        )
+    }
+
+    /// Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn dblclick(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::DblclickParams,
+    > {
+        crate::markers::warn("locator.dblclick", true, None);
+        self.host.call(
+            "locator.dblclick",
+            ::goodfetch_protocol::page::actions::DblclickParams {
+                locator: self.host.id().clone(),
+                button: None,
+                delay: None,
+                force: None,
+            },
+        )
+    }
+
+    /// Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn drag_to(
+        &self,
+        target: ::goodfetch_protocol::page::Locator,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::DragToParams,
+    > {
+        crate::markers::warn("locator.drag_to", true, None);
+        self.host.call(
+            "locator.drag_to",
+            ::goodfetch_protocol::page::actions::DragToParams {
+                locator: self.host.id().clone(),
+                target,
+                force: None,
             },
         )
     }
@@ -1679,8 +1805,96 @@ impl Locator {
                 locator: self.host.id().clone(),
                 value: value.into(),
                 secret: None,
+                force: None,
             },
         )
+    }
+
+    /// Focuses the element the locator matches once it is attached and unique (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn focus(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::LocatorActionParams,
+    > {
+        crate::markers::warn("locator.focus", true, None);
+        self.host.call(
+            "locator.focus",
+            ::goodfetch_protocol::page::actions::LocatorActionParams {
+                locator: self.host.id().clone(),
+            },
+        )
+    }
+
+    /// Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn hover(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.hover", true, None);
+        self.host.call(
+            "locator.hover",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
+    }
+
+    /// Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn is_hidden(&self) -> crate::Query<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_hidden", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.is_hidden",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.value)
+    }
+
+    /// Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn is_visible(&self) -> crate::Query<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_visible", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.is_visible",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.value)
     }
 
     /// Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -1703,6 +1917,35 @@ impl Locator {
             ::goodfetch_protocol::page::PressParams {
                 locator: self.host.id().clone(),
                 key: key.into(),
+                delay: None,
+                force: None,
+            },
+        )
+    }
+
+    /// Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn press_sequentially(
+        &self,
+        text: impl Into<String>,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::PressSequentiallyParams,
+    > {
+        crate::markers::warn("locator.press_sequentially", true, None);
+        self.host.call(
+            "locator.press_sequentially",
+            ::goodfetch_protocol::page::actions::PressSequentiallyParams {
+                locator: self.host.id().clone(),
+                text: text.into(),
+                secret: None,
+                delay: None,
+                force: None,
             },
         )
     }
@@ -1737,6 +1980,172 @@ impl Locator {
                 },
             )
             .wire_timeout("timeout.wait")
+    }
+
+    /// Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn scroll_into_view_if_needed(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::LocatorActionParams,
+    > {
+        crate::markers::warn("locator.scroll_into_view_if_needed", true, None);
+        self.host.call(
+            "locator.scroll_into_view_if_needed",
+            ::goodfetch_protocol::page::actions::LocatorActionParams {
+                locator: self.host.id().clone(),
+            },
+        )
+    }
+
+    /// Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn select_option(
+        &self,
+        values: Vec<::goodfetch_protocol::page::actions::SelectOption>,
+    ) -> crate::Call<Vec<String>, ::goodfetch_protocol::page::actions::SelectOptionParams> {
+        crate::markers::warn("locator.select_option", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::actions::SelectedOptions,
+            ::goodfetch_protocol::page::actions::SelectOptionParams,
+        > = self.host.call(
+            "locator.select_option",
+            ::goodfetch_protocol::page::actions::SelectOptionParams {
+                locator: self.host.id().clone(),
+                values,
+                force: None,
+            },
+        );
+        call.map(|result| result.values)
+    }
+
+    /// Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn select_text(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.select_text", true, None);
+        self.host.call(
+            "locator.select_text",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
+    }
+
+    /// Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn set_checked(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::SetCheckedParams,
+    > {
+        crate::markers::warn("locator.set_checked", true, None);
+        self.host.call(
+            "locator.set_checked",
+            ::goodfetch_protocol::page::actions::SetCheckedParams {
+                locator: self.host.id().clone(),
+                checked: false,
+                force: None,
+            },
+        )
+    }
+
+    /// Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn set_input_files(
+        &self,
+        files: Vec<::goodfetch_protocol::page::actions::InputFile>,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::SetInputFilesParams,
+    > {
+        crate::markers::warn("locator.set_input_files", true, None);
+        self.host.call(
+            "locator.set_input_files",
+            ::goodfetch_protocol::page::actions::SetInputFilesParams {
+                locator: self.host.id().clone(),
+                files,
+                force: None,
+            },
+        )
+    }
+
+    /// Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn tap(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.tap", true, None);
+        self.host.call(
+            "locator.tap",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
+    }
+
+    /// Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn uncheck(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::actions::ForceLocatorParams,
+    > {
+        crate::markers::warn("locator.uncheck", true, None);
+        self.host.call(
+            "locator.uncheck",
+            ::goodfetch_protocol::page::actions::ForceLocatorParams {
+                locator: self.host.id().clone(),
+                force: None,
+            },
+        )
     }
 
     /// Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
@@ -1978,7 +2387,35 @@ impl<T> crate::Call<T, ::goodfetch_protocol::checkpoint::RunMigrateParams> {
     }
 }
 
+impl<T> crate::Call<T, ::goodfetch_protocol::page::ClickParams> {
+    /// The mouse button; none for the left button.
+    pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
+        self.edit(move |request| request.button = Some(button))
+    }
+    /// How many clicks, one after another; none for 1. At most 10.
+    pub fn click_count(self, click_count: u32) -> Self {
+        self.edit(move |request| request.click_count = Some(click_count))
+    }
+    /// The milliseconds the button stays down at each click and between clicks;
+    /// none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
 impl<T> crate::Call<T, ::goodfetch_protocol::page::FillParams> {
+    /// Whether to skip visibility, enabled and editable checks while keeping
+    /// uniqueness and target-kind validation, marking the action unguarded in
+    /// Provenance (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
     /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
     /// resolved at the moment of use only when the target field's frame is on
     /// the placeholder's bound domains and no other code may read the browser.
@@ -2008,6 +2445,106 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::NewPageParams> {
                 settings.within(::goodfetch_protocol::catalog::SettingScope::Page)?;
             Ok(())
         })
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::PressParams> {
+    /// The milliseconds the key stays down before release; none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+    /// Whether to skip visibility and enabled checks while keeping uniqueness,
+    /// marking the action unguarded in Provenance (ADRs 0023 and 0085); absent
+    /// falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::DblclickParams> {
+    /// The mouse button; none for the left button.
+    pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
+        self.edit(move |request| request.button = Some(button))
+    }
+    /// The milliseconds the button stays down at each click and between the
+    /// two clicks; none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::DragToParams> {
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::ForceLocatorParams> {
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::PressSequentiallyParams> {
+    /// The milliseconds between each key going down and coming up; none for
+    /// no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+    /// Whether to skip actionability checks while keeping uniqueness, marking
+    /// the action unguarded in Provenance (ADRs 0023 and 0085); absent falls
+    /// back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    /// resolved at the moment of use only when the target field's frame is on
+    /// the placeholder's bound domains and no other code may read the browser.
+    pub fn secret(self, secret: impl Into<String>) -> Self {
+        self.edit(move |request| request.secret = Some(secret.into()))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SelectOptionParams> {
+    /// Whether to skip visibility and enabled checks while keeping uniqueness
+    /// and target-kind validation, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SetCheckedParams> {
+    /// Whether the control should end checked (`true`) or unchecked (`false`).
+    pub fn checked(self, checked: bool) -> Self {
+        self.edit(move |request| request.checked = checked)
+    }
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SetInputFilesParams> {
+    /// Whether to skip the enabled check while keeping uniqueness and
+    /// target-kind validation, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    pub fn force(self, force: bool) -> Self {
+        self.edit(move |request| request.force = Some(force))
     }
 }
 

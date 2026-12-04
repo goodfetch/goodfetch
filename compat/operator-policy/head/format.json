@@ -1985,6 +1985,16 @@
             },
             "type": "object"
           },
+          "action": {
+            "additionalProperties": false,
+            "properties": {
+              "force": {
+                "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
           "admission": {
             "additionalProperties": false,
             "properties": {
@@ -5043,6 +5053,16 @@
                   "auto",
                   "screencast"
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "locator": {
+            "additionalProperties": false,
+            "properties": {
+              "test_id_attribute": {
+                "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+                "type": "string"
               }
             },
             "type": "object"
@@ -9318,6 +9338,16 @@
             },
             "type": "object"
           },
+          "action": {
+            "additionalProperties": false,
+            "properties": {
+              "force": {
+                "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
           "admission": {
             "additionalProperties": false,
             "properties": {
@@ -12376,6 +12406,16 @@
                   "auto",
                   "screencast"
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "locator": {
+            "additionalProperties": false,
+            "properties": {
+              "test_id_attribute": {
+                "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+                "type": "string"
               }
             },
             "type": "object"

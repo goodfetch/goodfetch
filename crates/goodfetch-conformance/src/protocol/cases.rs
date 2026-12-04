@@ -33,6 +33,7 @@ mod hostile_input;
 mod http_listener;
 mod input;
 mod launch;
+mod locators;
 mod navigation;
 mod page_check;
 mod page_functions;
@@ -162,6 +163,8 @@ pub(crate) enum Case {
     Extractor(formats::extractor::Case),
     /// A guard case.
     Guard(guard::Case),
+    /// A locator constructors, selector rules, questions, or actions case (#3275–#3278).
+    Locators(locators::Case),
     /// An unguarded input case (`page.keyboard`, `page.mouse`, `page.touchscreen`).
     Input(input::Case),
     /// A launch case (#696).
@@ -781,6 +784,7 @@ impl Case {
         fetch_edge::Case::from_id(id)
             .map(Self::FetchEdge)
             .or_else(|| guard::Case::from_id(id).map(Self::Guard))
+            .or_else(|| locators::Case::from_id(id).map(Self::Locators))
             .or_else(|| input::Case::from_id(id).map(Self::Input))
             .or_else(|| routes::Case::from_id(id).map(Self::Route))
             .or_else(|| sessions::Case::from_id(id).map(Self::Session))
@@ -908,6 +912,7 @@ impl Case {
             Self::References(case) => case.run(connection, site, checks),
             Self::Structured(case) => case.run(connection, site, checks),
             Self::Guard(case) => case.run(connection, site, checks),
+            Self::Locators(case) => case.run(connection, target, site, checks),
             Self::Input(case) => case.run(connection, target, site, checks),
             Self::Launch(case) => case.run(connection, site, checks),
             Self::Stealth(case) => case.run(connection, site, checks),

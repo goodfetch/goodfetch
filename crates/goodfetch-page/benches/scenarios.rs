@@ -190,10 +190,12 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
                         &bundle_id,
                         check::CALL_CHECK,
                         check::argument(
-                            check::Target::Locator("#target", &[]),
+                            check::Target::Locator("#target", None, &[]),
                             "pointer",
                             SLICE,
                             false,
+                            goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                            check::CheckExtras::default(),
                         ),
                         true,
                     );

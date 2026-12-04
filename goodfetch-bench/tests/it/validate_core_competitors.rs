@@ -195,11 +195,6 @@ fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph()
     }
 }
 
-fn require_all_scaffolds() -> bool {
-    std::env::var("GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-}
-
 #[rstest]
 #[case::spider("spider", &["cargo"], false)]
 #[case::crawlee_js("crawlee-js", &["node", "pnpm"], false)]
@@ -218,25 +213,16 @@ fn core_competitor_passes_live_validate_against_proving_ground(
         .filter(|bin| resolve_executable_on_path(bin).is_none())
         .collect();
     if !missing_bins.is_empty() {
-        assert!(
-            !require_all_scaffolds(),
-            "GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1: missing required executables {missing_bins:?} for core competitor `{competitor}`"
-        );
-        tracing::warn!(
-            competitor,
-            missing_bins = ?missing_bins,
-            "skipping core competitor validation: required executables not found on PATH (set GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1 to fail closed)"
+        crate::skip_or_fail_missing_tool(
+            &format!("core competitor `{competitor}` validation"),
+            &format!("missing required executables {missing_bins:?} on PATH"),
         );
         return;
     }
     if needs_browser && !has_cached_chromium() {
-        assert!(
-            !require_all_scaffolds(),
-            "GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1: cached Chromium required for core competitor `{competitor}` was not found"
-        );
-        tracing::warn!(
-            competitor,
-            "skipping core competitor validation: no cached Chromium found (set GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1 to fail closed)"
+        crate::skip_or_fail_missing_tool(
+            &format!("core competitor `{competitor}` validation"),
+            "no cached Chromium found",
         );
         return;
     }

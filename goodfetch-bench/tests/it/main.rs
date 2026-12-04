@@ -32,6 +32,27 @@ use std::process::{Command, Output};
 use goodfetch_bench::schema::TrialArtifact;
 use tempfile::TempDir;
 
+pub(crate) fn require_all_scaffolds() -> bool {
+    std::env::var("GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+pub(crate) fn skip_or_fail_missing_tool(context: &str, detail: &str) {
+    assert!(
+        !require_all_scaffolds(),
+        "GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1: {context}: {detail}"
+    );
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped test says why in its own output, which the test harness keeps"
+    )]
+    {
+        eprintln!(
+            "skipping {context}: {detail} (set GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1 to fail closed)"
+        );
+    }
+}
+
 pub(crate) fn bench_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_goodfetch-bench"))
 }

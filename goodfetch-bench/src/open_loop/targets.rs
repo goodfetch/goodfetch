@@ -346,13 +346,25 @@ impl JsonRpcClient {
     }
 }
 
-async fn drive_json_rpc_open_loop(
-    client: &JsonRpcClient,
+/// Drives an asynchronous request closure along an independent open-loop
+/// arrival schedule (`offsets_ns`) bounded by `concurrency`, recording
+/// `(scheduled_at, started_at, finished_at, queue_depth)` without Coordinated
+/// Omission.
+///
+/// # Errors
+///
+/// Returns [`MicroError`] if the concurrency gate closes, a task panics or is
+/// cancelled, or `op` returns an error.
+pub async fn drive_open_loop<F, Fut>(
     offsets_ns: &[u64],
     concurrency: usize,
     brick: &'static str,
-    method: &'static str,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    mut op: F,
+) -> Result<Vec<ArrivalSample>, MicroError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<(), MicroError>> + Send + 'static,
+{
     let concurrency_gate = Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
     let origin = now_instant();
     let in_flight = Arc::new(InFlightCounter::default());
@@ -363,10 +375,10 @@ async fn drive_json_rpc_open_loop(
         tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
 
         let depth = in_flight.enter();
-        let client_ref = client.clone();
         let gate_ref = Arc::clone(&concurrency_gate);
         let in_flight_ref = Arc::clone(&in_flight);
-        let req_id = u64::try_from(index).unwrap_or(0) + 1;
+        let req_index = u64::try_from(index).unwrap_or(0);
+        let fut = op(req_index);
 
         requests_set.spawn(async move {
             let _permit =
@@ -378,15 +390,12 @@ async fn drive_json_rpc_open_loop(
                         detail: format!("{brick} concurrency semaphore closed: {err}"),
                     })?;
             let started_ns = duration_to_ns(origin.elapsed());
-            let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"{method}\",\"params\":{{}}}}"
-            );
-            let reply = client_ref.call_raw(req_id, line).await?;
+            let res = fut.await;
             let finished_ns = duration_to_ns(origin.elapsed());
             in_flight_ref.leave();
-            std::hint::black_box(reply);
+            res?;
             Ok(ArrivalSample::from_timestamps(
-                u64::try_from(index).unwrap_or(0),
+                req_index,
                 scheduled_ns,
                 started_ns,
                 finished_ns,
@@ -399,6 +408,28 @@ async fn drive_json_rpc_open_loop(
     let mut samples = collect_join_set(requests_set, brick).await?;
     samples.sort_by_key(|s| s.request_index);
     Ok(samples)
+}
+
+async fn drive_json_rpc_open_loop(
+    client: &JsonRpcClient,
+    offsets_ns: &[u64],
+    concurrency: usize,
+    brick: &'static str,
+    method: &'static str,
+) -> Result<Vec<ArrivalSample>, MicroError> {
+    drive_open_loop(offsets_ns, concurrency, brick, |req_index| {
+        let client_ref = client.clone();
+        let req_id = req_index + 1;
+        async move {
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"{method}\",\"params\":{{}}}}"
+            );
+            let reply = client_ref.call_raw(req_id, line).await?;
+            std::hint::black_box(reply);
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// Drives real `goodfetch-engine::Engine` JSON-RPC `engine.info` calls under an

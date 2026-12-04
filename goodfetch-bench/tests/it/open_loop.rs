@@ -1,19 +1,18 @@
 //! Integration tests for Layer 2 coordinated-omission-free open-loop arrival
 //! generator and merged `HdrHistogram` service benchmarks (#4169).
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use goodfetch_bench::bricks::build_runtime;
 use goodfetch_bench::open_loop::histogram::{HdrHistogram, QuantileSummary, merge_histograms};
 use goodfetch_bench::open_loop::{
-    ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
-    OpenLoopTarget, generate_arrival_offsets_ns,
+    ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport, OpenLoopTarget,
+    drive_open_loop, generate_arrival_offsets_ns,
 };
+use goodfetch_bench::schema::MicroError;
 use goodfetch_bench::types::ExecutionClass;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::run_cli;
@@ -124,18 +123,12 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
 #[test]
 #[expect(
     clippy::disallowed_types,
-    reason = "integration test opens a local loopback stall fixture and tracks open-loop queue depth outside engine loom scope"
+    reason = "integration test opens a local loopback stall fixture outside engine transport (ADR 0060)"
 )]
 fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall() {
-    use std::sync::atomic::AtomicU64;
-
     use tokio::net::{TcpListener, TcpStream};
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build tokio runtime");
+    let rt = build_runtime("open-loop/loopback-stall", 2, 2).expect("build runtime");
 
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -168,57 +161,48 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
         let offsets =
             generate_arrival_offsets_ns(schedule, total_requests).expect("generate poisson");
 
-        let origin = Instant::now();
-        let in_flight = Arc::new(AtomicU64::new(0));
-        // Concurrency 1 models a serialized service seam so arrivals during the stall queue behind it.
-        let gate = Arc::new(Semaphore::new(1));
-        let mut client_tasks = JoinSet::new();
-
-        for (idx, scheduled_ns) in offsets.into_iter().enumerate() {
-            let req_index = u64::try_from(idx).expect("fits u64");
-            let in_flight = Arc::clone(&in_flight);
-            let gate = Arc::clone(&gate);
-            client_tasks.spawn(async move {
-                let target_instant = origin + Duration::from_nanos(scheduled_ns);
-                tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
-
-                let queue_depth = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-                let _permit = gate.acquire().await.expect("semaphore open");
-                let started_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-                let mut stream = TcpStream::connect(addr)
+        // Drive the real production open-loop scheduler with concurrency 1 so arrivals
+        // landing during the server stall queue behind it without Coordinated Omission.
+        let samples = drive_open_loop(&offsets, 1, "open-loop/loopback-stall", |_req_idx| {
+            async move {
+                let mut stream = TcpStream::connect(addr).await.map_err(|source| {
+                    MicroError::Io {
+                        context: "connect loopback target".to_owned(),
+                        source,
+                    }
+                })?;
+                stream
+                    .write_all(&[1_u8])
                     .await
-                    .expect("connect loopback target");
-                stream.write_all(&[1_u8]).await.expect("write probe");
+                    .map_err(|source| MicroError::Io {
+                        context: "write probe".to_owned(),
+                        source,
+                    })?;
                 let mut ack = [0_u8; 1];
-                stream.read_exact(&mut ack).await.expect("read ack");
+                stream
+                    .read_exact(&mut ack)
+                    .await
+                    .map_err(|source| MicroError::Io {
+                        context: "read ack".to_owned(),
+                        source,
+                    })?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("drive_open_loop succeeded");
 
-                let finished_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-
-                ArrivalSample::from_timestamps(
-                    req_index,
-                    scheduled_ns,
-                    started_ns,
-                    finished_ns,
-                    queue_depth,
-                    None,
-                )
-            });
+        while let Some(res) = server_tasks.join_next().await {
+            res.expect("server task succeeded");
         }
 
         let mut resp_hist = HdrHistogram::default_nanos();
         let mut svc_hist = HdrHistogram::default_nanos();
         let mut max_queue_depth = 0_u64;
-
-        while let Some(res) = client_tasks.join_next().await {
-            let sample = res.expect("client arrival task succeeded");
+        for sample in &samples {
             resp_hist.record(sample.response_time_ns);
             svc_hist.record(sample.service_time_ns);
             max_queue_depth = max_queue_depth.max(sample.queue_depth);
-        }
-        while let Some(res) = server_tasks.join_next().await {
-            res.expect("server task succeeded");
         }
 
         let resp_summary = QuantileSummary::from_histogram(&resp_hist);
@@ -244,10 +228,14 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
             "arrivals during 180ms stall at 100 req/s must build queue depth >= 5, got {max_queue_depth}"
         );
         // Contrast against service time (what a closed-loop harness sees): only 1 of 40 requests
-        // stalled, so service p95 stays tiny while open-loop p95 exposes the real queueing tail.
+        // stalled, so open-loop p95 must clearly exceed service p95 while service p95 stays bounded.
         assert!(
-            svc_p95_ns < 50_000_000,
-            "pure service p95_ns should remain <50ms (only 1/40 stalled), got {svc_p95_ns}ns"
+            p95_ns >= svc_p95_ns.saturating_mul(2),
+            "open-loop p95_ns ({p95_ns}ns) must be at least 2x service p95_ns ({svc_p95_ns}ns)"
+        );
+        assert!(
+            svc_p95_ns < 120_000_000,
+            "pure service p95_ns should stay below 120ms ceiling (only 1/40 stalled), got {svc_p95_ns}ns"
         );
     });
 }

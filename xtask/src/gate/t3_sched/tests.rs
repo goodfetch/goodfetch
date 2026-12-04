@@ -60,19 +60,16 @@ fn proportional_lanes_split(
     let plan = build_t3_plan(&base_input(cpus, ScheduleMode::Lanes)).unwrap();
     assert_eq!(plan.effective_schedule, expected_effective);
     assert_eq!(plan.fold_active, expected_fold);
-    match (expected_t, expected_m) {
-        (Some(t), Some(m)) => {
-            let split = plan.split.as_ref().expect("expected lane split");
-            assert_eq!(split.lane_t.format_spec(), t);
-            assert_eq!(split.lane_m.format_spec(), m);
-            assert!(split.lane_t.is_disjoint(&split.lane_m));
-            assert_eq!(split.lane_t.len() + split.lane_m.len(), cpus);
-            assert_eq!(split.lane_m.len(), default_lane_m_count(cpus));
-        }
-        _ => {
-            assert!(plan.split.is_none());
-            assert!(!plan.fallback_notes.is_empty());
-        }
+    if let (Some(t), Some(m)) = (expected_t, expected_m) {
+        let split = plan.split.as_ref().expect("expected lane split");
+        assert_eq!(split.lane_t.format_spec(), t);
+        assert_eq!(split.lane_m.format_spec(), m);
+        assert!(split.lane_t.is_disjoint(&split.lane_m));
+        assert_eq!(split.lane_t.len() + split.lane_m.len(), cpus);
+        assert_eq!(split.lane_m.len(), default_lane_m_count(cpus));
+    } else {
+        assert!(plan.split.is_none());
+        assert_ne!(plan.fallback_notes.len(), 0);
     }
 }
 
@@ -567,7 +564,7 @@ struct FakePhaseRunner {
     recorded: Mutex<Vec<String>>,
     captured_envs: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     fold_barrier: Option<Arc<Barrier>>,
-    trigger_perf_tail_narrow: Option<Option<CpuSet>>,
+    trigger_perf_tail_narrow: Option<CpuSet>,
 }
 
 impl FakePhaseRunner {
@@ -639,8 +636,8 @@ impl PhaseRunner for FakePhaseRunner {
             && let Some(ref narrow) = self.trigger_perf_tail_narrow
         {
             // Fire twice to prove single-shot callback semantics.
-            on_perf_tail(narrow.clone());
-            on_perf_tail(narrow.clone());
+            on_perf_tail(Some(narrow.clone()));
+            on_perf_tail(Some(narrow.clone()));
         }
 
         if let Some(ref barrier) = self.fold_barrier
@@ -743,8 +740,8 @@ fn property_no_overlapping_tokens_or_cpus_and_serialized_record(
         None,
         false,
     ));
-    let summary = execute_t3_plan(plan, Arc::clone(&exec)).unwrap();
-    assert!(summary.red.is_empty());
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
+    assert_eq!(summary.red, Vec::new());
     assert!(!exec.runner.token_collision.load(Ordering::SeqCst));
     assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
     assert!(!exec.runner.exclusive_host_violation.load(Ordering::SeqCst));
@@ -779,7 +776,7 @@ fn lanes_fold_overlaps_constrained_and_fuzz_run_and_keeps_going_on_failure() {
         None,
         false,
     ));
-    let summary = execute_t3_plan(plan, Arc::clone(&exec)).unwrap();
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
     assert!(exec.runner.fold_overlap_observed.load(Ordering::SeqCst));
     assert!(!exec.runner.token_collision.load(Ordering::SeqCst));
     assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
@@ -818,7 +815,7 @@ fn lanes_fold_overlaps_constrained_and_fuzz_run_and_keeps_going_on_failure() {
 fn demand_downgrade_callback_fires_once_and_narrows_safely() {
     let plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
     let mut runner = FakePhaseRunner::new();
-    runner.trigger_perf_tail_narrow = Some(Some(CpuSet::parse("30-31").unwrap()));
+    runner.trigger_perf_tail_narrow = Some(CpuSet::parse("30-31").unwrap());
     let events = Arc::new(Mutex::new(Vec::<DemandDowngradeEvent>::new()));
     let events_c = Arc::clone(&events);
     let cb = Arc::new(move |ev: &DemandDowngradeEvent| {
@@ -832,8 +829,8 @@ fn demand_downgrade_callback_fires_once_and_narrows_safely() {
         Some(cb),
         false,
     ));
-    let summary = execute_t3_plan(plan, Arc::clone(&exec)).unwrap();
-    assert!(summary.red.is_empty());
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
+    assert_eq!(summary.red, Vec::new());
     assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
     let seen = events.lock().unwrap();
     assert_eq!(seen.len(), 1);

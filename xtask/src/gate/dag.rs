@@ -170,11 +170,6 @@ impl TokenPool {
         self.active_count = self.active_count.saturating_add(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_acquire(&mut self, demand: ResourceDemand) -> bool {
-        self.try_acquire_with_extras(demand, &[])
-    }
-
     pub(crate) fn try_acquire_with_extras(
         &mut self,
         demand: ResourceDemand,
@@ -200,8 +195,8 @@ impl TokenPool {
         let (cpu, mem) = self.effective(demand);
         self.used_cpu = self.used_cpu.saturating_sub(cpu);
         self.used_memory_gib = self.used_memory_gib.saturating_sub(mem);
-        for token in demand.exclusive.iter().chain(extras.iter()).copied() {
-            self.active_exclusives.remove(&token);
+        for token in demand.exclusive.iter().chain(extras.iter()) {
+            self.active_exclusives.remove(token);
         }
         self.active_count = self.active_count.saturating_sub(1);
     }

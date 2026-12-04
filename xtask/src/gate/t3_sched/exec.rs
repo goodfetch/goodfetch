@@ -425,6 +425,16 @@ struct PhaseMetaFile {
     lane_psi_avg10: Option<u32>,
 }
 
+struct TimingRecord<'a> {
+    phase: &'a str,
+    start_utc: &'a str,
+    end_utc: &'a str,
+    duration_s: u64,
+    exit_code: i32,
+    log_file: Option<&'a Path>,
+    meta: &'a PhaseMetaFile,
+}
+
 #[derive(Clone, Debug)]
 struct TimingSummaryRow {
     phase: String,
@@ -551,7 +561,7 @@ impl SystemdPhaseRunner {
         (cmd, unit_name)
     }
 
-    fn narrow_perf_scope(&self, unit: Option<&str>, grant: &ResolvedNodeGrant) -> Option<CpuSet> {
+    fn narrow_perf_scope(unit: Option<&str>, grant: &ResolvedNodeGrant) -> Option<CpuSet> {
         let unit = unit?;
         if grant.cores <= PERF_TAIL_CORES {
             return None;
@@ -594,6 +604,26 @@ impl SystemdPhaseRunner {
     }
 
     fn apply_deferred_record(&self, phase: &str, entry: &DeferredRecord) {
+        let mut cmd = self.build_deferred_record_command(entry);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(1);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                output::error(&format!(
+                    "warning: serialized record for T3 phase {phase} failed (exit {code}): {}",
+                    stderr.trim()
+                ));
+            }
+            Err(err) => {
+                output::error(&format!(
+                    "warning: failed spawning xtask for serialized record of {phase}: {err}"
+                ));
+            }
+        }
+    }
+
+    fn build_deferred_record_command(&self, entry: &DeferredRecord) -> Command {
         let mut cmd = Command::new(&self.xtask_bin);
         cmd.current_dir(&self.root);
         match entry {
@@ -687,52 +717,35 @@ impl SystemdPhaseRunner {
         if let Some(ref key) = self.gate_key {
             cmd.args(["--key", key]);
         }
-        match cmd.output() {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(1);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                output::error(&format!(
-                    "warning: serialized record for T3 phase {phase} failed (exit {code}): {}",
-                    stderr.trim()
-                ));
-            }
-            Err(err) => {
-                output::error(&format!(
-                    "warning: failed spawning xtask for serialized record of {phase}: {err}"
-                ));
-            }
-        }
+        cmd
     }
 
-    fn append_timing_line(
-        &self,
-        phase: &str,
-        start_utc: &str,
-        end_utc: &str,
-        duration_s: u64,
-        exit_code: i32,
-        log_file: Option<&Path>,
-        meta: &PhaseMetaFile,
-    ) {
-        let log_json = match log_file {
+    fn append_timing_line(&self, rec: &TimingRecord<'_>) {
+        let log_json = match rec.log_file {
             Some(path) => serde_json::to_string(&path.display().to_string())
                 .unwrap_or_else(|_| "null".to_owned()),
             None => "null".to_owned(),
         };
-        let cg_json = if meta.cgroup_json.is_empty() {
+        let cg_json = if rec.meta.cgroup_json.is_empty() {
             "null"
         } else {
-            &meta.cgroup_json
+            &rec.meta.cgroup_json
         };
-        let mem_json = if meta.memory_stat_json.is_empty() {
+        let mem_json = if rec.meta.memory_stat_json.is_empty() {
             "null"
         } else {
-            &meta.memory_stat_json
+            &rec.meta.memory_stat_json
         };
         let line = format!(
-            "{{\"phase\":\"{phase}\",\"commit\":\"{}\",\"start_utc\":\"{start_utc}\",\"end_utc\":\"{end_utc}\",\"duration_s\":{duration_s},\"exit_code\":{exit_code},\"reused\":{},\"skipped\":{},\"log_file\":{log_json},\"cgroup\":{cg_json},\"memory_stat\":{mem_json}}}\n",
-            self.commit, meta.reused, meta.skipped
+            "{{\"phase\":\"{}\",\"commit\":\"{}\",\"start_utc\":\"{}\",\"end_utc\":\"{}\",\"duration_s\":{},\"exit_code\":{},\"reused\":{},\"skipped\":{},\"log_file\":{log_json},\"cgroup\":{cg_json},\"memory_stat\":{mem_json}}}\n",
+            rec.phase,
+            self.commit,
+            rec.start_utc,
+            rec.end_utc,
+            rec.duration_s,
+            rec.exit_code,
+            rec.meta.reused,
+            rec.meta.skipped
         );
         if let Some(parent) = self.timings_file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -742,11 +755,11 @@ impl SystemdPhaseRunner {
             .lock()
             .expect("invariant: summary_rows lock not poisoned")
             .push(TimingSummaryRow {
-                phase: phase.to_owned(),
-                duration_s,
-                exit_code,
-                reused: meta.reused,
-                skipped: meta.skipped,
+                phase: rec.phase.to_owned(),
+                duration_s: rec.duration_s,
+                exit_code: rec.exit_code,
+                reused: rec.meta.reused,
+                skipped: rec.meta.skipped,
             });
     }
 
@@ -842,7 +855,7 @@ impl PhaseRunner for SystemdPhaseRunner {
             self.build_command(request, spec, grant, &defer_file, &meta_file);
         let raw_exit_status = if spec.name == "perf" {
             spawn_and_tee_perf(&mut cmd, &log_file, &spec.name, &self.active, || {
-                let narrowed = self.narrow_perf_scope(unit_name.as_deref(), grant);
+                let narrowed = Self::narrow_perf_scope(unit_name.as_deref(), grant);
                 on_perf_tail(narrowed);
             })?
         } else {
@@ -934,15 +947,15 @@ impl PhaseRunner for SystemdPhaseRunner {
         };
         self.flush_deferred_records(&state.defer_record_file, &spec.name);
         let _ = std::fs::remove_file(&state.meta_file);
-        self.append_timing_line(
-            &spec.name,
-            &state.start_utc,
-            &state.end_utc,
-            result.elapsed_secs,
-            result.raw_exit_status,
-            Some(&state.log_file),
-            &state.meta,
-        );
+        self.append_timing_line(&TimingRecord {
+            phase: &spec.name,
+            start_utc: &state.start_utc,
+            end_utc: &state.end_utc,
+            duration_s: result.elapsed_secs,
+            exit_code: result.raw_exit_status,
+            log_file: Some(&state.log_file),
+            meta: &state.meta,
+        });
         Ok(())
     }
 
@@ -956,7 +969,15 @@ impl PhaseRunner for SystemdPhaseRunner {
             memory_stat_json: "null".to_owned(),
             lane_psi_avg10: None,
         };
-        self.append_timing_line(&spec.name, &now, &now, 0, 0, None, &meta);
+        self.append_timing_line(&TimingRecord {
+            phase: &spec.name,
+            start_utc: &now,
+            end_utc: &now,
+            duration_s: 0,
+            exit_code: 0,
+            log_file: None,
+            meta: &meta,
+        });
     }
 
     fn terminate_all(&self) {
@@ -1270,12 +1291,12 @@ fn read_phase_meta_file(path: &Path) -> PhaseMetaFile {
         } else if let Some(v) = line.strip_prefix("cgroup_json=") {
             let t = v.trim();
             if !t.is_empty() {
-                meta.cgroup_json = t.to_owned();
+                t.clone_into(&mut meta.cgroup_json);
             }
         } else if let Some(v) = line.strip_prefix("memory_stat_json=") {
             let t = v.trim();
             if !t.is_empty() {
-                meta.memory_stat_json = t.to_owned();
+                t.clone_into(&mut meta.memory_stat_json);
             }
         } else if let Some(v) = line.strip_prefix("lane_psi_avg10=") {
             meta.lane_psi_avg10 = super::parse_hundredths(v);
@@ -1306,9 +1327,7 @@ fn detect_granted_cpus(cli_cpus: Option<&str>) -> Result<CpuSet> {
     if let Some(effective) = read_self_cgroup_effective_cpus() {
         return Ok(effective);
     }
-    let count = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
+    let count = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     CpuSet::zero_to(count.max(1))
 }
 
@@ -1393,10 +1412,8 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_MIN_TWO_LANE_MEM_GIB")?
             .unwrap_or(DEFAULT_MIN_TWO_LANE_MEM_GIB);
     let lane_m_override = read_lane_m_override()?;
-    let lane_t_memory_high =
-        read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_T_MEMORY_HIGH_GB")?;
-    let lane_m_memory_high =
-        read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_M_MEMORY_HIGH_GB")?;
+    let mem_high_lane_t = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_T_MEMORY_HIGH_GB")?;
+    let mem_high_lane_m = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_M_MEMORY_HIGH_GB")?;
     let caller_fuzz_target_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_TARGET_SECONDS")?;
     let global_timeout_override_s = parse_optional_pos_u64_env("GOODFETCH_T3_PHASE_TIMEOUT_S")?;
     let per_phase_timeout_overrides_s = collect_per_phase_timeout_overrides()?;
@@ -1405,7 +1422,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         if requested_schedule == ScheduleMode::Serial {
             (true, None)
         } else {
-            match probe_systemd_cpuset_delegation(&args.slice, &universe, lane_m_memory_high) {
+            match probe_systemd_cpuset_delegation(&args.slice, &universe, mem_high_lane_m) {
                 Ok(()) => (true, None),
                 Err(reason) => (false, Some(reason)),
             }
@@ -1422,8 +1439,8 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         cgroup_cpuset_available,
         cgroup_unavailable_reason,
         lane_m_override,
-        lane_t_memory_high,
-        lane_m_memory_high,
+        lane_t_memory_high: mem_high_lane_t,
+        lane_m_memory_high: mem_high_lane_m,
         caller_fuzz_target_seconds,
         global_timeout_override_s,
         per_phase_timeout_overrides_s,
@@ -1506,7 +1523,7 @@ pub(super) fn run_schedule_cli(
         Some(downgrade_cb),
         true,
     ));
-    let summary = match execute_t3_plan(plan, Arc::clone(&executor)) {
+    let summary = match execute_t3_plan(&plan, Arc::clone(&executor)) {
         Ok(s) => s,
         Err(fatal) => {
             output::error(&format!("error: T3 scheduler aborted: {}", fatal.message));
@@ -1558,28 +1575,23 @@ fn build_systemd_runner(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
-    .map(PathBuf::from)
-    .unwrap_or_else(|_| target_root.clone());
-    let timings_file = args
-        .timings_file
-        .as_deref()
-        .map(|p| environment.path(p))
-        .unwrap_or_else(|| common_dir.join("goodfetch-t3-timings.jsonl"));
-    let logs_dir = args
-        .logs_dir
-        .as_deref()
-        .map(|p| environment.path(p))
-        .unwrap_or_else(|| records.join("t3-logs").join(&commit));
+    .map_or_else(|_| target_root.clone(), PathBuf::from);
+    let timings_file = args.timings_file.as_deref().map_or_else(
+        || common_dir.join("goodfetch-t3-timings.jsonl"),
+        |p| environment.path(p),
+    );
+    let logs_dir = args.logs_dir.as_deref().map_or_else(
+        || records.join("t3-logs").join(&commit),
+        |p| environment.path(p),
+    );
     let junit_dir = args
         .junit_dir
         .as_deref()
-        .map(|p| environment.path(p))
-        .unwrap_or_else(|| root.join("target/t3-junit"));
-    let meta_dir = args
-        .meta_dir
-        .as_deref()
-        .map(|p| environment.path(p))
-        .unwrap_or_else(|| root.join("target/t3-nextest-metadata"));
+        .map_or_else(|| root.join("target/t3-junit"), |p| environment.path(p));
+    let meta_dir = args.meta_dir.as_deref().map_or_else(
+        || root.join("target/t3-nextest-metadata"),
+        |p| environment.path(p),
+    );
     std::fs::create_dir_all(&logs_dir)
         .with_context(|| format!("creating T3 logs folder {}", logs_dir.display()))?;
     std::fs::create_dir_all(&junit_dir)
@@ -1589,8 +1601,7 @@ fn build_systemd_runner(
     let phase_runner = args
         .phase_runner
         .as_deref()
-        .map(|p| environment.path(p))
-        .unwrap_or_else(|| root.join("ci/t3-run.sh"));
+        .map_or_else(|| root.join("ci/t3-run.sh"), |p| environment.path(p));
     let xtask_bin = match &args.xtask_bin {
         Some(p) => environment.path(p),
         None => std::env::current_exe().context("resolving current xtask executable")?,

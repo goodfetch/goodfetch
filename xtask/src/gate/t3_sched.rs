@@ -794,145 +794,66 @@ struct PhaseMeta {
     kill_after_s: u64,
 }
 
+const fn meta_spec(
+    name: &'static str,
+    tokens: &'static [ExclusiveToken],
+    anon_gib: u64,
+    disk_growth_gb: u64,
+    base_timeout_s: u64,
+    kill_after_s: u64,
+) -> PhaseMeta {
+    PhaseMeta {
+        name,
+        tokens,
+        anon_gib,
+        disk_growth_gb,
+        base_timeout_s,
+        kill_after_s,
+    }
+}
+
 fn phase_meta(name: &'static str) -> PhaseMeta {
     use ExclusiveToken as T;
     match name {
-        "nextest-t3" => PhaseMeta {
+        "nextest-t3" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 8, 2, 2400, 30),
+        "ts-python" => meta_spec(name, &[T::JunitShared], 8, 2, 1800, 30),
+        "journeys" | "conformance" => meta_spec(name, &[], 2, 0, 300, 30),
+        "visual-docs" => meta_spec(name, &[T::JunitShared], 6, 2, 1200, 30),
+        "docker-sinks" => meta_spec(
             name,
-            tokens: &[T::TargetDebug, T::JunitShared],
-            anon_gib: 8,
-            disk_growth_gb: 2,
-            base_timeout_s: 2400,
-            kill_after_s: 30,
-        },
-        "ts-python" => PhaseMeta {
+            &[T::TargetDebug, T::JunitShared, T::Docker],
+            6,
+            2,
+            1800,
+            30,
+        ),
+        "lazyfs-smoke" => meta_spec(
             name,
-            tokens: &[T::JunitShared],
-            anon_gib: 8,
-            disk_growth_gb: 2,
-            base_timeout_s: 1800,
-            kill_after_s: 30,
-        },
-        "journeys" => PhaseMeta {
+            &[T::TargetDebug, T::JunitShared, T::Fuse],
+            2,
+            1,
+            600,
+            30,
+        ),
+        "counts-deep" => meta_spec(name, &[T::TargetRelease], 6, 3, 2700, 30),
+        "perf" => meta_spec(name, &[T::TargetRelease, T::GitCommon], 6, 6, 6000, 30),
+        "daemon-soak" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 4, 1, 2400, 30),
+        "fuzz-32" => meta_spec(name, &[T::FuzzWorktree, T::ExclusiveHost], 8, 8, 9000, 360),
+        "fuzz-build" => meta_spec(name, &[T::FuzzWorktree], 6, 6, 1800, 360),
+        "fuzz-run" => meta_spec(name, &[T::FuzzWorktree], 8, 2, 9000, 360),
+        "swarm-dst-proptest" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 6, 1, 1800, 30),
+        "heavy-stress" => meta_spec(
             name,
-            tokens: &[],
-            anon_gib: 2,
-            disk_growth_gb: 0,
-            base_timeout_s: 300,
-            kill_after_s: 30,
-        },
-        "visual-docs" => PhaseMeta {
-            name,
-            tokens: &[T::JunitShared],
-            anon_gib: 6,
-            disk_growth_gb: 2,
-            base_timeout_s: 1200,
-            kill_after_s: 30,
-        },
-        "docker-sinks" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared, T::Docker],
-            anon_gib: 6,
-            disk_growth_gb: 2,
-            base_timeout_s: 1800,
-            kill_after_s: 30,
-        },
-        "lazyfs-smoke" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared, T::Fuse],
-            anon_gib: 2,
-            disk_growth_gb: 1,
-            base_timeout_s: 600,
-            kill_after_s: 30,
-        },
-        "conformance" => PhaseMeta {
-            name,
-            tokens: &[],
-            anon_gib: 2,
-            disk_growth_gb: 0,
-            base_timeout_s: 300,
-            kill_after_s: 30,
-        },
-        "counts-deep" => PhaseMeta {
-            name,
-            tokens: &[T::TargetRelease],
-            anon_gib: 6,
-            disk_growth_gb: 3,
-            base_timeout_s: 2700,
-            kill_after_s: 30,
-        },
-        "perf" => PhaseMeta {
-            name,
-            tokens: &[T::TargetRelease, T::GitCommon],
-            anon_gib: 6,
-            disk_growth_gb: 6,
-            base_timeout_s: 6000,
-            kill_after_s: 30,
-        },
-        "daemon-soak" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared],
-            anon_gib: 4,
-            disk_growth_gb: 1,
-            base_timeout_s: 2400,
-            kill_after_s: 30,
-        },
-        "fuzz-32" => PhaseMeta {
-            name,
-            tokens: &[T::FuzzWorktree, T::ExclusiveHost],
-            anon_gib: 8,
-            disk_growth_gb: 8,
-            base_timeout_s: 9000,
-            kill_after_s: 360,
-        },
-        "fuzz-build" => PhaseMeta {
-            name,
-            tokens: &[T::FuzzWorktree],
-            anon_gib: 6,
-            disk_growth_gb: 6,
-            base_timeout_s: 1800,
-            kill_after_s: 360,
-        },
-        "fuzz-run" => PhaseMeta {
-            name,
-            tokens: &[T::FuzzWorktree],
-            anon_gib: 8,
-            disk_growth_gb: 2,
-            base_timeout_s: 9000,
-            kill_after_s: 360,
-        },
-        "swarm-dst-proptest" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared],
-            anon_gib: 6,
-            disk_growth_gb: 1,
-            base_timeout_s: 1800,
-            kill_after_s: 30,
-        },
-        "heavy-stress" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared, T::GitCommon],
-            anon_gib: 8,
-            disk_growth_gb: 8,
-            base_timeout_s: 2400,
-            kill_after_s: 30,
-        },
-        "constrained-shuffled" => PhaseMeta {
-            name,
-            tokens: &[T::TargetDebug, T::JunitShared],
-            anon_gib: 8,
-            disk_growth_gb: 2,
-            base_timeout_s: 4200,
-            kill_after_s: 30,
-        },
-        "junit-scan" => PhaseMeta {
-            name,
-            tokens: &[T::ExclusiveHost],
-            anon_gib: 2,
-            disk_growth_gb: 0,
-            base_timeout_s: 300,
-            kill_after_s: 30,
-        },
+            &[T::TargetDebug, T::JunitShared, T::GitCommon],
+            8,
+            8,
+            2400,
+            30,
+        ),
+        "constrained-shuffled" => {
+            meta_spec(name, &[T::TargetDebug, T::JunitShared], 8, 2, 4200, 30)
+        }
+        "junit-scan" => meta_spec(name, &[T::ExclusiveHost], 2, 0, 300, 30),
         other => unreachable!("unknown T3 phase metadata: {other}"),
     }
 }
@@ -1161,20 +1082,19 @@ fn build_serial_nodes(input: &PlanInput) -> Vec<T3NodeSpec> {
 
 fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> Vec<T3NodeSpec> {
     let mut nodes = Vec::new();
-    let lane_t_list = lane_t_phases(input.mode);
-    let lane_m_list = lane_m_phases(input.mode);
-    let lane_m_tail = lane_m_list
+    let functional_phases = lane_t_phases(input.mode);
+    let metrology_phases = lane_m_phases(input.mode);
+    let lane_m_tail = metrology_phases
         .last()
         .copied()
         .expect("invariant: lane M has at least fuzz-build");
-    let total_cpus = split.universe.len();
     let lane_m_disjoint_from_fold = split
         .fold_constrained
         .as_ref()
         .is_none_or(|fc| fc.is_disjoint(&split.lane_m));
 
     let mut prev_t: Option<String> = None;
-    for name in lane_t_list {
+    for name in functional_phases {
         let meta = phase_meta(name);
         let is_fold_constrained = fold_active && name == "constrained-shuffled";
         let planned_cpus = if is_fold_constrained {
@@ -1189,7 +1109,6 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         if is_fold_constrained && !lane_m_disjoint_from_fold {
             deps.push(lane_m_tail.to_owned());
         }
-        let timeout = resolve_timeout(&meta, input, meta.base_timeout_s);
         nodes.push(T3NodeSpec {
             name: name.to_owned(),
             lane: Lane::T,
@@ -1198,7 +1117,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             anon_reservation_gib: meta.anon_gib,
             expected_disk_growth_gb: meta.disk_growth_gb,
             base_timeout_s: meta.base_timeout_s,
-            scaled_timeout_s: timeout,
+            scaled_timeout_s: resolve_timeout(&meta, input, meta.base_timeout_s),
             kill_after_s: meta.kill_after_s,
             planned_cpus,
             pre_skipped_reason: None,
@@ -1209,10 +1128,9 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
     }
 
     let mut prev_m: Option<String> = None;
-    for name in lane_m_list {
+    for name in metrology_phases {
         let meta = phase_meta(name);
         let scaled = scale_lane_m_timeout_seconds(meta.base_timeout_s, split.lane_m.len());
-        let timeout = resolve_timeout(&meta, input, scaled);
         let pre_skipped_reason = (name == "fuzz-build" && input.fuzz_mode == FuzzScope::Off)
             .then(|| "fuzz-build skipped (--fuzz=off / --skip-fuzz)".to_owned());
         nodes.push(T3NodeSpec {
@@ -1223,7 +1141,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             anon_reservation_gib: meta.anon_gib,
             expected_disk_growth_gb: meta.disk_growth_gb,
             base_timeout_s: meta.base_timeout_s,
-            scaled_timeout_s: timeout,
+            scaled_timeout_s: resolve_timeout(&meta, input, scaled),
             kill_after_s: meta.kill_after_s,
             planned_cpus: split.lane_m.clone(),
             pre_skipped_reason,
@@ -1233,6 +1151,18 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         prev_m = Some(name.to_owned());
     }
 
+    append_tail_nodes(input, split, fold_active, lane_m_tail, &mut nodes);
+    nodes
+}
+
+fn append_tail_nodes(
+    input: &PlanInput,
+    split: &LaneSplit,
+    fold_active: bool,
+    lane_m_tail: &str,
+    nodes: &mut Vec<T3NodeSpec>,
+) {
+    let total_cpus = split.universe.len();
     let fuzz_meta = phase_meta("fuzz-run");
     let fuzz_skipped = (input.fuzz_mode == FuzzScope::Off)
         .then(|| "fuzz-run skipped (--fuzz=off / --skip-fuzz)".to_owned());
@@ -1297,7 +1227,6 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         fuzz_target_seconds: None,
         is_exclusive_host: true,
     });
-    nodes
 }
 
 fn spec_to_dag_node(spec: &T3NodeSpec) -> DagNode {
@@ -1344,34 +1273,125 @@ pub(crate) fn resolve_runtime_grant(
         Lane::M => plan.lane_m_memory_high,
     };
     let Some(split) = &plan.split else {
-        return ResolvedNodeGrant {
-            cpus: plan.universe.clone(),
-            cores: host_cpus,
-            timeout_s: spec.scaled_timeout_s,
-            kill_after_s: spec.kill_after_s,
-            fuzz_target_seconds: spec.fuzz_target_seconds,
-            expanded: false,
-            folded: false,
-            constrained_cpus,
-            memory_high,
-        };
+        return static_universe_grant(plan, spec, constrained_cpus, memory_high);
     };
-
     if spec.lane == Lane::Exclusive {
-        return ResolvedNodeGrant {
-            cpus: split.universe.clone(),
-            cores: host_cpus,
-            timeout_s: spec.scaled_timeout_s,
-            kill_after_s: spec.kill_after_s,
-            fuzz_target_seconds: spec.fuzz_target_seconds,
-            expanded: false,
-            folded: false,
-            constrained_cpus,
-            memory_high,
-        };
+        return static_universe_grant(plan, spec, constrained_cpus, memory_high);
     }
 
     let remaining_set: BTreeSet<&str> = remaining_nodes.iter().copied().collect();
+    if let Some(fold_grant) = resolve_fold_grant(
+        plan,
+        split,
+        spec,
+        &remaining_set,
+        constrained_cpus,
+        memory_high,
+    ) {
+        return fold_grant;
+    }
+
+    resolve_lane_expansion_grant(
+        plan,
+        split,
+        spec,
+        &remaining_set,
+        perf_narrowed_cpus,
+        constrained_cpus,
+        memory_high,
+    )
+}
+
+fn static_universe_grant(
+    plan: &T3SchedulePlan,
+    spec: &T3NodeSpec,
+    constrained_cpus: Option<usize>,
+    memory_high: MemoryHighLimit,
+) -> ResolvedNodeGrant {
+    ResolvedNodeGrant {
+        cpus: plan.universe.clone(),
+        cores: plan.universe.len(),
+        timeout_s: spec.scaled_timeout_s,
+        kill_after_s: spec.kill_after_s,
+        fuzz_target_seconds: spec.fuzz_target_seconds,
+        expanded: false,
+        folded: false,
+        constrained_cpus,
+        memory_high,
+    }
+}
+
+fn resolve_fold_grant(
+    plan: &T3SchedulePlan,
+    split: &LaneSplit,
+    spec: &T3NodeSpec,
+    remaining_set: &BTreeSet<&str>,
+    constrained_cpus: Option<usize>,
+    memory_high: MemoryHighLimit,
+) -> Option<ResolvedNodeGrant> {
+    if !plan.fold_active {
+        return None;
+    }
+    if spec.name == "constrained-shuffled" && remaining_set.contains("fuzz-run") {
+        let fc = split
+            .fold_constrained
+            .clone()
+            .expect("invariant: fold_active sets fold_constrained");
+        return Some(ResolvedNodeGrant {
+            cores: fc.len(),
+            cpus: fc,
+            timeout_s: spec.scaled_timeout_s,
+            kill_after_s: spec.kill_after_s,
+            fuzz_target_seconds: None,
+            expanded: false,
+            folded: true,
+            constrained_cpus,
+            memory_high,
+        });
+    }
+    if spec.name == "fuzz-run" {
+        if remaining_set.contains("constrained-shuffled") {
+            let ff = split
+                .fold_fuzz
+                .clone()
+                .expect("invariant: fold_active sets fold_fuzz");
+            return Some(ResolvedNodeGrant {
+                cores: ff.len(),
+                cpus: ff,
+                timeout_s: spec.scaled_timeout_s,
+                kill_after_s: spec.kill_after_s,
+                fuzz_target_seconds: spec.fuzz_target_seconds,
+                expanded: false,
+                folded: true,
+                constrained_cpus: None,
+                memory_high,
+            });
+        }
+        return Some(ResolvedNodeGrant {
+            cpus: split.universe.clone(),
+            cores: split.universe.len(),
+            timeout_s: spec.base_timeout_s,
+            kill_after_s: spec.kill_after_s,
+            fuzz_target_seconds: plan.caller_fuzz_target_seconds,
+            expanded: true,
+            folded: false,
+            constrained_cpus: None,
+            memory_high,
+        });
+    }
+    None
+}
+
+fn resolve_lane_expansion_grant(
+    plan: &T3SchedulePlan,
+    split: &LaneSplit,
+    spec: &T3NodeSpec,
+    remaining_set: &BTreeSet<&str>,
+    perf_narrowed_cpus: Option<&CpuSet>,
+    constrained_cpus: Option<usize>,
+    memory_high: MemoryHighLimit,
+) -> ResolvedNodeGrant {
+    let host_cpus = split.universe.len();
     let lane_m_core_active = plan.nodes.iter().any(|n| {
         n.lane == Lane::M
             && n.name != "fuzz-run"
@@ -1385,58 +1405,6 @@ pub(crate) fn resolve_runtime_grant(
             && n.pre_skipped_reason.is_none()
             && remaining_set.contains(n.name.as_str())
     });
-
-    if plan.fold_active && spec.name == "constrained-shuffled" {
-        let fuzz_pending = remaining_set.contains("fuzz-run");
-        if fuzz_pending {
-            let fc = split
-                .fold_constrained
-                .clone()
-                .expect("invariant: fold_active sets fold_constrained");
-            return ResolvedNodeGrant {
-                cores: fc.len(),
-                cpus: fc,
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: None,
-                expanded: false,
-                folded: true,
-                constrained_cpus,
-                memory_high,
-            };
-        }
-    }
-
-    if plan.fold_active && spec.name == "fuzz-run" {
-        if remaining_set.contains("constrained-shuffled") {
-            let ff = split
-                .fold_fuzz
-                .clone()
-                .expect("invariant: fold_active sets fold_fuzz");
-            return ResolvedNodeGrant {
-                cores: ff.len(),
-                cpus: ff,
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: spec.fuzz_target_seconds,
-                expanded: false,
-                folded: true,
-                constrained_cpus: None,
-                memory_high,
-            };
-        }
-        return ResolvedNodeGrant {
-            cpus: split.universe.clone(),
-            cores: host_cpus,
-            timeout_s: spec.base_timeout_s,
-            kill_after_s: spec.kill_after_s,
-            fuzz_target_seconds: plan.caller_fuzz_target_seconds,
-            expanded: true,
-            folded: false,
-            constrained_cpus: None,
-            memory_high,
-        };
-    }
 
     match spec.lane {
         Lane::T => {
@@ -1485,11 +1453,11 @@ pub(crate) fn resolve_runtime_grant(
         Lane::M => {
             if !lane_t_active {
                 let expanded_timeout = if spec.scaled_timeout_s
-                    != scale_lane_m_timeout_seconds(spec.base_timeout_s, split.lane_m.len())
+                    == scale_lane_m_timeout_seconds(spec.base_timeout_s, split.lane_m.len())
                 {
-                    spec.scaled_timeout_s
-                } else {
                     scale_lane_m_timeout_seconds(spec.base_timeout_s, host_cpus)
+                } else {
+                    spec.scaled_timeout_s
                 };
                 return ResolvedNodeGrant {
                     cpus: split.universe.clone(),
@@ -1668,7 +1636,7 @@ impl PerfDowngradeState {
         if self.fired.swap(true, Ordering::SeqCst) {
             return;
         }
-        let to_cores = from_cores.min(PERF_TAIL_CORES).max(1);
+        let to_cores = from_cores.clamp(1, PERF_TAIL_CORES);
         self.target_cpu.store(to_cores, Ordering::SeqCst);
         if let Some(ref set) = narrowed {
             *self
@@ -2003,7 +1971,7 @@ fn populate_phase_env(
 
 /// Runs `plan` through [`schedule_dag_with_pool`] with `fail_fast = false`.
 pub(crate) fn execute_t3_plan<R: PhaseRunner + 'static, P: ResourceProbe + 'static>(
-    plan: T3SchedulePlan,
+    plan: &T3SchedulePlan,
     executor: Arc<T3ScheduledExecutor<R, P>>,
 ) -> Result<super::dag::DagSummary, FatalGateError> {
     let total_memory_gib = plan

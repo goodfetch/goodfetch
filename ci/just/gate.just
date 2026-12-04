@@ -267,16 +267,23 @@ _quick-record by head base form status:
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 
 # Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
-# / #4213, D1; spec #4371 / #4377, MR6): runs with `fail-fast = false`, fails
-# closed under 65 GB free disk or a held `quiet share` lock, resumes
-# deterministic phases via Level 1/2 sub-block cache & journal and stochastic/
-# metrology phases via same-commit-only `PhaseCheckpoint` (pass `--no-resume` or
-# `GOODFETCH_GATE_NO_RESUME=1` to bypass all resume), restores
-# `target/t3-junit/` for `junit-scan`/`triage-from-junit`, and resets
-# `N/10 merges since last green T3` on green. `--mode quiet-window` (default)
-# covers all suites plus `counts --deep`, `xtask perf`, and isolated
-# `Daemon soak`; `--mode disjoint-cores` reserves 16 cores / 64 GiB RAM via
-# `cgroup v2` for functional suites and 32-target fuzzing.
+# / #4213, D1; spec #4371 / #4377, MR6; W2-D / PR-E): runs with
+# `fail-fast = false`, fails closed under 65 GB free disk or a held `quiet
+# share` lock, resumes deterministic phases via Level 1/2 sub-block cache &
+# journal and stochastic/metrology phases via same-commit-only
+# `PhaseCheckpoint` (pass `--no-resume` or `GOODFETCH_GATE_NO_RESUME=1` to
+# bypass all resume), restores `target/t3-junit/` for
+# `junit-scan`/`triage-from-junit`, and resets `N/10 merges since last green
+# T3` on green. `--mode quiet-window` (default) covers all suites plus
+# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
+# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
+# suites and 32-target fuzzing. `--schedule serial|lanes|lanes-fold` (default
+# `serial` until 3x3 A/A parity passes; `--serial` alias) selects strict serial
+# order, two disjoint-`cpuset` Linux sibling scopes (`lanes`), or `lanes` plus
+# `PR-E` folding `fuzz-run` on `8..C-1` beside `constrained-shuffled` on `0-7`
+# (`lanes-fold`, scaling `GOODFETCH_FUZZ_TARGET_SECONDS` by
+# `ceil(base * C / (C - 8))` when `C >= 16`); pass `--print-plan` to inspect
+# the resolved deterministic schedule without running phases.
 t3-run *args:
     ci/t3-run.sh {{ args }}
 

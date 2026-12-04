@@ -57,17 +57,28 @@ case "$mode" in
 esac
 
 # The image has Node and the browsers, not pnpm: install the version the
-# repository pins, then the locked packages, from the cache folder's store
-# when the cache-warming job filled it. The container lives for the job, so
-# the later modes use them.
-export npm_config_store_dir=/var/tmp/pnpm-store
+# repository pins once into the persistent `/var/tmp/pnpm-store` volume, then
+# install the locked packages using pnpm 12's `pnpm_config_store_dir` /
+# `--store-dir` (from `/cache/pnpm-store` when the cache-warming job filled
+# it). Both the cached pnpm CLI and store persist across container runs.
+export pnpm_config_store_dir=/var/tmp/pnpm-store
+export npm_config_store_dir="$pnpm_config_store_dir"
+pnpm_version=$(node -p 'require("./package.json").packageManager.split("@")[1]')
+pnpm_cli_dir="$pnpm_config_store_dir/.pnpm-cli/$pnpm_version"
+export PATH="$pnpm_cli_dir/bin:$PATH"
 if [[ "$mode" == install ]]; then
   set -e
-  mkdir -p "$npm_config_store_dir"
-  if [[ -d /cache/pnpm-store ]]; then cp -a /cache/pnpm-store/. "$npm_config_store_dir/"; fi
-  pnpm_version=$(node -p 'require("./package.json").packageManager.split("@")[1]')
-  npm install --global --silent "pnpm@$pnpm_version"
-  pnpm install --frozen-lockfile
+  mkdir -p "$pnpm_config_store_dir"
+  if [[ -d /cache/pnpm-store ]]; then cp -a /cache/pnpm-store/. "$pnpm_config_store_dir/"; fi
+  if [[ ! -x "$pnpm_cli_dir/bin/pnpm" ]]; then
+    mkdir -p "$(dirname "$pnpm_cli_dir")"
+    pnpm_cli_tmp="${pnpm_cli_dir}.tmp.$$"
+    rm -rf "$pnpm_cli_tmp"
+    npm install --global --prefix "$pnpm_cli_tmp" --silent "pnpm@$pnpm_version"
+    rm -rf "$pnpm_cli_dir"
+    mv "$pnpm_cli_tmp" "$pnpm_cli_dir"
+  fi
+  pnpm install --frozen-lockfile --store-dir "$pnpm_config_store_dir"
   exit 0
 fi
 

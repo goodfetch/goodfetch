@@ -145,77 +145,89 @@ struct ReadRecordsResponse {
     records: Vec<DatasetRecord>,
 }
 
+/// Lazily populated handles to the host engine, grouped under one lock so
+/// first-call initialization updates them together without holding strong
+/// `EngineContext` or `Runs` references.
+#[derive(Default)]
+struct HostHandles {
+    /// Tracked blocking threads handle from the engine's task owner (no strong
+    /// `EngineContext` or `Runs` reference, so no shutdown `Arc` cycle).
+    blocking: Option<BlockingThreads>,
+    /// Path to this engine's per-major `partitioned-crawls.sqlite` (populated
+    /// lazily from `EngineContext::home()` on first call).
+    store_path: Option<PathBuf>,
+    /// Weak handle to the engine's `GroupPeer` (never strong, avoiding any
+    /// `EngineContext <-> State` shutdown `Arc` cycle).
+    peer_weak: Option<Weak<dyn GroupPeer>>,
+    /// Local Run index handle for moving Wall allowance refetch stops
+    /// (ADR 0052 and 0054; holds no `EngineContext`).
+    run_index: Option<RunIndex>,
+}
+
+/// Logically coupled in-memory Partitioned crawl and local Partition metadata,
+/// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
+/// queries observe a single consistent snapshot without nested locks.
+#[derive(Default)]
+struct CrawlRegistry {
+    /// Known Partitioned crawls keyed by Partitioned crawl ID.
+    known: BTreeMap<RunId, PartitionedCrawlRecord>,
+    /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
+    by_partition_run: BTreeMap<RunId, (RunId, u32)>,
+    /// Pending Partition start preparations keyed by Partition Run ID.
+    prepared: BTreeMap<RunId, PreparedPartition>,
+    /// Local Partition run folders keyed by Partition Run ID (for read-only
+    /// Dataset reads after a Partition finishes).
+    run_folders: BTreeMap<RunId, PathBuf>,
+    /// Domain-key settings cached per Partition Run ID so resume preserves them.
+    domain_keys: BTreeMap<RunId, Arc<DomainKeys>>,
+    /// Shared live `PartitionMap` handles per Partitioned crawl ID so
+    /// membership changes atomically update every live router and forwarder.
+    live_maps: BTreeMap<RunId, Arc<RwLock<Arc<PartitionMap>>>>,
+    /// Start parameters cached on the Lead Daemon so a newly added Group
+    /// member can start a new Partition for any running Partitioned crawl.
+    start_params: BTreeMap<RunId, CrawlStartParams>,
+    /// Known domain keys seen/seeded for each Partitioned crawl (used when a
+    /// Group member joins to hold incoming moving domains on the new Partition).
+    known_domains: BTreeMap<RunId, BTreeSet<String>>,
+    /// `(target_run_id, domain_key, map_epoch)` triples already activated by
+    /// `ActivateDomainHandler` so retried/fallback activations stay idempotent
+    /// and never emit duplicate `admit_domain` transitions (ADR 0054).
+    activated_domains: BTreeSet<(RunId, String, u64)>,
+}
+
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
 /// Holds NO strong `EngineContext` or `Runs` handles so shutdown never forms an
 /// `Arc` cycle.
 struct State {
     runtime: CrawlRuntime,
-    /// Known Partitioned crawls keyed by Partitioned crawl ID.
-    known: RwLock<BTreeMap<RunId, PartitionedCrawlRecord>>,
-    /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
-    by_partition_run: RwLock<BTreeMap<RunId, (RunId, u32)>>,
-    /// Pending Partition start preparations keyed by Partition Run ID.
-    prepared: Mutex<BTreeMap<RunId, PreparedPartition>>,
-    /// Local Partition run folders keyed by Partition Run ID (for read-only
-    /// Dataset reads after a Partition finishes).
-    run_folders: Mutex<BTreeMap<RunId, PathBuf>>,
-    /// Domain-key settings cached per Partition Run ID so resume preserves them.
-    domain_keys: Mutex<BTreeMap<RunId, Arc<DomainKeys>>>,
-    /// Tracked blocking threads handle from the engine's task owner (no strong
-    /// `EngineContext` or `Runs` reference, so no shutdown `Arc` cycle).
-    blocking: Mutex<Option<BlockingThreads>>,
-    /// Path to this engine's per-major `partitioned-crawls.sqlite` (populated
-    /// lazily from `EngineContext::home()` on first call).
-    store_path: Mutex<Option<PathBuf>>,
-    /// Whether `known` has been hydrated from `partitioned-crawls.sqlite` once.
+    /// Lazily populated engine handles (`blocking`, `store_path`, `peer_weak`,
+    /// `run_index`).
+    host: Mutex<HostHandles>,
+    /// Serializes one-time startup hydration from `partitioned-crawls.sqlite`
+    /// without holding `registry` during SQLite I/O.
     hydrated: Mutex<bool>,
-    /// Shared live `PartitionMap` handles per Partitioned crawl ID so
-    /// membership changes atomically update every live router and forwarder.
-    live_maps: RwLock<BTreeMap<RunId, Arc<RwLock<Arc<PartitionMap>>>>>,
-    /// Start parameters cached on the Lead Daemon so a newly added Group
-    /// member can start a new Partition for any running Partitioned crawl.
-    start_params: RwLock<BTreeMap<RunId, CrawlStartParams>>,
-    /// Known domain keys seen/seeded for each Partitioned crawl (used when a
-    /// Group member joins to hold incoming moving domains on the new Partition).
-    known_domains: RwLock<BTreeMap<RunId, BTreeSet<String>>>,
-    /// Weak handle to the engine's `GroupPeer` (never strong, avoiding any
-    /// `EngineContext <-> State` shutdown `Arc` cycle).
-    peer_weak: Mutex<Option<Weak<dyn GroupPeer>>>,
-    /// Local Run index handle for moving Wall allowance refetch stops
-    /// (ADR 0052 and 0054; holds no `EngineContext`).
-    run_index: Mutex<Option<RunIndex>>,
-    /// `(target_run_id, domain_key, map_epoch)` triples already activated by
-    /// `ActivateDomainHandler` so retried/fallback activations stay idempotent
-    /// and never emit duplicate `admit_domain` transitions (ADR 0054).
-    activated_domains: Mutex<BTreeSet<(RunId, String, u64)>>,
+    /// In-memory Partitioned crawl records, live map handles, preparations,
+    /// run folders, domain keys, and activated domains.
+    registry: RwLock<CrawlRegistry>,
 }
 
 impl State {
     fn new(runtime: CrawlRuntime) -> Self {
         Self {
             runtime,
-            known: RwLock::new(BTreeMap::new()),
-            by_partition_run: RwLock::new(BTreeMap::new()),
-            prepared: Mutex::new(BTreeMap::new()),
-            run_folders: Mutex::new(BTreeMap::new()),
-            domain_keys: Mutex::new(BTreeMap::new()),
-            blocking: Mutex::new(None),
-            store_path: Mutex::new(None),
+            host: Mutex::new(HostHandles::default()),
             hydrated: Mutex::new(false),
-            live_maps: RwLock::new(BTreeMap::new()),
-            start_params: RwLock::new(BTreeMap::new()),
-            known_domains: RwLock::new(BTreeMap::new()),
-            peer_weak: Mutex::new(None),
-            run_index: Mutex::new(None),
-            activated_domains: Mutex::new(BTreeSet::new()),
+            registry: RwLock::new(CrawlRegistry::default()),
         }
     }
 
     fn record_activated(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
-        self.activated_domains
-            .lock()
-            .insert((run_id.clone(), domain_key.to_owned(), map_epoch))
+        self.registry.write().activated_domains.insert((
+            run_id.clone(),
+            domain_key.to_owned(),
+            map_epoch,
+        ))
     }
 
     fn live_map_handle(
@@ -223,16 +235,94 @@ impl State {
         crawl_id: &RunId,
         initial: PartitionMap,
     ) -> Arc<RwLock<Arc<PartitionMap>>> {
-        let mut guard = self.live_maps.write();
+        let mut registry = self.registry.write();
         Arc::clone(
-            guard
+            registry
+                .live_maps
                 .entry(crawl_id.clone())
                 .or_insert_with(|| Arc::new(RwLock::new(Arc::new(initial)))),
         )
     }
 
-    fn update_live_map(&self, crawl_id: &RunId, new_map: PartitionMap) {
-        if let Some(handle) = self.live_maps.read().get(crawl_id).cloned() {
+    fn record_domains(&self, crawl_id: &RunId, domains: impl IntoIterator<Item = String>) {
+        self.registry
+            .write()
+            .known_domains
+            .entry(crawl_id.clone())
+            .or_default()
+            .extend(domains);
+    }
+
+    fn known_domains_of(&self, crawl_id: &RunId) -> Vec<String> {
+        let (mut set, folders) = {
+            let registry = self.registry.read();
+            let set: BTreeSet<String> = registry
+                .known_domains
+                .get(crawl_id)
+                .cloned()
+                .unwrap_or_default();
+            let folders: Vec<PathBuf> = registry
+                .known
+                .get(crawl_id)
+                .map(|record| {
+                    record
+                        .map
+                        .slots
+                        .iter()
+                        .filter_map(|slot| registry.run_folders.get(&slot.run_id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (set, folders)
+        };
+        for folder in folders {
+            set.extend(distinct_domains_in_run_file(&folder.join("run.sqlite")));
+        }
+        set.into_iter().collect()
+    }
+
+    fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
+        self.host.lock().peer_weak.as_ref().and_then(Weak::upgrade)
+    }
+
+    fn run_index(&self) -> Option<RunIndex> {
+        self.host.lock().run_index.clone()
+    }
+
+    fn cache_record(&self, record: PartitionedCrawlRecord) {
+        let new_map = record.map.clone();
+        let live_map = {
+            let mut registry = self.registry.write();
+            let live_map = registry.live_maps.get(&record.crawl_id).cloned();
+            if let Some(params) = &record.start_params {
+                registry
+                    .start_params
+                    .insert(record.crawl_id.clone(), params.clone());
+            }
+            if !record.known_domains.is_empty() {
+                registry
+                    .known_domains
+                    .entry(record.crawl_id.clone())
+                    .or_default()
+                    .extend(record.known_domains.iter().cloned());
+            }
+            let dk = (!record.domain_keys.is_empty())
+                .then(|| Arc::new(DomainKeys::new(record.domain_keys.clone())));
+            for slot in &record.map.slots {
+                registry.by_partition_run.insert(
+                    slot.run_id.clone(),
+                    (record.crawl_id.clone(), slot.partition),
+                );
+                if let Some(ref dk) = dk {
+                    registry
+                        .domain_keys
+                        .insert(slot.run_id.clone(), Arc::clone(dk));
+                }
+            }
+            registry.known.insert(record.crawl_id.clone(), record);
+            live_map
+        };
+        if let Some(handle) = live_map {
             let mut slot = handle.write();
             if new_map.map_epoch >= slot.map_epoch {
                 *slot = Arc::new(new_map);
@@ -240,97 +330,38 @@ impl State {
         }
     }
 
-    fn record_domains(&self, crawl_id: &RunId, domains: impl IntoIterator<Item = String>) {
-        let mut guard = self.known_domains.write();
-        guard.entry(crawl_id.clone()).or_default().extend(domains);
-    }
-
-    fn known_domains_of(&self, crawl_id: &RunId) -> Vec<String> {
-        let mut set: BTreeSet<String> = self
-            .known_domains
-            .read()
-            .get(crawl_id)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(record) = self.get_known(crawl_id) {
-            let folders = self.run_folders.lock().clone();
-            for slot in &record.map.slots {
-                if let Some(folder) = folders.get(&slot.run_id) {
-                    set.extend(distinct_domains_in_run_file(&folder.join("run.sqlite")));
-                }
-            }
-        }
-        set.into_iter().collect()
-    }
-
-    fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.peer_weak.lock().as_ref().and_then(Weak::upgrade)
-    }
-
-    fn run_index(&self) -> Option<RunIndex> {
-        self.run_index.lock().clone()
-    }
-
-    fn cache_record(&self, record: PartitionedCrawlRecord) {
-        self.update_live_map(&record.crawl_id, record.map.clone());
-        if let Some(params) = &record.start_params {
-            self.set_start_params(record.crawl_id.clone(), params.clone());
-        }
-        if !record.known_domains.is_empty() {
-            self.record_domains(&record.crawl_id, record.known_domains.iter().cloned());
-        }
-        let dk = (!record.domain_keys.is_empty())
-            .then(|| Arc::new(DomainKeys::new(record.domain_keys.clone())));
-        let mut by_part = self.by_partition_run.write();
-        for slot in &record.map.slots {
-            by_part.insert(
-                slot.run_id.clone(),
-                (record.crawl_id.clone(), slot.partition),
-            );
-            if let Some(ref dk) = dk {
-                self.set_domain_keys(slot.run_id.clone(), Arc::clone(dk));
-            }
-        }
-        drop(by_part);
-        self.known.write().insert(record.crawl_id.clone(), record);
-    }
-
-    fn remember_store_path(&self, context: &CallContext) {
-        let mut slot = self.store_path.lock();
-        if slot.is_none() {
+    fn remember_store_path(&self, context: &CallContext) -> Option<PathBuf> {
+        let mut host = self.host.lock();
+        if host.store_path.is_none() {
             let path = context
                 .engine()
                 .home()
                 .per_major(&context.identity().product_version)
                 .join(STORE.file());
-            *slot = Some(path);
+            host.store_path = Some(path);
         }
-        drop(slot);
-        let mut blocking = self.blocking.lock();
-        if blocking.is_none() {
-            *blocking = Some(context.engine().task_starter().blocking_threads());
+        if host.blocking.is_none() {
+            host.blocking = Some(context.engine().task_starter().blocking_threads());
         }
-        drop(blocking);
         if let Some(peer) = context.engine().group_peer() {
-            *self.peer_weak.lock() = Some(Arc::downgrade(&peer));
+            host.peer_weak = Some(Arc::downgrade(&peer));
         }
-        let mut ri = self.run_index.lock();
-        if ri.is_none() {
-            *ri = Some(context.engine().run_index().clone());
+        if host.run_index.is_none() {
+            host.run_index = Some(context.engine().run_index().clone());
         }
+        host.store_path.clone()
     }
 
     /// Ensures `known` is hydrated from the local `partitioned-crawls.sqlite`
     /// after a Daemon restart so guards see persisted Partitioned crawl IDs
     /// synchronously.
     fn hydrate_if_needed(&self, context: &CallContext) {
-        self.remember_store_path(context);
+        let path = self.remember_store_path(context);
         let mut hydrated = self.hydrated.lock();
         if *hydrated {
             return;
         }
         *hydrated = true;
-        let path = self.store_path.lock().clone();
         let Some(path) = path else {
             return;
         };
@@ -354,20 +385,21 @@ impl State {
     }
 
     fn get_known(&self, crawl_id: &RunId) -> Option<PartitionedCrawlRecord> {
-        self.known.read().get(crawl_id).cloned()
+        self.registry.read().known.get(crawl_id).cloned()
     }
 
     fn partition_of(&self, partition_run_id: &RunId) -> Option<(PartitionedCrawlRecord, u32)> {
-        let (crawl_id, idx) = self
-            .by_partition_run
-            .read()
-            .get(partition_run_id)
-            .cloned()?;
-        self.get_known(&crawl_id).map(|record| (record, idx))
+        let registry = self.registry.read();
+        let (crawl_id, idx) = registry.by_partition_run.get(partition_run_id)?;
+        registry
+            .known
+            .get(crawl_id)
+            .cloned()
+            .map(|record| (record, *idx))
     }
 
     fn persist_local_sqlite(&self, record: &PartitionedCrawlRecord) {
-        let path = self.store_path.lock().clone();
+        let path = self.host.lock().store_path.clone();
         let Some(path) = path else {
             return;
         };
@@ -517,13 +549,14 @@ impl State {
     }
 
     fn insert_prepared(&self, prepared: PreparedPartition) {
-        self.prepared
-            .lock()
+        self.registry
+            .write()
+            .prepared
             .insert(prepared.run_id.clone(), prepared);
     }
 
     fn take_prepared(&self, run_id: &RunId) -> Option<PreparedPartition> {
-        self.prepared.lock().remove(run_id)
+        self.registry.write().prepared.remove(run_id)
     }
 
     fn domain_keys_for(
@@ -549,37 +582,42 @@ impl State {
             self.set_domain_keys(run_id.clone(), Arc::clone(&resolved));
             return resolved;
         }
-        self.domain_keys
-            .lock()
+        self.registry
+            .read()
+            .domain_keys
             .get(run_id)
             .cloned()
             .unwrap_or_else(|| Arc::new(DomainKeys::default()))
     }
 
     fn set_domain_keys(&self, run_id: RunId, domain_keys: Arc<DomainKeys>) {
-        self.domain_keys.lock().insert(run_id, domain_keys);
+        self.registry
+            .write()
+            .domain_keys
+            .insert(run_id, domain_keys);
     }
 
     fn ensure_run_folder(&self, run_id: RunId, fallback_folder: PathBuf) {
-        self.run_folders
-            .lock()
+        self.registry
+            .write()
+            .run_folders
             .entry(run_id)
             .or_insert(fallback_folder);
     }
 
     fn set_run_folder(&self, run_id: RunId, folder: PathBuf) {
-        self.run_folders.lock().insert(run_id, folder);
+        self.registry.write().run_folders.insert(run_id, folder);
     }
 
     fn run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
-        self.run_folders.lock().get(run_id).cloned()
+        self.registry.read().run_folders.get(run_id).cloned()
     }
 
     async fn run_blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
-        let blocking = self.blocking.lock().clone();
+        let blocking = self.host.lock().blocking.clone();
         match blocking {
             Some(threads) => threads.run(work).await,
             None => work(),
@@ -587,15 +625,16 @@ impl State {
     }
 
     fn all_known_crawls(&self) -> Vec<PartitionedCrawlRecord> {
-        self.known.read().values().cloned().collect()
+        self.registry.read().known.values().cloned().collect()
     }
 
     fn local_partitions_for_member(&self, member: &str) -> Vec<(RunId, RunId, u32)> {
-        self.by_partition_run
-            .read()
+        let registry = self.registry.read();
+        registry
+            .by_partition_run
             .iter()
             .filter_map(|(part_run_id, (crawl_id, part_idx))| {
-                let record = self.get_known(crawl_id)?;
+                let record = registry.known.get(crawl_id)?;
                 let slot = record.map.slot(*part_idx)?;
                 (slot.member == member).then(|| (crawl_id.clone(), part_run_id.clone(), *part_idx))
             })
@@ -603,11 +642,11 @@ impl State {
     }
 
     fn get_start_params(&self, crawl_id: &RunId) -> Option<CrawlStartParams> {
-        self.start_params.read().get(crawl_id).cloned()
+        self.registry.read().start_params.get(crawl_id).cloned()
     }
 
     fn set_start_params(&self, crawl_id: RunId, params: CrawlStartParams) {
-        self.start_params.write().insert(crawl_id, params);
+        self.registry.write().start_params.insert(crawl_id, params);
     }
 }
 
@@ -2664,6 +2703,80 @@ fn collect_initial_seed_domains(
     initial_domains
 }
 
+/// Polls a batch of futures concurrently in slot order without bare
+/// `tokio::spawn`, returning their outputs in the original order.
+async fn join_all_slots<F>(futures: Vec<F>) -> Vec<F::Output>
+where
+    F: Future + Unpin,
+{
+    let mut pending: Vec<Option<F>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<F::Output>> = (0..pending.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot_fut.as_mut() {
+                match Pin::new(fut).poll(cx) {
+                    std::task::Poll::Ready(res) => {
+                        *slot_res = Some(res);
+                        *slot_fut = None;
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|res| res.expect("invariant: every joined future completed"))
+        .collect()
+}
+
+/// Polls a batch of fallible futures concurrently in slot order without bare
+/// `tokio::spawn`, short-circuiting on the first error and dropping any
+/// remaining pending futures.
+async fn try_join_all_slots<T, E, F>(futures: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>> + Unpin,
+{
+    let mut pending: Vec<Option<F>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
+    let outcome = std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot_fut, slot_res) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot_fut.as_mut() {
+                match Pin::new(fut).poll(cx) {
+                    std::task::Poll::Ready(Ok(val)) => {
+                        *slot_res = Some(val);
+                        *slot_fut = None;
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    drop(pending);
+    outcome?;
+    Ok(results
+        .into_iter()
+        .map(|res| res.expect("invariant: every joined future succeeded"))
+        .collect())
+}
+
 async fn register_partitioned_record(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
@@ -2679,18 +2792,22 @@ async fn register_partitioned_record(
     let _ = peer
         .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
         .await?;
-    for slot in &record.map.slots {
-        if slot.member != peer.member_name() {
-            let _ = peer
-                .call_member_extension(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    PEER_REGISTER.to_owned(),
-                    record_json.clone(),
-                )
-                .await;
-        }
-    }
+    let local_member = peer.member_name();
+    let pending: Vec<_> = record
+        .map
+        .slots
+        .iter()
+        .filter(|slot| slot.member != local_member)
+        .map(|slot| {
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_REGISTER.to_owned(),
+                record_json.clone(),
+            )
+        })
+        .collect();
+    let _ = join_all_slots(pending).await;
     Ok(())
 }
 
@@ -2731,51 +2848,106 @@ async fn launch_partitions(
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let code_free = params.extraction.is_some() || params.declaration.is_some();
-    let mut started_partitions = Vec::with_capacity(map.slots.len());
-    for slot in &map.slots {
-        let initial_seeds = seeds_by_partition
-            .remove(&slot.partition)
-            .unwrap_or_default();
-        let prepared = PreparedPartition {
-            crawl_id: crawl_id.clone(),
-            partition: slot.partition,
-            run_id: slot.run_id.clone(),
-            map: map.clone(),
-            initial_seeds,
-            initial_held_domains: Vec::new(),
-        };
-        peer.call_member_extension(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            PEER_PREPARE_MEMBER.to_owned(),
-            serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes"),
-        )
-        .await?;
+    // Phase 1: prepare every Partition member concurrently before starting any
+    // Partition so an early-starting Partition cannot exhaust a tight
+    // `partitioned_crawl` Limit while another member is still being prepared.
+    let prepare_pending: Vec<_> = map
+        .slots
+        .iter()
+        .map(|slot| {
+            let initial_seeds = seeds_by_partition
+                .remove(&slot.partition)
+                .unwrap_or_default();
+            let prepared = PreparedPartition {
+                crawl_id: crawl_id.clone(),
+                partition: slot.partition,
+                run_id: slot.run_id.clone(),
+                map: map.clone(),
+                initial_seeds,
+                initial_held_domains: Vec::new(),
+            };
+            let payload =
+                serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_PREPARE_MEMBER.to_owned(),
+                payload,
+            )
+        })
+        .collect();
+    let _ = try_join_all_slots(prepare_pending).await?;
 
-        let mut member_params = params.clone();
-        member_params.run_id = Some(slot.run_id.as_str().to_owned());
-        member_params.partitions = None;
-        member_params.group_member = None;
-        member_params.limits.clear();
-        if code_free {
-            member_params.detached = true;
-        }
-        let rpc_params =
-            serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
-        let _ = peer
-            .call_member_rpc(
+    // Phase 2: start all prepared Partitions concurrently without bare
+    // `tokio::spawn` so every Partition enters `open_crawl_run` together.
+    let pending: Vec<_> = map
+        .slots
+        .iter()
+        .map(|slot| {
+            let mut member_params = params.clone();
+            member_params.run_id = Some(slot.run_id.as_str().to_owned());
+            member_params.partitions = None;
+            member_params.group_member = None;
+            member_params.limits.clear();
+            if code_free {
+                member_params.detached = true;
+            }
+            let rpc_params =
+                serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
+            peer.call_member_rpc(
                 slot.member.clone(),
                 slot.peer_address.clone(),
                 CRAWL_START.name.to_owned(),
                 rpc_params,
             )
-            .await?;
+        })
+        .collect();
+    let results = join_all_slots(pending).await;
 
-        started_partitions.push(StartedPartition {
-            partition: slot.partition,
-            run_id: slot.run_id.clone(),
-            member: slot.member.clone(),
-        });
+    collect_launched_partitions(peer, &map.slots, results).await
+}
+
+async fn collect_launched_partitions(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[PartitionSlot],
+    results: Vec<Result<Value, CallError>>,
+) -> Result<Vec<StartedPartition>, CallError> {
+    let mut started_partitions = Vec::with_capacity(slots.len());
+    let mut succeeded_slots = Vec::with_capacity(slots.len());
+    let mut first_error = None;
+    for (res, slot) in results.into_iter().zip(slots) {
+        match res {
+            Ok(_) => {
+                succeeded_slots.push(slot);
+                started_partitions.push(StartedPartition {
+                    partition: slot.partition,
+                    run_id: slot.run_id.clone(),
+                    member: slot.member.clone(),
+                });
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        for slot in succeeded_slots {
+            let _ = peer
+                .call_member_rpc(
+                    slot.member.clone(),
+                    slot.peer_address.clone(),
+                    RUN_ABORT.name.to_owned(),
+                    serde_json::to_value(&RunAbortParams {
+                        run_id: slot.run_id.clone(),
+                        forwarded: false,
+                    })
+                    .expect("invariant: RunAbortParams encodes"),
+                )
+                .await;
+        }
+        return Err(error);
     }
     Ok(started_partitions)
 }
@@ -2815,7 +2987,7 @@ async fn handle_report(
             break;
         }
         tokio::select! {
-            () = context.cancellation().cancelled() => {
+            () = context.cancelled() => {
                 return Err(CallError::protocol(
                     ProtocolFailure::InternalError,
                     "call cancelled while waiting for Partitioned crawl to end",
@@ -3354,4 +3526,39 @@ fn generate_crawl_id(now: SystemTime) -> RunId {
     let value = u64::from_le_bytes(bytes);
     RunId::parse(&format!("pc-{value:016x}"))
         .expect("invariant: valid generated Partitioned crawl ID")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, pending, ready};
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use super::try_join_all_slots;
+
+    type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
+
+    #[test]
+    fn try_join_all_slots_short_circuits_on_first_error() {
+        let token = Arc::new(());
+        let held = Arc::clone(&token);
+        let futures: Vec<SlotFuture> = vec![
+            Box::pin(async move {
+                pending::<()>().await;
+                drop(held);
+                Ok(0)
+            }),
+            Box::pin(ready(Err("slot-1 failed"))),
+        ];
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = pin!(try_join_all_slots(futures)).poll(&mut cx);
+        assert_eq!(poll, Poll::Ready(Err("slot-1 failed")));
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "pending sibling future must be dropped on short-circuit"
+        );
+    }
 }

@@ -10,7 +10,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -266,22 +266,55 @@ impl McpStdioJourneyClient {
         Ok(())
     }
 
-    fn write_line(&self, payload: &Value) -> Result<(), JourneySurfaceError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test helper's wall-clock limit on draining a child's stdout, outside any async worker (ADR 0062)"
+    )]
+    fn write_line(&mut self, payload: &Value) -> Result<(), JourneySurfaceError> {
         let mut line = serde_json::to_string(payload)
             .map_err(|err| JourneySurfaceError::Protocol(format!("serialize JSON-RPC: {err}")))?;
         line.push('\n');
-        let mut child = self.process.child();
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| JourneySurfaceError::Protocol("MCP stdio stdin closed".to_owned()))?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|err| JourneySurfaceError::Protocol(format!("write MCP stdio: {err}")))
+        let write_result = {
+            let mut child = self.process.child();
+            let stdin = child.stdin.as_mut().ok_or_else(|| {
+                JourneySurfaceError::Protocol("MCP stdio stdin closed".to_owned())
+            })?;
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+        };
+        if let Err(err) = write_result {
+            // If the child wrote stray stdout and exited before reading stdin,
+            // drain stdout first so the StrictStdout violation surfaces instead
+            // of a racing EPIPE write error, bounded so a chatty child that
+            // closes stdin without exiting cannot hang forever.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || self
+                        .stdout
+                        .is_quiet_for(remaining.min(Duration::from_secs(1)))
+                {
+                    break;
+                }
+                if self
+                    .stdout
+                    .try_next()
+                    .map_err(|strict| JourneySurfaceError::StrictStdout(strict.to_string()))?
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            return Err(JourneySurfaceError::Protocol(format!(
+                "write MCP stdio: {err}"
+            )));
+        }
+        Ok(())
     }
 
-    fn notify(&self, method: &str, params: Option<Value>) -> Result<(), JourneySurfaceError> {
+    fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), JourneySurfaceError> {
         let payload = match params {
             Some(p) => json!({ "jsonrpc": "2.0", "method": method, "params": p }),
             None => json!({ "jsonrpc": "2.0", "method": method }),

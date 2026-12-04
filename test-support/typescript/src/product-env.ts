@@ -59,6 +59,47 @@ export function projectScript(
   return pathToFileURL(file).href;
 }
 
+/** Minimal WARC header bytes written to a temp replay file and sent as Base64. */
+export const REPLAY_WARC = "WARC/1.1\r\n";
+
+const REPLAY_WARC_BASE64 = "V0FSQy8xLjENCg==";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The corpus's script `script` with `steps[2].expect.params.recording.path`
+ * set to `replayPath` and `recording_bytes` set to the Base64 of `REPLAY_WARC`,
+ * written in the test's folder: a script `scriptedEngineEnv` and
+ * `startScriptedDaemon` take, by its file URL.
+ */
+export function replayWarcScript(
+  description: TestEnvDescription,
+  script: string,
+  replayPath: string,
+): string {
+  const parsed: unknown = JSON.parse(readFileSync(corpusScript(script), "utf8"));
+  if (!isRecord(parsed) || !Array.isArray(parsed.steps)) {
+    throw new Error(`unexpected script structure in ${script}`);
+  }
+  const step: unknown = parsed.steps[2];
+  if (
+    !isRecord(step) ||
+    !isRecord(step.expect) ||
+    !isRecord(step.expect.params) ||
+    !isRecord(step.expect.params.recording)
+  ) {
+    throw new Error(`expected replay recording at steps[2] in ${script}`);
+  }
+  step.expect.params.recording.path = replayPath;
+  step.expect.params.recording_bytes = REPLAY_WARC_BASE64;
+  const file = join(description.folder, "recording-scripts", script);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(parsed));
+  return pathToFileURL(file).href;
+}
+
 /**
  * The environment map under which an SDK of `product` starts
  * `goodfetch-scripted-engine` as its Attached engine, playing the corpus's

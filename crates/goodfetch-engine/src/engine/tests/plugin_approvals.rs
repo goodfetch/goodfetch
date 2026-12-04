@@ -104,7 +104,7 @@ fn approvals(env: &TestEnv) -> Vec<Value> {
 /// digest and approves each permission on its own, the entry's own
 /// settings kept, and the Audit log records the approval.
 ///
-/// Covers: story:7-16, story:7-17, story:7-18, story:7-20
+/// Covers: story:7-16, story:7-17, story:7-18, story:7-20, operation:plugin.add
 #[test]
 fn an_approval_is_written_in_the_operator_policy_and_audited() {
     let env = TestEnv::new();

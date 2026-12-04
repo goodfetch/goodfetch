@@ -6,6 +6,8 @@
 //! and an attribute's legacy reference without its `;` left as written
 //! before `=` or a letter or digit.
 
+use std::borrow::Cow;
+
 use html5ever::data::{C1_REPLACEMENTS, NAMED_ENTITIES};
 
 /// Where a raw value stands, which changes how it decodes.
@@ -19,31 +21,55 @@ pub(crate) enum Place {
 
 /// `raw`, as written in `place`, decoded.
 pub(crate) fn decode(raw: &str, place: Place) -> String {
-    // The input stream's own preprocessing: CR LF and a lone CR become LF.
-    let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut decoded = String::with_capacity(raw.len());
-    let mut rest = raw.as_str();
-    while let Some(at) = rest.find('&') {
-        decoded.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let (read, used) = if let Some(number) = after.strip_prefix('#') {
-            numeric(number).map_or((None, 0), |(character, used)| (Some(character), used + 1))
-        } else {
-            named(after, place)
-        };
-        if let Some(characters) = read {
-            decoded.push_str(&characters);
-            rest = &after[used..];
-        } else {
-            decoded.push('&');
-            rest = after;
-        }
+    decode_cow(raw, place).into_owned()
+}
+
+/// `raw`, as written in `place`, decoded without allocating when `raw` holds no
+/// carriage return, ampersand or NUL.
+pub(crate) fn decode_cow(raw: &str, place: Place) -> Cow<'_, str> {
+    let has_cr = raw.contains('\r');
+    let has_amp = raw.contains('&');
+    let has_nul = raw.contains('\0');
+    if !has_cr && !has_amp && !has_nul {
+        return Cow::Borrowed(raw);
     }
-    decoded.push_str(rest);
+    // The input stream's own preprocessing: CR LF and a lone CR become LF.
+    let normalized: Cow<'_, str> = if has_cr {
+        Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let decoded: Cow<'_, str> = if has_amp {
+        let mut out = String::with_capacity(normalized.len());
+        let mut rest = normalized.as_ref();
+        while let Some(at) = rest.find('&') {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 1..];
+            let (read, used) = if let Some(number) = after.strip_prefix('#') {
+                numeric(number).map_or((None, 0), |(character, used)| (Some(character), used + 1))
+            } else {
+                named(after, place)
+            };
+            if let Some(characters) = read {
+                out.push_str(&characters);
+                rest = &after[used..];
+            } else {
+                out.push('&');
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        Cow::Owned(out)
+    } else {
+        normalized
+    };
+    if !decoded.contains('\0') {
+        return decoded;
+    }
     match place {
-        Place::Attribute => decoded.replace('\0', "\u{fffd}"),
+        Place::Attribute => Cow::Owned(decoded.replace('\0', "\u{fffd}")),
         // The tree builder drops a NUL in text.
-        Place::Text => decoded.replace('\0', ""),
+        Place::Text => Cow::Owned(decoded.replace('\0', "")),
     }
 }
 

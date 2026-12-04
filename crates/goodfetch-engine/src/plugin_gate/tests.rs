@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::direct::{DirectDestination, extract_direct_destinations};
-use super::{CALL_BACKS, PluginFetch, SettingsSource, admit_call_back};
+use super::{CALL_BACKS, PluginFetch, SettingsSource, admit_call_back, is_engine_owned_header};
 use crate::clock::Clock;
 use crate::egress::EgressClass;
 use crate::settings::{Layers, Resolved, Values, resolve};
@@ -392,4 +392,31 @@ fn direct_destination_extraction_catches_non_host_urls_expanded_keys_and_bare_ho
         port: 6379,
     }));
     assert_eq!(found.len(), 6);
+}
+
+#[rstest]
+#[case::connection("connection", true)]
+#[case::connection_mixed("Connection", true)]
+#[case::content_length("Content-Length", true)]
+#[case::host_upper("HOST", true)]
+#[case::keep_alive("Keep-Alive", true)]
+#[case::te("TE", true)]
+#[case::trailer("Trailer", true)]
+#[case::transfer_encoding("Transfer-Encoding", true)]
+#[case::upgrade("Upgrade", true)]
+#[case::proxy_connection("Proxy-Connection", true)]
+#[case::proxy_authorization("proxy-authorization", true)]
+#[case::proxy_custom_upper("PROXY-Custom", true)]
+#[case::content_type("Content-Type", false)]
+#[case::authorization("Authorization", false)]
+#[case::cookie("Cookie", false)]
+#[case::x_custom("X-Custom", false)]
+#[case::proxy_without_dash("proxy", false)]
+#[case::x_proxy_prefix("X-Proxy-Header", false)]
+#[case::empty("", false)]
+fn is_engine_owned_header_matches_framing_and_proxy_headers_case_insensitively(
+    #[case] name: &str,
+    #[case] owned: bool,
+) {
+    assert_eq!(is_engine_owned_header(name), owned, "for header {name:?}");
 }

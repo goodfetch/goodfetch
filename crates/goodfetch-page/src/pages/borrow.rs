@@ -81,7 +81,7 @@ impl Pages {
         let (connection, outgoing, incoming) =
             connect_relayed((&run, &on), "client_browser").await?;
 
-        let call_id = context.id().clone();
+        let call_id = context.id();
         // Child of `browser_owner` so Run end immediately cancels both relay
         // pumps and closes the duplex pipe without waiting on `borrow()`.
         let relay_ended = browser_owner.child_token();
@@ -99,13 +99,13 @@ impl Pages {
         let run_ended = run.identity.owner().child_token();
         let setup_result = tokio::select! {
             res = self.setup_borrow(&params, &borrowed_browser, &context) => Some(res),
-            () = context.cancellation().cancelled() => None,
+            () = context.cancelled() => None,
             () = relay_ended.cancelled() => None,
             () = run_ended.cancelled() => None,
         };
 
         let Some(setup_result) = setup_result else {
-            let reason = end_reason(&run_ended, context.cancellation());
+            let reason = end_reason(&run_ended, context.is_cancelled());
             relay_ended.cancel();
             borrowed_browser.stop().await;
             return Ok(BorrowEnded {
@@ -150,7 +150,7 @@ impl Pages {
 
         let reason = if ready_sent {
             tokio::select! {
-                () = context.cancellation().cancelled() => end_reason(&run_ended, context.cancellation()),
+                () = context.cancelled() => end_reason(&run_ended, context.is_cancelled()),
                 () = relay_ended.cancelled() => if run_ended.is_cancelled() { "run_ended" } else { "browser_closed" },
                 () = run_ended.cancelled() => "run_ended",
             }
@@ -191,7 +191,7 @@ impl Pages {
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),
-                cancellation: context.cancellation().clone(),
+                cancellation: context.child_cancellation(),
             })
             .await?;
         Ok(())
@@ -302,13 +302,10 @@ async fn record_borrow_attached(
 }
 
 /// Classifies why a `run.borrow()` call ended before or after setup.
-fn end_reason(
-    run_ended: &tokio_util::sync::CancellationToken,
-    cancelled: &tokio_util::sync::CancellationToken,
-) -> &'static str {
+fn end_reason(run_ended: &tokio_util::sync::CancellationToken, cancelled: bool) -> &'static str {
     if run_ended.is_cancelled() {
         "run_ended"
-    } else if cancelled.is_cancelled() {
+    } else if cancelled {
         "cancelled"
     } else {
         "browser_closed"

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{Ending, PageLife, SessionLife};
-use crate::errors::{network_error, page_panicked, renderer_crashed};
+use crate::errors::{network_error, page_closed, page_panicked, renderer_crashed};
 use crate::sessions::lifecycle::{
     Attributes, Owner, PageEffect, PageEvent, PageState, SessionEffect, SessionEvent, SessionState,
     Source,
@@ -423,6 +423,34 @@ impl LeaseCheck for Holds {
     Ending::Destroyed,
     ("call_cancelled", json!({ "by": "browser", "closed": "page" }))
 )]
+#[case::an_owner_closed_racing_a_run_limit_stop(
+    page_closed(&PageId("page-1".to_owned())),
+    Ending::RunStopped(goodfetch_engine::run::limit_reached(
+        &goodfetch_protocol::run::ReachedLimit {
+            scope: goodfetch_protocol::run::LimitScope {
+                kind: "install".to_owned(),
+                id: String::new(),
+            },
+            usage_kind: "proxy_bytes".to_owned(),
+            currency: Some("USD".to_owned()),
+            period: None,
+            resets_at: None,
+        },
+    )),
+    (
+        "limit_reached",
+        json!({
+            "scope": { "kind": "install", "id": "" },
+            "usage_kind": "proxy_bytes",
+            "currency": "USD",
+        }),
+    )
+)]
+#[case::an_owner_closed_racing_a_program_page_close(
+    page_closed(&PageId("page-1".to_owned())),
+    Ending::Closed(ClosedValue::Page),
+    ("call_cancelled", json!({ "by": "program", "closed": "page" }))
+)]
 fn a_call_that_failed_as_its_page_went_raises_what_ended_the_page(
     #[case] failure: CallError,
     #[case] ending: Ending,
@@ -437,6 +465,118 @@ fn a_call_that_failed_as_its_page_went_raises_what_ended_the_page(
             life.end(&ending)
         };
         tokio::join!(call, end).0
+    });
+
+    assert_eq!(raised(&answered.expect_err("the call fails")), expected);
+}
+
+/// Releasing a page to `Spare` or renaming it to its next request wakes an
+/// in-flight `closed` call immediately without waiting `ENDING_WAIT`, skips
+/// the next request's lease check, and does not leak a subsequent `Ending`.
+#[rstest]
+#[case::released_to_spare_while_settling(false, false)]
+#[case::renamed_while_settling(true, false)]
+#[case::released_to_spare_before_failing(false, true)]
+#[case::renamed_before_failing(true, true)]
+fn a_closed_call_wakes_immediately_when_its_page_moves_request(
+    #[case] rename: bool,
+    #[case] move_before_fail: bool,
+) {
+    let life = page();
+
+    let answered = runtime().block_on(async {
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let call = life.call(PageEvent::Read, async move {
+            if move_before_fail {
+                let _ = fail_rx.await;
+            }
+            Err::<(), _>(page_closed(&PageId("page-1".to_owned())))
+        });
+        let driver = async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            if rename {
+                life.renamed(PageId("page-2".to_owned()), Some(Arc::new(Ended)));
+            } else {
+                life.release_to_spare()
+                    .expect("an open page can be released to Spare");
+            }
+            if move_before_fail {
+                let _ = fail_tx.send(());
+            } else {
+                // Even if a subsequent Ending arrives immediately after the
+                // release or rename, `settled` must return the original
+                // `closed` error rather than leaking the later Ending.
+                life.end(&Ending::Destroyed)
+                    .expect("the page accepts a subsequent ending");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(call, driver).0
+        })
+        .await
+        .expect("moving the request must wake `settled` well before ENDING_WAIT")
+    });
+
+    assert_eq!(
+        raised(&answered.expect_err("the call fails with closed")),
+        ("closed", json!({ "page_id": "page-1" }))
+    );
+    if rename && move_before_fail {
+        assert_eq!(state_of(&life), PageState::Open);
+    }
+}
+
+/// When the page has not moved to `Spare` or another request, a concurrent
+/// `Ending::RunStopped` or `Ending::Closed` arriving while `settled` waits
+/// still wins over the raw `closed` error without stalling.
+#[rstest]
+#[case::run_stopped(
+    Ending::RunStopped(goodfetch_engine::run::limit_reached(
+        &goodfetch_protocol::run::ReachedLimit {
+            scope: goodfetch_protocol::run::LimitScope {
+                kind: "install".to_owned(),
+                id: String::new(),
+            },
+            usage_kind: "proxy_bytes".to_owned(),
+            currency: Some("USD".to_owned()),
+            period: None,
+            resets_at: None,
+        },
+    )),
+    (
+        "limit_reached",
+        json!({
+            "scope": { "kind": "install", "id": "" },
+            "usage_kind": "proxy_bytes",
+            "currency": "USD",
+        }),
+    )
+)]
+#[case::session_closed(
+    Ending::Closed(ClosedValue::Session),
+    ("call_cancelled", json!({ "by": "program", "closed": "session" }))
+)]
+fn a_closed_call_on_the_same_request_still_raises_a_concurrent_ending(
+    #[case] ending: Ending,
+    #[case] expected: (&str, Value),
+) {
+    let life = page();
+
+    let answered = runtime().block_on(async {
+        let call = life.call(PageEvent::Read, async {
+            Err::<(), _>(page_closed(&PageId("page-1".to_owned())))
+        });
+        let end = async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            life.end(&ending).expect("the page takes the ending");
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(call, end).0 })
+            .await
+            .expect("a concurrent ending must wake `settled` immediately")
     });
 
     assert_eq!(raised(&answered.expect_err("the call fails")), expected);

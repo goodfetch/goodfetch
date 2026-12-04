@@ -504,16 +504,13 @@ impl Serving {
                 return self.json_error(StatusCode::BAD_REQUEST, &error, form);
             }
         }
-        let (run, after) = match parse_events_request(
-            request.uri().query(),
-            headers,
-            self.daemon.events.instance(),
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
-            }
-        };
+        let (run, after) =
+            match parse_events_request(request.uri().query(), headers, &self.daemon.events) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
+                }
+            };
         if let Some(ref run_id) = run
             && let Some(routed) = self
                 .route_group_events(run_id, after.clone(), request.uri().query())
@@ -828,7 +825,7 @@ impl Serving {
 fn parse_events_request(
     query: Option<&str>,
     headers: &HeaderMap,
-    instance: &EngineInstance,
+    events: &Events,
 ) -> Result<(Option<RunId>, Option<LastRead>), CallError> {
     let mut run: Option<RunId> = None;
     let mut query_after: Option<String> = None;
@@ -864,14 +861,14 @@ fn parse_events_request(
         .filter(|value| !value.is_empty());
     let raw_position = last_event_id.or(query_after.as_deref());
     let after = raw_position
-        .map(|value| parse_position(value, instance))
+        .map(|value| parse_position(value, events))
         .transpose()?;
     Ok((run, after))
 }
 
 /// Parses an event position (`<u64>` on the current engine instance, or
 /// `<engine_instance>:<u64>`).
-fn parse_position(raw: &str, current: &EngineInstance) -> Result<LastRead, CallError> {
+fn parse_position(raw: &str, events: &Events) -> Result<LastRead, CallError> {
     let trimmed = raw.trim();
     if let Some((instance, position)) = trimmed.split_once(':') {
         let position = position.parse::<u64>().map_err(|_| {
@@ -891,10 +888,7 @@ fn parse_position(raw: &str, current: &EngineInstance) -> Result<LastRead, CallE
             format!("`{trimmed}` is not a valid event position"),
         )
     })?;
-    Ok(LastRead {
-        engine_instance: current.clone(),
-        position: Position(position),
-    })
+    Ok(events.last_read_at(Position(position)))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

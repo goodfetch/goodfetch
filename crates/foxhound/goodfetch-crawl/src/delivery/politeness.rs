@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use super::attempt::Answer;
 use super::document_answer::{self, Document};
 use super::failure::{Why, unsent};
-use crate::run_state::{Ran, StateError, Stored};
+use crate::run_state::{Ran, RunState, StateError};
 use crate::work_items::Changed;
 
 /// What an attempt's ending says of its domain (ADRs 0021, 0053, 0086 and
@@ -148,7 +148,7 @@ pub(super) fn held_past_bound(
 /// by state, with the commits acknowledged when its job ran.
 pub(super) async fn end_unsent(
     run: &RunIdentity,
-    stored: &Stored,
+    state: &RunState,
     admission: &mut Admission,
     refused: Vec<(Admitted, SystemTime)>,
 ) -> Result<Ran<Changed>, StateError> {
@@ -156,7 +156,7 @@ pub(super) async fn end_unsent(
         .iter()
         .map(|(admitted, until)| (admitted.id.clone(), unsent(*until)))
         .collect();
-    let ended = stored.end_unsent(unsent, run.point_in_time()).await?;
+    let ended = state.end_unsent(unsent, run.point_in_time()).await?;
     let now = run.clock().now();
     for (admitted, _) in refused {
         record_outcome(run, RESPONSE_UNAVAILABLE.name);

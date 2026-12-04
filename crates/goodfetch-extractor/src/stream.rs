@@ -34,7 +34,7 @@ use lol_html::send::{
 };
 use lol_html::{AsciiCompatibleEncoding, HandlerResult, Selector};
 
-use crate::character_references::{Place, decode};
+use crate::character_references::{Place, decode_cow};
 
 /// A selector the streaming pass matches, parsed once.
 #[derive(Debug)]
@@ -98,10 +98,12 @@ impl Streaming {
     /// borrows nothing, and moves between threads.
     #[must_use]
     pub fn start(&self, queries: &[Query<'_>]) -> Pass {
-        let tested = queries
+        let mut tested: Vec<String> = queries
             .iter()
             .flat_map(|query| query.selector.tested.iter().cloned())
             .collect();
+        tested.sort_unstable();
+        tested.dedup();
         let state = Arc::new(Mutex::new(State::new(queries, tested)));
         let mut settings = Settings::new_send()
             .with_strict(false)
@@ -191,12 +193,19 @@ impl Pass {
         let Some(rewriter) = self.rewriter.as_mut() else {
             return;
         };
-        self.prefix = self.prefix.read(chunk);
-        if self.prefix == Prefix::Other || chunk.contains(&0) {
+        if self.prefix != Prefix::Declared {
+            self.prefix = self.prefix.read(chunk);
+        }
+        let text = std::str::from_utf8(chunk).ok();
+        let has_nul = match text {
+            Some(text) => text.contains('\0'),
+            None => chunk.contains(&0),
+        };
+        if self.prefix == Prefix::Other || has_nul {
             self.rewriter = None;
             return;
         }
-        self.end_tags.read(chunk);
+        self.end_tags.read(chunk, text);
         if rewriter.write(chunk).is_err() {
             self.rewriter = None;
         }
@@ -288,17 +297,80 @@ struct EndTags {
 }
 
 impl EndTags {
-    fn read(&mut self, chunk: &[u8]) {
-        for &byte in chunk {
-            if self.read == 2 && byte.is_ascii_alphabetic() {
-                self.count += 1;
-            }
-            self.read = match byte {
-                b'<' => 1,
-                b'/' if self.read == 1 => 2,
-                _ => 0,
-            };
+    fn read(&mut self, mut chunk: &[u8], utf8: Option<&str>) {
+        if chunk.is_empty() {
+            return;
         }
+        let mut sliced = false;
+        if self.read == 1 {
+            if chunk[0] == b'/' {
+                self.read = 2;
+                chunk = &chunk[1..];
+                sliced = true;
+            } else {
+                self.read = 0;
+            }
+        }
+        if self.read == 2 {
+            let Some(&first) = chunk.first() else {
+                return;
+            };
+            if first == b'<' {
+                self.read = 0;
+            } else {
+                if first.is_ascii_alphabetic() {
+                    self.count += 1;
+                }
+                self.read = 0;
+                chunk = &chunk[1..];
+                sliced = true;
+            }
+        }
+        // Fast path for UTF-8 chunks: delegate scanning to `libstd`'s
+        // pre-optimized `str::find` instead of an unoptimized byte loop.
+        let text = if sliced {
+            std::str::from_utf8(chunk).ok()
+        } else {
+            utf8
+        };
+        if let Some(text) = text {
+            self.count += end_tags_in(text);
+            self.read = if text.ends_with("</") {
+                2
+            } else {
+                u8::from(text.ends_with('<'))
+            };
+            return;
+        }
+        let mut i = 0;
+        while i < chunk.len() {
+            let Some(rel) = chunk[i..].iter().position(|&b| b == b'<') else {
+                self.read = 0;
+                return;
+            };
+            let at = i + rel;
+            if at + 1 == chunk.len() {
+                self.read = 1;
+                return;
+            }
+            if chunk[at + 1] == b'/' {
+                if at + 2 == chunk.len() {
+                    self.read = 2;
+                    return;
+                }
+                if chunk[at + 2].is_ascii_alphabetic() {
+                    self.count += 1;
+                    i = at + 3;
+                } else if chunk[at + 2] == b'<' {
+                    i = at + 2;
+                } else {
+                    i = at + 3;
+                }
+            } else {
+                i = at + 1;
+            }
+        }
+        self.read = 0;
     }
 }
 
@@ -470,42 +542,52 @@ impl State {
         let Some(kind) = self.text_type.take() else {
             return Ok(());
         };
-        let raw = std::mem::take(&mut self.text);
-        self.accounted += end_tags_in(&raw);
-        let blank = raw.chars().all(|character| WHITESPACE.contains(&character));
-        let top = self.stack.last();
-        let placed = match self.phase {
-            // Tree construction drops white space before `<head>`.
-            Phase::BeforeHtml | Phase::BeforeHead => {
-                if !blank {
-                    return refused();
+        let result = (|| -> HandlerResult {
+            let raw = self.text.as_str();
+            self.accounted += end_tags_in(raw);
+            let blank = raw.trim_start_matches(WHITESPACE).is_empty();
+            let top = self.stack.last();
+            let placed = match self.phase {
+                // Tree construction drops white space before `<head>`.
+                Phase::BeforeHtml | Phase::BeforeHead => {
+                    if !blank {
+                        return refused();
+                    }
+                    self.drop_lf = false;
+                    return Ok(());
                 }
-                self.drop_lf = false;
+                Phase::AfterHead | Phase::AfterBody | Phase::AfterHtml => blank,
+                Phase::InHead => blank || top.is_some_and(|open| open.held.name != "head"),
+                Phase::InBody => {
+                    blank || !top.is_some_and(|open| open.html && is_table_context(&open.held.name))
+                }
+            };
+            if !placed {
+                return refused();
+            }
+            let drop_lf = std::mem::take(&mut self.drop_lf);
+            if self.open.is_empty() {
                 return Ok(());
             }
-            Phase::AfterHead | Phase::AfterBody | Phase::AfterHtml => blank,
-            Phase::InHead => blank || top.is_some_and(|open| open.held.name != "head"),
-            Phase::InBody => {
-                blank
-                    || !top.is_some_and(|open| {
-                        open.html && TABLE_CONTEXT.contains(&open.held.name.as_str())
-                    })
+            let decoded: Cow<'_, str> = match kind {
+                TextType::Data | TextType::RCData => decode_cow(raw, Place::Text),
+                _ if raw.contains('\r') => {
+                    Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+                }
+                _ => Cow::Borrowed(raw),
+            };
+            let slice = if drop_lf {
+                decoded.strip_prefix('\n').unwrap_or(&decoded)
+            } else {
+                &decoded
+            };
+            for &(query, index, _) in &self.open {
+                self.matches[query][index].text.push_str(slice);
             }
-        };
-        if !placed {
-            return refused();
-        }
-        let mut text = match kind {
-            TextType::Data | TextType::RCData => decode(&raw, Place::Text),
-            _ => raw.replace("\r\n", "\n").replace('\r', "\n"),
-        };
-        if std::mem::take(&mut self.drop_lf) && text.starts_with('\n') {
-            text.remove(0);
-        }
-        for &(query, index, _) in &self.open {
-            self.matches[query][index].text.push_str(&text);
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.text.clear();
+        result
     }
 
     /// Reads the start tag of an element named `name`, with `raw`
@@ -523,22 +605,33 @@ impl State {
         self.childless = None;
         // The element's namespace as the tree reads it: lol-html reads an
         // SVG `<title>` as HTML.
-        let html = !["svg", "math"].contains(&name.as_str())
+        let html = !matches!(name.as_str(), "svg" | "math")
             && self.stack.last().is_none_or(|open| open.html);
         let pushed = read.content;
         if (html && !read.html) || (!html && pushed == read.self_closing) {
             return refused();
         }
-        let mut attributes: Vec<(String, String)> = Vec::with_capacity(raw.len());
-        for (attribute, value) in raw {
-            self.accounted += end_tags_in(&value);
-            if self.tested.contains(&attribute) && (value.contains('&') || value.contains('\r')) {
-                return refused();
+        let attributes: Vec<(String, String)> = if raw.is_empty() {
+            Vec::new()
+        } else {
+            let mut decoded_attrs: Vec<(String, String)> = Vec::with_capacity(raw.len());
+            for (attribute, value) in raw {
+                self.accounted += end_tags_in(&value);
+                if self.tested.iter().any(|tested| tested == &attribute)
+                    && (value.contains('&') || value.contains('\r'))
+                {
+                    return refused();
+                }
+                if decoded_attrs.iter().all(|(kept, _)| *kept != attribute) {
+                    let decoded = match decode_cow(&value, Place::Attribute) {
+                        Cow::Borrowed(_) => value,
+                        Cow::Owned(decoded) => decoded,
+                    };
+                    decoded_attrs.push((attribute, decoded));
+                }
             }
-            if attributes.iter().all(|(kept, _)| *kept != attribute) {
-                attributes.push((attribute, decode(&value, Place::Attribute)));
-            }
-        }
+            decoded_attrs
+        };
         match self.phase {
             Phase::BeforeHtml if name == "html" => self.phase = Phase::BeforeHead,
             Phase::BeforeHead if name == "head" => self.phase = Phase::InHead,
@@ -548,11 +641,11 @@ impl State {
                     .stack
                     .last()
                     .is_some_and(|open| open.held.name == "head")
-                    && HEAD_CONTENT.contains(&name.as_str()) => {}
+                    && is_head_content(&name) => {}
             Phase::InBody => self.in_body(&name, html, &attributes)?,
             _ => return refused(),
         }
-        self.drop_lf = html && ["pre", "listing", "textarea"].contains(&name.as_str());
+        self.drop_lf = html && matches!(name.as_str(), "pre" | "listing" | "textarea");
         let held = Held { name, attributes };
         if pushed {
             self.stack.push(Open { held, html });
@@ -572,31 +665,28 @@ impl State {
             let font = name == "font"
                 && attributes
                     .iter()
-                    .any(|(attribute, _)| ["color", "face", "size"].contains(&attribute.as_str()));
-            if INTEGRATION_POINTS.contains(&top.held.name.as_str())
-                || BREAKOUT.contains(&name)
-                || font
-            {
+                    .any(|(attribute, _)| matches!(attribute.as_str(), "color" | "face" | "size"));
+            if is_integration_point(&top.held.name) || is_breakout(name) || font {
                 return refused();
             }
             return Ok(());
         }
         let top_name = top.held.name.as_str();
-        if REFUSED.contains(&name) && html {
+        if html && is_refused(name) {
             return refused();
         }
-        if TABLE_CONTEXT.contains(&top_name) {
+        if is_table_context(top_name) {
             // SVG or `MathML` in a table is moved before it.
             if !html {
                 return refused();
             }
-            let allowed: &[&str] = match top_name {
-                "table" => &["caption", "colgroup", "tbody", "thead", "tfoot"],
-                "tbody" | "thead" | "tfoot" => &["tr"],
-                "tr" => &["td", "th"],
-                _ => &["col"],
+            let allowed = match top_name {
+                "table" => matches!(name, "caption" | "colgroup" | "tbody" | "thead" | "tfoot"),
+                "tbody" | "thead" | "tfoot" => name == "tr",
+                "tr" => matches!(name, "td" | "th"),
+                _ => name == "col",
             };
-            if !allowed.contains(&name) && !["script", "style"].contains(&name) {
+            if !allowed && !matches!(name, "script" | "style") {
                 return refused();
             }
             return Ok(());
@@ -604,7 +694,7 @@ impl State {
         if !html {
             return Ok(());
         }
-        if TABLE_PARTS.contains(&name) {
+        if is_table_part(name) {
             return refused();
         }
         let open = |named: &str| {
@@ -616,10 +706,10 @@ impl State {
             "a" | "button" | "form" => open(name),
             "li" => self.in_scope(&["li"], &["ol", "ul"]),
             "dd" | "dt" => self.in_scope(&["dd", "dt"], &["dl"]),
-            _ if HEADINGS.contains(&name) => HEADINGS.contains(&top_name),
+            _ if is_heading(name) => is_heading(top_name),
             _ => false,
         };
-        if refuses || (P_CLOSERS.contains(&name) && self.in_scope(&["p"], &["button"])) {
+        if refuses || (is_p_closer(name) && self.in_scope(&["p"], &["button"])) {
             return refused();
         }
         Ok(())
@@ -633,7 +723,7 @@ impl State {
             if named.contains(&name) {
                 return true;
             }
-            if !open.html || SCOPE.contains(&name) || bounds.contains(&name) {
+            if !open.html || is_scope(name) || bounds.contains(&name) {
                 return false;
             }
         }
@@ -654,10 +744,11 @@ impl State {
             return refused();
         }
         let pushed = own.is_none();
-        let held = own
-            .into_iter()
-            .chain(self.stack.iter().rev().map(|open| open.held.clone()))
-            .collect();
+        let mut held = Vec::with_capacity(self.stack.len() + usize::from(own.is_some()));
+        if let Some(own) = own {
+            held.push(own);
+        }
+        held.extend(self.stack.iter().rev().map(|open| open.held.clone()));
         self.matches[query].push(Streamed {
             held,
             text: String::new(),
@@ -717,16 +808,24 @@ impl State {
     fn pop(&mut self) {
         self.stack.pop();
         let depth = self.stack.len();
-        self.open.retain(|&(_, _, at)| at < depth);
+        while self.open.last().is_some_and(|&(_, _, at)| at >= depth) {
+            self.open.pop();
+        }
     }
 
     /// The matches, once the document was read whole with `written` end
-    /// tags in its text: none when one of them closed no element, as an
-    /// end tag that the tree reads as a start tag (`</p>`, `</br>`) or
-    /// that closes another element can.
+    /// tags in its text: none when the document ended before `<body>` (so
+    /// HTML tree construction would imply `<html>`, `<head>` or `<body>`),
+    /// or when an end tag closed no element, as an end tag that the tree
+    /// reads as a start tag (`</p>`, `</br>`) or that closes another element
+    /// can.
     fn finished(mut self, written: usize) -> Option<Vec<Vec<Streamed>>> {
         self.flush().ok()?;
-        (written == self.end_tags + self.accounted).then_some(self.matches)
+        let reached_body = matches!(
+            self.phase,
+            Phase::InBody | Phase::AfterBody | Phase::AfterHtml
+        );
+        (reached_body && written == self.end_tags + self.accounted).then_some(self.matches)
     }
 }
 
@@ -740,17 +839,23 @@ fn started(state: &Arc<Mutex<State>>, element: &mut Element<'_, '_>) -> HandlerR
         content: element.can_have_content(),
     };
     let pushed = read.content;
-    let attributes = element
-        .attributes()
-        .iter()
-        .map(|attribute| (attribute.name(), attribute.value()))
-        .collect();
-    let depth = locked(state)?.start(name.clone(), attributes, read)?;
+    let raw_attributes = element.attributes();
+    let attributes = if raw_attributes.is_empty() {
+        Vec::new()
+    } else {
+        raw_attributes
+            .iter()
+            .map(|attribute| (attribute.name(), attribute.value()))
+            .collect()
+    };
     if pushed {
+        let depth = locked(state)?.start(name.clone(), attributes, read)?;
         let state = Arc::clone(state);
         element.on_end_tag(Box::new(move |end| {
             locked(&state)?.end((&name, depth), &end.name())
         }))?;
+    } else {
+        locked(state)?.start(name, attributes, read)?;
     }
     Ok(())
 }
@@ -768,10 +873,22 @@ struct Read {
 /// How many times `text` holds `</` before an ASCII letter: an end tag's
 /// start.
 fn end_tags_in(text: &str) -> usize {
-    text.as_bytes()
-        .windows(3)
-        .filter(|window| window[0] == b'<' && window[1] == b'/' && window[2].is_ascii_alphabetic())
-        .count()
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(at) = rest.find("</") {
+        let after = &rest[at + 2..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
+            count += 1;
+            rest = &after[1..];
+        } else {
+            rest = after;
+        }
+    }
+    count
 }
 
 /// The attributes `selector`'s text compares the value of, lower-cased:
@@ -800,156 +917,13 @@ fn tested(selector: &str) -> Vec<String> {
     tested
 }
 
-/// The elements a `<head>` holds before `<body>`; any other ends it.
-const HEAD_CONTENT: [&str; 9] = [
-    "base", "basefont", "bgsound", "link", "meta", "title", "style", "script", "noframes",
-];
-
-/// The elements whose parse lol-html does not follow, or that the tree
-/// moves, merges, ignores or closes on their own.
-const REFUSED: [&str; 20] = [
-    "html",
-    "head",
-    "body",
-    "frameset",
-    "frame",
-    "template",
-    "select",
-    "option",
-    "optgroup",
-    "plaintext",
-    "image",
-    "isindex",
-    "noscript",
-    "rb",
-    "rp",
-    "rt",
-    "rtc",
-    "menuitem",
-    "search",
-    "nobr",
-];
-
-/// The elements whose content tree construction reads in a table mode.
-const TABLE_CONTEXT: [&str; 6] = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"];
-
-/// The elements of a table's structure.
-const TABLE_PARTS: [&str; 9] = [
-    "caption", "col", "colgroup", "tbody", "thead", "tfoot", "tr", "td", "th",
-];
-
-/// The elements of the default scope.
-const SCOPE: [&str; 9] = [
-    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
-];
-
-const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
-
-/// The start tags that close a `<p>` in button scope.
-const P_CLOSERS: [&str; 39] = [
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "center",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "header",
-    "hgroup",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "section",
-    "summary",
-    "ul",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "pre",
-    "listing",
-    "form",
-    "table",
-    "hr",
-    "xmp",
-    "li",
-    "dd",
-    "dt",
-];
-
-/// SVG's and `MathML`'s elements whose content is read as HTML.
-const INTEGRATION_POINTS: [&str; 9] = [
-    "foreignobject",
-    "desc",
-    "title",
-    "mi",
-    "mo",
-    "mn",
-    "ms",
-    "mtext",
-    "annotation-xml",
-];
-
-/// The start tags that end SVG or `MathML` content.
-const BREAKOUT: [&str; 44] = [
-    "b",
-    "big",
-    "blockquote",
-    "body",
-    "br",
-    "center",
-    "code",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "embed",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "hr",
-    "i",
-    "img",
-    "li",
-    "listing",
-    "menu",
-    "meta",
-    "nobr",
-    "ol",
-    "p",
-    "pre",
-    "ruby",
-    "s",
-    "small",
-    "span",
-    "strong",
-    "strike",
-    "sub",
-    "sup",
-    "table",
-    "tt",
-    "u",
-    "ul",
-    "var",
-];
-
 mod differential;
+mod tags;
+
+use tags::{
+    is_breakout, is_head_content, is_heading, is_integration_point, is_p_closer, is_refused,
+    is_scope, is_table_context, is_table_part,
+};
 
 pub use differential::fuzz_stream_differential;
 #[cfg(test)]

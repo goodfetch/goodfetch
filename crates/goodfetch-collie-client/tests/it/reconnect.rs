@@ -273,7 +273,7 @@ async fn two_pages(network: Network, endpoint: Endpoint, hello: HelloParams) -> 
 /// still had, and sends `session.on` again by its id, so the listener
 /// loses no page.
 ///
-/// Covers: story:11-6
+/// Covers: story:11-6, story:3-9
 #[rstest::rstest]
 fn a_dropped_link_resubscribes_after_the_last_event_read(
     #[values(Reached::WebSocket, Reached::InMemory)] reached: Reached,

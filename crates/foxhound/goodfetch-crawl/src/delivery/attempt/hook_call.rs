@@ -161,24 +161,18 @@ pub(super) async fn run_settings_hooks<'a>(
         return Ok(());
     };
     let label = target.leased.crawl_request.label.as_str();
-    let settings = target
-        .run
-        .browser
-        .identity
-        .settings()
-        .map(RunSettings::resolved);
-    let clock = target.run.browser.identity.clock();
+    let settings = target.run.identity().settings().map(RunSettings::resolved);
+    let clock = target.run.identity().clock();
     let deadline = target.hooks.deadline(label);
     let accounts = RunAccounts {
-        identity: &target.run.browser.identity,
-        charging: &target.run.browser.charging,
-        trace: &target.run.browser.trace,
+        identity: target.run.identity(),
+        charging: target.run.charging(),
+        trace: target.run.trace(),
     };
     for entry in entries {
         target
             .run
-            .browser
-            .identity
+            .identity()
             .metrics()
             .counted_work()
             .count(Row::HookCalls);
@@ -201,14 +195,13 @@ pub(super) async fn run_settings_hooks<'a>(
         };
         let hook = target
             .run
-            .browser
-            .plugins
+            .plugins()
             .hook_for_run(
                 plugin_name,
                 &entry.name,
                 &stage_id,
                 settings,
-                target.run.browser.keys.secrets(),
+                target.run.keys().secrets(),
             )
             .await
             .map_err(|error| match error {
@@ -219,7 +212,7 @@ pub(super) async fn run_settings_hooks<'a>(
             stage: stage_id,
             page: page_id.cloned(),
             url: Some(url.to_owned()),
-            run: target.run.browser.identity.id().clone(),
+            run: target.run.identity().id().clone(),
         };
         let outcome = HookDriver::new(&entry.name, &hook, &accounts, &clock, deadline)
             .call(&params, None)
@@ -493,15 +486,14 @@ async fn call_hook(
 ) -> Result<CrawlHookHandled, Answer> {
     target
         .run
-        .browser
-        .identity
+        .identity()
         .metrics()
         .counted_work()
         .count(Row::HookCalls);
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
-        run_id: target.run.browser.identity.id(),
+        run_id: target.run.identity().id(),
         hook: &hook.name,
         stage,
         crawl_request,
@@ -526,7 +518,7 @@ async fn call_hook(
     else {
         return Err(Answer::ClientGone);
     };
-    let clock = target.run.browser.identity.clock();
+    let clock = target.run.identity().clock();
     let raised = |code, message: &str, details: &Map<String, Value>| {
         Answer::failed(raised(stage, (&hook.name, label), code, message, details))
     };

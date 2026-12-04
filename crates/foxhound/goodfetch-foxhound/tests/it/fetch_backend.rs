@@ -849,7 +849,7 @@ fn full_outcomes(engine: &mut goodfetch_test_client::Attached, run_id: &str) -> 
 /// backend; a crawl with no backend reserves nothing (ADR 0033; Shared path
 /// E3; ticket #1117).
 ///
-/// Covers: story:7-208
+/// Covers: story:7-208, story:3-70
 #[test]
 fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() {
     let env = TestEnv::new();
@@ -1296,6 +1296,7 @@ fn assert_hung_backend_times_out_with(
                 "fetch": { "tier": "http", "backend": "hung-fetch" },
                 "timeout": timeout,
                 "crawl": { "retry": { "max": 0 } },
+                "politeness": { "sharing": "run", "domain": { "delay": 0 } },
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),
@@ -1376,6 +1377,7 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
                 "fetch": { "tier": "http", "backend": "hang-on-second" },
                 "timeout": { "handler": 500, "navigation": 30_000, "first_byte": 30_000 },
                 "crawl": { "retry": { "max": 0 } },
+                "politeness": { "sharing": "run", "domain": { "delay": 0 } },
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),

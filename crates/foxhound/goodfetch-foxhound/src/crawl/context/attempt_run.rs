@@ -34,7 +34,7 @@ pub struct AttemptRun {
 
 impl AttemptRun {
     /// `run` bound to the attempt `params` names, read on `connection`.
-    pub(in crate::crawl) fn new(
+    pub(super) fn new(
         run: &Run,
         connection: ClientConnection,
         params: &CrawlRequestHandleParams,

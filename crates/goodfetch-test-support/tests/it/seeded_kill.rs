@@ -38,8 +38,8 @@ fn a_process_is_killed_at_the_seeded_moment() {
         assert_eq!(killed.status.signal(), Some(9));
     }
     assert_eq!(
-        log.records(),
-        [Record::new(
+        log.iter().collect::<Vec<_>>(),
+        [&Record::new(
             process.program(),
             Operation::Fault(Fault::Kill {
                 event: moment.event.clone(),
@@ -96,7 +96,10 @@ fn the_same_seed_kills_at_the_same_moment() {
     );
 
     assert_eq!(first_kill.unwrap().message, second_kill.unwrap().message);
-    assert_eq!(first_log.records(), second_log.records());
+    assert_eq!(
+        first_log.iter().collect::<Vec<_>>(),
+        second_log.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -114,7 +117,7 @@ fn a_moment_that_never_comes_fails_at_the_deadline() {
 
     process.stop().unwrap();
     assert!(matches!(kill, Err(KillAtError::Deadline(_))), "{kill:?}");
-    assert_eq!(log.records(), []);
+    assert!(log.is_empty());
 }
 
 #[test]
@@ -131,5 +134,5 @@ fn a_process_that_ends_before_the_moment_is_not_killed() {
     let status = process.child().wait().unwrap();
     assert!(matches!(kill, Err(KillAtError::Ended)), "{kill:?}");
     assert!(status.success());
-    assert_eq!(log.records(), []);
+    assert!(log.is_empty());
 }

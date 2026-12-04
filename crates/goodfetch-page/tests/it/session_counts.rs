@@ -1129,19 +1129,19 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
     assert_eq!((launches, work.read(Row::CacheDigests)), (1, 1));
 }
 
-/// Foxhound browser-tier pool pages open hidden (`Target.createTarget` with
-/// `hidden: true`) when headless and non-stealth so Chromium skips
-/// `/favicon.ico` fetches, while headful, stealth, and interactive Borrowed
-/// pages stay visible (#2100).
+/// Foxhound browser-tier pool pages open visible (`Target.createTarget` without
+/// `hidden: true`) across headless, headful, stealth, identified, and
+/// interactive Borrowed modes so `window.innerHeight` and `IntersectionObserver`
+/// remain functional; `/favicon.ico` suppression happens in the interception
+/// pipeline instead (#2100).
 #[rstest]
-#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1, 1)]
-#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 5, 5)]
-#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1, 1)]
+#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1)]
+#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 5)]
+#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1)]
 #[case::pool_headful(
     Browsers::Pool,
     Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]),
-    1,
-    0
+    1
 )]
 #[case::pool_stealth_headless(
     Browsers::Pool,
@@ -1156,25 +1156,20 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
         ),
         ("egress".to_owned(), json!({ "offline": true })),
     ]),
-    1,
-    0
+    1
 )]
-#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1, 0)]
-fn pool_pages_open_hidden_when_headless_non_stealth_and_visible_otherwise(
+#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1)]
+fn pool_pages_open_visible_across_modes(
     #[case] browsers: Browsers,
     #[case] settings: Map<String, Value>,
     #[case] expected_pages: u64,
-    #[case] expected_hidden: u64,
 ) {
     let Counted {
         pages_opened,
         hidden_pages,
         ..
     } = run_in(browsers, settings, None);
-    assert_eq!(
-        (pages_opened, hidden_pages),
-        (expected_pages, expected_hidden)
-    );
+    assert_eq!((pages_opened, hidden_pages), (expected_pages, 0));
 }
 
 /// A plant adds one browser context per command the browser reads.
@@ -1450,6 +1445,7 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
 /// Covers: operation:page.route, operation:route.fulfill
 #[test]
 fn a_page_route_fulfills_its_request_and_counts_on_c5_answers_and_fetch_messages() {
+    let _env = goodfetch_test_support::TestEnv::new();
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let metrics = Metrics::none();
     let Counted {

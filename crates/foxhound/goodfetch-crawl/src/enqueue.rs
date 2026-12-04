@@ -72,18 +72,12 @@ async fn enqueue(
     else {
         return Err(ended("run_closed"));
     };
-    crate::work_items::check_request_headers(&params.headers)?;
-    crate::work_items::check_request_secret_headers(&params.headers, &params.secret_headers)?;
+    crate::work_items::check_headers(&params.headers, &params.secret_headers)?;
     // An absolute URL needs no base, so a browser page is not read for it.
     let document = match &params.page_id {
-        Some(page_id) if Url::parse(&params.url).is_err() => Some(
-            base_of(
-                &tiers,
-                page_id,
-                run.browser.identity.metrics().counted_work(),
-            )
-            .await?,
-        ),
+        Some(page_id) if Url::parse(&params.url).is_err() => {
+            Some(base_of(&tiers, page_id, run.identity().metrics().counted_work()).await?)
+        }
         _ => None,
     };
     let mut request = params.clone();
@@ -92,7 +86,7 @@ async fn enqueue(
     let payload = request.payload.take().map(|payload| {
         Arc::new(Payload::of(
             payload,
-            run.browser.identity.metrics().counted_work(),
+            run.identity().metrics().counted_work(),
         ))
     });
     let answered = asking

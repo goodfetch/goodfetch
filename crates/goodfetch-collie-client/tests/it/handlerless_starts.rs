@@ -27,11 +27,17 @@ use goodfetch_protocol::run::{CatalogTarget, Recording, RecordingMode, RunId, St
 use goodfetch_test_support::{TestEnv, case_logs, logged, real_time_runtime};
 use serde_json::json;
 
-use crate::scripted_daemon::{assert_start_lines, scripted_daemon_hearing, traced_daemon_hello};
+use crate::scripted_daemon::{
+    assert_start_lines, scripted_daemon_hearing_patched, traced_daemon_hello,
+};
 
 /// The six starts, each detached, then the Client's close with no
 /// `run.abort`.
 const SCRIPT: &str = "sdk-python/run/detached-starts-from-a-daemon.json";
+
+/// Minimal WARC header bytes written to the temp replay file and sent as Base64.
+const REPLAY_WARC: &[u8] = b"WARC/1.1\r\n";
+const REPLAY_WARC_BASE64: &str = "V0FSQy8xLjENCg==";
 
 /// The Run ID `text` names.
 fn id(text: &str) -> RunId {
@@ -49,6 +55,10 @@ struct Played {
 /// Each start sends every option given, a resume and an ended Run are
 /// logged, closing stops no detached Run, and a view opens by the Run's ID
 /// with no round trip until the Connection closes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a temp WARC fixture file before starting the async runtime"
+)]
 #[test]
 fn a_handlerless_start_takes_every_option_and_leaves_its_detached_run() {
     let mut case = ClientCaseRun::start(
@@ -58,7 +68,15 @@ fn a_handlerless_start_takes_every_option_and_leaves_its_detached_run() {
     )
     .unwrap();
     let env = TestEnv::new();
-    let (process, endpoint) = scripted_daemon_hearing(&env, SCRIPT, &traced_daemon_hello());
+    let replay_file = env.folder().join("shop.warc");
+    std::fs::write(&replay_file, REPLAY_WARC).unwrap();
+    let replay_path = replay_file.to_string_lossy().into_owned();
+    let (process, endpoint) =
+        scripted_daemon_hearing_patched(&env, SCRIPT, &traced_daemon_hello(), |played| {
+            let params = &mut played["steps"][2]["expect"]["params"];
+            params["recording"]["path"] = json!(replay_path);
+            params["recording_bytes"] = json!(REPLAY_WARC_BASE64);
+        });
     let (played, log) = logged(|| {
         let one = NonZeroUsize::MIN;
         let owned = goodfetch_runtime::named(goodfetch_runtime::Threads {
@@ -76,7 +94,8 @@ fn a_handlerless_start_takes_every_option_and_leaves_its_detached_run() {
             ))
             .unwrap();
 
-        let [recipe, extract, resumed, ended] = runtime.block_on(awaited_starts(&opened));
+        let [recipe, extract, resumed, ended] =
+            runtime.block_on(awaited_starts(&opened, &replay_path));
         let view = opened.open_run(&id("nightly-prices")).unwrap();
         assert_eq!(view.id().as_str(), "nightly-prices");
         view.close();
@@ -139,7 +158,7 @@ fn a_handlerless_start_takes_every_option_and_leaves_its_detached_run() {
 /// The script's first four starts, awaited: a Recipe's run with every
 /// option, closed at once, an Extraction, a Recipe's run its Run ID
 /// resumes and a Plan replay its Run ID finds ended.
-async fn awaited_starts(opened: &ClientConnection) -> [Run; 4] {
+async fn awaited_starts(opened: &ClientConnection, replay_path: &str) -> [Run; 4] {
     let recipe = opened
         .start_recipe("shop-prices")
         .run_id(&id("nightly-prices"))
@@ -148,7 +167,7 @@ async fn awaited_starts(opened: &ClientConnection) -> [Run; 4] {
         .settings(Settings::new().set(timeout::WAIT, Duration::from_secs(5)))
         .recording(Recording {
             mode: RecordingMode::Replay,
-            path: "recordings/shop.warc".to_owned(),
+            path: replay_path.to_owned(),
         })
         .timeout(Duration::from_secs(3600))
         .detached()

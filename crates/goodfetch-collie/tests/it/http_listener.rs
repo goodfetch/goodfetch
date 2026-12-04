@@ -152,7 +152,7 @@ fn the_http_listener_is_off_by_default() {
 /// `POST /v1/rpc`, verifies refusals (`401`, `403`, `400`), and `daemon
 /// rotate-token` invalidates the old token.
 ///
-/// Covers: story:11-258, story:11-259, story:11-261, command:daemon.http-listener-token, command:daemon.rotate-token
+/// Covers: story:11-258, story:11-259, story:11-261, setting:http_listener.port, command:daemon.http-listener-token, command:daemon.rotate-token
 #[test]
 fn plain_http_client_starts_a_run_and_rotates_the_http_listener_token() {
     let env = TestEnv::new();

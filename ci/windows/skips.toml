@@ -67,7 +67,7 @@ issue = 1590
 
 [[skip]]
 filter = '''
-binary_id(xtask::it)
+(package(xtask) & kind(test))
 | (binary_id(xtask::bin/xtask) & test(/^(counts::tests::every_family_harness_is_one_of_the_gates_own_files)$/))
 '''
 reason = "xtask's integration tests, and its unit test that reads `cargo metadata`, start Linux's Cargo, git and shell scripts, which a Windows program under Wine cannot start (`program not found`, or `Invalid handle` from `cargo metadata`); on Windows they start Windows' own."

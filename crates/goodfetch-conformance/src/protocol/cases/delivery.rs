@@ -57,7 +57,11 @@ impl Crawl {
             })
             .collect();
         let settings = site.mapped(
-            &json!({ "fetch": { "tier": "http" }, "timeout": { "handler": 1 } }),
+            &json!({
+                "fetch": { "tier": "http" },
+                "timeout": { "handler": 1 },
+                "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
+            }),
             connection,
         );
         let id = connection.request(

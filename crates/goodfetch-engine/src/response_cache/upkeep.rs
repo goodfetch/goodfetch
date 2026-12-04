@@ -186,9 +186,6 @@ impl ResponseCache {
             .owner
             .blocking(move || select_erased(&bodies_dir, meta_matched, body_candidates, &needles))
             .await?;
-        if matched.is_empty() {
-            return Ok(0);
-        }
         let write_run_id = run_id.clone();
         self.store
             .write(Some(0), move |file, connection| {
@@ -273,6 +270,10 @@ impl ResponseCache {
         run_id: &RunId,
         session_id: &SessionId,
     ) -> Result<(), ResponseCacheError> {
+        if let Some(transport) = self.remote_transport() {
+            super::remote::remote_forget_session(transport.as_ref(), run_id, session_id).await;
+            return Ok(());
+        }
         match self.clear(Clearing::of_session(run_id, session_id)).await {
             Ok(_) => Ok(()),
             Err(error @ ResponseCacheError::Format { .. }) => {
@@ -502,6 +503,14 @@ impl CacheFile {
         // zero no pages.
         let (entries, let_go) = cleared.map_err(|error| self.failed(&error))?;
         let (bodies, bytes) = self.remove_bodies(&let_go);
+        // Rebuild the SQLite file under `secure_delete = ON` unconditionally so
+        // residual bytes in freelist pages or unallocated B-tree page gaps from
+        // earlier evictions, overwrites, or page splits (when `secure_delete`
+        // was off) are wiped even when this clear deleted zero live rows
+        // (ADRs 0015 and 0016).
+        connection
+            .execute_batch("VACUUM")
+            .map_err(|error| self.failed(&error))?;
         if let Err(error) = connection.pragma_update(None, "secure_delete", false) {
             tracing::warn!(index = %self.index.display(), %error, "the Response cache's writer keeps zeroing the pages it frees");
         }

@@ -60,7 +60,7 @@ fn audit_kinds(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:5-63, setting:saved_identity.max_unused_age, operation:session.save_identity, operation:identity.list, operation:identity.delete, error:saved_identity_mismatch, error:saved_identity_not_found
+/// Covers: story:5-63, setting:saved_identity.max_unused_age, operation:session.save_identity, operation:identity.list, error:saved_identity_mismatch, error:saved_identity_not_found
 #[test]
 fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
     let env = TestEnv::new();

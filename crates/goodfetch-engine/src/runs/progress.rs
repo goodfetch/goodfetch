@@ -321,6 +321,14 @@ fn epoch_floor(epoch: u64) -> u64 {
     epoch.saturating_mul(1 << 32)
 }
 
+/// JSON-RPC notification method carrying a newly raised Human pause from a
+/// Browser host back to its driving engine's Run progress (ticket #753).
+pub const HUMAN_PAUSE_STARTED_NOTIFICATION: &str = "$/human_pause_started";
+
+/// JSON-RPC notification method clearing a mirrored Human pause when it ends
+/// on a Browser host (ticket #753).
+pub const HUMAN_PAUSE_ENDED_NOTIFICATION: &str = "$/human_pause_ended";
+
 /// A live Run's progress, which its registry and its driver change and its
 /// readers follow: a value a function takes in place of the Run's handle
 /// to set a part of it or hold a Human pause in it (ADR 0145). Clones
@@ -328,13 +336,16 @@ fn epoch_floor(epoch: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Progress {
     changes: Arc<watch::Sender<Progressing>>,
+    mirror: Option<crate::run_trace::TraceMirror>,
 }
 
 impl Progress {
-    /// A Run's progress, as `start` is.
-    pub(super) fn new(start: Progressing) -> Self {
+    /// A Run's progress, as `start` is, optionally mirroring Human pauses over
+    /// a Browser host's connection.
+    pub(super) fn new(start: Progressing, mirror: Option<crate::run_trace::TraceMirror>) -> Self {
         Self {
             changes: Arc::new(watch::Sender::new(start)),
+            mirror,
         }
     }
 
@@ -396,10 +407,17 @@ impl Progress {
 
     /// Adds `pause` to the pauses waiting; a change.
     pub fn pause(&self, pause: HumanPause) -> PauseHeld {
+        let mirrored = self.mirror.is_some().then(|| pause.clone());
         let mut id = 0;
         self.changes.send_modify(|progressing| {
             id = progressing.add_pause(pause);
         });
+        if let (Some(mirror), Some(pause)) = (&self.mirror, mirrored) {
+            mirror.try_send_notification(
+                HUMAN_PAUSE_STARTED_NOTIFICATION,
+                &serde_json::json!({ "pause_id": id, "pause": pause }),
+            );
+        }
         PauseHeld {
             progress: self.clone(),
             id,
@@ -409,6 +427,12 @@ impl Progress {
     fn end_pause(&self, id: u64) {
         self.changes
             .send_modify(|progressing| progressing.remove_pause(id));
+        if let Some(mirror) = &self.mirror {
+            mirror.send_notification_reliable(
+                HUMAN_PAUSE_ENDED_NOTIFICATION,
+                &serde_json::json!({ "pause_id": id }),
+            );
+        }
     }
 
     /// Whether any Human pause is active on this Run right now.

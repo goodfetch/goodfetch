@@ -88,7 +88,7 @@ use emit::JOURNEY_FILES;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::{daemon, naming};
-pub(crate) use inputs::matching_stdin;
+pub(crate) use inputs::{is_input, matching_stdin};
 use layer::Layer;
 pub(crate) use members::{HandleMember, handle_entries, handle_members};
 pub(crate) use naming::{camel, pascal, rust_snake, rust_type, snake};

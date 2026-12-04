@@ -129,8 +129,8 @@ fn an_https_site_answers_through_the_tunnel_of_a_proxy(
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let open = &proving_ground.description().fixtures.proxies["open"];
-    let transport = through(stack, &proving_ground, open);
+    let open = proving_ground.description().fixtures.proxies["open"].clone();
+    let transport = through(stack, &proving_ground, &open);
 
     let sent = running_clock_runtime()
         .block_on(transport.send(&to_the_site(&proving_ground), Reuse::Allowed))

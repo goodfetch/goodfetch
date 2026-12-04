@@ -116,7 +116,7 @@ impl WebSubManager {
             return;
         }
         let _ = run
-            .browser.warnings
+            .warnings()
             .warn_once_deferred(RunWarning {
                 code: WEBSUB_LISTENER_UNAVAILABLE.to_owned(),
                 message: "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`; syndication sources will poll until a public HTTP listener address is configured.".to_owned(),
@@ -170,7 +170,7 @@ impl WebSubManager {
         };
         if is_private_hub_url(&hub) {
             let _ = run
-                .browser.warnings
+                .warnings()
                 .warn_once_deferred(RunWarning {
                     code: WEBSUB_PRIVATE_HUB.to_owned(),
                     message: format!(
@@ -283,8 +283,7 @@ impl WebSubManager {
                 .map(|sub| sub.work_item.clone()),
             WebSubEvent::BadSignature { topic } => {
                 let _ = run
-                    .browser
-                    .warnings
+                    .warnings()
                     .warn_once_deferred(RunWarning {
                         code: WEBSUB_BAD_SIGNATURE.to_owned(),
                         message: format!(
@@ -363,7 +362,7 @@ impl WebSubManager {
         }
         for topic in lapsed {
             let _ = run
-                .browser.warnings
+                .warnings()
                 .warn_once_deferred(RunWarning {
                     code: WEBSUB_LEASE_LAPSED.to_owned(),
                     message: format!(
@@ -419,9 +418,9 @@ fn spawn_subscribe(
         let _ = failed_tx.try_send(topic);
         return;
     };
-    let clock = run.browser.identity.clock();
-    let run_id = run.browser.identity.id().clone();
-    run.browser.identity.spawn(async move {
+    let clock = run.identity().clock();
+    let run_id = run.identity().id().clone();
+    run.identity().spawn(async move {
         if let Err(error) = http.websub_subscribe(&hub, form, &clock).await {
             let hub_origin = hub.origin().ascii_serialization();
             tracing::warn!(%run_id, %hub_origin, "{error}");

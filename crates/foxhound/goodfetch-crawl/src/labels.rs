@@ -20,25 +20,41 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::FixedSettingChanged;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::{HttpFrom, LabelSettings};
+use goodfetch_fetch_tier::{
+    Choosing, ContentTypes, HttpFrom, KeptResponsesConfig, LabelSettings, RunTier,
+};
+use goodfetch_protocol::foxhound::continuous::{
+    LastmodHint, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
+};
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
-use goodfetch_protocol::foxhound::fetch::FETCH_HTTP_FROM;
+use goodfetch_protocol::foxhound::fetch::{FETCH_HTTP_FROM, KeptResponseUrl};
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     SESSION_SOURCE, SETTING_LOCKED, SettingLimit, SettingLockedDetails, SettingsLayer,
 };
 use goodfetch_session_pool::{LabelPools, PoolKey};
 use rusqlite::{Connection, params};
 
+/// Per-attempt Label overrides resolved for a fetch-tier hand-over.
+pub(crate) struct HandOverSettings {
+    pub(crate) page_check: Option<PageCheck>,
+    pub(crate) extractor: Option<goodfetch_extractor::BuiltIn>,
+    pub(crate) encoding: Option<&'static goodfetch_frontier::Encoding>,
+    pub(crate) content_types: ContentTypes,
+    pub(crate) label_settings: goodfetch_engine::settings::Values,
+}
+
 /// What a crawl's declared Labels set: each one's tier, encoding and Page
 /// check, which have a Session pool of their own, and which requests keep
 /// their URLs' fragments; and whether the Run's pool holds a login.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Declared {
-    pub(crate) settings: LabelSettings,
-    pub(crate) pools: LabelPools,
-    pub(crate) fragments: Fragments,
+    settings: LabelSettings,
+    pools: LabelPools,
+    fragments: Fragments,
     /// The Run's `session.source`, its value and the layer that set it,
     /// when the Run's pool opens its Sessions from one.
     run_login: Option<SettingLimit>,
@@ -121,6 +137,156 @@ impl Declared {
             }
         }
         Ok(())
+    }
+
+    /// Whether a request of `label` keeps its URL's fragment.
+    pub(crate) fn keeps_fragment(&self, label: &str) -> bool {
+        self.fragments.keeps(label)
+    }
+
+    /// The Session pool key for requests of `label`.
+    pub(crate) fn pool(&self, label: &str) -> PoolKey {
+        self.pools.pool(label)
+    }
+
+    /// The `session.source` configured for `pool`, if it is a Label's own pool.
+    #[expect(
+        clippy::option_option,
+        reason = "mirrors LabelPools::source: None for the Run pool, Some(source) for a Label pool"
+    )]
+    pub(crate) fn pool_source(&self, pool: &PoolKey) -> Option<Option<SessionSource>> {
+        self.pools.source(pool)
+    }
+
+    /// Trap-link avoidance resolved across the Run and its declared Labels.
+    pub(crate) fn trap_links_avoidance(&self, resolved: &Resolved) -> TrapLinksAvoidance {
+        TrapLinksAvoidance::of(resolved, &self.settings)
+    }
+
+    /// Hook timeout overrides declared per Label.
+    pub(crate) fn hook_timeouts(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.settings.hook_timeouts()
+    }
+
+    /// Compiles the Run's and per-Label kept-responses matchers.
+    pub(crate) fn compile_kept_responses(
+        &self,
+        run_urls: &[KeptResponseUrl],
+        run_max_size: u64,
+    ) -> Result<(KeptResponsesConfig, BTreeMap<String, KeptResponsesConfig>), CallError> {
+        self.settings.compile_kept_responses(run_urls, run_max_size)
+    }
+
+    /// How the tier of a request of `label` is chosen under the Run's `run` tier.
+    pub(crate) fn choose(&self, label: &str, run: RunTier) -> Choosing {
+        self.settings.choose(label, run)
+    }
+
+    /// Per-Label `session.page_check` declarations.
+    pub(crate) fn page_checks(&self) -> impl Iterator<Item = (&str, &PageCheck)> {
+        self.settings.page_checks()
+    }
+
+    /// The `session.page_check` declared on `label`, if any.
+    pub(crate) fn page_check(&self, label: &str) -> Option<&PageCheck> {
+        self.settings.page_check(label)
+    }
+
+    /// Resolves `label`'s `handle_statuses`, falling back to `run_handled`.
+    pub(crate) fn handle_statuses(
+        &self,
+        label: &str,
+        run_handled: &std::collections::BTreeSet<u16>,
+    ) -> std::collections::BTreeSet<u16> {
+        self.settings.handle_statuses(label, run_handled)
+    }
+
+    /// Resolves `label`'s `page_check`, `extractor`, `encoding`,
+    /// `content_types`, and `label_settings` for a fetch-tier hand-over.
+    pub(crate) fn hand_over_settings(
+        &self,
+        label: &str,
+        run_encoding: Option<&str>,
+        run_content_types: &ContentTypes,
+    ) -> HandOverSettings {
+        HandOverSettings {
+            page_check: self.settings.page_check(label).cloned(),
+            extractor: self.settings.extractor(label),
+            encoding: self.settings.encoding(label, run_encoding),
+            content_types: self.settings.content_types(label, run_content_types),
+            label_settings: self.settings.session_values(label),
+        }
+    }
+
+    /// Whether `label` overrides `crawl.retry.handler_failed`.
+    pub(crate) fn retries_handler_failed(&self, label: &str) -> Option<bool> {
+        self.settings.retries_handler_failed(label)
+    }
+
+    /// Per-Label `revisit.change_check` overrides.
+    pub(crate) fn revisit_change_checks(&self) -> impl Iterator<Item = (&str, RevisitChangeCheck)> {
+        self.settings.revisit_change_checks()
+    }
+
+    /// The `revisit.change_check` for `label`, falling back to `run`.
+    pub(crate) fn revisit_change_check(
+        &self,
+        label: &str,
+        run: RevisitChangeCheck,
+    ) -> RevisitChangeCheck {
+        self.settings.revisit_change_check(label, run)
+    }
+
+    /// The `revisit.on_unchanged` for `label`, falling back to `run`.
+    pub(crate) fn revisit_on_unchanged(
+        &self,
+        label: &str,
+        run: RevisitOnUnchanged,
+    ) -> RevisitOnUnchanged {
+        self.settings.revisit_on_unchanged(label, run)
+    }
+
+    /// The `revisit.gone_after` for `label`, falling back to `run`.
+    pub(crate) fn revisit_gone_after(&self, label: &str, run: u32) -> u32 {
+        self.settings.revisit_gone_after(label, run)
+    }
+
+    /// The `revisit.site_hints` flags for `label`, falling back to `run`.
+    pub(crate) fn revisit_site_hints(
+        &self,
+        label: &str,
+        run: (bool, bool, bool),
+    ) -> (bool, bool, bool) {
+        self.settings.revisit_site_hints(label, run)
+    }
+
+    /// Whether `label` uses sitemap `changefreq` hints on revisit.
+    pub(crate) fn revisit_site_hints_changefreq(&self, label: &str, run: bool) -> bool {
+        self.settings.revisit_site_hints_changefreq(label, run)
+    }
+
+    /// Whether `label` uses sitemap `priority` hints on revisit.
+    pub(crate) fn revisit_site_hints_priority(&self, label: &str, run: bool) -> bool {
+        self.settings.revisit_site_hints_priority(label, run)
+    }
+
+    /// The `revisit.site_hints.lastmod` hint mode for `label`, falling back to `run`.
+    pub(crate) fn revisit_site_hints_lastmod(&self, label: &str, run: LastmodHint) -> LastmodHint {
+        self.settings.revisit_site_hints_lastmod(label, run)
+    }
+
+    /// The revisit backoff policy for `label`, falling back to `run`.
+    pub(crate) fn revisit_policy<'a>(
+        &'a self,
+        label: &str,
+        run: &'a RevisitPolicy,
+    ) -> &'a RevisitPolicy {
+        self.settings.revisit_policy(label, run)
+    }
+
+    /// The `revisit.on_error` interval in milliseconds for `label`, falling back to `run`.
+    pub(crate) fn revisit_on_error(&self, label: &str, run: u64) -> u64 {
+        self.settings.revisit_on_error(label, run)
     }
 }
 

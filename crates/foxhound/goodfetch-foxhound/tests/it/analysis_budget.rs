@@ -238,13 +238,13 @@ fn config_explain_cli_shows_all_bodies_download_concurrency() {
 #[test]
 fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
     let env = TestEnv::new();
+    let site = Site::start(&env);
+    let max_body: usize = 16_384;
+    let fixed = FixedSizeSite::start(max_body);
     let ops_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     env.user_configuration(&format!(
         "{GOVERNOR}ops.attached_address = \"{ops_addr}\"\n"
     ));
-    let site = Site::start(&env);
-    let max_body: usize = 16_384;
-    let fixed = FixedSizeSite::start(max_body);
     let mut engine = site.engine(&env);
 
     // 1. Start refusals under `all_bodies`.

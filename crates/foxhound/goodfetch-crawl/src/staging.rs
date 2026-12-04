@@ -394,7 +394,7 @@ impl Staging {
     /// Why `(work_item, lease_epoch)` ended, once it left staging.
     pub(crate) fn ended_reason(&self, work_item: &str, lease_epoch: u64) -> &'static str {
         self.ended_reasons()
-            .get(&AttemptKey::of(work_item, lease_epoch))
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
     }
 
     /// Whether `work_item` declared an Effect in one of its attempts so
@@ -408,7 +408,7 @@ impl Staging {
     /// as its lease is granted.
     pub(crate) fn open(&self, request: impl Into<Arc<CrawlRequestRef>>, lease_epoch: u64) {
         let request = request.into();
-        let key = AttemptKey::of(&request.id, lease_epoch);
+        let key = AttemptKey::new(request.id.clone(), lease_epoch);
         self.ended_reasons().clear(&key);
         self.entries().insert(key, Entry::new(request));
     }
@@ -424,7 +424,7 @@ impl Staging {
         keeps_responses: bool,
     ) {
         let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch)) {
+        if let Some(entry) = entries.get_mut(&AttemptKey::new(work_item.to_owned(), lease_epoch)) {
             if let Some((_, prev)) = entry.active_page.take() {
                 let _ = prev.send(true);
             }
@@ -446,7 +446,7 @@ impl Staging {
     /// any waiting `crawl_request.kept_response` call.
     pub(crate) fn clear_active_page(&self, work_item: &str, lease_epoch: u64) {
         let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch))
+        if let Some(entry) = entries.get_mut(&AttemptKey::new(work_item.to_owned(), lease_epoch))
             && let Some((_, tx)) = entry.active_page.take()
         {
             let _ = tx.send(true);
@@ -456,7 +456,7 @@ impl Staging {
     /// Returns the active handler page of `(work_item, lease_epoch)`, if any.
     pub(crate) fn active_page(&self, work_item: &str, lease_epoch: u64) -> Option<ActivePage> {
         self.entries()
-            .get(&AttemptKey::of(work_item, lease_epoch))
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
             .and_then(|entry| entry.active_page.as_ref().map(|(page, _)| page.clone()))
     }
 
@@ -475,7 +475,7 @@ impl Staging {
         lease_epoch: u64,
         reason: &'static str,
     ) -> SoFar {
-        let key = AttemptKey::of(work_item, lease_epoch);
+        let key = AttemptKey::new(work_item.to_owned(), lease_epoch);
         self.ended_reasons().record(key.clone(), reason);
         self.entries()
             .remove(&key)
@@ -490,7 +490,7 @@ impl Staging {
     #[cfg(test)]
     pub(crate) fn pushed(&self, work_item: &str, lease_epoch: u64) -> SoFar {
         self.entries()
-            .get(&AttemptKey::of(work_item, lease_epoch))
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
             .map(|entry| SoFar {
                 records: entry.records.clone(),
                 enqueues: enqueues_of(&entry.staged),
@@ -535,7 +535,7 @@ impl Staging {
     /// Takes out what the attempt staged, to commit it; every later staging
     /// call of it fails with `attempt_ended`.
     pub(crate) fn take(&self, work_item: &str, lease_epoch: u64) -> Staged {
-        let key = AttemptKey::of(work_item, lease_epoch);
+        let key = AttemptKey::new(work_item.to_owned(), lease_epoch);
         self.ended_reasons().record(key.clone(), "returned");
         self.entries()
             .remove(&key)
@@ -588,7 +588,7 @@ impl Staging {
     /// noted, if any.
     pub(crate) fn robots_txt(&self, work_item: &str, lease_epoch: u64) -> Option<RobotsTxtMark> {
         self.entries()
-            .get(&AttemptKey::of(work_item, lease_epoch))
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
             .and_then(|entry| entry.fetched.robots_txt)
     }
 
@@ -603,7 +603,7 @@ impl Staging {
         records: Checked,
     ) -> Option<Result<(), CallError>> {
         let mut entries = self.entries();
-        let entry = entries.get_mut(&AttemptKey::of(work_item, lease_epoch))?;
+        let entry = entries.get_mut(&AttemptKey::new(work_item.to_owned(), lease_epoch))?;
         if entry.effects > 0 {
             return Some(Err(refused_in_effect(AttemptKey::new(
                 work_item,
@@ -630,7 +630,7 @@ impl Staging {
         lease_epoch: u64,
         admission: impl FnOnce(&Connection, &mut Positions) -> Answered<T>,
     ) -> Answered<T> {
-        let key = AttemptKey::of(work_item, lease_epoch);
+        let key = AttemptKey::new(work_item.to_owned(), lease_epoch);
         let earlier = match self.entries().get(&key) {
             None => return Ok(None),
             Some(entry) if entry.effects > 0 => {
@@ -692,7 +692,7 @@ impl Staging {
         + 'static,
     ) -> Option<Result<(), CallError>> {
         let mut entries = self.entries();
-        let entry = entries.get_mut(&AttemptKey::of(work_item, lease_epoch))?;
+        let entry = entries.get_mut(&AttemptKey::new(work_item.to_owned(), lease_epoch))?;
         let attempt = AttemptKey::new(work_item, lease_epoch);
         if entry.effects > 0 {
             return Some(Err(refused_in_effect(attempt)));
@@ -853,7 +853,7 @@ impl AttemptWrites for Staging {
     fn end_effect(&self, crawl_request_id: &str, lease_epoch: u64) {
         if let Some(entry) = self
             .entries()
-            .get_mut(&AttemptKey::of(crawl_request_id, lease_epoch))
+            .get_mut(&AttemptKey::new(crawl_request_id.to_owned(), lease_epoch))
         {
             entry.effects = entry.effects.saturating_sub(1);
         }
@@ -861,7 +861,7 @@ impl AttemptWrites for Staging {
 
     fn holds(&self, crawl_request_id: &str, lease_epoch: u64) -> bool {
         self.entries()
-            .contains_key(&AttemptKey::of(crawl_request_id, lease_epoch))
+            .contains_key(&AttemptKey::new(crawl_request_id.to_owned(), lease_epoch))
     }
 }
 

@@ -177,9 +177,69 @@ pub(super) fn parse_cron(expression: &str) -> Result<Cron, TriggerInvalid> {
             ),
         ));
     }
+    reject_empty_list_items(expression)?;
     cron_parser()
         .parse(expression)
         .map_err(|error| translate_cron_error(expression, error))
+}
+
+/// Refuses fields with empty comma-separated items (leading, trailing,
+/// consecutive or bare `,`) and a bare `+` in day-of-week before `croner`
+/// runs. `croner`'s `CronComponent::parse` skips empty comma parts, which can
+/// leave a component with zero matching bits and make `find_next_occurrence`
+/// scan every minute or second until the search limit.
+fn reject_empty_list_items(expression: &str) -> Result<(), TriggerInvalid> {
+    let spans = field_spans(expression);
+    if spans
+        .first()
+        .is_some_and(|(_, first)| first.starts_with('@'))
+        || !(5..=6).contains(&spans.len())
+    {
+        return Ok(());
+    }
+    let dow_index = spans.len() - 1;
+    for (index, &(field_offset, field)) in spans.iter().enumerate() {
+        let (slice_offset, slice) = if index == dow_index
+            && let Some(rest) = field.strip_prefix('+')
+        {
+            if rest.is_empty() {
+                let position = u64::try_from(field_offset).unwrap_or(u64::MAX);
+                return Err(TriggerInvalid::own(
+                    expression,
+                    position,
+                    TriggerInvalidReason::UnknownField,
+                    format!(
+                        "The cron expression has a malformed field specifier at position {position}."
+                    ),
+                ));
+            }
+            (field_offset + 1, rest)
+        } else {
+            (field_offset, field)
+        };
+        let slice_end = slice_offset + slice.len();
+        let mut item_offset = slice_offset;
+        for item in slice.split(',') {
+            if item.is_empty() {
+                let bad_offset = if item_offset == slice_end {
+                    item_offset.saturating_sub(1)
+                } else {
+                    item_offset
+                };
+                let position = u64::try_from(bad_offset).unwrap_or(u64::MAX);
+                return Err(TriggerInvalid::own(
+                    expression,
+                    position,
+                    TriggerInvalidReason::UnknownField,
+                    format!(
+                        "The cron expression has a malformed field specifier at position {position}."
+                    ),
+                ));
+            }
+            item_offset += item.len() + 1;
+        }
+    }
+    Ok(())
 }
 
 /// Translates one [`CronError`] into [`TriggerInvalid`].

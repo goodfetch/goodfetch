@@ -24,7 +24,7 @@ covers = [
 seed = 6
 
 [surfaces]
-cli = "M1"
+cli = "M4"
 
 [[steps]]
 text = "Set Foxhound up for the first time (`init`) and take the monthly install Limit it offers, below what a Crawl of the whole catalog uses"

@@ -183,6 +183,32 @@ gate_detect_host_capacity() {
   fi
 }
 
+# Raises the soft open-file-descriptor limit (`ulimit -Sn`) to `min(65536, hard)`
+# (guarding macOS `ulimit -Hn == unlimited`) and warns if the resulting soft
+# limit remains below 8192, preventing `EMFILE` under concurrent runners (`H13`).
+gate_raise_nofile_limit() {
+  local soft hard target
+  soft=$(ulimit -Sn 2>/dev/null || true)
+  hard=$(ulimit -Hn 2>/dev/null || true)
+  if [[ -z $hard ]]; then
+    return 0
+  fi
+  if [[ $hard == unlimited ]] || { [[ $hard =~ ^[0-9]+$ ]] && ((hard >= 65536)); }; then
+    target=65536
+  elif [[ $hard =~ ^[0-9]+$ ]]; then
+    target=$hard
+  else
+    return 0
+  fi
+  if [[ $soft != unlimited ]] && { ! [[ $soft =~ ^[0-9]+$ ]] || ((soft < target)); }; then
+    ulimit -Sn "$target" 2>/dev/null || true
+  fi
+  soft=$(ulimit -Sn 2>/dev/null || true)
+  if [[ $soft != unlimited && $soft =~ ^[0-9]+$ ]] && ((soft < 8192)); then
+    echo "warning: open file descriptor soft limit (ulimit -Sn=$soft, hard=$hard) is below 8192; concurrent test runners may hit EMFILE" >&2
+  fi
+}
+
 # Exports explicit budget-derived runner grants under the reserved
 # fingerprint-invariant `GOODFETCH_GATE_RUNTIME_GRANT_*` prefix (`S2`, #4329).
 gate_export_runner_grants() {
@@ -251,7 +277,7 @@ gate_derive_runner_grants() {
 
   local ram_cap=$((mem_gib / 2))
   ((ram_cap >= 1)) || ram_cap=1
-  local formal=$((cores / 2))
+  local formal=$((cores / 4))
   ((formal >= 1)) || formal=1
   ((formal <= 8)) || formal=8
   ((ram_cap < formal)) && formal=$ram_cap
@@ -267,7 +293,7 @@ gate_derive_runner_grants() {
 # thread `NEXTEST_*` knobs while refusing all narrowing variables (`#4329`).
 gate_find_narrowing_variables() {
   compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|GOODFETCH_INVENTORY_LISTING_DIR|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_LINKS_SEPARATE|GOODFETCH_DOCS_AXE_SEED|GOODFETCH_DOCS_AXE_PAGES_FILE|GOODFETCH_DOCS_SAMPLES_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|GOODFETCH_INVENTORY_LISTING_DIR|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_T2_SKIP_PLAYWRIGHT|GOODFETCH_T2_SKIP_PYTEST_ATTACHED|GOODFETCH_T2_SKIP_MCP_CONFORMANCE|GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_LINKS_SEPARATE|GOODFETCH_DOCS_AXE_SEED|GOODFETCH_DOCS_AXE_PAGES_FILE|GOODFETCH_DOCS_SAMPLES_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^(GOODFETCH_GATE_RUNTIME_GRANT_[A-Z0-9_]+|NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR))$' || true
 }
 
@@ -393,6 +419,8 @@ gate_compute_budget() {
       fi
       ;;
   esac
+
+  gate_raise_nofile_limit
 
   # Inside a re-exec'd cgroup scope, reuse the outer launch-time elastic budget
   # verbatim so host reserve and co-tenant demand are never subtracted twice.

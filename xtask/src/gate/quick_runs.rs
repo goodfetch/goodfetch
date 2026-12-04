@@ -180,6 +180,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                     by,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             };
             output::append(&records.join(FILE), &line(&run))?;
@@ -324,6 +325,7 @@ fn parse(text: &str) -> Result<Vec<QuickRun>> {
                         .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             })
         })
@@ -376,6 +378,7 @@ mod tests {
                 by,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         }
     }

@@ -368,6 +368,10 @@ struct Shared {
     /// Run's driver serves what the Run's other tasks send it
     /// ([`Admission::serve_politeness`], #2171).
     own: Option<OwnPoliteness>,
+    /// The Run's handle to its shared Politeness, notified when
+    /// [`Admission::close`] withdraws waiters so Run end skips a duplicate
+    /// `STOP_WAITING` transaction.
+    run_politeness: Option<crate::politeness::RunPoliteness>,
     holder: Holder,
     rule: SharedRule,
     clock: Clock,
@@ -560,6 +564,7 @@ impl Admission {
             self.shared = Some(Shared {
                 politeness,
                 own,
+                run_politeness: None,
                 holder,
                 rule,
                 clock,
@@ -569,6 +574,19 @@ impl Admission {
                 turns: BTreeSet::new(),
                 wakes,
             });
+        }
+        self
+    }
+
+    /// Associates this admission with its Run's [`crate::politeness::RunPoliteness`]
+    /// so [`Admission::close`] marks waiters withdrawn and avoids a duplicate
+    /// `STOP_WAITING` transaction when the Run finishes.
+    pub(crate) fn with_run_politeness(
+        mut self,
+        run_politeness: crate::politeness::RunPoliteness,
+    ) -> Self {
+        if let Some(shared) = &mut self.shared {
+            shared.run_politeness = Some(run_politeness);
         }
         self
     }
@@ -995,6 +1013,9 @@ impl Admission {
         shared.turns.clear();
         if let Err(error) = shared.stop_waiting().await {
             tracing::warn!(%error, run_id = %shared.holder.run_id, "a stopped Run's waiters were not withdrawn");
+        }
+        if let Some(run_politeness) = &shared.run_politeness {
+            run_politeness.mark_stopped();
         }
     }
 

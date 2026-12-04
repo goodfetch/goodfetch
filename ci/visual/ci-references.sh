@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Counts the Reference screenshots committed at HEAD, and those of them the
 # `update-screenshots` workflow wrote: a Reference whose last commit names
-# the run it came from ("update-screenshots run <id>", which `just
-# screenshots-fetch` asks for). `just screenshots-update` writes the others
-# on a local host, so their pixels are not CI's (ADR 0073).
+# the run it came from ("update-screenshots run <id>"). `just
+# screenshots-update` writes the others on a local host, so their pixels are
+# not CI's (ADR 0073).
 # Prints "<from CI> <committed>".
 set -euo pipefail
 cd "$(dirname "$0")/../.."

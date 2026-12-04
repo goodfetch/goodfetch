@@ -66,7 +66,7 @@ fn a_record_goes_through_the_hooks_its_label_and_dataset_reach_in_declared_order
             hook("sign", CrawlHookStage::BeforeRecordCommit, None),
         ],
         &resolved(json!({})),
-        &LabelSettings::default(),
+        LabelSettings::default().hook_timeouts(),
     );
 
     let names = |label, dataset| {
@@ -90,10 +90,11 @@ fn a_record_goes_through_the_hooks_its_label_and_dataset_reach_in_declared_order
 /// Covers: setting:timeout.hook
 #[test]
 fn a_hook_waits_under_its_labels_timeout_else_the_runs() {
+    let declared = labels(&[("detail", json!({ "timeout": { "hook": 50 } }))]);
     let hooks = Hooks::of(
         Vec::new(),
         &resolved(json!({ "timeout": { "hook": 2_000 } })),
-        &labels(&[("detail", json!({ "timeout": { "hook": 50 } }))]),
+        declared.hook_timeouts(),
     );
 
     let limit = |label| {
@@ -124,7 +125,7 @@ fn each_request_and_page_stage_keeps_its_hooks_in_order_scoped_by_label() {
             hook("stamp", CrawlHookStage::BeforeRecordCommit, None),
         ],
         &resolved(json!({})),
-        &LabelSettings::default(),
+        LabelSettings::default().hook_timeouts(),
     );
     let names = |stage, label| -> Vec<_> {
         hooks
@@ -156,7 +157,13 @@ fn each_request_and_page_stage_keeps_its_hooks_in_order_scoped_by_label() {
 /// and is judged before it wins. A before-request Hook lets them race.
 #[test]
 fn a_navigation_or_after_response_hook_keeps_its_labels_from_racing() {
-    let hooks = |declared| Hooks::of(declared, &resolved(json!({})), &LabelSettings::default());
+    let hooks = |declared| {
+        Hooks::of(
+            declared,
+            &resolved(json!({})),
+            LabelSettings::default().hook_timeouts(),
+        )
+    };
     let scoped = hooks(vec![
         hook("sign", CrawlHookStage::BeforeRequest, None),
         hook("steer", CrawlHookStage::AfterNavigation, Some(&["detail"])),

@@ -663,7 +663,7 @@ async fn files_sink_reprobe_preserves_buffer_and_bounds_written_keys() {
 
     // Advance 12h and run periodic reprobe: must NOT wipe the buffer or reset opened_at.
     tokio::time::advance(Duration::from_hours(12)).await;
-    assert_eq!(driver.reprobe().unwrap(), GuaranteeClass::Keyed);
+    assert_eq!(driver.reprobe().unwrap(), GuaranteeClass::Fenced);
     let remaining = driver
         .next_flush_after()
         .expect("reprobe must preserve opened_at on unflushed FilesSink buffer");

@@ -131,14 +131,15 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility, counted_as_opening,
+    AttachedTarget, OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility,
+    counted_as_opening,
 };
 use crate::cdp::launch::{Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
 use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
 use crate::consent::gpc::GpcPlan;
-use crate::dialogs::Dialogs;
+use crate::dialogs::{Dialogs, PageDialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
@@ -150,7 +151,7 @@ use crate::human_input;
 use crate::interception::{
     EngineRequests, HeldBrowser, Interception, Lookups, RunPowers, SessionInterception,
 };
-use crate::page_events;
+use crate::page_events::{self, PageEvents};
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{
@@ -470,20 +471,20 @@ impl PopupHandler for SessionPopups {
 
     fn take_in(
         &self,
-        driver: PageDriver,
+        target: AttachedTarget,
         opener: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
+        Box::pin(async move { sessions.popup(&session, target, &opener, true).await })
     }
 
     fn take_in_lent(
         &self,
-        driver: PageDriver,
+        target: AttachedTarget,
         lent_page: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
+        Box::pin(async move { sessions.popup(&session, target, &lent_page, false).await })
     }
 }
 
@@ -568,35 +569,40 @@ const POOL_BORROWED: Attributes = Attributes {
 /// (`BrowserPages::open`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageRole {
-    /// Interactive caller page: always opened shown (`Visibility::Visible`).
+    /// Interactive caller page: opened visible (`Visibility::Visible`).
     Interactive,
-    /// Crawl browser-tier pool page: opened hidden (`Visibility::Hidden`) when
-    /// headless, non-stealth, and engine-launched so Chromium skips
-    /// `/favicon.ico` fetches (#1608, #2100), and may reuse a Spare page held
-    /// by the Session first when `reuse_spare` is true (ADR 0143; #2182).
+    /// Crawl browser-tier pool page: opened visible (`Visibility::Visible`) so
+    /// `window.innerHeight` and `IntersectionObserver` work, while headless,
+    /// non-stealth, engine-launched pool Sessions suppress `/favicon.ico` in
+    /// interception (#2100), and may reuse a Spare page held by the Session
+    /// first when `reuse_spare` is true (ADR 0143; #2182).
     Pool { reuse_spare: bool },
 }
 
-/// Target visibility for a Foxhound browser-tier pool page (#2100).
+/// Whether a Foxhound browser-tier pool Session suppresses Chromium's implicit
+/// `/favicon.ico` subresource probes in interception (#2100).
 ///
-/// Headless, non-stealth, engine-launched pool pages open with
-/// `Target.createTarget { hidden: true }` so Chromium has no tab UI icon to
-/// draw and never issues extra `/favicon.ico` requests. Headful, `stealth`,
-/// and Borrowed-browser Sessions stay `Visibility::Visible`.
-fn pool_page_visibility(open: &Session) -> Visibility {
-    let settings = SessionSettings::new(
-        &open.settings,
-        open.run.identity.settings().map(RunSettings::resolved),
-    );
-    let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
-    if headless
-        && open.access_mode != crate::access_mode::AccessMode::Stealth
-        && open.borrowed_source.is_none()
+/// Headless, non-stealth, engine-launched pool Sessions suppress default
+/// `/favicon.ico` requests so pool pages stay visible (`Visibility::Visible`,
+/// keeping `window.innerHeight` and `IntersectionObserver` functional) without
+/// sending spurious favicon traffic to target sites. Headful, `stealth`,
+/// Borrowed-browser, and interactive (`Opener::Default`) Sessions leave
+/// `/favicon.ico` untouched.
+fn pool_suppresses_favicon(
+    opener: &Opener,
+    own: &Values,
+    run: &BrowserRun,
+    access_mode: crate::access_mode::AccessMode,
+    borrowed: Option<&BorrowedTarget>,
+) -> bool {
+    if !matches!(opener, Opener::Pool { .. })
+        || access_mode == crate::access_mode::AccessMode::Stealth
+        || borrowed.is_some()
     {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
+        return false;
     }
+    let settings = SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
+    value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0)
 }
 
 /// Who opens a Session no `run.new_session` call opens.
@@ -930,6 +936,7 @@ pub(crate) fn interception_run(run: &BrowserRun) -> RunPowers {
         run.governor.clone(),
     )
     .with_charging(run.charging.clone())
+    .with_blocking_off(run.engine.blocking_off().clone())
 }
 
 /// The identity and the powers of `run` a Session's egress relay takes
@@ -1225,10 +1232,53 @@ impl Sessions {
         self.index.watched()
     }
 
-    /// Each open page's owner, by its ID, which a call that acts as it
-    /// arrives reads.
-    pub(crate) fn page_owners(&self) -> &PageOwners {
-        &self.page_owners
+    /// The owner of the open page `page_id`, if it is open.
+    pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.page_owners.get(page_id)
+    }
+
+    /// The events of the open page `page_id`, or `closed`.
+    pub(crate) fn page_events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
+        self.page_owners.events(page_id)
+    }
+
+    /// The dialog handlers of the open page `page_id`, or `closed`.
+    pub(crate) fn page_dialogs(&self, page_id: &PageId) -> Result<PageDialogs, CallError> {
+        self.page_owners.dialogs(page_id)
+    }
+
+    /// The wait until no init script of the open page `page_id` is on its way
+    /// in or out; none while none is, or for a page that is not open.
+    pub(crate) fn page_settling(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.settling(page_id)
+    }
+
+    /// The wait until no `page.on` of the open page `page_id` sent before now
+    /// is still turning `Runtime` on; none while none is, or for a page that
+    /// is not open.
+    pub(crate) fn page_arming(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.arming(page_id)
+    }
+
+    /// Registers `owner` as the owner of the kept page `page_id`.
+    pub(super) fn keep_page_owner(&self, page_id: PageId, owner: PageOwner) {
+        self.page_owners.kept(page_id, owner);
+    }
+
+    /// Closes the owners of `pages` as they leave the open-page index.
+    pub(super) fn close_page_owners(&self, pages: &[PageId]) {
+        self.page_owners.close(pages);
+    }
+
+    /// Renames `page_id` to `next` in the open-page index under `owner`.
+    pub(super) fn rename_page_owner(&self, page_id: &PageId, next: PageId, owner: PageOwner) {
+        self.page_owners.renamed(page_id, next, owner);
     }
 
     /// How browsers are launched (executable or in-process scripted).
@@ -1399,7 +1449,7 @@ impl Sessions {
             );
             let session = session_id(run.identity.id(), position);
             let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 borrowed,
                 (relay.is_some(), proxy.is_some()),
@@ -1411,7 +1461,7 @@ impl Sessions {
                 saved_identity_name.as_deref(),
                 Some((&self.approvals, context)),
                 (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            );
+            ));
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState {
                     storage: carried.storage_map(),
@@ -1769,18 +1819,22 @@ impl Sessions {
         // The Run may have stopped while its record was written: a Session
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
-        let interception = session_interception(
-            (&session, run),
-            borrowed,
-            (relay.is_some(), proxy.is_some()),
-            signing,
-            gpc.header_only(),
-            identity.mode == crate::access_mode::AccessMode::Identified,
-            own.clone(),
-            resolved.source_domains.clone(),
-            saved_identity_name.as_deref(),
-            Some((&self.approvals, context)),
-            (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+        let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
+        let interception = Arc::new(
+            session_interception(
+                (&session, run),
+                borrowed,
+                (relay.is_some(), proxy.is_some()),
+                signing,
+                gpc.header_only(),
+                identity.mode == crate::access_mode::AccessMode::Identified,
+                own.clone(),
+                resolved.source_domains.clone(),
+                saved_identity_name.as_deref(),
+                Some((&self.approvals, context)),
+                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+            )
+            .with_suppress_favicon(suppress_favicon),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState {
@@ -1959,10 +2013,10 @@ impl Sessions {
         let open_session = Arc::clone(&open);
         let clock = run.identity.clock();
         let mut budget = OpenBudget::new(page_open_deadline(&run.identity), clock);
-        let visibility = match role {
-            PageRole::Interactive => Visibility::Visible,
-            PageRole::Pool { .. } => pool_page_visibility(&open),
-        };
+        // Interactive and pool pages both open visible (`Visibility::Visible`)
+        // so `window.innerHeight` and `IntersectionObserver` work; only
+        // engine-only `browser_fetch` hops open `Visibility::Hidden` (#1608,
+        // #2100).
         // The whole non-launch opening of a page — making or moving its
         // Session's browser context (with recycle carry-over), creating and
         // preparing its target, and taking it into the Session — is bounded
@@ -1970,11 +2024,11 @@ impl Sessions {
         // `timeout.launch` (ADR 0080, #2683, #2813).
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match Box::pin(open.seat.new_page(visibility, &mut budget)).await
-        {
-            Ok(opened) => opened,
-            Err(error) => return Err(open_session.life.settled(error).await),
-        };
+        let (driver, in_browser) =
+            match Box::pin(open.seat.new_page(Visibility::Visible, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(open_session.life.settled(error).await),
+            };
         let driver = driver
             .with_value(value, clock)
             .with_progress(run.progress.clone(), clock)
@@ -2087,7 +2141,7 @@ impl Sessions {
                 TaskStarter::clone(&owner),
             );
             let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 None,
                 (false, false),
@@ -2099,7 +2153,7 @@ impl Sessions {
                 None,
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
-            );
+            ));
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
@@ -2285,7 +2339,7 @@ impl Sessions {
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
-                    cancellation: context.cancellation().clone(),
+                    cancellation: context.child_cancellation(),
                 })
                 .await?;
         }
@@ -2949,14 +3003,7 @@ impl Sessions {
         let position = open.position;
         open.run
             .state
-            .write(move |connection| {
-                connection
-                    .prepare_cached(
-                        "UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1",
-                    )?
-                    .execute([position])
-                    .map(drop)
-            })
+            .write(move |connection| mark_session_closed(connection, position))
             .await
     }
 
@@ -3726,6 +3773,41 @@ impl Sessions {
     }
 }
 
+/// Highest recorded `position` in `page_sessions`, or `0` when the table is
+/// empty (used to seed monotonic remote Session positions after `run.resume`).
+pub(crate) fn max_session_position(connection: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    connection
+        .prepare_cached("SELECT COALESCE(MAX(position), 0) FROM page_sessions")?
+        .query_row([], |row| row.get::<_, u32>(0))
+}
+
+/// Inserts a placeholder `page_sessions` row for a Browser-host remote Session.
+pub(crate) fn insert_remote_session(
+    connection: &rusqlite::Connection,
+    position: u32,
+    is_default: bool,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO page_sessions \
+             (position, is_default, closed, settings, identity_seed, source, state) \
+             VALUES (?1, ?2, 0, '{}', 0, NULL, NULL)",
+        )?
+        .execute(rusqlite::params![position, i64::from(is_default)])
+        .map(drop)
+}
+
+/// Marks `position` closed and clears its sealed `state` in `page_sessions`.
+pub(crate) fn mark_session_closed(
+    connection: &rusqlite::Connection,
+    position: u32,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1")?
+        .execute([position])
+        .map(drop)
+}
+
 /// Reads a Session's own `settings` (ADRs 0083 and 0092): the Clean-up
 /// rules' keys, which its pages take over the Run's (ADR 0047), its Page
 /// check, `session.page_check` (ADR 0092), and the
@@ -4278,7 +4360,7 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let interception = session_interception(
+    let interception = Arc::new(session_interception(
         (&session, run),
         borrowed.as_ref(),
         (relay.is_some(), proxy.is_some()),
@@ -4290,7 +4372,7 @@ async fn reopened_session(
         reopened_source.saved_identity_name.as_deref(),
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-    );
+    ));
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -4778,7 +4860,7 @@ async fn opening_source(
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),
-                cancellation: context.cancellation().clone(),
+                cancellation: context.child_cancellation(),
             })
             .await?;
     }
@@ -5560,7 +5642,7 @@ fn session_interception(
         Option<&FingerprintPlan>,
         &SessionEmulation,
     ),
-) -> Arc<SessionInterception> {
+) -> SessionInterception {
     let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
     let replay_script = run
         .engine
@@ -5609,19 +5691,17 @@ fn session_interception(
             caller_actor_label(context, run.identity.is_recipe_run()),
         )
     });
-    Arc::new(
-        SessionInterception::new(
-            session.clone(),
-            lookups,
-            signing,
-            send_gpc_header,
-            identified,
-            own_settings,
-        )
-        .with_caching(caching)
-        .with_source_domains(source_domains, approval_ctx)
-        .with_replay_script(replay_script),
+    SessionInterception::new(
+        session.clone(),
+        lookups,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
     )
+    .with_caching(caching)
+    .with_source_domains(source_domains, approval_ctx)
+    .with_replay_script(replay_script)
 }
 
 /// Forgets what `open`, the Session `session` that ended, kept in its own
@@ -6003,4 +6083,105 @@ fn action_timeout(identity: &RunIdentity) -> (SettingLimit, Duration) {
         &TIMEOUT_ACTION,
     );
     (action.limit().clone(), action.duration())
+}
+
+#[cfg(test)]
+mod favicon_suppression_tests {
+    use super::{
+        BorrowedTarget, CdpUrl, CdpUrlOrigin, Opener, SettingsLayer, pool_suppresses_favicon,
+    };
+    use crate::access_mode::AccessMode;
+    use crate::live_run::LiveRun;
+    use goodfetch_engine::settings::Values;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Map, json};
+
+    fn pool_opener() -> Opener {
+        Opener::Pool {
+            address_ordinal: None,
+            proxy_kind: None,
+            local_cdp: None,
+        }
+    }
+
+    fn borrowed_target() -> BorrowedTarget {
+        BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: "http://127.0.0.1:9222".to_owned(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+            exclusive: false,
+        }
+    }
+
+    #[test]
+    fn pool_suppresses_favicon_only_for_headless_non_stealth_engine_launched_pool_sessions() {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+            let run = &live.run;
+            let own = Values::default();
+            let borrowed = borrowed_target();
+
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Identified,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Stealth,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                Some(&borrowed)
+            ));
+            assert!(!pool_suppresses_favicon(
+                &Opener::Default,
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+
+            drop(live);
+            engine.await;
+
+            // Headful pool Session does not suppress `/favicon.ico`.
+            let headful_env = TestEnv::new();
+            let headful_settings =
+                Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+            let (headful_live, headful_engine) =
+                LiveRun::start_with_settings(&headful_env, headful_settings).await;
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                &headful_live.run,
+                AccessMode::Standard,
+                None
+            ));
+            drop(headful_live);
+            headful_engine.await;
+        });
+    }
 }

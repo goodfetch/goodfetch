@@ -103,13 +103,13 @@ async fn kept_response(
     )
     .await?;
     let pattern = compile_kept_matcher(&params.url)?;
-    let run_settings = resolved.live.run.browser.identity.settings();
+    let run_settings = resolved.live.run.identity().settings();
     let scope_wait = Deadline::of_resolved(
         run_settings.map(goodfetch_engine::settings::RunSettings::resolved),
         &TIMEOUT_WAIT,
     );
     let deadline = Deadline::of_call(&scope_wait, &TIMEOUT_WAIT, params.timeout)?;
-    let clock = resolved.live.run.browser.identity.clock();
+    let clock = resolved.live.run.identity().clock();
     let matcher_text = describe_kept_matcher(&params.url);
     let mut ended = resolved.active.ended;
     match resolved.target {

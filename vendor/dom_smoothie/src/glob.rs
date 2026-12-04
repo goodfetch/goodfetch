@@ -1,3 +1,6 @@
+// Modified by Goodfetch (2026-12-04): `TEXTISH_TAGS` is a `phf::Set` for
+// `prep_article::clean_conditionally`'s linear bottom-up pass; `MATCHER_EMBEDS`
+// and `MATCHER_DATA_TABLE` are no longer needed there.
 use dom_query::{mini_selector::MiniSelector, Matcher};
 use once_cell::sync::Lazy;
 use phf::phf_set;
@@ -50,11 +53,8 @@ pub(crate) static MATCHER_BYLINE: Lazy<Matcher> =
 pub(crate) static MATCHER_SOURCES: Lazy<Matcher> =
     lazy_matcher!("img,picture,figure,video,audio,source");
 pub(crate) static MATCHER_P: Lazy<Matcher> = lazy_matcher!("p");
-pub(crate) static MATCHER_EMBEDS: Lazy<Matcher> = lazy_matcher!("object,embed,iframe");
 pub(crate) static MATCHER_CLEAN: Lazy<Matcher> =
     lazy_matcher!("object,embed,footer,link,aside,iframe,input,textarea,select,button");
-pub(crate) static MATCHER_DATA_TABLE: Lazy<Matcher> =
-    lazy_matcher!("table[data-readability-table]");
 pub(crate) static MATCHER_TABLE: Lazy<Matcher> = lazy_matcher!("table");
 pub(crate) static MATCHER_TABLE_MEMBERS: Lazy<Matcher> =
     lazy_matcher!("caption,col,colgroup,tfoot,thead,th");
@@ -74,7 +74,10 @@ pub(crate) static MINI_PRESENTATION: Lazy<MiniSelector> =
 pub(crate) static MINI_AINT_DATA_TABLE: Lazy<MiniSelector> =
     Lazy::new(|| MiniSelector::new(r#"[datatable="0"]"#).unwrap());
 
-pub(crate) static TEXTISH_TAGS: &str = "blockquote,dl,div,img,ol,p,pre,table,ul,span,li,td";
+#[rustfmt::skip]
+pub(crate) static TEXTISH_TAGS: phf::Set<&'static str> = phf_set!(
+    "blockquote", "dl", "div", "img", "ol", "p", "pre", "table", "ul", "span", "li", "td"
+);
 
 pub(crate) static META_TITLE_KEYS: &[&str] = &[
     "dc:title",

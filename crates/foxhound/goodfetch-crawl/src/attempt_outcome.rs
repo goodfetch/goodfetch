@@ -64,7 +64,7 @@ pub(crate) struct SourceReadOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct LastmodClaimConfig {
     /// Per-Label settings (for `revisit.policy` and `revisit.site_hints.lastmod`).
-    pub(crate) labels: Arc<goodfetch_fetch_tier::LabelSettings>,
+    pub(crate) labels: Arc<crate::labels::Declared>,
     /// Run-level fallback `revisit.policy`.
     pub(crate) run_policy: RevisitPolicy,
     /// Run-level fallback `revisit.site_hints.lastmod`.

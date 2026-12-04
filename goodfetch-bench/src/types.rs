@@ -97,6 +97,101 @@ impl NetworkShaperMode {
     }
 }
 
+/// Shaped round-trip latency profile passed to `goodfetch-proving-ground serve --network-profile`
+/// (ADR 0025 and Spec #4145: `0 / 20 / 100 / 300 ms`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkLatencyProfile {
+    /// Unshaped loopback (`--network-profile none`).
+    #[default]
+    None,
+    /// 0 ms added round-trip time through the active shaper (`--network-profile rtt-0`).
+    #[value(name = "rtt-0")]
+    Rtt0,
+    /// 20 ms added round-trip time (`--network-profile rtt-20`).
+    #[value(name = "rtt-20")]
+    Rtt20,
+    /// 100 ms added round-trip time (`--network-profile rtt-100`).
+    #[value(name = "rtt-100")]
+    Rtt100,
+    /// 300 ms added round-trip time (`--network-profile rtt-300`).
+    #[value(name = "rtt-300")]
+    Rtt300,
+}
+
+impl NetworkLatencyProfile {
+    /// The four shaped Baseline 0 latency profiles (`0 / 20 / 100 / 300 ms`).
+    pub const BASELINE_0_PROFILES: [Self; 4] =
+        [Self::Rtt0, Self::Rtt20, Self::Rtt100, Self::Rtt300];
+
+    /// Argument passed to `goodfetch-proving-ground serve --network-profile`.
+    #[must_use]
+    pub const fn proving_ground_arg(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rtt0 => "rtt-0",
+            Self::Rtt20 => "rtt-20",
+            Self::Rtt100 => "rtt-100",
+            Self::Rtt300 => "rtt-300",
+        }
+    }
+
+    /// Added round-trip latency in milliseconds (`0` for `None` and `Rtt0`).
+    #[must_use]
+    pub const fn rtt_ms(self) -> u32 {
+        match self {
+            Self::None | Self::Rtt0 => 0,
+            Self::Rtt20 => 20,
+            Self::Rtt100 => 100,
+            Self::Rtt300 => 300,
+        }
+    }
+
+    /// Whether this profile activates a network shaper (`rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[must_use]
+    pub const fn is_shaped(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Resolves and validates the [`NetworkShaperMode`] for this profile and `--netem` flag.
+    ///
+    /// Fails closed when `require_netem` is `true` with [`NetworkLatencyProfile::None`],
+    /// because `--netem` requires a shaped profile (`rtt-0`, `rtt-20`, `rtt-100`, or `rtt-300`)
+    /// so `HostIdentity` and the Proving ground invocation never disagree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string if `require_netem` is combined with `None`.
+    pub fn resolve_shaper_mode(self, require_netem: bool) -> Result<NetworkShaperMode, String> {
+        if require_netem {
+            if !self.is_shaped() {
+                return Err(
+                    "`--netem` requires a shaped `--network-profile` (`rtt-0`, `rtt-20`, `rtt-100`, or `rtt-300`), not `none`"
+                        .to_owned(),
+                );
+            }
+            Ok(NetworkShaperMode::KernelTcNetem)
+        } else if self.is_shaped() {
+            Ok(NetworkShaperMode::ProvingGroundUserSpace)
+        } else {
+            Ok(NetworkShaperMode::None)
+        }
+    }
+}
+
 /// Mechanism used to isolate workload CPU cores on the active OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -451,3 +451,59 @@ fn a_foxhound_daemon_joining_a_collie_group_is_refused_with_not_in_product() {
         "expected a non-empty fix: {error:#}"
     );
 }
+
+/// A Foxhound crawl Run is readable through Collie (`run.list` reporting
+/// `product: "foxhound"` and `run.report`), while Collie refuses `run.resume`
+/// on it with `not_in_product` (ADR 0084, ADR 0098).
+///
+/// Covers: story:3-141
+#[test]
+fn collie_reads_a_foxhound_crawl_run_and_refuses_to_resume_it_with_not_in_product() {
+    use goodfetch_test_client::Attached;
+
+    let env = TestEnv::new();
+    let mut fh = Attached::start(&env, FOXHOUND);
+    fh.send(&Hello::needing(Product::Foxhound).message());
+    let _ = fh.next();
+    let started = fh.ask(
+        1,
+        "crawl.start",
+        &json!({
+            "run_id": "fh-crawl-141",
+            "datasets": [{ "name": "default" }],
+            "seeds": [{ "url": "https://example.test/", "label": "page" }],
+            "labels": { "page": {} },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let stopped = fh.ask(2, "run.stop", &json!({ "run_id": "fh-crawl-141" }));
+    assert!(stopped.get("result").is_some(), "{stopped}");
+    let _ = fh.finish();
+
+    let mut co = Attached::start(&env, collie());
+    co.send(&Hello::needing(Product::Collie).message());
+    let _ = co.next();
+    let listed = co.ask(1, "run.list", &json!({}));
+    let reported = co.ask(2, "run.report", &json!({ "run_id": "fh-crawl-141" }));
+    let resumed = co.ask(3, "run.resume", &json!({ "run_id": "fh-crawl-141" }));
+    let _ = co.finish();
+
+    let entry = listed["result"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == json!("fh-crawl-141"))
+        .unwrap_or_else(|| panic!("expected fh-crawl-141 in run.list: {listed}"));
+    assert_eq!(entry["needs"], json!("foxhound"), "{entry}");
+    assert!(reported.get("result").is_some(), "{reported}");
+    assert_eq!(
+        reported["result"]["run_id"],
+        json!("fh-crawl-141"),
+        "{reported}"
+    );
+    assert_eq!(
+        resumed["error"]["data"]["code"],
+        json!("not_in_product"),
+        "{resumed}"
+    );
+}

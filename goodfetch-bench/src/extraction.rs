@@ -328,6 +328,14 @@ pub fn run_extraction_with_backend(
     request: &ExtractionRequest,
     backend: &dyn HostBackend,
 ) -> Result<ExtractionReport, MicroError> {
+    run_extraction_with_backend_locked(request, backend, false)
+}
+
+pub(crate) fn run_extraction_with_backend_locked(
+    request: &ExtractionRequest,
+    backend: &dyn HostBackend,
+    lock_already_held: bool,
+) -> Result<ExtractionReport, MicroError> {
     if request.local_corpus.is_none()
         && (request.pages_per_template == 0 || request.pages_per_template > 1000)
     {
@@ -343,7 +351,9 @@ pub fn run_extraction_with_backend(
             execution_class: request.execution_class,
             allow_invalidated_artifact: request.allow_invalidated_artifact,
             requires_timed_gate: true,
+            lock_already_held,
             page_cache: PageCacheMode::Warm,
+            network_shaper: crate::types::NetworkShaperMode::None,
             quiet_cores: &request.quiet_cores,
             lock_path: request.lock_path.as_deref(),
             build_profile: &request.build_profile,

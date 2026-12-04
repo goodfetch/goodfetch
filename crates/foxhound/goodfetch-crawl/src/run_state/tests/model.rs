@@ -66,9 +66,10 @@
 
 use goodfetch_protocol::point_in_time;
 use rstest::rstest;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::CountedWork;
@@ -933,6 +934,7 @@ impl ReferenceStateMachine for Model {
 struct Crawl {
     owner: TaskOwner,
     writer: goodfetch_engine::run_state::RunState,
+    stored: Stored,
     state: RunState,
     asking: Asking,
     asked: Asked,
@@ -959,10 +961,6 @@ struct Running {
 }
 
 impl Crawl {
-    fn stored(&self) -> Stored {
-        self.state.stored().clone()
-    }
-
     /// What `call`, another task's, is answered once the loop, which this
     /// plays, took its ask from the mailbox and answered it.
     async fn asks<T>(&mut self, call: impl Future<Output = Result<T, StateError>>) -> T {
@@ -1000,7 +998,12 @@ struct Subject {
     discarded: usize,
     crawl: Option<Crawl>,
     finished: bool,
+    changed: bool,
+    reader: RefCell<Option<Connection>>,
 }
+
+static EVERY_HOST: LazyLock<Arc<Policy>> =
+    LazyLock::new(|| Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap()));
 
 /// A memory budget that holds a few pending work items, which a case's
 /// crawl outgrows as its pages add more: they spill from memory.
@@ -1029,7 +1032,9 @@ fn record(connection: &Connection, bound: Bound) -> rusqlite::Result<()> {
 fn admitted(connection: &Connection) -> (u64, u64) {
     let count = |sql: &str| {
         connection
-            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .prepare_cached(sql)
+            .unwrap()
+            .query_row([], |row| row.get::<_, i64>(0))
             .optional()
             .unwrap()
             .map_or(0, |count| u64::try_from(count).unwrap())
@@ -1101,7 +1106,7 @@ fn refused(answers: &[Enqueued]) -> Vec<Option<NotAddedReason>> {
 /// What the run file `connection` reads shows of each work item.
 fn view(connection: &Connection) -> View {
     connection
-        .prepare(
+        .prepare_cached(
             "SELECT url, status, domain_key IS NOT NULL, attempts, lease_epoch FROM work_items
              ORDER BY position",
         )
@@ -1194,7 +1199,7 @@ impl Subject {
     /// A crawl started with the seeds of `pages` on a run file of its
     /// own, at `level`, within `budget` bytes of memory, under `bound`.
     fn new((level, budget): (Level, u64), bound: Bound, pages: &[usize]) -> Self {
-        let env = TestEnv::new();
+        let env = TestEnv::in_memory();
         let folder = env
             .folder()
             .file_name()
@@ -1215,6 +1220,8 @@ impl Subject {
             discarded: 0,
             crawl: None,
             finished: false,
+            changed: true,
+            reader: RefCell::new(None),
         };
         subject.open(Some(pages.iter().copied().map(seed).collect()), false);
         subject
@@ -1237,18 +1244,30 @@ impl Subject {
         .unwrap()
     }
 
+    fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        let mut reader = self.reader.borrow_mut();
+        let connection = reader.get_or_insert_with(|| self.reader());
+        read(connection)
+    }
+
+    fn close_reader(&self) {
+        self.reader.borrow_mut().take();
+    }
+
     /// The crawl's process ends: its writer stops and its tasks end.
     fn close(&mut self) {
+        self.close_reader();
         if let Some(crawl) = self.crawl.take() {
             let Crawl {
                 owner,
                 writer,
+                stored,
                 state,
                 attempts,
                 ..
             } = crawl;
             // Every handle on the writer goes before its owner waits for it.
-            drop((writer, state, attempts));
+            drop((writer, stored, state, attempts));
             self.runtime.block_on(owner.wait());
         }
     }
@@ -1277,7 +1296,7 @@ impl Subject {
             )
             .await
             .unwrap();
-            let egress = Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap());
+            let egress = Arc::clone(&EVERY_HOST);
             let admitting = Arc::clone(&egress);
             let resumed = start.is_none();
             let intake = Intake::default();
@@ -1305,11 +1324,11 @@ impl Subject {
                     invariants: invariants.clone(),
                     staging: staging.clone(),
                     intake,
+                    recorder: None,
                 },
                 (keys.clone(), Clock::paused(start_time)),
                 &metrics,
             );
-            stored.fill_memory().await.unwrap();
             if resumed {
                 loop {
                     let unkeyed = stored.unkeyed(KEYED_AT_ONCE).await.unwrap();
@@ -1329,6 +1348,7 @@ impl Subject {
             Crawl {
                 owner,
                 writer,
+                stored: stored.clone(),
                 state: RunState::new(pool, TierChoices::default(), opening, stored),
                 asking,
                 asked,
@@ -1577,7 +1597,7 @@ impl Subject {
                         Err(CommitError::LeaseLost) => {
                             if !settled {
                                 // No job ran: its work item stays leased.
-                                let committed = crawl.stored().commits();
+                                let committed = crawl.state.commits();
                                 crawl.state.settled(leased, Again::Not, committed);
                             }
                             return false;
@@ -1615,10 +1635,10 @@ impl Subject {
             warc_files: Vec::new(),
             ending,
         };
-        let stored = crawl.stored();
+        let outcomes = crawl.state.outcome_writer();
         let written = self
             .runtime
-            .block_on(async { stored.end(outcome).await.await })
+            .block_on(async { outcomes.end(outcome).await.await })
             .unwrap();
         crawl.state.changed(written.answer.changed);
         let (ended, again) = match written.answer.ended {
@@ -1649,7 +1669,7 @@ impl Subject {
     /// the whole index of pending work items go, as `key_new` does; answers
     /// their pages.
     fn seal(&mut self) -> Vec<usize> {
-        let stored = self.crawl().stored();
+        let stored = self.crawl().stored.clone();
         let unkeyed = self
             .runtime
             .block_on(stored.unkeyed(KEYED_AT_ONCE))
@@ -1701,11 +1721,10 @@ impl Subject {
         else {
             return false;
         };
-        let stored = crawl.stored();
         let unsent = vec![(waiting.id.clone(), failure(SITE_REFUSED))];
         let ran = self
             .runtime
-            .block_on(stored.end_unsent(unsent, ended_at()))
+            .block_on(crawl.state.end_unsent(unsent, ended_at()))
             .unwrap();
         crawl.state.changed(ran.answer);
         crawl.state.gone([(waiting.id, ran.commits)]);
@@ -1719,12 +1738,15 @@ impl Subject {
         if self.crawl().in_flight > 0 {
             return None;
         }
-        let stored = self.crawl().stored();
         let counted = self.crawl().state.counted();
         let unwritten = (failure("outcome_unwritten"), POLICY.retry_max);
+        let crawl = self
+            .crawl
+            .as_mut()
+            .expect("invariant: the crawl runs until the case ends");
         let (short, changed) = self
             .runtime
-            .block_on(stored.close_if_drained(counted, unwritten, ended_at()))
+            .block_on(crawl.state.close_if_drained(counted, unwritten, ended_at()))
             .unwrap();
         let state = &mut self.crawl().state;
         state.changed(changed);
@@ -1780,6 +1802,7 @@ impl Subject {
     /// and what the file the next process opens shows of each work item, once
     /// it passed `PRAGMA integrity_check`.
     fn crash(&mut self, kind: CrashKind) -> (Lifecycle, View) {
+        self.close_reader();
         self.vfs.crash(kind);
         self.close();
         let connection = after_crash(&self.vfs, &self.path.to_string_lossy()).unwrap();
@@ -1794,6 +1817,7 @@ impl Subject {
     /// engine's discard is tested in `goodfetch-engine`'s
     /// `engine::tests::durability`.
     fn discard(&mut self, kind: CrashKind) {
+        self.close_reader();
         self.vfs.crash(kind);
         self.close();
         let marks = Connection::open_with_flags_and_vfs(
@@ -1886,22 +1910,23 @@ impl Subject {
     /// `items`, every write's, and the run file's those of `written`; with
     /// nothing left to commit, the two counts are one.
     fn holds(&self, items: &[Item], written: &[Item], written_lifecycle: Lifecycle) {
-        let connection = self.reader();
         let crawl = self
             .crawl
             .as_ref()
             .expect("invariant: the crawl runs until the case ends");
         let tally = crawl.state.tally();
-        let read = Tally::read(&connection).unwrap();
-        let items_written = u64::try_from(written.len()).unwrap();
-        assert_eq!(run_row::lifecycle(&connection).unwrap(), written_lifecycle);
-        assert_eq!(
+        let (lifecycle, file_view, file_admitted, read) = self.with_reader(|connection| {
             (
-                view(&connection),
-                admitted(&connection),
-                counts(&tally),
-                counts(&read)
-            ),
+                run_row::lifecycle(connection).unwrap(),
+                view(connection),
+                admitted(connection),
+                Tally::read(connection).unwrap(),
+            )
+        });
+        let items_written = u64::try_from(written.len()).unwrap();
+        assert_eq!(lifecycle, written_lifecycle);
+        assert_eq!(
+            (file_view, file_admitted, counts(&tally), counts(&read)),
             (
                 view_of(written),
                 (items_written, items_written),
@@ -1926,20 +1951,30 @@ impl StateMachineTest for Subject {
 
     fn apply(mut subject: Self, model: &Model, transition: Transition) -> Self {
         if subject.finished {
+            subject.changed = false;
             return subject;
         }
         let attempts = subject.crawl().attempts.len();
         let chosen = |index: Index| (attempts > 0).then(|| index.index(attempts));
+        let mut changed = true;
         let answered = match transition {
             Transition::Seed(pages) => Answer::Admitted(subject.seeds(&pages)),
             Transition::Seal => Answer::Keyed(subject.seal()),
             Transition::Lease(count) => Answer::Leased(subject.lease(count)),
-            Transition::Enqueue(index, page) => chosen(index).map_or(Answer::Nothing, |index| {
-                Answer::Admitted(subject.enqueue(index, page))
-            }),
-            Transition::End(index, how) => chosen(index).map_or(Answer::Nothing, |index| {
-                Answer::Ended(subject.end(index, how))
-            }),
+            Transition::Enqueue(index, page) => chosen(index).map_or_else(
+                || {
+                    changed = false;
+                    Answer::Nothing
+                },
+                |index| Answer::Admitted(subject.enqueue(index, page)),
+            ),
+            Transition::End(index, how) => chosen(index).map_or_else(
+                || {
+                    changed = false;
+                    Answer::Nothing
+                },
+                |index| Answer::Ended(subject.end(index, how)),
+            ),
             Transition::Readmit => Answer::Readmitted(subject.readmit()),
             Transition::Refuse => Answer::Refused(subject.refuse()),
             Transition::Drain => Answer::Drained(subject.drain()),
@@ -1953,6 +1988,7 @@ impl StateMachineTest for Subject {
                 Answer::Nothing
             }
         };
+        subject.changed = changed;
         assert_eq!(
             answered, model.answered,
             "the step answered otherwise than the model says: {model:?}"
@@ -1961,7 +1997,7 @@ impl StateMachineTest for Subject {
     }
 
     fn check_invariants(subject: &Self, model: &Model) {
-        if !subject.finished {
+        if !subject.finished && subject.changed {
             subject.holds(&model.items, &model.written, model.written_lifecycle);
         }
     }
@@ -2015,10 +2051,10 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
             ended_at: ended_at(),
         },
     };
-    let stored = crawl.stored();
+    let outcomes = crawl.state.outcome_writer();
     let written = subject
         .runtime
-        .block_on(async { stored.end(outcome).await.await })
+        .block_on(async { outcomes.end(outcome).await.await })
         .unwrap();
     assert!(matches!(
         written.answer.ended,
@@ -2051,7 +2087,7 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
     );
     assert!(subject.runtime.block_on(crawl.state.any_pending()).unwrap());
     // The writer closes once nothing holds it.
-    drop((stored, lease));
+    drop((outcomes, lease));
     subject.close();
 }
 
@@ -2554,7 +2590,7 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, &labels.settings);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
     let drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),
@@ -2667,7 +2703,7 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, &labels.settings);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
     let browser_drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),

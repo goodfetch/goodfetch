@@ -55,6 +55,7 @@ mod gate_key;
 mod gate_narrowed;
 mod git;
 mod github;
+mod http;
 mod image_pins;
 mod interrupted_locks;
 mod issues;
@@ -565,7 +566,16 @@ enum Command {
     /// tier classification (`hermetic`, `browser`, `container`, `heavy`) or
     /// belongs to more than one tier in `.config/nextest.toml`, or when any
     /// required suite profile (`t2`, `smoke`, `t3`) is missing (#4207).
-    TestTiers,
+    TestTiers {
+        /// Check only Rust nextest/doctest tiers, skipping Vitest workspace listing.
+        #[arg(long)]
+        rust_only: bool,
+        /// Print the canonical `.config/nextest.toml` `default-filter` expression
+        /// for a Rust cost tier (`hermetic`, `browser`, `container`, `heavy`)
+        /// or the workspace `proptest` filterset instead of running the completeness check.
+        #[arg(long, value_enum)]
+        print_filter: Option<test_tiers::PrintFilterKind>,
+    },
     /// Builds the commit's executables that tests run with the tests' own
     /// Cargo profile and writes the test tool manifest of their paths, which
     /// `just test` puts in `GOODFETCH_TEST_TOOLS` (ADRs 0062 and 0094), and
@@ -942,7 +952,18 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
         Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
         Command::TestSlice(arguments) => test_slice::run(&arguments, environment),
-        Command::TestTiers => Ok(check::report(&test_tiers::check(root, cargo)?)),
+        Command::TestTiers {
+            rust_only,
+            print_filter,
+        } => {
+            if let Some(kind) = print_filter {
+                let expr = test_tiers::print_filter_expr(root, kind)?;
+                output::line(&expr);
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(check::report(&test_tiers::check(root, cargo, rust_only)?))
+            }
+        }
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),

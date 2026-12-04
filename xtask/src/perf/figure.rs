@@ -62,7 +62,7 @@ impl fmt::Display for Figure {
 
 /// One figure of one benchmark or entry, with the base's value when the
 /// base has one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Measured {
     /// The benchmark's ID, `<crate>/<module path>[/<id>]`, or the entry's
     /// `size-limit/<name>`.

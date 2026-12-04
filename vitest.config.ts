@@ -112,6 +112,18 @@ const costTags = [
 // and in Browser Mode, with no threshold.
 const coverageFolder = process.env["GOODFETCH_COVERAGE"];
 
+// `t2-suite` excludes non-smoke journeys (covered by `smoke-journeys` in T2,
+// full in T3), full `docs-samples` runners (covered by `docs-samples-changed`
+// in T2, full in T3), and path-gated `conformance/mcp` when untouched (`A4`,
+// `B4`, `B7`; mirrored in `xtask/src/gate/inventory.rs`).
+const t2IntegrationExcludes: string[] = [];
+if (process.env["GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS"] === "1") {
+  t2IntegrationExcludes.push("**/tests/journeys/**", "**/tests/docs-samples.test.ts");
+}
+if (process.env["GOODFETCH_T2_SKIP_MCP_CONFORMANCE"] === "1") {
+  t2IntegrationExcludes.push("conformance/mcp/**");
+}
+
 const config: ViteUserConfig = defineConfig({
   test: {
     ...(visual.update === undefined ? {} : { update: visual.update }),
@@ -171,7 +183,7 @@ const config: ViteUserConfig = defineConfig({
         test: {
           name: "integration",
           include: ["**/tests/**/*.test.ts"],
-          exclude: [...outside, visualTests, installTests],
+          exclude: [...outside, visualTests, installTests, ...t2IntegrationExcludes],
           testTimeout: 300_000,
         },
       },

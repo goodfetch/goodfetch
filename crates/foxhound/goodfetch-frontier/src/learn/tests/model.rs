@@ -20,7 +20,9 @@
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run_state::{RunState, RunStateOptions, RunStateTables};
@@ -310,6 +312,8 @@ struct Subject {
     path: String,
     owner: TaskOwner,
     state: Option<RunState>,
+    changed: bool,
+    reader: RefCell<Option<Connection>>,
 }
 
 impl Subject {
@@ -317,6 +321,23 @@ impl Subject {
         self.state
             .clone()
             .expect("invariant: the writer is open between steps")
+    }
+
+    fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        let mut reader = self.reader.borrow_mut();
+        let connection = reader.get_or_insert_with(|| {
+            Connection::open_with_flags_and_vfs(
+                &self.path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                self.vfs.name(),
+            )
+            .unwrap()
+        });
+        read(connection)
+    }
+
+    fn close_reader(&self) {
+        self.reader.borrow_mut().take();
     }
 
     /// The next process opens the run file.
@@ -342,6 +363,7 @@ impl Subject {
     }
 
     fn close(&mut self) {
+        self.close_reader();
         self.state = None;
         self.runtime.block_on(self.owner.wait());
     }
@@ -356,6 +378,9 @@ impl Subject {
     }
 }
 
+static EVERY_HOST: LazyLock<Policy> =
+    LazyLock::new(|| Policy::new(&["*"], &[] as &[&str]).unwrap());
+
 /// Admits `asked` as a seed, adding a pending request to the test's table.
 fn admit_seed(connection: &Connection, asked: Asked) -> rusqlite::Result<Enqueued> {
     let method = HttpMethod::get();
@@ -369,11 +394,10 @@ fn admit_seed(connection: &Connection, asked: Asked) -> rusqlite::Result<Enqueue
             keeps_fragment: false,
         },
     };
-    let every_host = Policy::new(&["*"], &[] as &[&str]).unwrap();
     admit(
         connection,
         &Invariants::new(Scope::read(connection)?, Bounds::read(connection)?).unwrap(),
-        &every_host,
+        &EVERY_HOST,
         candidate,
         |url| {
             connection.query_row(
@@ -495,10 +519,12 @@ type Stored = (
 
 fn stored(connection: &Connection) -> Stored {
     let added: i64 = connection
-        .query_row("SELECT count(*) FROM requests", [], |row| row.get(0))
+        .prepare_cached("SELECT count(*) FROM requests")
+        .unwrap()
+        .query_row([], |row| row.get(0))
         .unwrap();
     let skipped = connection
-        .prepare("SELECT id FROM requests WHERE status = 'skipped'")
+        .prepare_cached("SELECT id FROM requests WHERE status = 'skipped'")
         .unwrap()
         .query_map([], |row| row.get::<_, i64>(0))
         .unwrap()
@@ -526,7 +552,7 @@ impl StateMachineTest for Subject {
     type Reference = Model;
 
     fn init_test(_: &Model) -> Self {
-        let env = TestEnv::new();
+        let env = TestEnv::in_memory();
         let folder = env
             .folder()
             .file_name()
@@ -546,12 +572,15 @@ impl StateMachineTest for Subject {
             path,
             owner: TaskOwner::root(BlockingPolicy::Inline),
             state: None,
+            changed: true,
+            reader: RefCell::new(None),
         };
         subject.open();
         subject
     }
 
     fn apply(mut subject: Self, model: &Model, transition: Transition) -> Self {
+        subject.changed = true;
         match transition {
             Transition::Admit(asked) => {
                 let state = subject.state();
@@ -569,6 +598,7 @@ impl StateMachineTest for Subject {
                 );
             }
             Transition::KilledAdmit(asked, kind) => {
+                subject.close_reader();
                 let state = subject.state();
                 let vfs = subject.vfs.clone();
                 let killed = subject.runtime.block_on(state.write(move |connection| {
@@ -594,6 +624,7 @@ impl StateMachineTest for Subject {
                     .unwrap();
             }
             Transition::KilledFetch(index, distinct, kind) if !model.added.is_empty() => {
+                subject.close_reader();
                 let id = index.index(model.added.len()) + 1;
                 let page = model.added[id - 1];
                 let state = subject.state();
@@ -608,8 +639,11 @@ impl StateMachineTest for Subject {
                 drop(state);
                 subject.reopen();
             }
-            Transition::Fetch(..) | Transition::KilledFetch(..) => {}
+            Transition::Fetch(..) | Transition::KilledFetch(..) => {
+                subject.changed = false;
+            }
             Transition::Crash(kind) => {
+                subject.close_reader();
                 subject.vfs.crash(kind);
                 subject.reopen();
             }
@@ -618,16 +652,13 @@ impl StateMachineTest for Subject {
     }
 
     fn check_invariants(subject: &Self, model: &Model) {
-        let connection = Connection::open_with_flags_and_vfs(
-            &subject.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            subject.vfs.name(),
-        )
-        .unwrap();
+        if !subject.changed {
+            return;
+        }
         let names =
             |rules: &BTreeSet<&'static str>| rules.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(
-            stored(&connection),
+            subject.with_reader(stored),
             (
                 model.added.len(),
                 names(&model.learned),

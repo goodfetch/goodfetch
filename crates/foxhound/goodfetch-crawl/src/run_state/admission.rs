@@ -124,16 +124,11 @@ pub(crate) fn seed(
     {
         return Ok(None);
     }
-    let checked = match work_items::check_seed(invariants, seed.clone(), work) {
+    let checked = match work_items::check_seeds(invariants, std::iter::once(seed.clone()), work) {
         Ok(checked) => checked,
         Err(refused) => return Ok(Some(Err(refused))),
     };
-    let mut answers = admit_seeds(
-        connection,
-        positions,
-        (egress, invariants),
-        std::slice::from_ref(&checked),
-    )?;
+    let mut answers = admit_seeds(connection, positions, (egress, invariants), &checked)?;
     Ok(Some(Ok(answers
         .pop()
         .expect("invariant: the Frontier answers each seed"))))

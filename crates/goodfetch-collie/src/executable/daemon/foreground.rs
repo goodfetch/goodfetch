@@ -44,6 +44,7 @@ use goodfetch_engine::ops::{ConfiguredBrowsers, Ops, OpsOptions};
 use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, SettingsError};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{Network, listen_ops};
 use goodfetch_engine::{Dependencies, Engine, Identity};
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -421,7 +422,14 @@ fn export(configured: &Configured, engine: &Engine, clock: Clock) -> Result<Expo
         configured.otlp_metrics.as_deref().map(|endpoint| {
             (
                 endpoint,
-                ToCollector::new(&configured.settings, clock, engine.driver_slot()),
+                ToCollector::from_collector(
+                    engine.otlp_collector(
+                        &configured.settings,
+                        clock,
+                        TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+                    ),
+                    clock,
+                ),
             )
         }),
         engine.identity().product,

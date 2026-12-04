@@ -12,13 +12,14 @@ of the test's own, so the test runner never sees a `KeyboardInterrupt`.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import signal
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import anyio
 import anyio.lowlevel
@@ -29,7 +30,7 @@ from goodfetch_collie_client.generated.errors import CallCancelledError
 from goodfetch_collie_client.portal import PrivateLoop
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Generator, Iterator, Mapping
     from types import FrameType
 
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
@@ -61,6 +62,8 @@ class _HoldingEngine(ByteStream):
         """Each message read: its method, or `answer` for an answer."""
         self.holding = threading.Event()
         """Set once the Client's answer is being written and held."""
+        self.saw_slow = threading.Event()
+        """Set once the engine has read `slow.call`."""
         self.release = anyio.Event()
         self._replies, self._to_client = anyio.create_memory_object_stream[bytes](
             math.inf
@@ -85,6 +88,7 @@ class _HoldingEngine(ByteStream):
                 continue
             self.read.append(str(method))
             if method == "slow.call":
+                self.saw_slow.set()
                 await self._replies.send(json.dumps(ASKED).encode() + b"\n")
             elif method == "next.call":
                 answer = {"jsonrpc": "2.0", "id": message["id"], "result": "answered"}
@@ -200,3 +204,102 @@ def test_an_interrupted_sync_call_sends_its_cancel_before_the_next_request() -> 
 
 async def _set(event: anyio.Event) -> None:
     event.set()
+
+
+class _Trace(Protocol):
+    def __call__(self, frame: FrameType, event: str, arg: object) -> _Trace | None: ...
+
+
+@contextlib.contextmanager
+def _interrupt_during_start(ready: threading.Event | None) -> Generator[None]:
+    """Delivers `SIGUSR1` to the calling thread as `start_task_soon` returns.
+
+    Simulates the OS resuming the caller only after the event loop has already
+    started the call (and, when `ready` is given, written its request) and
+    Ctrl+C landed while `start_task_soon` was still unwinding.
+    """
+    caller = cast("int", threading.main_thread().ident)
+    previous = sys.gettrace()
+    armed = True
+
+    def trace(frame: FrameType, event: str, arg: object) -> _Trace | None:
+        nonlocal armed
+        del arg
+        if armed and event == "return" and frame.f_code.co_name == "start_task_soon":
+            armed = False
+            sys.settrace(previous)
+            if ready is not None:
+                assert ready.wait(WAIT_SECONDS)
+            signal.pthread_kill(caller, signal.SIGUSR1)
+            return None
+        return trace
+
+    sys.settrace(trace)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
+
+
+@pytest.mark.usefixtures("interruptible")
+def test_sync_call_interrupted_while_starting_cancels_before_next_request() -> None:
+    """Interrupted before `start_task_soon` returns, `$/cancel` goes first."""
+    loop = PrivateLoop()
+    engine: _HoldingEngine | None = None
+    try:
+
+        async def opening() -> tuple[_HoldingEngine, Channel]:
+            opened = _HoldingEngine()
+            return opened, Channel(opened, _Owner(), {})
+
+        engine, channel = loop.call(opening)
+        loop.call(lambda: _set(engine.release))
+        with _interrupt_during_start(engine.saw_slow):
+            with pytest.raises(_Interrupted):
+                loop.call(lambda: channel.call("slow.call", {}))
+
+        answer = loop.call(lambda: channel.call("next.call", {}))
+        loop.call(anyio.wait_all_tasks_blocked)
+
+        assert answer == "answered"
+        assert engine.read.count("$/cancel") == 1
+        assert engine.read.index("$/cancel") < engine.read.index("next.call")
+        assert engine.read[0] == "slow.call"
+    finally:
+        if engine is not None:
+            loop.call(engine.aclose)
+        loop.stop()
+
+
+@pytest.mark.usefixtures("interruptible")
+def test_a_sync_call_interrupted_before_sending_never_sends_its_request() -> None:
+    """Interrupted while starting before it writes, the call is never sent."""
+    loop = PrivateLoop()
+    engine: _HoldingEngine | None = None
+    try:
+
+        async def opening() -> tuple[_HoldingEngine, Channel, anyio.Event]:
+            opened = _HoldingEngine()
+            return opened, Channel(opened, _Owner(), {}), anyio.Event()
+
+        engine, channel, gate = loop.call(opening)
+        loop.call(lambda: _set(engine.release))
+
+        async def gated() -> object:
+            await gate.wait()
+            return await channel.call("slow.call", {})
+
+        with _interrupt_during_start(None):
+            with pytest.raises(_Interrupted):
+                loop.call(gated)
+
+        loop.call(lambda: _set(gate))
+        loop.call(anyio.wait_all_tasks_blocked)
+        answer = loop.call(lambda: channel.call("next.call", {}))
+
+        assert answer == "answered"
+        assert engine.read == ["next.call"]
+    finally:
+        if engine is not None:
+            loop.call(engine.aclose)
+        loop.stop()

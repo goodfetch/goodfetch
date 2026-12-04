@@ -1889,6 +1889,37 @@ fn a_poisoned_joining_list_refuses_readers_and_handing_drop_on_unwind_does_not_a
     });
 }
 
+/// A CDP frame holding invalid UTF-8 inside an ignored member is rejected as
+/// malformed JSON rather than dispatched as an event, while a valid frame
+/// after it still reaches its subscriber.
+#[test]
+fn a_frame_with_non_utf8_in_an_ignored_member_is_dropped() {
+    runtime().block_on(async {
+        let (connection, driver, mut browser) = connected();
+        let mut events = connection.subscribe(None);
+        let client = async {
+            let received = tokio::time::timeout(TIMEOUT, events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.method, "Page.loadEventFired");
+            drop(events);
+            drop(connection);
+        };
+        let pipe = async {
+            browser
+                .stream
+                .write_all(b"{\"method\":\"gr\",\"p\":\"\xff\",\"p\":{}}\0")
+                .await
+                .unwrap();
+            browser
+                .send(&json!({ "method": "Page.loadEventFired", "params": {} }))
+                .await;
+        };
+        tokio::join!(driver.run(), client, pipe);
+    });
+}
+
 mod cdp_pipe {
     goodfetch_test_support::fuzz_replay!(crate::connection::fuzz_pipe, "fuzz/cdp_pipe");
 }

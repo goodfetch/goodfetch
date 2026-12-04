@@ -57,6 +57,13 @@ class _Raised:
     error: BaseGoodfetchError
 
 
+class _Cancelled:
+    """Sentinel returned when a sync call's own cancel scope was interrupted."""
+
+
+_CANCELLED = _Cancelled()
+
+
 class CallGroup:
     """The calls a thread makes through a private loop, which one cancel stops.
 
@@ -164,45 +171,65 @@ class PrivateLoop:
         self._opener.ensure_current()
         interruption = Interruption()
 
-        async def kept() -> _T | _Raised:
-            interruption.govern()
-            group = _bound_group.get()
-            try:
-                return await (function() if group is None else group.run(function))
-            except BaseGoodfetchError as error:
-                if isinstance(error, Exception):
-                    raise
-                return _Raised(error)
+        async def kept() -> _T | _Raised | _Cancelled:
+            with anyio.CancelScope() as scope:
+                unheard = interruption.add(scope.cancel)
+                try:
+                    if scope.cancel_called:
+                        return _CANCELLED
+                    interruption.govern()
+                    group = _bound_group.get()
+                    try:
+                        return await (
+                            function() if group is None else group.run(function)
+                        )
+                    except BaseGoodfetchError as error:
+                        if isinstance(error, Exception):
+                            raise
+                        return _Raised(error)
+                finally:
+                    unheard()
+            return _CANCELLED
 
+        future: concurrent.futures.Future[_T | _Raised | _Cancelled] | None = None
         try:
-            future: concurrent.futures.Future[_T | _Raised] = (
-                self._portal.start_task_soon(kept)
-            )
-        except RuntimeError as stopped:
-            raise LoopStopped from stopped
-        try:
+            try:
+                future = self._portal.start_task_soon(kept)
+            except RuntimeError as stopped:
+                raise LoopStopped from stopped
             while not future.done():
                 concurrent.futures.wait((future,), timeout=WAIT_STEP_SECONDS)
             result = future.result()
+        except LoopStopped:
+            raise
         except BaseException:
-            self._interrupt(future, interruption)
+            if future is None or not future.done():
+                self._interrupt(future, interruption)
             raise
         if isinstance(result, _Raised):
             raise result.error
+        if isinstance(result, _Cancelled):
+            message = "invariant: a cancelled sync call never returns a result"
+            raise RuntimeError(message)
         return result
 
     def _interrupt(
-        self, future: concurrent.futures.Future[_T], interruption: Interruption
+        self,
+        future: concurrent.futures.Future[_T | _Raised | _Cancelled] | None,
+        interruption: Interruption,
     ) -> None:
         """Interrupts the call, then cancels it, both on the loop, waiting for neither.
 
         The caller's thread waits for the loop to run both, as it would for
-        the cancellation alone, not for the call's task to notice it.
+        the cancellation alone, not for the call's task to notice it. When
+        interrupted before `start_task_soon` returned `future`, `interruption`
+        still cancels the call's own cancel scope on the loop.
         """
 
         def on_the_loop() -> None:
             interruption.interrupt()
-            future.cancel()
+            if future is not None:
+                future.cancel()
 
         try:
             self._portal.call(on_the_loop)

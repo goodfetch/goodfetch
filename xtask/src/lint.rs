@@ -39,10 +39,14 @@ use anyhow::{Context as _, Result, bail};
 use crate::environment::Environment;
 use crate::{gate, output};
 
-pub(crate) use table::{CheckSpec, CheckTarget, Profile, ResourceClass, TokenScope};
+pub(crate) use table::{CheckSpec, CheckTarget, LintScope, Profile, ResourceClass, TokenScope};
 
 /// Arguments for `xtask lint`.
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags for xtask lint"
+)]
 pub(crate) struct Arguments {
     /// Lint profile to run.
     #[arg(long, value_enum, default_value = "all")]
@@ -70,6 +74,31 @@ pub(crate) struct Arguments {
     /// else the running executable).
     #[arg(long)]
     pub(crate) xtask_bin: Option<PathBuf>,
+    /// Optional comma-separated crate names scoping `clippy` to `-p <crate>...`
+    /// (supplied only by planned `T1`/`T2` gate runs backed by a signed
+    /// ancestor green record).
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) scope_crates: Vec<String>,
+    /// Optional comma-separated `<crate>/<feature>` flags forwarded to scoped
+    /// `clippy` to preserve `--unit-graph` parity with `--workspace`.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) clippy_features: Vec<String>,
+    /// Omit `clippy` when zero workspace crates changed since the signed
+    /// ancestor green record.
+    #[arg(long)]
+    pub(crate) skip_clippy: bool,
+    /// Omit `clippy-excluded` when excluded crates and their dependencies are
+    /// untouched since the signed ancestor green record.
+    #[arg(long)]
+    pub(crate) skip_clippy_excluded: bool,
+    /// Omit `xtask-codegen` when no codegen input changed since the signed
+    /// ancestor green record.
+    #[arg(long)]
+    pub(crate) skip_codegen: bool,
+    /// Omit `xtask-compat` when neither `compat/` nor any compat writer crate
+    /// changed since the signed ancestor green record.
+    #[arg(long)]
+    pub(crate) skip_compat: bool,
 }
 
 /// Runtime configuration for [`run_table`].
@@ -114,7 +143,17 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         .cargo_profile
         .as_deref()
         .unwrap_or(if environment.ci { "ci-test" } else { "test" });
-    let checks = table::checks_for_profile(arguments.profile, cargo_profile);
+    let scope = LintScope {
+        clippy: table::ClippyScope::from_cli(
+            arguments.scope_crates.clone(),
+            arguments.clippy_features.clone(),
+            arguments.skip_clippy,
+        )?,
+        skip_clippy_excluded: arguments.skip_clippy_excluded,
+        skip_codegen: arguments.skip_codegen,
+        skip_compat: arguments.skip_compat,
+    };
+    let checks = table::checks_for_profile_scoped(arguments.profile, cargo_profile, &scope)?;
 
     if arguments.list || environment.steps_list {
         for check in &checks {
@@ -1082,5 +1121,180 @@ mod tests {
             fs::read_to_string(&quarantine_out).unwrap(),
             "GH=|GITHUB=fake-quarantine-token-for-test|ZIZMOR="
         );
+    }
+
+    #[test]
+    fn scoped_lint_table_preserves_all_read_only_checks_and_scopes_only_selected_exclusive_checks()
+    {
+        use table::ClippyScope;
+        let full = table::checks_for_profile(Profile::All, "test");
+        let full_read_only: Vec<&str> = full
+            .iter()
+            .filter(|c| c.resource_class == ResourceClass::ReadOnly)
+            .map(|c| c.name.as_str())
+            .collect();
+
+        let scope = LintScope {
+            clippy: ClippyScope::Crates {
+                crates: vec![
+                    "goodfetch-crawl".to_owned(),
+                    "goodfetch-foxhound".to_owned(),
+                ],
+                features: vec!["goodfetch-collie/test-util".to_owned()],
+            },
+            skip_clippy_excluded: true,
+            skip_codegen: true,
+            skip_compat: true,
+        };
+        let scoped = table::checks_for_profile_scoped(Profile::All, "test", &scope).unwrap();
+        validate_table(&scoped).unwrap();
+
+        let scoped_read_only: Vec<&str> = scoped
+            .iter()
+            .filter(|c| c.resource_class == ResourceClass::ReadOnly)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            scoped_read_only, full_read_only,
+            "every ReadOnly lint check must remain in scoped lint"
+        );
+
+        let clippy = scoped
+            .iter()
+            .find(|c| c.name == "clippy")
+            .expect("clippy check present");
+        assert_eq!(
+            clippy.target,
+            CheckTarget::Shell(
+                "cargo clippy -p goodfetch-crawl -p goodfetch-foxhound --features goodfetch-collie/test-util --all-targets --all-features -- -D warnings".to_owned()
+            )
+        );
+        for skipped in ["clippy-excluded", "xtask-codegen", "xtask-compat"] {
+            assert!(
+                !scoped.iter().any(|c| c.name == skipped),
+                "{skipped} should be omitted when requested"
+            );
+        }
+        // Unrelated ExclusiveTarget checks remain untouched.
+        for kept in [
+            "xtask-docs-samples",
+            "xtask-quarantine",
+            "xtask-chromium-surfaces",
+            "competitors-install",
+        ] {
+            assert!(
+                scoped.iter().any(|c| c.name == kept),
+                "{kept} must remain in scoped lint"
+            );
+        }
+
+        // Skipping clippy removes clippy cleanly and validates.
+        let skip_clippy_scope = LintScope {
+            clippy: ClippyScope::Skip,
+            ..LintScope::default()
+        };
+        let without_clippy =
+            table::checks_for_profile_scoped(Profile::All, "test", &skip_clippy_scope).unwrap();
+        validate_table(&without_clippy).unwrap();
+        assert!(!without_clippy.iter().any(|c| c.name == "clippy"));
+
+        // Invalid CLI flag combinations and shell-injection payloads fail closed.
+        assert!(ClippyScope::from_cli(vec!["alpha".to_owned()], Vec::new(), true).is_err());
+        assert!(ClippyScope::from_cli(Vec::new(), vec!["alpha/feat".to_owned()], false).is_err());
+        for bad in [
+            LintScope {
+                clippy: ClippyScope::Crates {
+                    crates: vec!["bad;rm".to_owned()],
+                    features: Vec::new(),
+                },
+                ..LintScope::default()
+            },
+            LintScope {
+                clippy: ClippyScope::Crates {
+                    crates: vec!["alpha".to_owned()],
+                    features: vec!["bad$(id)".to_owned()],
+                },
+                ..LintScope::default()
+            },
+        ] {
+            assert!(
+                table::checks_for_profile_scoped(Profile::All, "test", &bad).is_err(),
+                "expected invalid LintScope {bad:?} to fail closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_clippy_catches_planted_warning_in_scoped_crate_while_skipping_untouched_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n",
+        );
+        write(
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            "beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write("alpha/src/lib.rs", "pub fn alpha() -> u32 { 1 }\n");
+        // Planted clippy warning (`clippy::bool_comparison`) in untouched sibling `beta`.
+        write(
+            "beta/src/lib.rs",
+            "pub fn beta(flag: bool) -> bool { flag == true }\n",
+        );
+
+        let scope = LintScope {
+            clippy: table::ClippyScope::Crates {
+                crates: vec!["alpha".to_owned()],
+                features: Vec::new(),
+            },
+            ..LintScope::default()
+        };
+        let scoped_clippy: Vec<CheckSpec> =
+            table::checks_for_profile_scoped(Profile::All, "test", &scope)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.name == "cargo-lock" || c.name == "clippy")
+                .collect();
+
+        // Wait: minimal temp workspace has no Cargo.lock, so run only the clippy check directly.
+        let clippy_only: Vec<CheckSpec> = scoped_clippy
+            .into_iter()
+            .filter(|c| c.name == "clippy")
+            .map(|mut c| {
+                c.after.clear();
+                c
+            })
+            .collect();
+
+        let cfg = test_config(root, 2);
+        let pass_summary = run_table(&clippy_only, &cfg).unwrap();
+        assert!(
+            pass_summary.is_green(),
+            "scoped clippy for clean alpha should pass despite beta warning: {pass_summary:?}"
+        );
+
+        // Now plant a clippy warning inside scoped `alpha` and prove it fails red.
+        write(
+            "alpha/src/lib.rs",
+            "pub fn alpha(flag: bool) -> bool { flag == true }\n",
+        );
+        let fail_summary = run_table(&clippy_only, &cfg).unwrap();
+        assert!(
+            !fail_summary.is_green(),
+            "scoped clippy must fail on planted warning in alpha: {fail_summary:?}"
+        );
+        assert_eq!(fail_summary.failed.len(), 1);
+        assert_eq!(fail_summary.failed[0].0, "clippy");
     }
 }

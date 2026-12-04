@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::{Evaluated, World};
@@ -72,7 +71,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
                 let for_model = context.surface().acts_for_model();
-                let owner = pages.sessions.page_owners().get(&params.page_id);
+                let owner = pages.sessions.page_owner(&params.page_id);
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -295,19 +294,12 @@ impl Pages {
     ) -> Result<T, CallError> {
         // It only listens, and its limit runs in `armed`: it waits for no
         // `Runtime` a `page.on` is turning on.
-        if let Some(settling) = self.sessions.page_owners().settling(page_id) {
+        if let Some(settling) = self.sessions.page_settling(page_id) {
             settling.await;
         }
         let page = self.opened(page_id, Some(context)).await?;
         page.life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
-                match armed.await {
-                    Err(error) if error.code() == CLOSED.name => {
-                        Err(page.life.ending_or(error).await)
-                    }
-                    answered => answered,
-                }
-            })
+            .call(PageEvent::read(context.surface().acts_for_model()), armed)
             .await
     }
 

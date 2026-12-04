@@ -527,7 +527,7 @@ fn group_audit_simulation_delivers_all_three_members_tagged_without_loss_or_dupl
 
     let first = run_group_audit(seed, start, Vec::new()).unwrap();
 
-    let saw_dup_skipped = first.records().iter().any(|record| {
+    let saw_dup_skipped = first.iter().any(|record| {
         matches!(
             record.operation,
             Operation::Other(Seen::DuplicateSkipped { .. })

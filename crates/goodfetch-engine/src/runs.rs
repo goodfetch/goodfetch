@@ -79,7 +79,8 @@ use goodfetch_protocol::checkpoint::{
     RunCheckpointing, RunMigrating, RunStatePosition, RunStopping,
 };
 use goodfetch_protocol::connection::{
-    ENGINE_PANICKED, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy, Surface,
+    ENGINE_PANICKED, EngineInstance, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy,
+    Surface,
 };
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::governor::RUN_SHARE;
@@ -91,7 +92,7 @@ use goodfetch_protocol::run::{
     RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL,
     RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunId, RunIndexRow, RunKind, RunListParams,
     RunOwner, RunProgress, RunReport, RunStarted, RunStorage, RunUsage, RunWarning, RunWriter,
-    StartInput, StopReason, Tags,
+    StartInput, StartedAs, StopReason, Tags,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
@@ -120,11 +121,12 @@ pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
 pub use self::progress::{
-    PartValue, PauseHeld, PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
+    HUMAN_PAUSE_ENDED_NOTIFICATION, HUMAN_PAUSE_STARTED_NOTIFICATION, PartValue, PauseHeld,
+    PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
 };
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
+pub use self::report::{ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
@@ -134,8 +136,8 @@ pub use crate::run_state::UnsupportedFolder;
 use self::beside::{Order, Queues, Reach, Reply};
 use self::ended::{EndedHere, EndedRuns};
 use self::folder::{
-    ChangeableSettings, ChangedSetting, Compared, FixedSettings, RunRow, read_report, text,
-    write_end,
+    ChangeableSettings, ChangedSetting, Compared, FixedSettings, Found, Recorded, RunRow,
+    canonical_inputs, input_differences, masked_tags, read_report, text, write_end,
 };
 use self::keys::KeysParts;
 use self::lifecycle::{InvalidRunTransition, Next, RunEvent};
@@ -147,12 +149,12 @@ pub(crate) use self::slices::Limits;
 use self::takeover::TakeOver;
 use self::writer::{LockError, take_lock};
 use crate::CallError;
-use crate::admission::{self, Gates};
+use crate::admission::{self, Admission, AdmissionError, Gates};
 use crate::audit::Origin;
 use crate::checkpoint::{self, CHECKPOINT_FILE, WriteError};
 use crate::clock::Clock;
 use crate::controls::Controls;
-use crate::engine_context::EngineContext;
+use crate::engine_context::{CALLER, EngineContext};
 use crate::entropy::{Entropy, RunEntropy};
 use crate::events::Events;
 use crate::governor::{
@@ -291,6 +293,8 @@ pub(crate) struct RunsSetup {
     pub(crate) politeness_tables: Vec<PolitenessTables>,
     /// The engine's entropy, from which Run IDs draw.
     pub(crate) entropy: Entropy,
+    /// This engine instance's identifier, used to scope Limit client IDs.
+    pub(crate) instance: EngineInstance,
     /// The engine's event stream, which each axis change reaches.
     pub(crate) events: Events,
     /// The engine's Product, which a Run must not need more than for the
@@ -1426,6 +1430,26 @@ enum End {
     WriterPanicked,
 }
 
+/// Sends a live Run's ending to the registry's loop (`end::EndSender`).
+struct CommandEndSender(mpsc::Sender<Command>);
+
+impl end::EndSender for CommandEndSender {
+    fn send_end<'a>(
+        &'a self,
+        run_id: RunId,
+        ending: Ending,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let end = match ending {
+            Ending::Finished(reasons) => End::Finished(reasons),
+            Ending::Failed(error) => End::Failed(error),
+            Ending::Stopped(reason) => End::Stopped(reason),
+        };
+        Box::pin(async move {
+            let _ = self.0.send(Command::End(run_id, end)).await;
+        })
+    }
+}
+
 impl End {
     /// The event of the Run's table it is.
     fn event(&self) -> RunEvent {
@@ -1574,7 +1598,107 @@ enum Command {
     /// ended (`beside`).
     Done(Option<RunId>),
     /// A decision that work beside the registry hands it (`opening`).
-    Decide(Box<dyn FnOnce(&mut Registry) + Send>),
+    Decide(Box<Decision>),
+}
+
+/// Inputs that build a resumed Run's [`LiveRun`] inside the registry loop.
+struct NewResumedRun {
+    run_id: RunId,
+    kind: RunKind,
+    state: RunState,
+    connection: Option<ConnectionId>,
+    settings: Option<RunSettings>,
+    tags: Tags,
+    keys: Keys,
+    extra_limit_scopes: Vec<LimitScope>,
+}
+
+/// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
+struct PrepareResumedLive {
+    run_id: RunId,
+    run: LiveRun,
+    let_finish: watch::Sender<bool>,
+    folder: PathBuf,
+    recorded: Recorded,
+    fixed_settings: String,
+    weakened: Vec<WeakenedSetting>,
+    progress_message: Option<ProgressMessage>,
+    writer: Arc<TaskOwner>,
+    lock: File,
+    connection: Option<ConnectionId>,
+    lifecycle: Lifecycle,
+}
+
+/// What a [`Decision::PrepareStarted`] or [`Decision::PrepareResumedLive`] returns.
+type PreparedLive = (Live, RunIndexRow, RunIndex, Events);
+
+/// A typed decision that work beside the registry hands the loop, always
+/// handled with [`Reach::Never`] so the busy Run never waits behind itself.
+enum Decision {
+    WatchConfiguredFolders(Vec<(StorageHolds, PathBuf)>),
+    ProgressMessage {
+        run_id: RunId,
+        message: ProgressMessage,
+        answer: oneshot::Sender<Option<(RunIndexRow, Progress)>>,
+    },
+    TakeCheckpoint {
+        run_id: RunId,
+        location: Option<PathBuf>,
+        lifecycle: Lifecycle,
+        answer: oneshot::Sender<Result<Checkpoint, RunError>>,
+    },
+    MachineRead {
+        root: PathBuf,
+        read: Result<String, String>,
+    },
+    Forget {
+        run_id: RunId,
+        answer: oneshot::Sender<()>,
+    },
+    CheckFound {
+        run_id: RunId,
+        declared: Box<opening::Declared>,
+        found: Box<Found>,
+        answer: oneshot::Sender<Result<opening::FoundRun, StartError>>,
+    },
+    ReportOf {
+        run_id: RunId,
+        answer: oneshot::Sender<Reply<Result<watch::Receiver<Option<Ended>>, RunError>>>,
+    },
+    MayResume {
+        request: Box<opening::MayResumeRequest>,
+        answer: oneshot::Sender<(Result<Option<Lifecycle>, RunError>, checkpoint::Held)>,
+    },
+    SdkHandlers {
+        connection: Option<ConnectionId>,
+        answer: oneshot::Sender<Option<SdkHandlers>>,
+    },
+    ReopenCheck {
+        kind: RunKind,
+        answer: oneshot::Sender<Option<ReopenCheck>>,
+    },
+    ForgetEnded {
+        run_id: RunId,
+        answer: oneshot::Sender<Option<goodfetch_protocol::run::RedoneReport>>,
+    },
+    PrepareStarted {
+        activation: Box<opening::StartedActivation>,
+        answer: oneshot::Sender<PreparedLive>,
+    },
+    NewResumedRun {
+        params: Box<NewResumedRun>,
+        answer: oneshot::Sender<(LiveRun, watch::Sender<bool>, Arc<TaskOwner>)>,
+    },
+    PrepareResumedLive {
+        params: Box<PrepareResumedLive>,
+        answer: oneshot::Sender<PreparedLive>,
+    },
+    WentLive {
+        live: Box<Live>,
+        timeout: Option<Duration>,
+        interval: Option<Duration>,
+        answer: oneshot::Sender<LiveRun>,
+    },
 }
 
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
@@ -1742,6 +1866,9 @@ pub struct Runs {
     registry: Arc<TaskOwner>,
     /// How many Runs are live, as the registry last said.
     live: watch::Receiver<usize>,
+    /// Becomes `true` once the registry finishes its startup writes
+    /// (`write_managed`) and dead-run Slice reclaim.
+    startup_done: watch::Receiver<bool>,
 }
 
 /// The composition's Clean-up rules, and the engine's Product version, the
@@ -1783,7 +1910,7 @@ struct LiveRun {
     /// Its Run trace writer's task owner, stopped once the Run's end has
     /// drained concurrent raw ending lines (ADR 0099, issue 3183).
     trace_owner: Arc<TaskOwner>,
-    runs: Runs,
+    engine: EngineContext,
 }
 
 /// What every handle of a live Run shares.
@@ -2103,6 +2230,7 @@ impl Runs {
     ) -> Self {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (live_count, live) = watch::channel(0);
+        let (startup_done_tx, startup_done) = watch::channel(false);
         let readers = Arc::clone(setup.engine.owner());
         let limits = Limits {
             owner: Arc::clone(&readers),
@@ -2110,7 +2238,7 @@ impl Runs {
             work: setup.metrics.counted_work().clone(),
             clock: setup.engine.clock(),
             product: setup.product,
-            instance: setup.events.instance().as_str().to_owned(),
+            instance: setup.instance.as_str().to_owned(),
             daemon: matches!(setup.reached_at, Some(RunOwner::Daemon(_)))
                 .then(|| setup.version.line().to_string()),
         };
@@ -2128,6 +2256,7 @@ impl Runs {
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
+            startup_done,
         };
         let mut politeness_options = setup.politeness.clone();
         if politeness_options.metrics.is_none() {
@@ -2151,7 +2280,6 @@ impl Runs {
             disk: Arc::new(for_one_run.child()),
             for_one_run,
             ending_owner: owner.child_for(OwnerKind::Run),
-            itself: Arc::clone(&runs.registry),
             readers,
             live: BTreeMap::new(),
             live_count,
@@ -2171,7 +2299,8 @@ impl Runs {
             unrecorded_redone: BTreeMap::new(),
             memory_stop: MemoryStop::Idle,
         };
-        runs.registry.spawn(registry.run(mailbox, startup));
+        runs.registry
+            .spawn(registry.run(mailbox, startup, startup_done_tx));
         // `owner`'s stop waits for the registry, as for one of its tasks,
         // while the registry's panic is told on an owner of its own.
         let registry = Arc::clone(&runs.registry);
@@ -2183,10 +2312,18 @@ impl Runs {
         self.commands.downgrade()
     }
 
-    /// The runtime's metrics, which what a start does before its Run exists
-    /// records in (ADR 0050).
-    pub fn metrics(&self) -> &Metrics {
-        &self.metrics
+    /// Waits until the engine's startup writes (managed Operator policy
+    /// install Limits and dead-run Slice reclaim) have finished, or until the
+    /// registry stops before completing them.
+    pub(crate) async fn wait_startup(&self) {
+        let mut done = self.startup_done.clone();
+        let _ = done.wait_for(|&ready| ready).await;
+    }
+
+    /// The runtime's counted-work tracker, which what a start does before its
+    /// Run exists records in (ADR 0050).
+    pub fn counted_work(&self) -> goodfetch_counted_work::CountedWork {
+        self.metrics.counted_work().clone()
     }
 
     /// Lets each area that registered an [`ExplainPart`] annotate a live Run's
@@ -2401,10 +2538,33 @@ impl Runs {
         self.gates.as_ref().map(|gates| gates.keys(settings))
     }
 
-    /// The gate in admission the composition passes in, if any, which a
-    /// Run's admission opens ([`admission::of_run`]).
-    pub fn admission_gates(&self) -> Option<&Arc<dyn Gates>> {
-        self.gates.as_ref()
+    /// Opens a Run's admission through the composition's gate, if any
+    /// ([`admission::of_run`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`admission::of_run`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`admission::of_run`]'s.
+    pub async fn open_admission(
+        &self,
+        state_clock: (&RunState, Clock),
+        entropy: &RunEntropy,
+        politeness: &RunPoliteness,
+        settings: &Resolved,
+        replaying: bool,
+    ) -> Result<Option<Admission>, AdmissionError> {
+        admission::of_run(
+            self.gates.as_ref(),
+            state_clock,
+            entropy,
+            politeness,
+            settings,
+            replaying,
+        )
+        .await
     }
 
     /// The scope of the Client connection these Runs stand in, as the
@@ -4466,8 +4626,6 @@ struct Registry {
     /// The owner of each Run's end: recording it, its takeover and its
     /// last Checkpoint, of one Run too.
     ending_owner: TaskOwner,
-    /// The owner of its own task, which each handle carries.
-    itself: Arc<TaskOwner>,
     /// Where readers of run state run their blocking reads.
     readers: Arc<TaskOwner>,
     live: BTreeMap<RunId, Live>,
@@ -4613,6 +4771,7 @@ impl Registry {
         mut self,
         mut mailbox: mpsc::Receiver<Command>,
         startup: Pin<Box<dyn Future<Output = ()> + Send>>,
+        startup_done: watch::Sender<bool>,
     ) {
         // No command is answered before the reclaim ends, so a Run starts
         // on a ledger holding its major's managed Limits and rid of dead
@@ -4620,6 +4779,7 @@ impl Registry {
         // writes are done.
         startup.await;
         self.reclaim().await;
+        let _ = startup_done.send(true);
         self.rebuild_orphaned_rows().await;
         self.follow_governor();
         let mut queues = Queues::new();
@@ -4794,7 +4954,7 @@ impl Registry {
             Command::LastResort(last_resort) => self.last_resort(last_resort),
             // The loop takes it before any command waits.
             Command::Done(_) => {}
-            Command::Decide(decision) => decision(self),
+            Command::Decide(decision) => self.decide(*decision),
         }
     }
 
@@ -4828,9 +4988,9 @@ impl Registry {
                                     return;
                                 };
                                 if registry
-                                    .send(Command::Decide(Box::new(move |registry| {
-                                        registry.watch_configured_folders(configured);
-                                    })))
+                                    .send(Command::Decide(Box::new(
+                                        Decision::WatchConfiguredFolders(configured),
+                                    )))
                                     .await
                                     .is_err()
                                 {
@@ -5343,6 +5503,7 @@ impl Registry {
             self.memory_stop = MemoryStop::After(latest + 1);
         }
         if let Some(live) = self.live.remove(&run_id) {
+            self.setup.engine.blocking_off().clear_run(&run_id);
             // The lock goes before the report, so whoever the report wakes
             // finds the Run's writer gone.
             let Live {
@@ -5782,7 +5943,14 @@ impl Registry {
         };
         match (live.ended_by, letting) {
             (EndedBy::Finish, Letting::Finish) => {
-                self.end_or_report(run_id, End::Finished(Vec::new())).await
+                // Preserve a safe-point stop reason already recorded on the Run
+                // (e.g., `StopReason::Limit` set just before `run.finish` raced
+                // the background safe-point watcher).
+                let end = match live.run.as_ref().and_then(|run| run.identity.stop_reason()) {
+                    Some(reason) => End::Stopped(reason),
+                    None => End::Finished(Vec::new()),
+                };
+                self.end_or_report(run_id, end).await
             }
             (EndedBy::Driver, Letting::Finish) => {
                 if live.run.is_some() {
@@ -5830,18 +5998,8 @@ impl Registry {
                 let _ = answer.send(Err(RunError::of_state(&run_id, &folder, error)));
                 return;
             }
-            let id = run_id.clone();
-            let kept = message.clone();
             let decided = decisions
-                .decide(move |registry| {
-                    let live = registry.live.get_mut(&id)?;
-                    live.progress_message = Some(kept);
-                    let live = &registry.live[&id];
-                    Some((
-                        registry.index_row(live, Lifecycle::Running, None),
-                        live.progress.clone(),
-                    ))
-                })
+                .progress_message(run_id.clone(), message.clone())
                 .await;
             let Ok(Some((row, progress))) = decided else {
                 let _ = answer.send(Err(RunError::NotFound(run_id)));
@@ -5955,9 +6113,12 @@ impl Registry {
             (connection, extra_limit_scopes),
             (read_interval, thresholds),
         );
-        let runs = self.handle(connection);
+        let commands = self
+            .runs
+            .upgrade()
+            .expect("invariant: the registry runs while a handle sends to it");
         let (let_finish, finish) = watch::channel(false);
-        let warnings = ReportWarnings::new(state.clone(), keys.secrets.mask().clone());
+        let warnings = self.warnings(&state, keys.secrets.mask().clone());
         let keys = self.run_keys(keys, &identity, &state);
         let politeness = RunPoliteness::new(RunPolitenessParts {
             shared: Arc::clone(&self.politeness),
@@ -5989,7 +6150,7 @@ impl Registry {
                 stop,
                 end: RunEnd::new(
                     run_id.clone(),
-                    runs.commands.clone(),
+                    Arc::new(CommandEndSender(commands)),
                     finish,
                     send_window.clone(),
                 ),
@@ -6019,7 +6180,7 @@ impl Registry {
             state,
             owner,
             trace_owner,
-            runs,
+            engine: self.setup.engine.clone(),
         };
         (run, let_finish)
     }
@@ -6159,10 +6320,14 @@ impl Registry {
         })
     }
 
+    fn warnings(&self, state: &RunState, mask: crate::mask::Mask) -> ReportWarnings {
+        ReportWarnings::new(state.clone(), mask, self.setup.trace_mirror.clone())
+    }
+
     /// The progress of the live Run `run_id`, as `start` is, whose every
     /// change goes out as `run.progress` (ADR 0102).
     fn progress(&self, run_id: &RunId, start: Progressing) -> Progress {
-        let progress = Progress::new(start);
+        let progress = Progress::new(start, self.setup.trace_mirror.clone());
         self.for_one_run.spawn(progress::publish(
             run_id.clone(),
             progress.subscribe(),
@@ -6170,27 +6335,6 @@ impl Registry {
             self.setup.engine.clock(),
         ));
         progress
-    }
-
-    fn handle(&self, connection: Option<ConnectionId>) -> Runs {
-        Runs {
-            commands: self
-                .runs
-                .upgrade()
-                .expect("invariant: the registry runs while a handle sends to it"),
-            engine: self.setup.engine.clone(),
-            connection,
-            caller: None,
-            limits: Arc::clone(&self.limits),
-            secrets: self.setup.secrets.clone(),
-            clean_up: CleanUpRules::of(&self.setup),
-            controls: Arc::new(self.setup.controls.clone()),
-            metrics: self.setup.metrics.clone(),
-            explain_parts: Arc::from(self.setup.explain_parts.clone()),
-            gates: self.setup.gates.clone(),
-            registry: Arc::clone(&self.itself),
-            live: self.live_count.subscribe(),
-        }
     }
 
     /// Ends the live Run `run_id` with `end`, once, or answers the report
@@ -6314,10 +6458,7 @@ impl Registry {
     /// loop, with the last Checkpoint this engine wrote of it when this
     /// engine ended it, or, now, the report of one this engine ended
     /// without writing its end.
-    pub(super) fn report_of(
-        &self,
-        run_id: &RunId,
-    ) -> Reply<Result<watch::Receiver<Option<Ended>>, RunError>> {
+    fn report_of(&self, run_id: &RunId) -> Reply<Result<watch::Receiver<Option<Ended>>, RunError>> {
         let checkpoint = match self.ended.get(run_id) {
             Some(EndedHere::Unwritten(report)) => {
                 let ended = Some(Ended::Unwritten(report.clone()));
@@ -6615,9 +6756,7 @@ impl Registry {
             };
             // A dropped answer says the engine stopped.
             let _ = decisions
-                .decide(move |registry| {
-                    registry.take_checkpoint(run_id, location, lifecycle, answer);
-                })
+                .take_checkpoint(run_id, location, lifecycle, answer)
                 .await;
         });
     }
@@ -6724,9 +6863,7 @@ impl Registry {
                         .await
                         .map_err(|error| error.to_string());
                     // A dropped answer says the engine stopped.
-                    let _ = decisions
-                        .decide(move |registry| registry.machine_read(&root, read))
-                        .await;
+                    let _ = decisions.machine_read(root, read).await;
                 });
             }
         }
@@ -6831,6 +6968,822 @@ impl Registry {
             opening::write_index(&index, row).await;
         });
     }
+
+    /// The disk of the Run `run_id`, for its work beside the loop.
+    fn disk_of(&self, run_id: &RunId) -> opening::Disk {
+        opening::Disk::new(opening::DiskParts {
+            run_id: run_id.clone(),
+            folder: self.folder(run_id),
+            owner: Arc::clone(&self.disk),
+            clock: self.setup.engine.clock(),
+            vfs: self.setup.run_state.vfs.clone(),
+            install: self.setup.install.clone(),
+            index: self.setup.engine.run_index().clone(),
+            response_cache: self.setup.engine.response_cache().clone(),
+        })
+    }
+
+    /// The loop, as the work beside it hands it each decision.
+    fn decisions(&self) -> Decisions {
+        Decisions(self.runs.clone())
+    }
+
+    /// What the Run `run_id`'s start or resume opens it with, under its
+    /// resolved `settings`, started on `connection`.
+    fn opening(
+        &mut self,
+        run_id: &RunId,
+        connection: Option<ConnectionId>,
+        essential: Vec<PathBuf>,
+        settings: Option<&RunSettings>,
+    ) -> opening::Opening {
+        opening::Opening::new(opening::OpeningParts {
+            run_id: run_id.clone(),
+            folder: self.folder(run_id),
+            disk: self.disk_of(run_id),
+            entropy: self.setup.entropy.fork(),
+            host: Arc::new(self.decisions()),
+            connection,
+            limits: Arc::clone(&self.limits),
+            governor: self.setup.governor.clone(),
+            essential,
+            options: self.opened_with(settings),
+            tables: self.setup.tables.clone(),
+            writer: Arc::new(self.owner.child_for(OwnerKind::Run)),
+            audit: self.setup.engine.audit().clone(),
+            limit_scope_readers: Arc::clone(&self.setup.limit_scope_readers),
+            plugins_folder: self.setup.engine.home().plugins(),
+        })
+    }
+
+    /// Starts a Run as [`Runs::start`] says: a Run this engine runs
+    /// under its Run ID is compared in the loop, and one its folder holds,
+    /// or a new one, beside it, which answers `answer` once its Run began
+    /// or was refused.
+    fn start(
+        &mut self,
+        start: Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
+        connection: Option<ConnectionId>,
+        answer: oneshot::Sender<Result<Started, StartError>>,
+    ) {
+        let (mut start, extra_limit_scopes, secrets, link) = *start;
+        let run_id = match &start.run_id {
+            Some(run_id) => run_id.clone(),
+            None => self.generated_id(),
+        };
+        // Its tags and inputs pass through the `Mask` before run state and
+        // the Run index keep them (spec #564), as every writer does.
+        let given = canonical_inputs(&start.inputs);
+        let mut kept = start.inputs.clone();
+        for value in kept.values_mut() {
+            self.setup.masks.apply_value(value, Scope::Kept);
+        }
+        let inputs = canonical_inputs(&kept);
+        start.tags = masked_tags(&self.setup.masks, &start.tags);
+        let declared = opening::Declared {
+            kind: start.kind,
+            needs: start.needs,
+            given,
+            inputs: inputs.clone(),
+            fixed: FixedSettings::of(start.settings.as_ref(), &self.setup.masks),
+        };
+        // The start table (ADR 0102): a Run this engine runs is in use.
+        if let Some(live) = self.live.get(&run_id) {
+            let found = Found {
+                kind: live.kind,
+                needs: live.needs,
+                caller: CALLER.to_owned(),
+                inputs: live.inputs.clone(),
+                lifecycle: live.lifecycle,
+                fixed_settings: live.fixed_settings.clone(),
+            };
+            let folder = live.folder.clone();
+            let refused = self
+                .found(&run_id, &declared, &found)
+                .and(Err(StartError::Live { run_id, folder }));
+            let _ = answer.send(refused);
+            return;
+        }
+        let row = self.run_row(&run_id, &start, inputs, self.now());
+        let syncing = self.start_syncing(start.kind);
+        let essential = self.engine_folders().essential();
+        let opening = self.opening(&run_id, connection, essential, start.settings.as_ref());
+        self.beside(Some(run_id), async move {
+            let started = opening
+                .start(declared, start, extra_limit_scopes, secrets, (row, syncing))
+                .await;
+            if let Ok(Started::New(run)) = &started {
+                link.add_to(run.identity.span());
+            }
+            let _ = answer.send(started);
+        });
+    }
+
+    /// Resumes an interrupted Run as [`Runs::resume`] says: one this
+    /// engine runs is answered in the loop, and any other beside it, which
+    /// answers `answer` once the Run went on or was refused.
+    fn resume(
+        &mut self,
+        resume: Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
+        connection: Option<ConnectionId>,
+        answer: oneshot::Sender<Result<Resumed, RunError>>,
+    ) {
+        let (resume, link, unlocked, stored) = *resume;
+        // Fixed keys the resume gives keep their values, in any state (ADR 0102).
+        let fixed = FixedSettings::of(resume.settings.as_ref(), &self.setup.masks);
+        if let Some(live) = self.resumed_live(&resume.run_id, &fixed) {
+            let _ = answer.send(live);
+            return;
+        }
+        let run_id = resume.run_id.clone();
+        let essential = vec![
+            self.run_state_of(&self.folder(&run_id)),
+            self.setup.engine.home().root().to_owned(),
+        ];
+        let opening = self.opening(&run_id, connection, essential, resume.settings.as_ref());
+        self.beside(Some(run_id), async move {
+            let resumed = opening.resume(resume, fixed, unlocked, stored).await;
+            if let Ok(Resumed::New { run, .. }) = &resumed {
+                link.add_to(run.identity.span());
+            }
+            let _ = answer.send(resumed);
+        });
+    }
+
+    /// Whether the Run `run_id` that a start found, `found`, matches what
+    /// the start `declared`, and what the start table (ADR 0102) answers
+    /// of it: a finished one is answered as it ended, and any other is
+    /// interrupted, which its caller resumes.
+    fn found(
+        &self,
+        run_id: &RunId,
+        declared: &opening::Declared,
+        found: &Found,
+    ) -> Result<opening::FoundRun, StartError> {
+        let mut differences = Vec::new();
+        if found.needs != declared.needs {
+            differences.push(StartInput::Product);
+        }
+        if found.kind != declared.kind {
+            differences.push(StartInput::Kind);
+        }
+        if found.caller != CALLER {
+            differences.push(StartInput::Caller);
+        }
+        // A value that left the masks since the Run kept its inputs
+        // masked is no difference: an input differs when it differs
+        // both masked and as given.
+        let unmasked = input_differences(&found.inputs, &declared.given);
+        differences.extend(
+            input_differences(&found.inputs, &declared.inputs)
+                .into_iter()
+                .filter(|input| unmasked.contains(input)),
+        );
+        if !differences.is_empty() {
+            return Err(StartError::Conflict {
+                run_id: run_id.clone(),
+                differences,
+            });
+        }
+        // A start declares the whole Run again: every key fixed for
+        // its life keeps the value it began with (ADRs 0102 and 0120).
+        declared
+            .fixed
+            .unchanged(run_id, &found.fixed_settings, Compared::Every)
+            .map_err(StartError::FixedSetting)?;
+        if let Err(refused) = lifecycle::apply(found.lifecycle, RunEvent::Start) {
+            let folder = self.folder(run_id);
+            return Err(match RunError::refused(run_id, &folder, refused) {
+                RunError::InUse { run_id, folder } => StartError::InUse { run_id, folder },
+                other => StartError::Internal {
+                    run_id: run_id.clone(),
+                    message: other.to_string(),
+                },
+            });
+        }
+        if found.lifecycle != Lifecycle::Finished {
+            return Ok(opening::FoundRun::Interrupted);
+        }
+        Ok(opening::FoundRun::Ended(RunStarted {
+            run_id: run_id.clone(),
+            started_as: StartedAs::Ended,
+            lifecycle: found.lifecycle,
+            needs: found.needs,
+        }))
+    }
+
+    /// Forgets the end of the Run `run_id`, whose state is gone.
+    fn forget(&mut self, run_id: &RunId) {
+        self.ended.forget(run_id);
+        self.found_ended.remove(run_id);
+        self.unrecorded.remove(run_id);
+    }
+
+    /// Whether this engine may resume the Run `run_id` that `held` holds:
+    /// one bound to its machine only there, `machine` (ADR 0056), one of
+    /// its Product only, and none while the filesystem of its run state or
+    /// of the Goodfetch home is at `critical`, as `critical` read it (ADR
+    /// 0122); then whether its `fixed` settings are unchanged, and the
+    /// Lifecycle the Run's table takes it to, none when it leaves it as it
+    /// is.
+    fn may_resume(
+        &self,
+        run_id: &RunId,
+        held: &checkpoint::Held,
+        (machine, critical): (Option<String>, Option<(PathBuf, Filesystem)>),
+        fixed: &FixedSettings,
+        event: RunEvent,
+    ) -> Result<Option<Lifecycle>, RunError> {
+        if let Some(RunBinding::Machine { machine: bound }) = &held.binding
+            && Some(bound) != machine.as_ref()
+        {
+            return Err(RunError::BoundToMachine(run_id.clone()));
+        }
+        if !self.setup.product.contains(held.needs) {
+            return Err(RunError::NotInProduct {
+                run_id: run_id.clone(),
+                needs: held.needs,
+            });
+        }
+        if let Some((folder, filesystem)) = critical {
+            return Err(RunError::ResourcesExhausted(Box::new(StorageExhausted {
+                run_id: run_id.clone(),
+                folder,
+                filesystem,
+            })));
+        }
+        fixed.unchanged(run_id, &held.fixed_settings, Compared::Given)?;
+        match lifecycle::apply(held.lifecycle, event) {
+            Ok(Next::To(next)) => Ok(Some(next)),
+            Ok(Next::Unchanged) => Ok(None),
+            Err(refused) => Err(RunError::refused(run_id, &self.folder(run_id), refused)),
+        }
+    }
+
+    /// Takes `live`, which went live with `timeout` and a Checkpoint every
+    /// `interval`, among the live Runs, and answers its Run.
+    fn went_live(
+        &mut self,
+        live: Live,
+        timeout: Option<Duration>,
+        interval: Option<Duration>,
+    ) -> LiveRun {
+        let run = live
+            .run
+            .clone()
+            .expect("invariant: a Run goes live with its writer");
+        watch_safe_points(&run, timeout, live.ended_by);
+        self.setup.metrics.run_live(live.kind);
+        self.watch_panics(&live, &run);
+        self.live.insert(live.id.clone(), live);
+        if let Some(interval) = interval {
+            run.identity.spawn(periodic_checkpoints(
+                run.clone(),
+                self.runs.clone(),
+                interval,
+            ));
+        }
+        run
+    }
+
+    /// Builds a newly started Run's [`Live`] entry and Run index row before it
+    /// goes live.
+    fn prepare_started(&mut self, activation: opening::StartedActivation) -> PreparedLive {
+        let opening::StartedActivation {
+            run_id,
+            folder,
+            state,
+            charging,
+            connection,
+            settings,
+            keys,
+            extra_limit_scopes,
+            kind,
+            needs,
+            tags,
+            inputs,
+            fixed_settings,
+            ended_by,
+            started_at,
+            policy_version,
+            weakened,
+            writer,
+            lock,
+            detached,
+            ..
+        } = activation;
+        let (run, let_finish) = self.new_run(
+            (&run_id, kind),
+            state,
+            connection,
+            (settings, &tags),
+            keys,
+            &extra_limit_scopes,
+        );
+        run.shared.charging.hold(charging);
+        let trace_sampled = self.setup.governor.sample(folder.join("trace"));
+        let live = Live {
+            id: run_id,
+            progress: run.shared.progress.clone(),
+            run: Some(run),
+            let_finish,
+            folder,
+            kind,
+            needs,
+            tags,
+            inputs,
+            fixed_settings,
+            ended_by,
+            started_at,
+            policy_version,
+            weakened,
+            report: watch::Sender::new(None),
+            writer,
+            lock: Arc::new(lock),
+            // A detached Run is no Connection's, so no Connection's
+            // end stops it (ADR 0102).
+            connection: connection.filter(|_| !detached),
+            checkpoint: None,
+            progress_message: None,
+            lifecycle: Lifecycle::Running,
+            storage: None,
+            warned_low: BTreeSet::new(),
+            sampled_after: self.setup.governor.storage_samples_begun(),
+            raw_endings: Vec::new(),
+            _trace_sampled: trace_sampled,
+            essential_folder: None,
+            closing_endings: None,
+        };
+        let row = self.index_row(&live, Lifecycle::Running, None);
+        let index = self.setup.engine.run_index().clone();
+        let events = self.setup.events.clone();
+        (live, row, index, events)
+    }
+
+    /// Builds a resumed Run's [`Live`] entry and Run index row before it goes live.
+    fn prepare_resumed_live(&self, params: PrepareResumedLive) -> PreparedLive {
+        let PrepareResumedLive {
+            run_id,
+            run,
+            let_finish,
+            folder,
+            recorded,
+            fixed_settings,
+            weakened,
+            progress_message,
+            writer,
+            lock,
+            connection,
+            lifecycle,
+        } = params;
+        let trace_sampled = self.setup.governor.sample(folder.join("trace"));
+        let kind = recorded.kind;
+        let live = Live {
+            id: run_id,
+            progress: run.shared.progress.clone(),
+            run: Some(run),
+            let_finish,
+            folder,
+            kind,
+            needs: recorded.needs,
+            tags: recorded.tags,
+            inputs: recorded.inputs,
+            fixed_settings,
+            ended_by: self.driving(kind).ended_by,
+            started_at: recorded.started_at,
+            policy_version: recorded.policy_version,
+            weakened,
+            report: watch::Sender::new(None),
+            writer,
+            lock: Arc::new(lock),
+            connection,
+            checkpoint: None,
+            progress_message,
+            lifecycle,
+            storage: None,
+            warned_low: BTreeSet::new(),
+            sampled_after: self.setup.governor.storage_samples_begun(),
+            raw_endings: Vec::new(),
+            _trace_sampled: trace_sampled,
+            essential_folder: None,
+            closing_endings: None,
+        };
+        let row = self.index_row(&live, lifecycle, None);
+        let index = self.setup.engine.run_index().clone();
+        let events = self.setup.events.clone();
+        (live, row, index, events)
+    }
+
+    /// Handles a typed [`Decision`] from work running beside the loop.
+    fn decide(&mut self, decision: Decision) {
+        match decision {
+            Decision::WatchConfiguredFolders(configured) => {
+                self.watch_configured_folders(configured);
+            }
+            Decision::ProgressMessage {
+                run_id,
+                message,
+                answer,
+            } => {
+                let _ = answer.send(self.record_progress_message(&run_id, message));
+            }
+            Decision::TakeCheckpoint {
+                run_id,
+                location,
+                lifecycle,
+                answer,
+            } => self.take_checkpoint(run_id, location, lifecycle, answer),
+            Decision::MachineRead { root, read } => self.machine_read(&root, read),
+            Decision::Forget { run_id, answer } => {
+                self.forget(&run_id);
+                let _ = answer.send(());
+            }
+            Decision::CheckFound {
+                run_id,
+                declared,
+                found,
+                answer,
+            } => {
+                let found = self.found(&run_id, &declared, &found);
+                if let Ok(opening::FoundRun::Ended(_)) = &found {
+                    self.found_ended.insert(run_id);
+                }
+                let _ = answer.send(found);
+            }
+            Decision::ReportOf { run_id, answer } => {
+                let _ = answer.send(self.report_of(&run_id));
+            }
+            Decision::MayResume { request, answer } => {
+                let opening::MayResumeRequest {
+                    run_id,
+                    held,
+                    machine,
+                    critical,
+                    fixed,
+                    event,
+                } = *request;
+                let decided = self.may_resume(&run_id, &held, (machine, critical), &fixed, event);
+                let _ = answer.send((decided, held));
+            }
+            Decision::SdkHandlers { connection, answer } => {
+                let _ = answer.send(self.sdk_handlers.get(&connection).cloned());
+            }
+            Decision::ReopenCheck { kind, answer } => {
+                let _ = answer.send(self.driving(kind).reopen_check);
+            }
+            Decision::ForgetEnded { run_id, answer } => {
+                self.ended.forget(&run_id);
+                self.unrecorded.remove(&run_id);
+                let _ = answer.send(self.unrecorded_redone.remove(&run_id));
+            }
+            Decision::PrepareStarted { activation, answer } => {
+                let _ = answer.send(self.prepare_started(*activation));
+            }
+            Decision::NewResumedRun { params, answer } => {
+                let _ = answer.send(self.new_resumed_run(*params));
+            }
+            Decision::PrepareResumedLive { params, answer } => {
+                let _ = answer.send(self.prepare_resumed_live(*params));
+            }
+            Decision::WentLive {
+                live,
+                timeout,
+                interval,
+                answer,
+            } => {
+                let _ = answer.send(self.went_live(*live, timeout, interval));
+            }
+        }
+    }
+
+    fn record_progress_message(
+        &mut self,
+        run_id: &RunId,
+        message: ProgressMessage,
+    ) -> Option<(RunIndexRow, Progress)> {
+        self.live.get_mut(run_id)?.progress_message = Some(message);
+        let live = &self.live[run_id];
+        Some((
+            self.index_row(live, Lifecycle::Running, None),
+            live.progress.clone(),
+        ))
+    }
+
+    fn new_resumed_run(
+        &mut self,
+        params: NewResumedRun,
+    ) -> (LiveRun, watch::Sender<bool>, Arc<TaskOwner>) {
+        let (run, let_finish) = self.new_run(
+            (&params.run_id, params.kind),
+            params.state,
+            params.connection,
+            (params.settings, &params.tags),
+            params.keys,
+            &params.extra_limit_scopes,
+        );
+        (run, let_finish, Arc::clone(&self.disk))
+    }
+}
+
+/// The registry's loop is gone: the engine stops, and so does the work
+/// beside it.
+struct Gone;
+
+impl From<Gone> for StartError {
+    fn from(_: Gone) -> Self {
+        Self::Stopped
+    }
+}
+
+impl From<Gone> for RunError {
+    fn from(_: Gone) -> Self {
+        Self::Stopped
+    }
+}
+
+/// The registry's loop, as the work beside it hands it each decision.
+#[derive(Clone)]
+struct Decisions(mpsc::WeakSender<Command>);
+
+impl Decisions {
+    /// Sends `decision` to the loop and awaits its `answered` channel.
+    async fn ask<T>(&self, build: impl FnOnce(oneshot::Sender<T>) -> Decision) -> Result<T, Gone> {
+        let (answer, answered) = oneshot::channel();
+        self.send(Command::Decide(Box::new(build(answer)))).await?;
+        answered.await.map_err(|_| Gone)
+    }
+
+    async fn progress_message(
+        &self,
+        run_id: RunId,
+        message: ProgressMessage,
+    ) -> Result<Option<(RunIndexRow, Progress)>, Gone> {
+        self.ask(|answer| Decision::ProgressMessage {
+            run_id,
+            message,
+            answer,
+        })
+        .await
+    }
+
+    async fn take_checkpoint(
+        &self,
+        run_id: RunId,
+        location: Option<PathBuf>,
+        lifecycle: Lifecycle,
+        answer: oneshot::Sender<Result<Checkpoint, RunError>>,
+    ) -> Result<(), Gone> {
+        self.send(Command::Decide(Box::new(Decision::TakeCheckpoint {
+            run_id,
+            location,
+            lifecycle,
+            answer,
+        })))
+        .await
+    }
+
+    async fn machine_read(&self, root: PathBuf, read: Result<String, String>) -> Result<(), Gone> {
+        self.send(Command::Decide(Box::new(Decision::MachineRead {
+            root,
+            read,
+        })))
+        .await
+    }
+
+    /// The machine's identity, which the loop reads once (ADR 0056).
+    async fn machine(&self) -> Result<String, RunError> {
+        let (answer, answered) = oneshot::channel();
+        self.send(Command::Machine(answer)).await?;
+        answered.await.map_err(|_| RunError::Stopped)?
+    }
+
+    /// Sends `command` to the loop, holding its mailbox only meanwhile, so
+    /// the work beside it never keeps the registry from ending.
+    async fn send(&self, command: Command) -> Result<(), Gone> {
+        let registry = self.0.upgrade().ok_or(Gone)?;
+        registry.send(command).await.map_err(|_| Gone)
+    }
+
+    /// Writes a prepared Run's index row, marks it live in the loop, and
+    /// publishes its axes.
+    async fn finish_go_live(
+        &self,
+        (live, row, index, events): PreparedLive,
+        lifecycle: Lifecycle,
+        (timeout, interval): (Option<Duration>, Option<Duration>),
+    ) -> Result<LiveRun, Gone> {
+        opening::write_index(&index, row).await;
+        let run_id = live.id.clone();
+        let run = self
+            .ask(|answer| Decision::WentLive {
+                live: Box::new(live),
+                timeout,
+                interval,
+                answer,
+            })
+            .await?;
+        events
+            .publish_axes(RunAxes {
+                run_id,
+                lifecycle,
+                verdict: None,
+                completeness: None,
+            })
+            .await;
+        Ok(run)
+    }
+}
+
+impl opening::OpeningHost for Decisions {
+    fn forget(&self, run_id: RunId) -> opening::OpeningFuture<'_, Result<(), Gone>> {
+        Box::pin(async move { self.ask(|answer| Decision::Forget { run_id, answer }).await })
+    }
+
+    fn check_found(
+        &self,
+        run_id: RunId,
+        declared: opening::Declared,
+        found: Found,
+    ) -> opening::OpeningFuture<'_, Result<opening::FoundRun, StartError>> {
+        Box::pin(async move {
+            self.ask(|answer| Decision::CheckFound {
+                run_id,
+                declared: Box::new(declared),
+                found: Box::new(found),
+                answer,
+            })
+            .await?
+        })
+    }
+
+    fn was_stopped_by_limit(
+        &self,
+        run_id: RunId,
+    ) -> opening::OpeningFuture<'_, Result<bool, StartError>> {
+        Box::pin(async move {
+            let report = self
+                .ask(|answer| Decision::ReportOf { run_id, answer })
+                .await?;
+            // A Run whose run file holds no report, killed while it ran, was
+            // stopped by no Limit; one whose file cannot be read fails the
+            // resume that follows with that cause.
+            let Ok(ended) = report.resolve().await else {
+                return Ok(false);
+            };
+            Ok(matches!(
+                &*ended.borrow(),
+                Some(Ended::Report(report) | Ended::Unwritten(report))
+                    if matches!(report.stop_reason, Some(StopReason::Limit(_)))
+            ))
+        })
+    }
+
+    fn machine(&self) -> opening::OpeningFuture<'_, Result<String, RunError>> {
+        Box::pin(self.machine())
+    }
+
+    fn may_resume(
+        &self,
+        request: opening::MayResumeRequest,
+    ) -> opening::OpeningFuture<'_, Result<(Option<Lifecycle>, checkpoint::Held), RunError>> {
+        Box::pin(async move {
+            let (decided, held) = self
+                .ask(|answer| Decision::MayResume {
+                    request: Box::new(request),
+                    answer,
+                })
+                .await?;
+            Ok((decided?, held))
+        })
+    }
+
+    fn sdk_handlers(
+        &self,
+        connection: Option<ConnectionId>,
+    ) -> opening::OpeningFuture<'_, Result<Option<SdkHandlers>, Gone>> {
+        Box::pin(async move {
+            self.ask(|answer| Decision::SdkHandlers { connection, answer })
+                .await
+        })
+    }
+
+    fn reopen_check(
+        &self,
+        kind: RunKind,
+    ) -> opening::OpeningFuture<'_, Result<Option<ReopenCheck>, Gone>> {
+        Box::pin(async move {
+            self.ask(|answer| Decision::ReopenCheck { kind, answer })
+                .await
+        })
+    }
+
+    fn forget_ended(
+        &self,
+        run_id: RunId,
+    ) -> opening::OpeningFuture<'_, Result<Option<goodfetch_protocol::run::RedoneReport>, Gone>>
+    {
+        Box::pin(async move {
+            self.ask(|answer| Decision::ForgetEnded { run_id, answer })
+                .await
+        })
+    }
+
+    fn activate_started(
+        &self,
+        activation: opening::StartedActivation,
+    ) -> opening::OpeningFuture<'_, Result<RunParts, Gone>> {
+        Box::pin(async move {
+            let times = (activation.timeout, activation.checkpoint_interval);
+            let prepared = self
+                .ask(|answer| Decision::PrepareStarted {
+                    activation: Box::new(activation),
+                    answer,
+                })
+                .await?;
+            let run = self
+                .finish_go_live(prepared, Lifecycle::Running, times)
+                .await?;
+            Ok(parts(&run))
+        })
+    }
+
+    fn activate_resumed(
+        &self,
+        activation: opening::ResumedActivation,
+    ) -> opening::OpeningFuture<'_, Result<RunParts, Gone>> {
+        Box::pin(async move {
+            let opening::ResumedActivation {
+                run_id,
+                folder,
+                state,
+                connection,
+                settings,
+                keys,
+                extra_limit_scopes,
+                recorded,
+                fixed_settings,
+                weakened,
+                changed,
+                was_running,
+                lifecycle,
+                progress_message,
+                writer,
+                lock,
+                detached,
+                timeout,
+                checkpoint_interval,
+            } = activation;
+            let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
+            let (run, let_finish, disk_owner) = self
+                .ask(|answer| Decision::NewResumedRun {
+                    params: Box::new(NewResumedRun {
+                        run_id: id,
+                        kind,
+                        state,
+                        connection,
+                        settings,
+                        tags,
+                        keys,
+                        extra_limit_scopes,
+                    }),
+                    answer,
+                })
+                .await?;
+            trace_changes(&run, &changed).await;
+            run.shared.charging.read_limits(&disk_owner).await;
+            if was_running {
+                warn_over_charged(&run).await;
+            }
+            run.shared
+                .progress
+                .resumed(lifecycle, progress_message.clone());
+            let prepared = self
+                .ask(|answer| Decision::PrepareResumedLive {
+                    params: Box::new(PrepareResumedLive {
+                        run_id,
+                        run,
+                        let_finish,
+                        folder,
+                        recorded,
+                        fixed_settings,
+                        weakened,
+                        progress_message,
+                        writer,
+                        lock,
+                        // A detached Run is no Connection's, so no Connection's end
+                        // stops it (ADR 0102).
+                        connection: connection.filter(|_| !detached),
+                        lifecycle,
+                    }),
+                    answer,
+                })
+                .await?;
+            let run = self
+                .finish_go_live(prepared, lifecycle, (timeout, checkpoint_interval))
+                .await?;
+            Ok(parts(&run))
+        })
+    }
 }
 
 /// Announces that the Run `run_id` stops for `cause` (RT-14): migrating or
@@ -6866,7 +7819,11 @@ async fn announce_stop(events: &Events, run_id: &RunId, cause: &StopReason) {
 /// stops; one that fails is logged and the next is tried, and one onto
 /// a filesystem at the `low` storage level or worse is skipped, as the run
 /// file still holds the state (ADR 0122).
-async fn periodic_checkpoints(run: LiveRun, interval: Duration) {
+async fn periodic_checkpoints(
+    run: LiveRun,
+    registry: mpsc::WeakSender<Command>,
+    interval: Duration,
+) {
     let clock = run.identity.clock();
     loop {
         tokio::select! {
@@ -6883,7 +7840,17 @@ async fn periodic_checkpoints(run: LiveRun, interval: Duration) {
             tracing::debug!(run_id = %run.identity.id(), "a periodic Checkpoint was skipped: its filesystem is low on space");
             continue;
         }
-        if let Err(error) = run.runs.checkpoint(run.identity.id().clone(), None).await {
+        let result = async {
+            let commands = registry.upgrade().ok_or(RunError::Stopped)?;
+            let (answer, answered) = oneshot::channel();
+            commands
+                .send(Command::Checkpoint(run.identity.id().clone(), None, answer))
+                .await
+                .map_err(|_| RunError::Stopped)?;
+            answered.await.map_err(|_| RunError::Stopped)?
+        }
+        .await;
+        if let Err(error) = result {
             tracing::warn!(%error, run_id = %run.identity.id(), "a periodic Checkpoint was not written");
             if let RunError::WriteFailed {
                 folder, message, ..
@@ -7195,7 +8162,6 @@ async fn exceptions_used(run: &LiveRun, clock: Clock) {
         run_id: Some(run.identity.id().clone()),
     };
     let recorded = run
-        .runs
         .engine
         .audit()
         .record(
@@ -7360,7 +8326,7 @@ fn kept_settings(run: &LiveRun) -> Option<Vec<ExplainedSetting>> {
         .explain(&[], Vec::new())
         .settings;
     if run.shared.keys.holds_key()
-        && let Some(known) = run.runs.engine.settings().known_host_defaults()
+        && let Some(known) = run.engine.settings().known_host_defaults()
         && let Some(default) = settings.iter_mut().find(|explained| {
             explained.key == RUN_STATE_KEY_REFERENCE.name
                 && explained.layer == SettingsLayer::Default
@@ -7494,6 +8460,14 @@ impl Closing {
             self.run.shared.stop.at_once(reason.clone());
         }
         self.run.owner.stop().await;
+        // Release any Politeness waiters and Delegations (such as proxy limits
+        // on Collie Runs without an Admission) once all Run tasks—including
+        // spawned `ProxyPermit::drop` give-backs—have finished (ADR 0142).
+        self.run
+            .shared
+            .politeness
+            .stop_waiting(self.clock.wall())
+            .await;
         if matches!(self.end, End::WriterPanicked) || self.writer.has_panicked() {
             tracing::warn!(
                 run_id = %self.run.identity.id(),

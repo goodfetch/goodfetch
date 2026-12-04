@@ -11,6 +11,9 @@
 #   - `just pre-merge all`, the full gate, which starts with `just quick
 #     all`'s lint and runs the Quick suite's tests in its Pre-merge suite,
 #     only when the owner passes `--full`, whatever the change;
+#   - `just pre-merge quick`, the `T1` quick gate (skipping `t2-suite`, `20x`
+#     stress, and smoke journeys), when the owner passes `--quick`, whatever
+#     the change (mutually exclusive with `--full` and `--observe-t2`);
 #   - otherwise `just pre-merge docs` when `xtask affected` finds the change
 #     is documents alone (`gate=docs`), `just pre-merge quick` (`T1`) when no
 #     test reads the change (`gate=quick`), and `just pre-merge t2` (`T2`
@@ -21,10 +24,9 @@
 # Every gate runs all its units on the gate host: it reads no hosted run of
 # the pull-request workflow (ADR 0135's note of 2026-11-25).
 # The gate's log and the merge's message name the gate that ran and why, and
-# a quick merge of a change a test reads says what it did not run. First the
-# merge cap (ci/merge-cap.sh) refuses once 10 merges have
-# landed on `main` since the backstop's last green run, unless the owner
-# passes `--past-cap`. It refuses to start a gate while the file system of
+# a quick merge of a change a test reads says what it did not run. Before the
+# gate, `ci/t3-debt.sh` prints `N/10 merges since last green T3` (spec #4188;
+# `--past-cap` is accepted for compatibility). It refuses to start a gate while the file system of
 # the gate's `target/` has less free space than a gate's builds take (#1822)
 # or, on Linux, a full gate whose stress run could not run a LazyFS power cut;
 # keeps a failing gate's log and test results where no cleanup reaches them
@@ -41,7 +43,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--quick] [--observe-t2] [--no-resume]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -52,23 +54,37 @@ fi
 number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
-# (owner-only), `--full` (owner-only), and `--observe-t2` (T2 observation
-# window ramp, 3-5 merges before switching T2 to blocking default; D2).
+# (owner-only), `--full` (owner-only), `--quick` (owner-only T1 quick-gate
+# override), `--observe-t2` (T2 observation window ramp, 3-5 merges before
+# switching T2 to blocking default; D2), and `--no-resume` (bypass Level 1
+# sub-block cache & Level 2 per-test journal).
 options=("$@")
 cap=()
 full=""
+quick=""
 observe_t2=""
+no_resume=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
+    --quick) quick=1 ;;
     --observe-t2) observe_t2=1 ;;
+    --no-resume) no_resume=1 ;;
     *)
       echo "error: $usage" >&2
       exit 2
       ;;
   esac
 done
+if [[ -n $full && -n $quick ]]; then
+  echo "error: --full and --quick are mutually exclusive; $usage" >&2
+  exit 2
+fi
+if [[ -n $quick && -n $observe_t2 ]]; then
+  echo "error: --quick and --observe-t2 are mutually exclusive; $usage" >&2
+  exit 2
+fi
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 
 if [[ -z $run ]]; then
@@ -124,9 +140,22 @@ lock_wait_started=""
 head=""
 gate="read-pr"
 verdict_epoch=""
+merged_pr=""
+gate_target_pool_slot_key=""
+gate_target_pool_outcome=""
+gate_target_pool_slots_active=""
+gate_target_pool_free_gb_before=""
+gate_target_pool_mtimes_restored=""
+recorded_target_pool_slot_key=""
+recorded_target_pool_outcome=""
+recorded_target_pool_slots_active=""
+recorded_target_pool_free_gb_before=""
+recorded_target_pool_mtimes_restored=""
 gate_mode="standard"
 if [[ -n $full ]]; then
   gate_mode="full"
+elif [[ -n $quick ]]; then
+  gate_mode="quick"
 elif [[ -n $observe_t2 ]]; then
   gate_mode="observe-t2"
 fi
@@ -213,6 +242,18 @@ span_end() {
   active_span_started=""
 }
 
+capture_target_pool_telemetry() {
+  if [[ -z $recorded_target_pool_slot_key && -n ${gate_target_pool_slot_key:-} ]]; then
+    recorded_target_pool_slot_key=$gate_target_pool_slot_key
+    recorded_target_pool_outcome=${gate_target_pool_outcome:-}
+    recorded_target_pool_slots_active=${gate_target_pool_slots_active:-}
+    recorded_target_pool_free_gb_before=${gate_target_pool_free_gb_before:-}
+    recorded_target_pool_mtimes_restored=${gate_target_pool_mtimes_restored:-0}
+  elif [[ -n ${gate_target_pool_mtimes_restored:-} && ${gate_target_pool_mtimes_restored:-} =~ ^[0-9]+$ ]]; then
+    recorded_target_pool_mtimes_restored=$((${recorded_target_pool_mtimes_restored:-0} + gate_target_pool_mtimes_restored))
+  fi
+}
+
 record_gate_timing() {
   local exit_status=$1 ended_epoch verdict_at request_to_verdict recorded_at gate_label head_label
   ended_epoch=$(date -u +%s)
@@ -231,7 +272,8 @@ record_gate_timing() {
     use strict;
     use warnings;
     my ($out, $events, $recorded_at, $pr, $head, $gate, $mode, $exit_status,
-        $pre_filter, $lock_wait, $request_to_verdict, $req_start) = @ARGV;
+        $pre_filter, $lock_wait, $request_to_verdict, $req_start,
+        $tp_key, $tp_outcome, $tp_mtimes, $tp_slots, $tp_free_gb) = @ARGV;
     sub jstr {
       my ($s) = @_;
       $s =~ s/\\/\\\\/g;
@@ -314,12 +356,24 @@ record_gate_timing() {
     my $lead_in_json = "[" . join(",", @lead_in) . "]";
     my $tail_json = "[" . join(",", @tail) . "]";
     my $cargo_builds_json = "[" . join(",", @cargo_builds) . "]";
+    my $target_pool_json = "null";
+    if (defined $tp_key && $tp_key ne ""
+        && defined $tp_outcome && $tp_outcome =~ /^(?:hit|seed-hit|miss|evicted|degraded-single)$/
+        && defined $tp_slots && $tp_slots =~ /^\d+$/
+        && defined $tp_free_gb && $tp_free_gb =~ /^\d+$/) {
+      my $tp_mtimes_num = (defined $tp_mtimes && $tp_mtimes =~ /^\d+$/) ? ($tp_mtimes + 0) : 0;
+      $target_pool_json = sprintf(
+        qq{{"slot_key":%s,"outcome":%s,"mtimes_restored":%d,"slots_active":%d,"free_gb_before":%d}},
+        jstr($tp_key), jstr($tp_outcome), $tp_mtimes_num, $tp_slots + 0, $tp_free_gb + 0
+      );
+    }
     my $json = sprintf(
-      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s}\n},
+      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s,"target_pool":%s}\n},
       jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($mode), jstr($outcome),
       $exit_status + 0, $pre_filter + 0, $lock_wait + 0, $compile + 0,
       $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json,
-      $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json
+      $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json,
+      $target_pool_json
     );
     if (open my $fh, "+>>", $out) {
       flock($fh, LOCK_EX);
@@ -360,7 +414,10 @@ record_gate_timing() {
     }
   ' "$timings_file" "$timing_events" "$recorded_at" "$number" "$head_label" \
     "$gate_label" "$gate_mode" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
-    "$request_to_verdict" "$request_started_epoch" 2>/dev/null || true
+    "$request_to_verdict" "$request_started_epoch" \
+    "${recorded_target_pool_slot_key:-}" "${recorded_target_pool_outcome:-}" \
+    "${recorded_target_pool_mtimes_restored:-}" "${recorded_target_pool_slots_active:-}" \
+    "${recorded_target_pool_free_gb_before:-}" 2>/dev/null || true
   rm -f "$timing_events"
 }
 
@@ -469,11 +526,44 @@ on_exit() {
   fi
   if [[ -n $started ]]; then
     local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
+    local on_merge_out="" on_merge_k="" on_merge_v="" seed_dir="" slots_remaining=""
     sweep_t0=$phase_cursor
     run_gate_xtask sweep-target --read-since "$started" || {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
     }
+    local cache_gc_records=""
+    if [[ -x $worktree/ci/gate-records.sh ]]; then
+      cache_gc_records=$(cd "$worktree" && ci/gate-records.sh) || cache_gc_records=""
+    else
+      cache_gc_records="$common/goodfetch-gate-runs"
+    fi
+    if [[ -n $cache_gc_records ]]; then
+      run_gate_xtask gate cache-gc --records "$cache_gc_records" --max-age-hours 48 --max-gib 2 >/dev/null ||
+        echo "warning: the gate's sub-block cache was not garbage-collected" >&2
+    fi
+    if [[ -n $merged_pr && -n ${gate_target_slot_key:-} ]]; then
+      if on_merge_out=$(gate_target_pool_run on-merge --worktree "$worktree" --key "$gate_target_slot_key"); then
+        while IFS='=' read -r on_merge_k on_merge_v; do
+          case "$on_merge_k" in
+            seed_dir) seed_dir=$on_merge_v ;;
+            slots_remaining) slots_remaining=$on_merge_v ;;
+          esac
+        done <<<"$on_merge_out"
+        if [[ -n $seed_dir && -x "$seed_dir/debug/xtask" ]]; then
+          gate_xtask_bin="$seed_dir/debug/xtask"
+        fi
+      else
+        echo "warning: target-pool on-merge failed for $gate_target_slot_key" >&2
+      fi
+    fi
+    if [[ -n ${gate_target_slot_key:-} && $slots_remaining != 0 ]]; then
+      gate_target_pool_run sweep --worktree "$worktree" ||
+        echo "warning: target-pool parked-slot sweep failed" >&2
+      if [[ ${recorded_target_pool_outcome:-} == evicted || ${recorded_target_pool_outcome:-} == degraded-single ]]; then
+        gate_target_pool_run prune-closed --worktree "$worktree" >/dev/null 2>&1 || true
+      fi
+    fi
     sweep_t1=$(date -u +%s)
     sweep_dur=$((sweep_t1 - sweep_t0))
     ((sweep_dur >= 0)) || sweep_dur=0
@@ -603,18 +693,53 @@ JQ
   fi
 }
 
+# Builds the xtask binary for the given checkout folder so pre-lock filter
+# checks, codegen-input detection, and base-merge codegen do not repeatedly
+# invoke `cargo run --bin xtask` (`H11`, Spec H-C). Never reads ambient
+# `GOODFETCH_XTASK_BIN` (Spec #4301 / #4311) and returns 1 immediately when the
+# checkout has no `xtask/Cargo.toml` (e.g. synthetic test fixtures).
+build_xtask_in() {
+  local dir=$1
+  [[ -f "$dir/xtask/Cargo.toml" ]] || return 1
+  local target_dir="${CARGO_TARGET_DIR:-$dir/target}"
+  (cd "$dir" && cargo build --quiet --locked --bin xtask) 8>&- || return 1
+  local candidate="$target_dir/debug/xtask"
+  if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
+    candidate="$candidate.exe"
+  fi
+  if [[ -x $candidate ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
 # Prints the folders `xtask codegen` owns, one a line, as the checkout in the
 # current folder's xtask names them: codegen writes every file in them and
 # removes any other, so they hold its output alone.
 codegen_folders() {
-  cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  local bin="${1:-}"
+  if [[ -n $bin && -x $bin ]]; then
+    "$bin" codegen --folders 8>&-
+  elif bin=$(build_xtask_in "$PWD" 2>/dev/null); then
+    "$bin" codegen --folders 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  fi
 }
 
 # Prints each repository-relative path on stdin that is an input of
 # `xtask codegen`, one a line, as the checkout in the current folder's xtask
 # names them (ADR 0135's note of 2026-11-29).
 codegen_matching_inputs() {
-  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  local bin="${1:-}"
+  if [[ -n $bin && -x $bin ]]; then
+    "$bin" codegen --matching-inputs 8>&-
+  elif bin=$(build_xtask_in "$PWD" 2>/dev/null); then
+    "$bin" codegen --matching-inputs 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  fi
 }
 
 # Prints each of the paths `$1` gives, one a line, that lies in none of the
@@ -658,7 +783,7 @@ take_the_bases_side() (
 )
 
 # Reads the pull request, its state, head, base, head branch and title, and
-# refuses one the gate cannot merge: closed, a draft, past the merge cap,
+# refuses one the gate cannot merge: closed, a draft,
 # moved while it was read, whose merge would close other issues than its
 # `Closes` lines name, or in conflict with its base's tip outside the
 # folders `xtask codegen` owns. A head without that tip leaves in
@@ -682,7 +807,6 @@ read_pull_request() {
 
   git fetch --quiet origin "$base"
   git fetch --quiet origin main
-  "$(dirname "$0")/merge-cap.sh" ${cap[@]+"${cap[@]}"}
   "$(dirname "$0")/t3-debt.sh" status --ref origin/main || true
   git fetch --quiet origin "pull/$number/head"
   if [[ $(git rev-parse FETCH_HEAD) != "$head" ]]; then
@@ -733,9 +857,14 @@ read_pull_request() {
 # `origin/main`'s pre-lock check to the merged gate worktree (where it still
 # runs unconditionally with the PR's updated rules).
 pre_lock_filter() {
-  local check failed=() started_filter defer_floor_guard=false
+  local check failed=() started_filter defer_floor_guard=false pre_lock_xtask=""
+  local -a just_args=()
   gate="pre-filter"
   started_filter=$(date -u +%s)
+  pre_lock_xtask=$(build_xtask_in "$PWD" 2>/dev/null || true)
+  if [[ -n $pre_lock_xtask ]]; then
+    just_args=(xtask_bin="$pre_lock_xtask")
+  fi
   if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
     defer_floor_guard=true
     echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
@@ -744,7 +873,7 @@ pre_lock_filter() {
     if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
       continue
     fi
-    if ! just "$check" "origin/$base" "$head" 8>&-; then
+    if ! just ${just_args[@]+"${just_args[@]}"} "$check" "origin/$base" "$head" 8>&-; then
       failed+=("$check")
     fi
   done
@@ -770,6 +899,7 @@ gate="prepare"
 # to the head it gates (ci/gate-worktree.sh).
 # shellcheck source=ci/gate-worktree.sh
 source "$(dirname "$0")/gate-worktree.sh"
+gate_target_slot_key="pr-$number"
 # shellcheck source=ci/output-value.sh
 source "$(dirname "$0")/output-value.sh"
 # shellcheck source=ci/gate-host.sh
@@ -803,7 +933,7 @@ fi
 # backstop that sees this gate lets it end first and says so in its lock, and
 # the gate then goes on (ci/gate-worktree.sh). Behind a backstop the wait can
 # last hours, so a gate that waited reads its pull request again: it judges
-# the head, the base and the merge cap as they are once it starts.
+# the head and the base as they are once it starts.
 waiting_for=""
 while ahead=$(run_in_the_backstops_worktree "$$") && [[ -n $ahead ]]; do
   if [[ $ahead != "$waiting_for" ]]; then
@@ -857,7 +987,8 @@ keep_failed_gate() {
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
 # checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
-gate_check_free_disk "$worktree/target" "The gate's target/"
+gate_disk_probe=${GOODFETCH_GATE_TARGET_CACHE_DIR:-$worktree/target}
+gate_check_free_disk "$gate_disk_probe" "The gate's target/"
 
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate
@@ -873,13 +1004,15 @@ gate_check_free_disk "$worktree/target" "The gate's target/"
 # pre-push hook's checks are the gate's own first steps, so the push skips them.
 merge_the_bases_tip() {
   local merge signed folders outside tree regenerated="" run_codegen=1 codegen_reason="" skip_reason=""
-  local merge_base changed_pr changed_main matching_pr="" matching_main="" detect_ok
+  local merge_base changed_pr changed_main matching_pr="" matching_main="" detect_ok merge_xtask_bin=""
   signed="Signed-off-by: $(git config user.name) <$(git config user.email)>"
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
     -m "Merge branch '$base' into $branch" -m "$signed")
   gate_worktree_checkout "$merge"
+  merge_xtask_bin=$(build_xtask_in "$worktree" 2>/dev/null || true)
+  capture_target_pool_telemetry
   if [[ -n $settled ]]; then
-    if ! folders=$(cd "$worktree" && codegen_folders); then
+    if ! folders=$(cd "$worktree" && codegen_folders "$merge_xtask_bin"); then
       echo "error: the merge's \`xtask codegen --folders\` failed, so the gate cannot tell whether pull request #$number's conflict with the tip of $base is only in what codegen writes" >&2
       exit 1
     fi
@@ -896,12 +1029,12 @@ merge_the_bases_tip() {
       changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base"); then
       detect_ok=1
       if [[ -n $changed_pr ]]; then
-        if ! matching_pr=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_pr"); then
+        if ! matching_pr=$(cd "$worktree" && codegen_matching_inputs "$merge_xtask_bin" <<<"$changed_pr"); then
           detect_ok=""
         fi
       fi
       if [[ -n $detect_ok && -n $changed_main ]]; then
-        if ! matching_main=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_main"); then
+        if ! matching_main=$(cd "$worktree" && codegen_matching_inputs "$merge_xtask_bin" <<<"$changed_main"); then
           detect_ok=""
         fi
       fi
@@ -925,11 +1058,15 @@ merge_the_bases_tip() {
   fi
   if [[ -n $run_codegen ]]; then
     local cg_t0 cg_t1 cg_rc=0
+    local -a codegen_just_args=()
     cg_t0=$(date -u +%s)
     if [[ $codegen_reason == fallback ]]; then
       echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
     fi
-    if ! (cd "$worktree" && just codegen) 8>&-; then
+    if [[ -n $merge_xtask_bin ]]; then
+      codegen_just_args=(xtask_bin="$merge_xtask_bin")
+    fi
+    if ! (cd "$worktree" && just ${codegen_just_args[@]+"${codegen_just_args[@]}"} codegen) 8>&-; then
       cg_rc=1
       cg_t1=$(date -u +%s)
       record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" "$cg_rc" "$cg_t0" "$cg_t1"
@@ -996,6 +1133,7 @@ fi
 
 span_begin lead_in worktree-checkout
 gate_worktree_checkout "$head"
+capture_target_pool_telemetry
 span_end 0
 
 # Build xtask once from the gated commit after merge settlement and codegen,
@@ -1050,6 +1188,9 @@ if [[ -n $full ]]; then
     echo "error: a full gate's \`just stress\` needs GOODFETCH_LAZYFS to name an executable LazyFS build, and it is ${GOODFETCH_LAZYFS:-not set}; build one with \`just lazyfs-build\` and name the executable that \`cargo run --bin xtask -- lazyfs build\` prints, or a copy of it, since a gate clears its worktree's target/lazyfs/" >&2
     exit 1
   fi
+elif [[ -n $quick ]]; then
+  gate=quick
+  ran="\`just pre-merge quick\` (the owner asked for it with \`--quick\`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
 elif [[ $affected == docs ]]; then
   gate=docs
   ran="\`just pre-merge docs\` (the change is documents alone)"
@@ -1100,6 +1241,9 @@ set -m
 
   pre_merge_just_args=()
   [[ -z $gate_xtask_bin ]] || pre_merge_just_args+=(xtask_bin="$gate_xtask_bin")
+  if [[ -n $no_resume ]]; then
+    export GOODFETCH_GATE_NO_RESUME=1
+  fi
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
       GOODFETCH_OBSERVE_T2=1 just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"
@@ -1144,6 +1288,7 @@ fi
 # commit names every earlier run it reused, not only the nearest.
 verify_just_args=()
 [[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
+resume_audit=""
 if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   span_begin tail verify
   if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" --allow-observe-t2-waived 8>&-; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head" 8>&-; fi); then
@@ -1160,17 +1305,21 @@ if [[ $gate == all || $gate == quick || $gate == t2 || $gate == docs ]]; then
   if [[ -n $origins ]]; then
     ran+=" reusing the green results of the gate runs on $origins for the steps the change since did not reach (ADR 0135),"
   fi
+  resume_audit=$(awk -F'\t' '$1 == "resume-audit" { sub(/^resume-audit\t/, ""); print }' <<<"$verdict" | paste -sd' ' -)
 fi
 verdict_epoch=$phase_cursor
 
 span_begin tail merge-push
 past=""
 [[ ${#cap[@]} -eq 0 ]] || past=" Merged past the merge cap: the owner passed --past-cap."
+audit_note=""
+[[ -z $resume_audit ]] || audit_note=$'\n\n'"$resume_audit"
 gh pr merge "$number" --merge --match-head-commit "$head" \
   --subject "$title (#$number)" \
-  --body "$merged_on$ran passed at $head.$past
+  --body "$merged_on$ran passed at $head.$past$audit_note
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
+merged_pr=1
 echo "Merged #$number at $head"
 t3_debt_args=()
 [[ -z $gate_xtask_bin ]] || t3_debt_args+=(--xtask "$gate_xtask_bin")

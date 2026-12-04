@@ -653,6 +653,19 @@ const ENGINE_HEADERS: [&str; 8] = [
     "upgrade",
 ];
 
+/// Whether `name` is a connection, framing, or `proxy-*` header that the
+/// engine owns itself on `net.fetch` (ASCII case-insensitive).
+#[must_use]
+pub fn is_engine_owned_header(name: &str) -> bool {
+    ENGINE_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+        || name
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
+}
+
 /// The headers some servers read as the request's method, so that a `GET`
 /// carrying one can act as a `POST` or a `DELETE`.
 const METHOD_OVERRIDES: [&str; 3] = [
@@ -752,7 +765,7 @@ fn header_of(header: &NetFetchHeader) -> Result<(HeaderName, HeaderValue), CallE
 fn header_name(name: &str) -> Result<HeaderName, CallError> {
     let header =
         HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_header(name, "name"))?;
-    if ENGINE_HEADERS.contains(&header.as_str()) || header.as_str().starts_with("proxy-") {
+    if is_engine_owned_header(header.as_str()) {
         return Err(refused(&format!(
             "the engine sets the header `{header}` itself"
         )));

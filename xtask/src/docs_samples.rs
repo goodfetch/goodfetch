@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::check::{self, Finding};
@@ -92,6 +92,10 @@ pub(crate) enum Command {
         /// `manifest.json` must report.
         #[arg(long)]
         expected_product: Vec<String>,
+        /// Restrict completeness checks to these runners. When omitted, every
+        /// `(runner, product)` in `manifest.json` must report.
+        #[arg(long, value_enum)]
+        expected_runner: Vec<Runner>,
     },
     /// Compares extracted runnable docs samples between a base commit and head
     /// commit (`N5`, spec `#4339` / `#4344`), printing `key=value` counts per
@@ -113,6 +117,9 @@ pub(crate) enum Command {
 
 /// Where the samples are written, from the workspace's folder.
 const OUTPUT: &str = "target/docs-samples";
+
+/// The extracted docs-samples manifest, from the workspace's folder.
+pub(crate) const MANIFEST_PATH: &str = "target/docs-samples/manifest.json";
 
 /// Folders of `docs/` that publish no Product-section pages: the decisions,
 /// the agents' configuration, `TESTING.md`'s sections, and root pages (which
@@ -136,6 +143,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             require_runner_counts,
             expected_run_id,
             expected_product,
+            expected_runner,
         } => verify::check_manifest(
             &environment.root,
             manifest.as_deref(),
@@ -147,6 +155,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                     || (expected_run_id.is_some() && !expected_product.iter().any(|p| p == "none")),
                 expected_run_id: expected_run_id.as_deref(),
                 expected_products: expected_product,
+                expected_runners: expected_runner,
             },
         ),
         Command::Changed {
@@ -205,6 +214,29 @@ enum Check {
     Listed,
 }
 
+/// A docs-samples test runner (`Tool::runner()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub(crate) enum Runner {
+    Vitest,
+    Pytest,
+    Rustdoc,
+    Trycmd,
+    Rmcp,
+}
+
+impl Runner {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Pytest => "pytest",
+            Self::Rustdoc => "rustdoc",
+            Self::Trycmd => "trycmd",
+            Self::Rmcp => "rmcp",
+        }
+    }
+}
+
 /// The tool a block is a sample for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -231,12 +263,13 @@ impl Tool {
 
     fn runner(self) -> &'static str {
         match self {
-            Self::TypeScript => "vitest",
-            Self::Python => "pytest",
-            Self::Rust => "rustdoc",
-            Self::Console => "trycmd",
-            Self::McpRequest | Self::McpAnswer => "rmcp",
+            Self::TypeScript => Runner::Vitest,
+            Self::Python => Runner::Pytest,
+            Self::Rust => Runner::Rustdoc,
+            Self::Console => Runner::Trycmd,
+            Self::McpRequest | Self::McpAnswer => Runner::Rmcp,
         }
+        .as_str()
     }
 }
 
@@ -283,7 +316,11 @@ struct Extraction {
     findings: Vec<Finding>,
 }
 
-fn extract(root: &Path) -> Result<ExitCode> {
+pub(crate) fn extract(root: &Path) -> Result<ExitCode> {
+    extract_to(root, output::line)
+}
+
+pub(crate) fn extract_to(root: &Path, write: fn(&str)) -> Result<ExitCode> {
     let output = root.join(OUTPUT);
     let mut extraction = Extraction::default();
     for source in sources(root)? {
@@ -314,7 +351,7 @@ fn extract(root: &Path) -> Result<ExitCode> {
             std::fs::remove_dir_all(&output)
                 .with_context(|| format!("clearing {}", output.display()))?;
         }
-        return Ok(check::report(&extraction.findings));
+        return Ok(check::report_to(&extraction.findings, write));
     }
 
     let mut desired: BTreeMap<String, String> = BTreeMap::new();
@@ -363,7 +400,7 @@ fn extract(root: &Path) -> Result<ExitCode> {
         }
     }
     let pruned = prune_stale(&output, &output, &desired)?;
-    output::line(&format!(
+    write(&format!(
         "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
         extraction.files.len()
     ));
@@ -714,7 +751,55 @@ fn mcp_pair(request: &Block, answer: &Block) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn expected_runner_cli_parses_known_variants_and_rejects_unknown() {
+        let parsed = TestCli::try_parse_from([
+            "docs-samples",
+            "check",
+            "--expected-runner",
+            "vitest",
+            "--expected-runner",
+            "pytest",
+            "--expected-runner",
+            "rustdoc",
+            "--expected-runner",
+            "trycmd",
+            "--expected-runner",
+            "rmcp",
+        ])
+        .expect("all known runners must parse");
+        let Command::Check {
+            expected_runner, ..
+        } = parsed.command
+        else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(
+            expected_runner,
+            vec![
+                Runner::Vitest,
+                Runner::Pytest,
+                Runner::Rustdoc,
+                Runner::Trycmd,
+                Runner::Rmcp,
+            ]
+        );
+
+        let err = TestCli::try_parse_from(["docs-samples", "check", "--expected-runner", "vitst"])
+            .err()
+            .expect("unknown runner name must fail closed at CLI parse time");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
 
     #[cfg(unix)]
     #[test]

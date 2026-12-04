@@ -13,6 +13,7 @@ pub(crate) mod session;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::metrics::Metrics;
@@ -27,8 +28,19 @@ use session::{
     identified, page_check, proxied, two_proxied_runs_on_one_engine,
 };
 
+/// Pure read-only unplanted baseline (`run(None)`), computed once per test
+/// binary process and cloned into every caller so planted and baseline tests
+/// do not pay to re-run the identical unplanted scenario (~350 CPU-s in T3).
+fn baseline() -> &'static Counted {
+    static BASELINE: OnceLock<Counted> = OnceLock::new();
+    BASELINE.get_or_init(|| run_with(Map::new(), None))
+}
+
 fn run(planted: Option<Row>) -> Counted {
-    run_with(Map::new(), planted)
+    match planted {
+        None => baseline().clone(),
+        Some(row) => run_with(Map::new(), Some(row)),
+    }
 }
 
 fn run_with(settings: Map<String, Value>, planted: Option<Row>) -> Counted {

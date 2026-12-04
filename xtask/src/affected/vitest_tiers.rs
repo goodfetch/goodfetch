@@ -1,6 +1,7 @@
 //! Vitest `T2` cost-tier selection rules (`N6`, spec `#4339`): maps changed
-//! paths and Rust executable build-closure reachability onto the Vitest cost
-//! tiers (`hermetic`, `browser`, `container`, `registry`) executed in `T2`.
+//! paths onto the Vitest cost tiers (`hermetic`, `browser`, `container`,
+//! `registry`) executed in `T2`. Heavy tiers trigger only on their dedicated
+//! path rules (or `everything`), not on Rust executable build-closure changes.
 
 use std::collections::BTreeSet;
 
@@ -109,13 +110,12 @@ pub(super) fn select_vitest_t2_tiers(
     vitest_packages: &BTreeSet<RepoPath>,
     paths: &[RepoPath],
     everything: bool,
-    ts_executable_closure: bool,
 ) -> BTreeSet<CostTier> {
     if vitest_packages.is_empty() {
         return BTreeSet::new();
     }
     let mut tiers = BTreeSet::from([CostTier::Hermetic]);
-    if everything || ts_executable_closure {
+    if everything {
         tiers.extend(CostTier::VITEST_HEAVY_TIERS);
         return tiers;
     }

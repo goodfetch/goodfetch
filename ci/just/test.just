@@ -156,7 +156,7 @@ docs-samples:
 # commands without running them. Direct runner invocations stay unchanged.
 [positional-arguments]
 test-slice *arguments:
-    cargo run --quiet --bin xtask -- test-slice "$@"
+    {{ _xtask }} test-slice "$@"
 
 # Conformance test slice with the same aligned `--product`, `--surface`,
 # `--cost`, `--module`/`--area`, `--milestone`, `--test`, and `--dry-run` flags
@@ -1641,8 +1641,15 @@ codegen-tests *change:
     skips=$(ci/nextest-skips.sh "$exclusions")
     skip_nextest=()
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
-    INSTA_UPDATE=no cargo nextest run --workspace --test it_heavy_fixtures --cargo-profile {{ test_profile }} \
-      -E 'binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
+    bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
+    cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
+    if [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
+      INSTA_UPDATE=no cargo-nextest nextest run --binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" \
+        -E 'binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
+    else
+      INSTA_UPDATE=no cargo nextest run --workspace --test it_heavy_fixtures --cargo-profile {{ test_profile }} \
+        -E 'binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
+    fi
 
 # Each suite lists the parts it could not run on this host, with the reason,
 # even when a part fails: the list is printed when the suite stops.
@@ -1692,15 +1699,15 @@ visual:
 # SHA-256; a download whose SHA-256 differs fails (ADR 0060).
 # Downloads LazyFS's pinned source archives, before the outbound-traffic deny.
 lazyfs-fetch:
-    cargo run --quiet --bin xtask -- lazyfs fetch
+    {{ _xtask }} lazyfs fetch
 
 # Linux, with cmake, a C++17 compiler and libfuse3's headers
 # (ci/host/lazyfs.sh installs them on a runner); it builds nothing again
 # while target/lazyfs/bin/ holds a build of the same pins.
 # Builds LazyFS from its pinned source archives into target/lazyfs/bin/.
 lazyfs-build:
-    {{ just_executable() }} lazyfs-fetch
-    cargo run --quiet --bin xtask -- lazyfs build
+    {{ just_executable() }} {{ _just_xtask }} lazyfs-fetch
+    {{ _xtask }} lazyfs build
 
 # The Release suite runs them on Linux x64 (ADR 0060), and nextest's
 # profiles leave them out of every other run; they need /dev/fuse and
@@ -1709,8 +1716,8 @@ lazyfs-build:
 lazyfs-test:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ just_executable() }} lazyfs-fetch
-    GOODFETCH_LAZYFS=$(cargo run --quiet --bin xtask -- lazyfs build)
+    {{ just_executable() }} {{ _just_xtask }} lazyfs-fetch
+    GOODFETCH_LAZYFS=$({{ _xtask }} lazyfs build)
     export GOODFETCH_LAZYFS GOODFETCH_TEST_SUITE=release
     cargo nextest run -p goodfetch-test-support -p goodfetch-engine -p goodfetch-collie --profile ci \
       --cargo-profile {{ test_profile }} --ignore-default-filter \
@@ -1956,7 +1963,7 @@ _docs-samples-extract:
     if [[ -x "$xtask_bin" ]]; then
       exec "$xtask_bin" docs-samples extract
     fi
-    exec cargo run --quiet --bin xtask -- docs-samples extract
+    exec {{ _xtask }} docs-samples extract
 
 # Verifies extracted docs code samples against language-check and every runner
 # count file left by doctests, Vitest, and pytest (`S4`, spec #4312 / #4333).
@@ -1980,7 +1987,7 @@ _docs-samples-check:
       fi
     done
     if [[ ${#docs_check_args[@]} -gt 0 ]]; then
-      cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}"
+      {{ _xtask }} docs-samples check "${docs_check_args[@]}"
     fi
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
@@ -2003,7 +2010,7 @@ _kennel all="":
     case "{{ all }}" in
       all) ;;
       "")
-        selection=$(cargo run --quiet --bin xtask -- affected --local)
+        selection=$({{ _xtask }} affected --local)
         source ci/output-value.sh
         jobs=$(output_value jobs "$selection")
         reached=$(jq 'index("kennel") != null' <<< "$jobs")

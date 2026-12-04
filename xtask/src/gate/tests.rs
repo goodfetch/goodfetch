@@ -24,9 +24,10 @@ use super::host::{
     worktree,
 };
 use super::plan::{
-    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, gate_input,
-    hosted_fingerprint, is_gate_input_path, narrowed, plan, scoped_ancestor, unit,
+    Action, Earlier, EarnedPasses, GLOBAL_CI_FILES, GateRun, Head, Layer, LintReads, LocalAncestor,
+    MAX_AGE, Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, XTASK,
+    gate_input, hosted_fingerprint, is_gate_input_path, is_global_ci_file, narrowed, plan,
+    scoped_ancestor, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
@@ -1146,6 +1147,230 @@ fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
             "imported domain file {imported} must be registered in the narrowing map"
         );
     }
+}
+
+/// Exhaustiveness guard (`H5`, Spec H-C): every tracked file under `ci/` must
+/// be explicitly classified in `NARROWED`, `gate_narrowed::ZERO_STEP_NARROWED`,
+/// or `GLOBAL_CI_FILES`, and `GLOBAL_CI_FILES` must not overlap the narrowed
+/// maps. Also verifies `ci/fuzz-nightly.sh` is narrowed to `Step::Linux` and
+/// `XTASK` so `it_release::fuzz_nightly` still runs without busting L1.
+#[test]
+fn every_tracked_ci_file_is_classified_in_narrowing_or_global_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "ci/"])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files ci/");
+    assert!(
+        output.status.success(),
+        "git ls-files ci/ failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tracked = String::from_utf8(output.stdout).expect("utf-8 paths");
+
+    let mut unclassified = Vec::new();
+    for line in tracked.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let repo_path = RepoPath::new(line);
+        if narrowed(&repo_path).is_none() && !is_global_ci_file(&repo_path) {
+            unclassified.push(line.to_owned());
+        }
+    }
+    assert_eq!(
+        unclassified,
+        Vec::<String>::new(),
+        "unclassified ci/ files must be added to NARROWED, ZERO_STEP_NARROWED, or GLOBAL_CI_FILES"
+    );
+
+    let mut overlapping = Vec::new();
+    for entry in GLOBAL_CI_FILES {
+        if narrowed(&RepoPath::new(*entry)).is_some() {
+            overlapping.push(*entry);
+        }
+    }
+    assert_eq!(
+        overlapping,
+        Vec::<&str>::new(),
+        "GLOBAL_CI_FILES must be disjoint from NARROWED and ZERO_STEP_NARROWED"
+    );
+
+    let fuzz = narrowed(&RepoPath::new("ci/fuzz-nightly.sh"))
+        .expect("ci/fuzz-nightly.sh must be registered in NARROWED");
+    assert_eq!(fuzz.steps, &[Step::Linux]);
+    assert_eq!(fuzz.member, Some(XTASK));
+}
+
+/// Lint guard (`H11`, Spec H-C): `ci/just/*.just` recipes must use `{{ _xtask }}`
+/// rather than hardcoding `cargo run --quiet --bin xtask --`, and `ci/audit.sh`
+/// plus `website/package.json` must honor `GOODFETCH_XTASK_BIN`.
+#[test]
+fn ci_just_recipes_and_audit_do_not_hardcode_cargo_run_xtask() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let just_dir = root.join("ci/just");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&just_dir).expect("read ci/just") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("just") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read just file");
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("cargo run --quiet --bin xtask --") {
+                offenders.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert_eq!(
+        offenders,
+        Vec::<String>::new(),
+        "ci/just/*.just must use `{{{{ _xtask }}}}` instead of hardcoding `cargo run --quiet --bin xtask --`"
+    );
+
+    let audit = std::fs::read_to_string(root.join("ci/audit.sh")).expect("read ci/audit.sh");
+    assert!(
+        audit.contains("GOODFETCH_XTASK_BIN"),
+        "ci/audit.sh must honor GOODFETCH_XTASK_BIN"
+    );
+    assert!(
+        !audit.contains("cargo run --quiet --bin xtask --"),
+        "ci/audit.sh must not hardcode unguarded `cargo run --quiet --bin xtask --`"
+    );
+
+    let website_pkg = std::fs::read_to_string(root.join("website/package.json"))
+        .expect("read website/package.json");
+    assert!(
+        website_pkg.contains("GOODFETCH_XTASK_BIN"),
+        "website/package.json render script must honor GOODFETCH_XTASK_BIN"
+    );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable script");
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just codegen-tests` invokes prebuilt
+/// `cargo-nextest nextest run --binaries-metadata ... --cargo-metadata ...`
+/// when both metadata env vars point to existing files, and falls back to
+/// `cargo nextest run --workspace --test it_heavy_fixtures` (never `-p xtask`)
+/// when unset.
+#[cfg(unix)]
+#[test]
+fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        "#!/usr/bin/env bash\nif [[ $1 == affected ]]; then echo 'codegen-tests=true'; fi\n",
+    );
+
+    let nextest_log = temp.path().join("cargo-nextest.log");
+    let cargo_log = temp.path().join("cargo.log");
+    write_executable(
+        &stub_bin.join("cargo-nextest"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            nextest_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            cargo_log.display()
+        ),
+    );
+
+    let bin_meta = temp.path().join("binaries-metadata.json");
+    let cargo_meta = temp.path().join("cargo-metadata.json");
+    std::fs::write(&bin_meta, "{}").expect("write bin_meta");
+    std::fs::write(&cargo_meta, "{}").expect("write cargo_meta");
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let just_args = [
+        "--justfile".to_owned(),
+        root.join("justfile").display().to_string(),
+        "--working-directory".to_owned(),
+        root.display().to_string(),
+        format!("xtask_bin={}", stub_xtask.display()),
+        "codegen-tests".to_owned(),
+        "--local".to_owned(),
+    ];
+
+    // 1. Prebuilt metadata path
+    let prebuilt = std::process::Command::new("just")
+        .args(&just_args)
+        .env("PATH", &path_env)
+        .env(
+            "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+            &bin_meta,
+        )
+        .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", &cargo_meta)
+        .output()
+        .expect("run just codegen-tests prebuilt");
+    assert!(
+        prebuilt.status.success(),
+        "prebuilt codegen-tests failed: {}",
+        String::from_utf8_lossy(&prebuilt.stderr)
+    );
+    let nextest_args = std::fs::read_to_string(&nextest_log).expect("read cargo-nextest.log");
+    assert!(
+        nextest_args.contains("--binaries-metadata")
+            && nextest_args.contains("--cargo-metadata")
+            && nextest_args.contains("binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)"),
+        "expected prebuilt cargo-nextest invocation, got: {nextest_args}"
+    );
+    let prebuilt_cargo_args = std::fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        !prebuilt_cargo_args.contains("nextest"),
+        "cargo nextest must not run with prebuilt meta, got: {prebuilt_cargo_args}"
+    );
+
+    // 2. Fallback path (metadata unset)
+    std::fs::remove_file(&nextest_log).expect("clear nextest log");
+    let _ = std::fs::remove_file(&cargo_log);
+    let fallback = std::process::Command::new("just")
+        .args(&just_args)
+        .env("PATH", &path_env)
+        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA")
+        .env_remove("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA")
+        .output()
+        .expect("run just codegen-tests fallback");
+    assert!(
+        fallback.status.success(),
+        "fallback codegen-tests failed: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let cargo_args = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_args.contains("nextest run --workspace --test it_heavy_fixtures")
+            && !cargo_args.contains("-p xtask"),
+        "fallback must keep --workspace --test it_heavy_fixtures, got: {cargo_args}"
+    );
+    assert!(
+        !nextest_log.exists(),
+        "cargo-nextest must not run when metadata is unset"
+    );
 }
 
 /// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):

@@ -15,10 +15,10 @@
 # Runs the resident-memory check: `just rss [scenario…]`.
 rss *scenarios:
     {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile ci --shipped-target --out "$PWD/target/rss/test-tools.json"
+    {{ _xtask }} test-tools build --cargo-profile ci --shipped-target --out "$PWD/target/rss/test-tools.json"
     rm -f target/rss/peaks.jsonl
-    cargo run --quiet --bin xtask -- rss measure {{ scenarios }} --tools target/rss/test-tools.json --out target/rss/peaks.jsonl
-    cargo run --quiet --bin xtask -- rss check --peaks target/rss/peaks.jsonl
+    {{ _xtask }} rss measure {{ scenarios }} --tools target/rss/test-tools.json --out target/rss/peaks.jsonl
+    {{ _xtask }} rss check --peaks target/rss/peaks.jsonl
 
 # Proposes the resident-memory ceilings of this platform from 20 runs of each
 # scenario on each executable it runs on, built as `just rss` builds them:
@@ -29,10 +29,10 @@ rss *scenarios:
 # Proposes this platform's resident-memory ceilings from 20 runs.
 rss-propose *scenarios:
     {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile ci --shipped-target --out "$PWD/target/rss/test-tools.json"
+    {{ _xtask }} test-tools build --cargo-profile ci --shipped-target --out "$PWD/target/rss/test-tools.json"
     rm -f target/rss/propose.jsonl
-    cargo run --quiet --bin xtask -- rss measure {{ scenarios }} --runs 20 --tools target/rss/test-tools.json --out target/rss/propose.jsonl
-    cargo run --quiet --bin xtask -- rss propose --peaks target/rss/propose.jsonl
+    {{ _xtask }} rss measure {{ scenarios }} --runs 20 --tools target/rss/test-tools.json --out target/rss/propose.jsonl
+    {{ _xtask }} rss propose --peaks target/rss/propose.jsonl
 
 # The Performance targets report (ADR 0134), on the owner's machine before
 # each owner test: each Product's release build for the Rust target it ships
@@ -49,12 +49,12 @@ rss-propose *scenarios:
 # Writes the Performance targets report on this machine.
 targets:
     {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/targets/test-tools.json"
-    cargo run --quiet --bin xtask -- pgo check --tools target/targets/test-tools.json
+    {{ _xtask }} test-tools build --cargo-profile release --shipped-target --out "$PWD/target/targets/test-tools.json"
+    {{ _xtask }} pgo check --tools target/targets/test-tools.json
     rm -f target/targets/peaks.jsonl target/targets/startup-*.json
-    cargo run --quiet --bin xtask -- targets startup --tools target/targets/test-tools.json --out target/targets
-    cargo run --quiet --bin xtask -- rss measure idle-attached-engine idle-daemon crawl-100 crawl-1000 crawl-10000 --runs 5 --tools target/targets/test-tools.json --out target/targets/peaks.jsonl
-    cargo run --quiet --bin xtask -- targets report --measured target/targets
+    {{ _xtask }} targets startup --tools target/targets/test-tools.json --out target/targets
+    {{ _xtask }} rss measure idle-attached-engine idle-daemon crawl-100 crawl-1000 crawl-10000 --runs 5 --tools target/targets/test-tools.json --out target/targets/peaks.jsonl
+    {{ _xtask }} targets report --measured target/targets
 
 # The profile-guided release build of the Linux musl executables (ADR
 # 0057's note of 2026-11-14): trains the profile on both Products' training
@@ -70,7 +70,7 @@ targets:
 # Retrains the release build's committed profile and order file.
 pgo-refresh *arguments:
     ci/musl/install.sh
-    cargo run --quiet --bin xtask -- pgo refresh {{ arguments }}
+    {{ _xtask }} pgo refresh {{ arguments }}
 
 # Times a plain release build against the profile-guided one on scenario 1
 # and each Product's held-out workload (ADR 0057's note of 2026-11-14),
@@ -79,9 +79,9 @@ pgo-refresh *arguments:
 # Times the profile-guided release build against a plain one.
 pgo-validate trials="9":
     ci/musl/install.sh
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/guided-tools.json" --tool collie --tool foxhound --tool proving_ground
-    GOODFETCH_PGO=off CARGO_TARGET_DIR="$PWD/target/pgo/plain-target" cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/plain-tools.json" --tool collie --tool foxhound
-    cargo run --quiet --bin xtask -- pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
+    {{ _xtask }} test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/guided-tools.json" --tool collie --tool foxhound --tool proving_ground
+    GOODFETCH_PGO=off CARGO_TARGET_DIR="$PWD/target/pgo/plain-target" {{ _xtask }} test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/plain-tools.json" --tool collie --tool foxhound
+    {{ _xtask }} pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
 
 # The Counted work of each row of the Quality register on its benchmark,
 # against its limit (ADR 0140; TESTING.md, Quality register): `--fast` runs

@@ -144,7 +144,7 @@ _gate-run *args:
     if [[ -x "$xtask_bin" ]]; then
       exec "$xtask_bin" gate run "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate run "$@"
+    exec {{ _xtask }} gate run "$@"
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
@@ -234,7 +234,7 @@ _gate-docs-axe *args:
     if [[ -n "$xtask_bin" ]]; then
       exec "$xtask_bin" gate docs-axe "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate docs-axe "$@"
+    exec {{ _xtask }} gate docs-axe "$@"
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in
@@ -262,7 +262,7 @@ _quick-record by head base form status:
     set -euo pipefail
     variables=$(ci/gate-variables.sh)
     zizmor_token="${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}"
-    cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
+    {{ _xtask }} gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 

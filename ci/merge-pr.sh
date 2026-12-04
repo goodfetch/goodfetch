@@ -693,18 +693,64 @@ JQ
   fi
 }
 
+# Resolves (or builds once) a prebuilt xtask binary for the given checkout
+# folder so pre-lock filter checks, codegen-input detection, and base-merge
+# codegen do not repeatedly invoke `cargo run --bin xtask` (`H11`, Spec H-C).
+resolve_xtask_bin() {
+  local dir=$1
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN} ]]; then
+    printf '%s\n' "$GOODFETCH_XTASK_BIN"
+    return 0
+  fi
+  local target_dir="${CARGO_TARGET_DIR:-$dir/target}"
+  local candidate="$target_dir/debug/xtask"
+  if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
+    candidate="$candidate.exe"
+  fi
+  if [[ -x $candidate ]]; then
+    local -a watch_paths=()
+    [[ -d "$dir/xtask/src" ]] && watch_paths+=("$dir/xtask/src")
+    [[ -f "$dir/xtask/Cargo.toml" ]] && watch_paths+=("$dir/xtask/Cargo.toml")
+    [[ -d "$dir/crates/goodfetch-protocol/src" ]] && watch_paths+=("$dir/crates/goodfetch-protocol/src")
+    if [[ ${#watch_paths[@]} -eq 0 ]] || [[ -z $(find "${watch_paths[@]}" -newer "$candidate" -print -quit 2>/dev/null) ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  (cd "$dir" && cargo build --quiet --locked --bin xtask) 8>&- || return 1
+  candidate="$target_dir/debug/xtask"
+  if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
+    candidate="$candidate.exe"
+  fi
+  if [[ -x $candidate ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
 # Prints the folders `xtask codegen` owns, one a line, as the checkout in the
 # current folder's xtask names them: codegen writes every file in them and
 # removes any other, so they hold its output alone.
 codegen_folders() {
-  cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  local bin
+  if bin=$(resolve_xtask_bin "$PWD"); then
+    "$bin" codegen --folders 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  fi
 }
 
 # Prints each repository-relative path on stdin that is an input of
 # `xtask codegen`, one a line, as the checkout in the current folder's xtask
 # names them (ADR 0135's note of 2026-11-29).
 codegen_matching_inputs() {
-  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  local bin
+  if bin=$(resolve_xtask_bin "$PWD"); then
+    "$bin" codegen --matching-inputs 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  fi
 }
 
 # Prints each of the paths `$1` gives, one a line, that lies in none of the
@@ -822,9 +868,13 @@ read_pull_request() {
 # `origin/main`'s pre-lock check to the merged gate worktree (where it still
 # runs unconditionally with the PR's updated rules).
 pre_lock_filter() {
-  local check failed=() started_filter defer_floor_guard=false
+  local check failed=() started_filter defer_floor_guard=false pre_lock_xtask=""
+  local -a just_args=()
   gate="pre-filter"
   started_filter=$(date -u +%s)
+  if pre_lock_xtask=$(resolve_xtask_bin "$PWD" 2>/dev/null); then
+    just_args=(xtask_bin="$pre_lock_xtask")
+  fi
   if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
     defer_floor_guard=true
     echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
@@ -833,7 +883,7 @@ pre_lock_filter() {
     if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
       continue
     fi
-    if ! just "$check" "origin/$base" "$head" 8>&-; then
+    if ! just ${just_args[@]+"${just_args[@]}"} "$check" "origin/$base" "$head" 8>&-; then
       failed+=("$check")
     fi
   done
@@ -1016,12 +1066,16 @@ merge_the_bases_tip() {
     fi
   fi
   if [[ -n $run_codegen ]]; then
-    local cg_t0 cg_t1 cg_rc=0
+    local cg_t0 cg_t1 cg_rc=0 codegen_xtask=""
+    local -a codegen_just_args=()
     cg_t0=$(date -u +%s)
     if [[ $codegen_reason == fallback ]]; then
       echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
     fi
-    if ! (cd "$worktree" && just codegen) 8>&-; then
+    if codegen_xtask=$(resolve_xtask_bin "$worktree" 2>/dev/null); then
+      codegen_just_args=(xtask_bin="$codegen_xtask")
+    fi
+    if ! (cd "$worktree" && just ${codegen_just_args[@]+"${codegen_just_args[@]}"} codegen) 8>&-; then
       cg_rc=1
       cg_t1=$(date -u +%s)
       record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" "$cg_rc" "$cg_t0" "$cg_t1"

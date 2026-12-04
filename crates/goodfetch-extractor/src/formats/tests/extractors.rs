@@ -304,3 +304,147 @@ fn deeply_nested_html_extracts_main_content_text_and_markdown_in_bounded_time(
         "{read:?}"
     );
 }
+
+/// Wide-sibling nested HTML (`64×N`) and nested `<ul>`/`<table>`/`<form>`/`<del>`
+/// structures stay linear in `dom_smoothie`'s bottom-up `clean_conditionally`
+/// and iterative `clean_styles` / `is_phrasing_content` passes.
+///
+/// Covers: story:6-11
+#[test]
+fn wide_sibling_and_nested_container_shapes_extract_in_bounded_time() {
+    use std::fmt::Write as _;
+
+    let paragraph = "A wide nested page still delivers its main content in bounded time.";
+    let mut wide_children = String::new();
+    for i in 0..120 {
+        let _ = write!(
+            wide_children,
+            "<div style=\"color:red\"><p>Section {i}: {paragraph}</p></div>"
+        );
+    }
+    let mut towers = String::new();
+    let open_64 = "<div>".repeat(64);
+    let close_64 = "</div>".repeat(64);
+    for i in 0..64 {
+        let _ = write!(towers, "{open_64}<p>Tower {i}: {paragraph}</p>{close_64}");
+    }
+    let shapes = [
+        // 64 nested <div>s wrapping 120 sibling blocks
+        format!(
+            "<!doctype html><html><head><title>Wide</title></head><body>{open_64}{wide_children}{close_64}</body></html>"
+        ),
+        // 64 sibling towers each 64 <div>s deep
+        format!(
+            "<!doctype html><html><head><title>Towers</title></head><body>{towers}</body></html>"
+        ),
+        // Deeply nested lists, forms, and phrasing containers
+        format!(
+            "<!doctype html><html><head><title>Containers</title></head><body>\
+             {}<li><p>{paragraph}</p></li>{}\
+             {}<p>kept text</p>{}\
+             <article><p>{}<span>{paragraph}</span>{}</p></article>\
+             </body></html>",
+            "<ul>".repeat(128),
+            "</ul>".repeat(128),
+            "<form><fieldset>".repeat(64),
+            "</fieldset></form>".repeat(64),
+            "<del>".repeat(128),
+            "</del>".repeat(128),
+        ),
+    ];
+
+    let request: FormatsRequest = serde_json::from_value(json!({
+        "html": true,
+        "text": true,
+        "markdown": { "content": "fit" }
+    }))
+    .unwrap();
+
+    for html in &shapes {
+        let start = std::time::Instant::now();
+        let read = formats(
+            &Document {
+                html,
+                url: URL,
+                base_url: URL,
+                serialization: Serialization::Served,
+            },
+            &request,
+            &Context::default(),
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "nested shape took {elapsed:?}"
+        );
+        assert!(
+            read.text.as_deref().unwrap_or_default().contains(paragraph),
+            "{read:?}"
+        );
+    }
+}
+
+/// Bottom-up `clean_conditionally` preserves readability cleaning semantics:
+/// split loading words are removed, trailing dots on non-loading words do not
+/// trigger `AD_WORDS`, data tables and video embeds survive, link-dense blocks
+/// are dropped, and `clean_styles` strips presentational attributes while
+/// leaving `<svg>` untouched.
+///
+/// Covers: story:6-11
+#[test]
+fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
+    let html = r#"<!doctype html>
+<html>
+<head><title>Article Title</title></head>
+<body>
+<article>
+  <p style="font-size:14px">First long paragraph of the main article, with enough prose and commas, to clearly establish the primary body content of this page for readability scoring and exceed the character threshold on the strict pass.</p>
+  <p style="margin:8px">Second long paragraph of the main article, also containing plenty of normal words and punctuation, so the article container is unambiguously selected as the top candidate without triggering fallback retries.</p>
+  <p style="padding:4px">Third long paragraph of the main article, bringing the total body length well past five hundred characters so that clean_conditionally runs and its result is kept directly by the first strict readability pass.</p>
+  <div id="split-loading"><div><span>Loa</span><span>ding...</span></div></div>
+  <div id="ad-with-dot"><p>ad.</p><p></p></div>
+  <div id="link-junk"><div><a href="/a">one</a> <a href="/b">two</a> <a href="/c">three</a></div></div>
+  <div id="video-wrap"><iframe src="https://www.youtube.com/embed/abc123"></iframe><p>Video caption text.</p></div>
+  <div id="svg-wrap" style="border:1px"><svg style="fill:red" width="10"><rect width="10" height="10"/></svg><p>Diagram caption text with enough words to stay in the article.</p></div>
+</article>
+</body>
+</html>"#;
+
+    let read = formats(
+        &Document {
+            html,
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        &serde_json::from_value(json!({ "html": true, "text": true })).unwrap(),
+        &Context::default(),
+    );
+
+    let main_html = read.html.as_deref().unwrap();
+    let main_text = read.text.as_deref().unwrap();
+    assert!(
+        !main_text.contains("Loading"),
+        "split loading div should be cleaned: {main_text:?}"
+    );
+    assert!(
+        main_text.contains("ad."),
+        "ad with trailing dot is not in AD_WORDS: {main_text:?}"
+    );
+    assert!(
+        !main_text.contains("one two three"),
+        "link-dense div should be cleaned: {main_text:?}"
+    );
+    assert!(
+        main_html.contains("youtube.com/embed/abc123"),
+        "video embed should survive: {main_html:?}"
+    );
+    assert!(
+        !main_html.contains("font-size:14px"),
+        "presentational style stripped: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("fill:red"),
+        "svg style preserved by clean_styles: {main_html:?}"
+    );
+}

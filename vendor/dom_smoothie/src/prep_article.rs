@@ -1,4 +1,7 @@
-use dom_query::{NodeRef, Selection};
+// Modified by Goodfetch (2026-12-04): `clean_styles` is iterative and
+// `clean_conditionally` computes exact bottom-up subtree summaries in one O(N)
+// post-order pass instead of O(D^3) repeated subtree walks.
+use dom_query::{NodeData, NodeRef, Selection};
 use flagset::FlagSet;
 
 #[allow(clippy::wildcard_imports)]
@@ -32,36 +35,305 @@ fn clean(root_sel: &Selection) {
     }
 }
 
-fn clean_styles(n: &NodeRef) {
-    if n.has_name("svg") {
-        return;
-    }
+fn clean_styles(root: &NodeRef) {
+    let mut stack = vec![*root];
+    while let Some(n) = stack.pop() {
+        if n.has_name("svg") {
+            continue;
+        }
 
-    n.remove_attrs(PRESENTATIONAL_ATTRIBUTES);
+        n.remove_attrs(PRESENTATIONAL_ATTRIBUTES);
 
-    if node_name_in(n, &DEPRECATED_SIZE_ATTRIBUTE_ELEMS) {
-        n.remove_attrs(&["width", "height"]);
-    }
+        if node_name_in(&n, &DEPRECATED_SIZE_ATTRIBUTE_ELEMS) {
+            n.remove_attrs(&["width", "height"]);
+        }
 
-    for child_node in &n.element_children() {
-        clean_styles(child_node);
+        for child_node in n.children_it(true) {
+            if child_node.is_element() {
+                stack.push(child_node);
+            }
+        }
     }
 }
 
-fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> bool {
-    let sel = Selection::from(*node);
-    // keep element if it has a data tables
-    if sel.select_single_matcher(&MATCHER_DATA_TABLE).exists() {
-        return false;
+/// Monoid matching `dom_query::NodeRef::normalized_char_count` across
+/// concatenated text nodes in document order.
+#[derive(Clone, Copy, Default)]
+struct NormText {
+    len: usize,
+    leading_ws: bool,
+    trailing_ws: bool,
+}
+
+impl NormText {
+    fn from_str(text: &str) -> Self {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return Self::default();
+        };
+        let leading_ws = first.is_whitespace();
+        let mut len = usize::from(!leading_ws);
+        let mut prev_ws = leading_ws;
+        for c in chars {
+            let is_ws = c.is_whitespace();
+            if !(prev_ws && is_ws) {
+                len += 1;
+            }
+            prev_ws = is_ws;
+        }
+        if prev_ws && len > 0 {
+            len -= 1;
+        }
+        Self {
+            len,
+            leading_ws,
+            trailing_ws: prev_ws,
+        }
     }
 
-    let is_data_table = |n: &NodeRef| n.has_name("table") && n.has_attr("data-readability-table");
-
-    if is_data_table(node) {
-        return false;
+    fn extend(&mut self, other: Self) {
+        if other.len == 0 {
+            let other_ws = other.leading_ws || other.trailing_ws;
+            if self.len == 0 {
+                self.leading_ws |= other_ws;
+                self.trailing_ws |= other_ws;
+            } else {
+                self.trailing_ws |= other_ws;
+            }
+            return;
+        }
+        if self.len == 0 {
+            self.leading_ws |= other.leading_ws;
+            self.trailing_ws = other.trailing_ws;
+            self.len = other.len;
+            return;
+        }
+        let sep = usize::from(self.trailing_ws || other.leading_ws);
+        self.len = self.len.saturating_add(sep).saturating_add(other.len);
+        self.trailing_ws = other.trailing_ws;
     }
-    // Next check if we're inside a data table, in which case don't remove it as well.
-    if has_ancestor(node, None, is_data_table) {
+}
+
+/// Every entry in `AD_WORDS` and `LOADING_WORDS` has at most 13 Unicode scalar
+/// values and no whitespace, `'.'`, or `'…'`. Tracking up to 16 non-dot chars
+/// preserves `AD_WORDS` / `is_loading_word` semantics in O(1) space and time.
+const MAX_SHORT_TEXT_CHARS: usize = 16;
+
+#[derive(Clone, Default)]
+enum ShortText {
+    #[default]
+    Empty,
+    Word {
+        prefix: String,
+        prefix_chars: usize,
+        has_trailing_dots: bool,
+    },
+    TooLong,
+}
+
+impl ShortText {
+    fn from_str(text: &str) -> Self {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Self::Empty;
+        }
+        let mut prefix = String::new();
+        let mut prefix_chars = 0usize;
+        let mut has_trailing_dots = false;
+        for c in trimmed.chars() {
+            if c.is_whitespace() {
+                return Self::TooLong;
+            }
+            if c == '.' || c == '…' {
+                has_trailing_dots = true;
+                continue;
+            }
+            if has_trailing_dots || prefix_chars >= MAX_SHORT_TEXT_CHARS {
+                return Self::TooLong;
+            }
+            prefix.push(c);
+            prefix_chars += 1;
+        }
+        Self::Word {
+            prefix,
+            prefix_chars,
+            has_trailing_dots,
+        }
+    }
+
+    fn extend(&mut self, other: Self, has_ws_between: bool) {
+        match (&mut *self, other) {
+            (_, Self::Empty) => {}
+            (Self::Empty, rhs) => *self = rhs,
+            (Self::TooLong, _) | (_, Self::TooLong) => *self = Self::TooLong,
+            (
+                Self::Word {
+                    prefix: lhs_prefix,
+                    prefix_chars: lhs_chars,
+                    has_trailing_dots: lhs_dots,
+                },
+                Self::Word {
+                    prefix: rhs_prefix,
+                    prefix_chars: rhs_chars,
+                    has_trailing_dots: rhs_dots,
+                },
+            ) => {
+                if has_ws_between
+                    || (*lhs_dots && rhs_chars > 0)
+                    || *lhs_chars + rhs_chars > MAX_SHORT_TEXT_CHARS
+                {
+                    *self = Self::TooLong;
+                } else {
+                    lhs_prefix.push_str(&rhs_prefix);
+                    *lhs_chars += rhs_chars;
+                    *lhs_dots |= rhs_dots;
+                }
+            }
+        }
+    }
+
+    fn is_ad_or_loading(&self) -> bool {
+        let Self::Word {
+            prefix,
+            has_trailing_dots,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let lower = prefix.to_lowercase();
+        (!has_trailing_dots && AD_WORDS.contains(lower.as_str())) || is_loading_word(&lower)
+    }
+}
+
+#[derive(Default)]
+struct NodeSummary {
+    text: NormText,
+    short_text: ShortText,
+    commas: usize,
+    has_data_table: bool,
+    embed_count: usize,
+    has_video_embed: bool,
+    img_count: usize,
+    p_count: usize,
+    li_count: usize,
+    input_count: usize,
+    ul_ol_chars: usize,
+    heading_chars: usize,
+    textish_chars: usize,
+    link_length: f32,
+    direct_element_children: usize,
+    has_child_with_multi_elements: bool,
+}
+
+impl NodeSummary {
+    fn merge_text(&mut self, text: NormText, short_text: ShortText, commas: usize) {
+        let has_ws_between = self.text.trailing_ws || text.leading_ws;
+        self.short_text.extend(short_text, has_ws_between);
+        self.text.extend(text);
+        self.commas = self.commas.saturating_add(commas);
+    }
+
+    fn merge_kept_element(&mut self, child: &NodeRef, cs: Self) {
+        let has_ws_between = self.text.trailing_ws || cs.text.leading_ws;
+        self.short_text.extend(cs.short_text, has_ws_between);
+        self.text.extend(cs.text);
+        self.commas = self.commas.saturating_add(cs.commas);
+        self.has_data_table |= cs.has_data_table;
+        self.embed_count += cs.embed_count;
+        self.has_video_embed |= cs.has_video_embed;
+        self.img_count += cs.img_count;
+        self.p_count += cs.p_count;
+        self.li_count += cs.li_count;
+        self.input_count += cs.input_count;
+        self.ul_ol_chars = self.ul_ol_chars.saturating_add(cs.ul_ol_chars);
+        self.heading_chars = self.heading_chars.saturating_add(cs.heading_chars);
+        self.textish_chars = self.textish_chars.saturating_add(cs.textish_chars);
+        self.link_length += cs.link_length;
+        self.direct_element_children += 1;
+        self.has_child_with_multi_elements |= cs.direct_element_children > 1;
+
+        let Some(qual_name) = child.qual_name_ref() else {
+            return;
+        };
+        let tag = qual_name.local.as_ref();
+        match tag {
+            "img" => self.img_count += 1,
+            "p" => self.p_count += 1,
+            "li" => self.li_count += 1,
+            "input" => self.input_count += 1,
+            "ul" | "ol" => {
+                self.ul_ol_chars = self.ul_ol_chars.saturating_add(cs.text.len);
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.heading_chars = self.heading_chars.saturating_add(cs.text.len);
+            }
+            "a" => {
+                let href = child.attr_or("href", "");
+                let coeff = if href.len() > 1 && href.starts_with('#') {
+                    0.3
+                } else {
+                    1.0
+                };
+                self.link_length += cs.text.len as f32 * coeff;
+            }
+            "object" | "embed" | "iframe" => {
+                let is_video = if self.has_video_embed {
+                    true
+                } else {
+                    child.attrs().iter().any(|attr| is_video_url(&attr.value))
+                        || (tag == "object" && is_video_url(&child.inner_html()))
+                };
+                if is_video {
+                    self.has_video_embed = true;
+                } else {
+                    self.embed_count += 1;
+                }
+            }
+            _ => {}
+        }
+        if TEXTISH_TAGS.contains(tag) {
+            self.textish_chars = self.textish_chars.saturating_add(cs.text.len);
+        }
+    }
+}
+
+fn density_ratio(children_chars: usize, char_count: usize) -> f32 {
+    let children_length = children_chars as f32;
+    if children_length == 0.0 {
+        return 0.0;
+    }
+    let text_length = char_count as f32;
+    if text_length == 0.0 {
+        return 0.0;
+    }
+    children_length / text_length
+}
+
+fn link_density_ratio(link_length: f32, char_count: usize) -> f32 {
+    if link_length == 0.0 {
+        return 0.0;
+    }
+    let text_length = char_count as f32;
+    if text_length == 0.0 {
+        return 0.0;
+    }
+    link_length / text_length
+}
+
+fn is_data_table(n: &NodeRef) -> bool {
+    n.has_name("table") && n.has_attr("data-readability-table")
+}
+
+fn should_clean_conditionally(
+    node: &NodeRef,
+    summary: &NodeSummary,
+    in_data_table: bool,
+    in_figure: bool,
+    flags: &FlagSet<GrabFlags>,
+) -> bool {
+    // keep element if it is or contains a data table, or is inside one
+    if summary.has_data_table || in_data_table {
         return false;
     }
 
@@ -76,49 +348,35 @@ fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> boo
         return true;
     }
 
-    let node_text = node.text();
-
-    if node_text.matches(',').count() < 10 {
+    if summary.commas < 10 {
         // If there are not very many commas, and the number of
         // non-paragraph elements is more than paragraphs or other
         // ominous signs, remove the element.
-
-        let mut embed_count = 0;
-
-        let embeds_sel = sel.select_matcher(&MATCHER_EMBEDS);
-
-        for embed in embeds_sel.nodes() {
-            for attr in &embed.attrs() {
-                if is_video_url(&attr.value) {
-                    return false;
-                }
-            }
-            if embed.has_name("object") && is_video_url(&embed.inner_html()) {
-                return false;
-            }
-            embed_count += 1;
+        if summary.has_video_embed {
+            return false;
         }
-        let text_low = node_text.trim().to_lowercase();
-        if AD_WORDS.contains(&text_low) || is_loading_word(&text_low) {
+        let embed_count = summary.embed_count;
+
+        if summary.short_text.is_ad_or_loading() {
             return true;
         }
 
-        let char_count = node.normalized_char_count();
+        let char_count = summary.text.len;
         let Some(qual_name) = node.qual_name_ref() else {
             return false;
         };
         let tag = qual_name.local.as_ref();
         let mut is_list = matches!(tag, "ul" | "ol");
         if !is_list {
-            let list_density = text_density(node, "ul,ol", Some(char_count));
+            let list_density = density_ratio(summary.ul_ol_chars, char_count);
             is_list = list_density > 0.9;
         }
 
-        let img = node.find_descendants("img").len();
+        let img = summary.img_count;
         let img_f32 = img as f32;
         let should_remove = || {
-            let is_figure_child = has_ancestor(node, None, |n| n.has_name("figure"));
-            let p = node.find_descendants("p").len() as f32;
+            let is_figure_child = in_figure;
+            let p = summary.p_count as f32;
 
             if !is_figure_child && img_f32 > 1.0 && p / img_f32 < 0.5 {
                 return true;
@@ -128,24 +386,24 @@ fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> boo
             // If this is a large menu block, article_content will likely not include it,
             // because it contains too little meaningful content.
             // Otherwise, the magic number '100' seems way too high; the flow usually works fine with 10–20.
-            let li = node.find_descendants("li").len() as f32 - 100.0;
+            let li = summary.li_count as f32 - 100.0;
             if !is_list && li > p {
                 return true;
             }
 
-            let input = node.find_descendants("input").len() as f32;
+            let input = summary.input_count as f32;
             if input > (p / 3.0).floor() {
                 return true;
             }
 
-            let link_density = link_density(node, Some(char_count));
+            let link_density = link_density_ratio(summary.link_length, char_count);
 
             if !is_list
                 && !is_figure_child
                 && char_count < 25
                 && (img == 0 || img > 2)
                 && link_density > 0.0
-                && text_density(node, "h1,h2,h3,h4,h5,h6", Some(char_count)) < 0.9
+                && density_ratio(summary.heading_chars, char_count) < 0.9
             {
                 return true;
             }
@@ -161,7 +419,7 @@ fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> boo
                 return true;
             }
 
-            if img == 0 && text_density(node, TEXTISH_TAGS, Some(char_count)) == 0.0 {
+            if img == 0 && density_ratio(summary.textish_chars, char_count) == 0.0 {
                 return true;
             }
             false
@@ -169,13 +427,10 @@ fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> boo
         let have_to_remove = should_remove();
 
         if is_list && have_to_remove {
-            for child in node.children_it(false) {
-                if child.element_children().len() > 1 {
-                    return have_to_remove;
-                }
+            if summary.has_child_with_multi_elements {
+                return have_to_remove;
             }
-            let li_count = node.find_descendants("li").len();
-            return img != li_count;
+            return img != summary.li_count;
         }
 
         return have_to_remove;
@@ -183,17 +438,92 @@ fn should_clean_conditionally(node: &NodeRef, flags: &FlagSet<GrabFlags>) -> boo
     false
 }
 
-fn clean_conditionally(sel: &Selection, tags: &str, flags: &FlagSet<GrabFlags>) {
+fn clean_conditionally(root: &NodeRef, tags: &[&str], flags: &FlagSet<GrabFlags>) {
     if !flags.contains(GrabFlags::CleanConditionally) {
         return;
     }
 
-    let tag_sel = sel.select(tags);
-    // traversing tag nodes in reverse order,
-    // so that how children nodes will appear before parent nodes
-    for tag_node in tag_sel.nodes().iter().rev() {
-        if should_clean_conditionally(tag_node, flags) {
-            tag_node.remove_from_parent();
+    struct Frame<'a> {
+        node: NodeRef<'a>,
+        next_child: Option<NodeRef<'a>>,
+        in_data_table: bool,
+        in_figure: bool,
+        is_root: bool,
+        summary: NodeSummary,
+    }
+
+    let root_in_data_table = has_ancestor(root, None, is_data_table);
+    let root_in_figure = has_ancestor(root, None, |n| n.has_name("figure"));
+    let mut stack = vec![Frame {
+        node: *root,
+        next_child: root.first_child(),
+        in_data_table: root_in_data_table,
+        in_figure: root_in_figure,
+        is_root: true,
+        summary: NodeSummary::default(),
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.next_child.take() {
+            top.next_child = child.next_sibling();
+            if child.is_text() {
+                if let Some((norm, short, commas)) = child.query(|tree_node| {
+                    if let NodeData::Text { ref contents } = tree_node.data {
+                        (
+                            NormText::from_str(contents),
+                            ShortText::from_str(contents),
+                            contents.matches(',').count(),
+                        )
+                    } else {
+                        (NormText::default(), ShortText::default(), 0)
+                    }
+                }) {
+                    top.summary.merge_text(norm, short, commas);
+                }
+            } else if child.is_element() {
+                let child_in_data_table = top.in_data_table || is_data_table(&top.node);
+                let child_in_figure = top.in_figure || top.node.has_name("figure");
+                stack.push(Frame {
+                    node: child,
+                    next_child: child.first_child(),
+                    in_data_table: child_in_data_table,
+                    in_figure: child_in_figure,
+                    is_root: false,
+                    summary: NodeSummary::default(),
+                });
+            }
+            continue;
+        }
+
+        let Some(mut frame) = stack.pop() else {
+            break;
+        };
+        if frame.is_root {
+            break;
+        }
+
+        frame.summary.has_data_table |= is_data_table(&frame.node);
+        let is_target_tag = frame
+            .node
+            .qual_name_ref()
+            .is_some_and(|name| tags.contains(&name.local.as_ref()));
+        if is_target_tag
+            && should_clean_conditionally(
+                &frame.node,
+                &frame.summary,
+                frame.in_data_table,
+                frame.in_figure,
+                flags,
+            )
+        {
+            frame.node.remove_from_parent();
+            continue;
+        }
+
+        if let Some(parent) = stack.last_mut() {
+            parent
+                .summary
+                .merge_kept_element(&frame.node, frame.summary);
         }
     }
 }
@@ -377,7 +707,7 @@ pub(crate) fn prep_article(article_node: &NodeRef, flags: &FlagSet<GrabFlags>, c
 
     fix_lazy_images(&article_sel);
 
-    clean_conditionally(&article_sel, "form,fieldset", flags);
+    clean_conditionally(article_node, &["form", "fieldset"], flags);
 
     // Clean out junk from the article content
     clean(&article_sel);
@@ -386,7 +716,7 @@ pub(crate) fn prep_article(article_node: &NodeRef, flags: &FlagSet<GrabFlags>, c
 
     // Do these last as the previous stuff may have removed junk
     // that will affect these
-    clean_conditionally(&article_sel, "table,ul,div", flags);
+    clean_conditionally(article_node, &["table", "ul", "div"], flags);
 
     // replace H1 with H2 as H1 should be only title that is displayed separately
     article_sel.select("h1").rename("h2");

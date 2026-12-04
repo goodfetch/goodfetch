@@ -305,13 +305,15 @@ impl ProtocolFailure {
 /// sentinel key (`$serde_json::private::RawValue`) hijack, so untrusted JSON
 /// objects carrying that key round-trip verbatim instead of being reinterpreted
 /// as raw JSON or failing to parse when sorted first.
-fn deserialize_plain_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+pub(crate) fn deserialize_plain_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
     deserializer.deserialize_any(PlainValueVisitor)
 }
 
 /// Optional counterpart of [`deserialize_plain_value`], treating `null` as
 /// `None` to match `Option<Value>`.
-fn deserialize_option_plain_value<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_option_plain_value<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Value>, D::Error> {
     struct OptionPlainValueVisitor;
@@ -342,30 +344,81 @@ fn deserialize_option_plain_value<'de, D: Deserializer<'de>>(
     deserializer.deserialize_option(OptionPlainValueVisitor)
 }
 
+/// Optional-sequence counterpart of [`deserialize_plain_value`], treating
+/// `null` as `None` to match `Option<Vec<Value>>`.
+pub(crate) fn deserialize_option_plain_values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Value>>, D::Error> {
+    struct OptionPlainValuesVisitor;
+
+    impl<'de> Visitor<'de> for OptionPlainValuesVisitor {
+        type Value = Option<Vec<Value>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional array of JSON values")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_seq(PlainSeqVisitor).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionPlainValuesVisitor)
+}
+
 /// Map counterpart of [`deserialize_plain_value`] for flattened object fields.
 fn deserialize_plain_map<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Map<String, Value>, D::Error> {
-    struct PlainMapVisitor;
+    deserializer.deserialize_map(PlainMapVisitor)
+}
 
-    impl<'de> Visitor<'de> for PlainMapVisitor {
-        type Value = Map<String, Value>;
+struct PlainSeqVisitor;
 
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object")
-        }
+impl<'de> Visitor<'de> for PlainSeqVisitor {
+    type Value = Vec<Value>;
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut entries = Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                let value = map.next_value_seed(PlainValueSeed)?;
-                entries.insert(key, value);
-            }
-            Ok(entries)
-        }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array")
     }
 
-    deserializer.deserialize_map(PlainMapVisitor)
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(PlainValueSeed)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+struct PlainMapVisitor;
+
+impl<'de> Visitor<'de> for PlainMapVisitor {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(PlainValueSeed)?;
+            entries.insert(key, value);
+        }
+        Ok(entries)
+    }
 }
 
 struct PlainValueSeed;
@@ -433,21 +486,12 @@ impl<'de> Visitor<'de> for PlainValueVisitor {
         Ok(Value::Null)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(PlainValueSeed)? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Value, A::Error> {
+        PlainSeqVisitor.visit_seq(seq).map(Value::Array)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut entries = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(PlainValueSeed)?;
-            entries.insert(key, value);
-        }
-        Ok(Value::Object(entries))
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Value, A::Error> {
+        PlainMapVisitor.visit_map(map).map(Value::Object)
     }
 }
 

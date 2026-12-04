@@ -46,7 +46,7 @@
 # Nothing here changes a gate's verdict.
 #
 # Each night appends one line to `<log>/results.txt`, `<UTC day> <commit>
-# fuzz=<pass|crash (…)|fail (…)|crash (…) fail (…)|stopped|skipped (…)>`,
+# fuzz=<pass|build-pass|crash (…)|fail (…)|crash (…) fail (…)|stopped|skipped (…)>`,
 # followed, for a night that ran, by `targets=<n> seconds=<each target's share>
 # grew=<targets whose corpus grew>/<n> corpora=<pushed|local (…)>`; a night that
 # ends on its setup reads `fail`. Its log is `<log>/<day>.log`, each target's
@@ -54,17 +54,54 @@
 # `<log>/<day>/`, with `<log>` GOODFETCH_FUZZ_LOG or ~/fuzz-nightly. It fails
 # unless the night passed. A night is the scripts of the commit it fuzzes,
 # whichever script started it: nothing fast-forwards the checkout cron starts
-# in.
+# in. Optional controls: `--stage build|run|all` (`GOODFETCH_FUZZ_STAGE`,
+# default `all`), `GOODFETCH_FUZZ_CMIN_TARGET_SECONDS` (default 300), and
+# `GOODFETCH_FUZZ_UNIT_TIMEOUT_S` (default unset).
 set -euo pipefail
 
 dry_run=false
-if [[ ${1:-} == --dry-run ]]; then
-  dry_run=true
-  shift
-fi
+fuzz_stage=${GOODFETCH_FUZZ_STAGE:-all}
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --dry-run)
+      dry_run=true
+      shift
+      ;;
+    --stage)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --stage requires an argument (build, run, or all)" >&2
+        exit 2
+      fi
+      fuzz_stage=$2
+      shift 2
+      ;;
+    --stage=*)
+      fuzz_stage=${1#--stage=}
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "error: unknown option '$1' (expected --dry-run or --stage build|run|all)" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 if [[ ${GOODFETCH_FUZZ_DRY_RUN:-0} == 1 ]]; then
   dry_run=true
 fi
+case $fuzz_stage in
+  build | run | all) ;;
+  *)
+    echo "error: fuzz stage must be one of build, run, all (got '$fuzz_stage')" >&2
+    exit 2
+    ;;
+esac
 
 in_t3=false
 if [[ ${GOODFETCH_FUZZ_IN_T3:-0} == 1 ]]; then
@@ -80,6 +117,18 @@ case $fuzz_mode in
     ;;
 esac
 
+cmin_target_seconds=${GOODFETCH_FUZZ_CMIN_TARGET_SECONDS:-300}
+if [[ ! $cmin_target_seconds =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: GOODFETCH_FUZZ_CMIN_TARGET_SECONDS must be a positive integer (got '$cmin_target_seconds')" >&2
+  exit 2
+fi
+
+unit_timeout_s=${GOODFETCH_FUZZ_UNIT_TIMEOUT_S:-}
+if [[ -n $unit_timeout_s && ! $unit_timeout_s =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: GOODFETCH_FUZZ_UNIT_TIMEOUT_S must be a positive integer (got '$unit_timeout_s')" >&2
+  exit 2
+fi
+
 ref=${1:-origin/main}
 if [[ -n ${GOODFETCH_FUZZ_LOG:-} ]]; then
   logs=$GOODFETCH_FUZZ_LOG
@@ -93,6 +142,24 @@ corpus_max_mb=${GOODFETCH_FUZZ_CORPUS_MAX_MB:-2048}
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 
+# Returns the `RUSTFLAGS` passed to untrusted fuzz build/run steps.
+untrusted_rustflags() {
+  if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] && command -v mold >/dev/null 2>&1; then
+    printf '%s\n' "-C link-arg=-fuse-ld=mold"
+  fi
+}
+
+# Portable SHA-256 hex digest of stdin (Linux `sha256sum`, macOS `shasum`, or Perl).
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    perl -MDigest::SHA=sha256_hex -e 'local $/; print sha256_hex(<STDIN>), "\n"'
+  fi
+}
+
 # Runs an untrusted fuzz build/target step with a minimal environment and
 # optional `goodfetch-fuzz` user isolation (`#2564`). Retires `nice 19` /
 # `ionice -c 3` when running inside a `T3` window (`GOODFETCH_FUZZ_IN_T3=1`).
@@ -101,7 +168,7 @@ rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 # sanitizer/coverage flags, whereas `CARGO_TARGET_*_RUSTFLAGS` is ignored
 # whenever `RUSTFLAGS` is set).
 untrusted() {
-  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=()
+  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=() rustflags
   if ! $in_t3; then
     lower=(nice -n 19)
     if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
@@ -120,8 +187,9 @@ untrusted() {
   for name in "${names[@]}"; do
     [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
   done
-  if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] && command -v mold >/dev/null 2>&1; then
-    keep+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold")
+  rustflags=$(untrusted_rustflags)
+  if [[ -n $rustflags ]]; then
+    keep+=("RUSTFLAGS=$rustflags")
   fi
   ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
     RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
@@ -269,6 +337,7 @@ if $dry_run; then
   compute_fuzz_schedule || exit 1
   echo "fuzz_dry_run=pass"
   echo "mode=$fuzz_mode"
+  echo "stage=$fuzz_stage"
   echo "fuzz_user=${fuzz_user:-current-user}"
   echo "priority=$priority"
   echo "cores=$cores"
@@ -307,8 +376,12 @@ commit=$(git rev-parse --verify "$ref^{commit}")
 if [[ ${GOODFETCH_GATE_SCRIPTS_OF:-} != "$commit" ]]; then
   scripts=$(mktemp -d)
   git archive "$commit" ci | tar -x -C "$scripts"
+  reexec_args=()
+  if [[ $fuzz_stage != all ]]; then
+    reexec_args+=(--stage "$fuzz_stage")
+  fi
   GOODFETCH_GATE_SCRIPTS_OF=$commit GOODFETCH_GATE_SCRIPTS=$scripts \
-    exec bash "$scripts/ci/fuzz-nightly.sh" "$commit" </dev/null
+    exec bash "$scripts/ci/fuzz-nightly.sh" ${reexec_args[@]+"${reexec_args[@]}"} "$commit" </dev/null
 fi
 unset GOODFETCH_GATE_SCRIPTS GOODFETCH_GATE_SCRIPTS_OF
 
@@ -321,6 +394,8 @@ source "$(dirname "$0")/gate-worktree.sh"
 # when the step ends, and ends the whole group.
 set -m
 groups=()
+watchdogs=()
+cmin_wd_pairs=()
 fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
 # Sends signal `$1` to process group `$2`, as the job's user and, when the
 # untrusted steps run as another user, as that one too, since neither can
@@ -336,10 +411,10 @@ stop() {
   trap '' TERM HUP INT
   echo "== $(date -u +%FT%TZ) stopped: ending what the night started"
   local group tries
-  for group in ${groups[@]+"${groups[@]}"}; do
+  for group in ${watchdogs[@]+"${watchdogs[@]}"} ${groups[@]+"${groups[@]}"}; do
     signal TERM "$group" || true
   done
-  for group in ${groups[@]+"${groups[@]}"}; do
+  for group in ${watchdogs[@]+"${watchdogs[@]}"} ${groups[@]+"${groups[@]}"}; do
     wait "$group" 2>/dev/null || true
     tries=0
     while signal 0 "$group"; do
@@ -414,16 +489,40 @@ else
 fi
 seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
 night="$logs/$day"
-shared_target_dir="$worktree/target/fuzz/shared"
-rm -rf "$night"
-mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$shared_target_dir"
+shared_target_root="$worktree/target/fuzz/shared"
+cache_rustflags=$(untrusted_rustflags)
+cache_key=$(
+  {
+    printf 'toolchain=%s\n' "$toolchain"
+    printf 'rustflags=%s\n' "$cache_rustflags"
+    if [[ -f $worktree/fuzz/Cargo.lock ]]; then
+      cat "$worktree/fuzz/Cargo.lock"
+    fi
+  } | sha256_stdin
+)
+if [[ ! $cache_key =~ ^[0-9a-f]{16,64}$ ]]; then
+  echo "== invalid fuzz build cache key: '$cache_key'"
+  result "fail (invalid build cache key)"
+  exit 1
+fi
+shared_target_dir="$shared_target_root/$cache_key"
+if [[ $fuzz_stage == run ]]; then
+  # Keep `$night/build-*.log` written by `--stage build`.
+  rm -rf "${night:?}/home" "${night:?}/tmp" "${night:?}/artifacts" "${night:?}/status" "${night:?}/logs"
+else
+  rm -rf "$night"
+  if [[ -n $worktree && $shared_target_root == "$worktree/target/fuzz/shared" && -d $shared_target_root && $cache_key =~ ^[0-9a-f]{16,64}$ ]]; then
+    find "$shared_target_root" -mindepth 1 -maxdepth 1 ! -name "$cache_key" -exec rm -rf -- {} +
+  fi
+fi
+mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$shared_target_root" "$shared_target_dir"
 
 # `fuzz_user` writes the night's folder, the corpora, the build folder and
 # the fuzz crates' folders, where `cargo fuzz` keeps its own artifacts and
 # `cmin` its new corpus; what it writes there stays the job user's to read
 # and remove. Inherited ACLs reach what each night adds below them.
 if [[ -n $fuzz_user ]]; then
-  grants=("$night" "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz" "$shared_target_dir")
+  grants=("$night" "$night/home" "$night/tmp" "$logs/corpus" "$worktree/target/fuzz" "$shared_target_root" "$shared_target_dir")
   while IFS= read -r manifest; do grants+=("$(dirname "$manifest")"); done < <(
     git ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml'
   )
@@ -447,23 +546,93 @@ if ((count == 0)); then
   exit 1
 fi
 compute_fuzz_schedule || exit 1
-echo "== $count targets, $lanes at once ($rounds round(s)), mode=$fuzz_mode, $share seconds each, on $toolchain"
+echo "== $count targets, $lanes at once ($rounds round(s)), mode=$fuzz_mode, stage=$fuzz_stage, $share seconds each, on $toolchain"
+
+# Snapshots `libgoodfetch_engine-*.rlib` files under `$1` (path, dev, ino,
+# size, high-res mtime) to `$2`, byte-sorted for `LC_ALL=C comm -13`.
+snapshot_engine_rlibs() {
+  local dir=$1 out=$2
+  perl -MFile::Find -MTime::HiRes=stat -e '
+    use strict;
+    use warnings;
+    my ($dir) = @ARGV;
+    exit 0 unless -d $dir;
+    my @rows;
+    find(sub {
+      return unless -f $_ && /^libgoodfetch_engine-.*\.rlib$/;
+      my @st = stat($_) or return;
+      push @rows, join("\t", $File::Find::name, $st[0], $st[1], $st[7], sprintf("%.9f", $st[9]));
+    }, $dir);
+    print "$_\n" for sort @rows;
+  ' "$dir" >"$out"
+}
 
 # Each crate builds sequentially into one shared `--target-dir` with
 # `CARGO_BUILD_JOBS=$cores` (avoiding `.cargo-lock` contention while reusing
-# shared dependencies across standalone fuzz crates); a crate that does not
-# build runs no target, and fails the night.
+# shared dependencies across fuzz crates); a crate that does not build runs no
+# target, and fails the night.
 failed=()
 built=" "
-for crate in $(printf '%s\n' "${crates[@]}" | sort -u); do
-  echo "== $(date -u +%FT%TZ) building $crate"
-  if CARGO_BUILD_JOBS=$cores step "$(dirname "$crate")" "$night/build-${crate//\//-}.log" \
-    untrusted cargo "+$toolchain" fuzz build --fuzz-dir fuzz --target-dir "$shared_target_dir"; then
-    built="$built$crate "
-  else
-    failed+=("build of $crate")
+built_state="$shared_target_dir/.built-state"
+if [[ $fuzz_stage == run ]]; then
+  if [[ ! -f $built_state ]]; then
+    echo "== error: --stage run requires a prior --stage build ($built_state not found)"
+    result "fail (missing .built-state for --stage run)"
+    exit 1
   fi
-done
+  state_commit="" state_cache_key="" state_built=""
+  while IFS= read -r state_line; do
+    case $state_line in
+      commit=*) state_commit=${state_line#commit=} ;;
+      cache_key=*) state_cache_key=${state_line#cache_key=} ;;
+      built=*) state_built=${state_line#built=} ;;
+    esac
+  done <"$built_state"
+  if [[ $state_commit != "$commit" || $state_cache_key != "$cache_key" || -z $state_built ]]; then
+    echo "== error: --stage run .built-state does not match commit=$commit cache_key=$cache_key"
+    result "fail (stale .built-state for --stage run)"
+    exit 1
+  fi
+  built=$state_built
+  echo "== $(date -u +%FT%TZ) skipping fuzz build (--stage run; reusing .built-state)"
+else
+  snapshot_engine_rlibs "$shared_target_dir" "$night/engine-rlibs.before"
+  for crate in $(printf '%s\n' "${crates[@]}" | sort -u); do
+    echo "== $(date -u +%FT%TZ) building $crate"
+    if CARGO_BUILD_JOBS=$cores step "$(dirname "$crate")" "$night/build-${crate//\//-}.log" \
+      untrusted cargo "+$toolchain" fuzz build --fuzz-dir fuzz --target-dir "$shared_target_dir"; then
+      built="$built$crate "
+    else
+      failed+=("build of $crate")
+    fi
+  done
+  snapshot_engine_rlibs "$shared_target_dir" "$night/engine-rlibs.after"
+  engine_rlibs_changed=$(LC_ALL=C comm -13 "$night/engine-rlibs.before" "$night/engine-rlibs.after" | wc -l | tr -d ' ')
+  if ((engine_rlibs_changed > 1)); then
+    echo "== error: build created/modified $engine_rlibs_changed goodfetch-engine units under $shared_target_dir (expected at most 1):"
+    LC_ALL=C comm -13 "$night/engine-rlibs.before" "$night/engine-rlibs.after" | cut -f1
+    rm -f "$built_state"
+    result "fail (multiple goodfetch-engine units ($engine_rlibs_changed))"
+    exit 1
+  fi
+  if ((${#failed[@]} == 0)); then
+    {
+      printf 'commit=%s\n' "$commit"
+      printf 'cache_key=%s\n' "$cache_key"
+      printf 'built=%s\n' "$built"
+    } >"$built_state"
+  else
+    rm -f "$built_state"
+  fi
+  if [[ $fuzz_stage == build ]]; then
+    if ((${#failed[@]} > 0)); then
+      result "fail ($(printf '%s, ' "${failed[@]}" | sed 's/, $//'))"
+      exit 1
+    fi
+    result build-pass
+    exit 0
+  fi
+fi
 
 files() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
 
@@ -478,6 +647,9 @@ run_target() {
   else
     options=("-max_total_time=$share" "-artifact_prefix=$artifacts")
   fi
+  if [[ -n $unit_timeout_s ]]; then
+    options+=("-timeout=$unit_timeout_s")
+  fi
   mkdir -p "$corpus" "$artifacts" "$night/status/${key%/*}" "$night/logs/${key%/*}"
   before=$(files "$corpus")
   if [[ -d $crate/$name/seeds ]]; then inputs+=("fuzz/$name/seeds"); fi
@@ -489,15 +661,76 @@ run_target() {
 }
 
 # Prunes target `$1`'s corpus with `cargo fuzz cmin` using an isolated temp dir.
+# Writes done marker `$2` once `cargo fuzz cmin` exits so the per-target
+# watchdog never fires on a completed-but-unreaped worker.
 cmin_target() {
-  local i=$1 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
-  local cmin_tmp="$night/tmp/cmin/$key" status=0
+  local i=$1 done_file=$2 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
+  local cmin_tmp="$night/tmp/cmin/$key" status=0 cmin_opts=()
+  if [[ -n $unit_timeout_s ]]; then
+    cmin_opts=(-- "-timeout=$unit_timeout_s")
+  fi
   mkdir -p "$cmin_tmp"
   (cd "$(dirname "$crate")" && untrusted_tmpdir="$cmin_tmp" untrusted cargo "+$toolchain" fuzz cmin \
-    --fuzz-dir fuzz --target-dir "$shared_target_dir" "$name" "$logs/corpus/$key") \
+    --fuzz-dir fuzz --target-dir "$shared_target_dir" "$name" "$logs/corpus/$key" \
+    ${cmin_opts[@]+"${cmin_opts[@]}"}) \
     >>"$night/logs/$key.log" 2>&1 || status=$?
+  : >"$done_file"
   if ((status != 0)); then
     echo "warning: cmin of $key failed; its corpus stays unpruned"
+  fi
+}
+
+# Per-target `cmin` watchdog subshell: runs in its own process group as the job
+# user so `signal()` can terminate both wrapper and `goodfetch-fuzz` processes
+# on expiry (NEVER GNU `timeout`) while leaving the corpus unpruned.
+cmin_watchdog() {
+  local target_pgid=$1 key=$2 timeout_s=$3 done_file=$4 sleeper tries=0
+  sleep "$timeout_s" &
+  sleeper=$!
+  trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM INT HUP
+  wait "$sleeper" 2>/dev/null || exit 0
+  if [[ ! -f $done_file ]] && signal 0 "$target_pgid"; then
+    echo "warning: cmin of $key exceeded ${timeout_s}s; stopping its process group ($target_pgid) so its corpus stays unpruned"
+    signal TERM "$target_pgid" || true
+    while [[ ! -f $done_file ]] && signal 0 "$target_pgid"; do
+      tries=$((tries + 1))
+      if ((tries == 50)); then
+        signal KILL "$target_pgid" || true
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+}
+
+# Kills and reaps any `cmin` watchdog whose worker PID is no longer in
+# `active_groups`. Bash-3.2 safe (no associative arrays).
+reap_finished_cmin_watchdogs() {
+  local kept_pairs=() kept_wds=() pair cpid wpid active found
+  for pair in ${cmin_wd_pairs[@]+"${cmin_wd_pairs[@]}"}; do
+    cpid=${pair%%:*}
+    wpid=${pair#*:}
+    found=false
+    for active in ${active_groups[@]+"${active_groups[@]}"}; do
+      if [[ $active == "$cpid" ]]; then
+        found=true
+        break
+      fi
+    done
+    if $found; then
+      kept_pairs+=("$pair")
+      kept_wds+=("$wpid")
+    else
+      signal TERM "$wpid" || true
+      wait "$wpid" 2>/dev/null || true
+    fi
+  done
+  if ((${#kept_pairs[@]} > 0)); then
+    cmin_wd_pairs=("${kept_pairs[@]}")
+    watchdogs=("${kept_wds[@]}")
+  else
+    cmin_wd_pairs=()
+    watchdogs=()
   fi
 }
 
@@ -520,12 +753,14 @@ prune_active_groups() {
     active_groups=()
     groups=()
   fi
+  reap_finished_cmin_watchdogs
 }
 
-# Blocks until fewer than `lanes` background worker process groups are active.
+# Blocks until fewer than `max_active` (default `lanes`) background worker
+# process groups are active.
 wait_for_pool_slot() {
-  local finished_pid running_jobs pid
-  while ((${#active_groups[@]} >= lanes)); do
+  local max_active=${1:-$lanes} finished_pid running_jobs pid
+  while ((${#active_groups[@]} >= max_active)); do
     finished_pid=""
     if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
       wait -n -p finished_pid "${active_groups[@]}" || true
@@ -562,7 +797,9 @@ active_groups=()
 groups=()
 
 # What each target left: a crash (`crash-`, `leak-`, `timeout-` or `oom-`
-# artifact), a run that failed without one, a corpus that grew.
+# artifact), a run that failed without one, a corpus that grew, and any
+# `slow-unit-*` artifacts (kept separately under `$logs/slow-units/` without
+# marking the target crashed).
 crashed=() grew=0
 for ((i = 0; i < count; i++)); do
   key=${keys[$i]}
@@ -575,25 +812,39 @@ for ((i = 0; i < count; i++)); do
   elif ((status != 0)); then
     failed+=("${names[$i]}")
   fi
+  while IFS= read -r slow_unit; do
+    [[ -n $slow_unit ]] || continue
+    mkdir -p "$logs/slow-units/$key"
+    cp "$slow_unit" "$logs/slow-units/$key/$day-$(basename "$slow_unit")"
+  done < <(find "$night/artifacts/$key" -type f -name 'slow-unit-*' 2>/dev/null | sort)
   if (($(files "$logs/corpus/$key") > before)); then grew=$((grew + 1)); fi
 done
 
 if [[ $fuzz_mode == deep ]]; then
-  echo "== $(date -u +%FT%TZ) pruning the corpora ($lanes at once)"
+  echo "== $(date -u +%FT%TZ) pruning the corpora ($lanes at once, ${cmin_target_seconds}s watchdog per target)"
   active_groups=()
+  cmin_wd_pairs=()
+  watchdogs=()
+  mkdir -p "$night/tmp/cmin-done"
   for ((i = 0; i < count; i++)); do
     key=${keys[$i]} crate=${crates[$i]}
     [[ $built == *" $crate "* && $(files "$logs/corpus/$key") -gt 0 ]] || continue
-    wait_for_pool_slot
-    cmin_target "$i" &
-    active_groups+=("$!")
+    wait_for_pool_slot "$lanes"
+    done_file="$night/tmp/cmin-done/$i"
+    rm -f "$done_file"
+    cmin_target "$i" "$done_file" &
+    cmin_pid=$!
+    cmin_watchdog "$cmin_pid" "$key" "$cmin_target_seconds" "$done_file" &
+    wd_pid=$!
+    active_groups+=("$cmin_pid")
     groups=("${active_groups[@]}")
+    cmin_wd_pairs+=("$cmin_pid:$wd_pid")
+    watchdogs+=("$wd_pid")
   done
-  for group in ${active_groups[@]+"${active_groups[@]}"}; do
-    wait "$group" || true
-  done
+  wait_for_pool_slot 1
   active_groups=()
   groups=()
+  reap_finished_cmin_watchdogs
 else
   echo "== $(date -u +%FT%TZ) skipping cmin in $fuzz_mode mode"
 fi
@@ -662,12 +913,13 @@ clone=${GOODFETCH_FUZZ_REPOSITORY:-$HOME/goodfetch-fuzzing}
 have_clone=""
 if [[ -e $clone/.git ]]; then have_clone=yes; fi
 
-# The clone's `corpus/` and `crashes/` become the volume's, in one commit.
-# Called as a condition, where `set -e` stops nothing: each step says so.
+# The clone's `corpus/`, `crashes/`, and `slow-units/` become the volume's, in
+# one commit. Called as a condition, where `set -e` stops nothing: each step
+# says so.
 push_corpora() {
   local folder
   ${bounded[@]+"${bounded[@]}"} git -C "$clone" pull --quiet --ff-only || return 1
-  for folder in corpus crashes; do
+  for folder in corpus crashes slow-units; do
     rm -rf "${clone:?}/$folder" || return 1
     if [[ -d $logs/$folder ]]; then cp -R "$logs/$folder" "$clone/$folder" || return 1; fi
   done

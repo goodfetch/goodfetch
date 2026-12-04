@@ -160,7 +160,7 @@ notices *arguments:
 # `goodfetch-bench/competitors/*/competitor.toml`), against the advisory
 # snapshot ci/advisories.toml pins (ADR 0064), offline.
 audit:
-    ci/audit.sh all-with-competitors rust rust=kennel/Cargo.toml npm python
+    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/audit.sh all-with-competitors rust rust=kennel/Cargo.toml npm python
 
 # cargo-hack over every feature combination of each Product's SDK crate
 # (ADR 0087), then the Rust SDK's test of a program without its

@@ -87,7 +87,8 @@ osv_database() {
 each() {
   local item ecosystem target lockfile i idx status failures=()
   local r_pos r_idx r_target r_status b_status batch_printed=0
-  local items=() rust_indices=() rust_targets=()
+  local rust_subshell_status=0 osv_batch_subshell_status=0
+  local items=() item_kinds=() rust_indices=() rust_targets=()
   local osv_batch_lockfiles=() osv_batch_args=()
   local pids=() pid_kinds=() pid_indices=()
   [[ $# -gt 0 ]] || { echo "error: each needs at least one ecosystem" >&2; return 2; }
@@ -105,6 +106,7 @@ each() {
     items+=("$ecosystem${target:+ $target}")
     case "$ecosystem" in
       rust)
+        item_kinds+=("rust")
         rust_indices+=("$idx")
         rust_targets+=("$target")
         ;;
@@ -117,16 +119,19 @@ each() {
           lockfile="$repository/uv.lock"
         fi
         if [[ -f "$(dirname "$lockfile")/osv-scanner.toml" ]]; then
+          item_kinds+=("single")
           GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" "$lockfile" \
             >"$each_scratch/$idx.log" 2>&1 &
           pids+=("$!")
           pid_kinds+=("single")
           pid_indices+=("$idx")
         else
+          item_kinds+=("osv-batch")
           osv_batch_lockfiles+=("$lockfile")
         fi
         ;;
       *)
+        item_kinds+=("single")
         GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" ${target:+"$target"} \
           >"$each_scratch/$idx.log" 2>&1 &
         pids+=("$!")
@@ -171,24 +176,49 @@ each() {
   for i in "${!pids[@]}"; do
     status=0
     wait "${pids[i]}" || status=$?
-    if [[ ${pid_kinds[i]} == single ]]; then
-      printf '%s\n' "$status" >"$each_scratch/${pid_indices[i]}.status"
-    fi
+    case "${pid_kinds[i]}" in
+      single)
+        printf '%s\n' "$status" >"$each_scratch/${pid_indices[i]}.status"
+        ;;
+      rust-serial)
+        rust_subshell_status=$status
+        ;;
+      osv-batch)
+        osv_batch_subshell_status=$status
+        ;;
+    esac
   done
 
   for i in "${!items[@]}"; do
-    if [[ -f "$each_scratch/$i.status" ]]; then
-      status=$(cat "$each_scratch/$i.status")
-      echo "== audit ${items[i]}"
-      cat "$each_scratch/$i.log"
-      [[ $status -eq 0 ]] || failures+=("${items[i]} (exit $status)")
-    elif [[ $batch_printed -eq 0 ]]; then
-      batch_printed=1
-      status=$(cat "$each_scratch/osv-batch.status")
-      echo "== audit osv-batch (${#osv_batch_lockfiles[@]} lockfiles)"
-      cat "$each_scratch/osv-batch.log"
-      [[ $status -eq 0 ]] || failures+=("osv-batch (exit $status)")
-    fi
+    case "${item_kinds[i]}" in
+      single | rust)
+        echo "== audit ${items[i]}"
+        [[ ! -f "$each_scratch/$i.log" ]] || cat "$each_scratch/$i.log"
+        if [[ -f "$each_scratch/$i.status" ]]; then
+          status=$(cat "$each_scratch/$i.status")
+        elif [[ ${item_kinds[i]} == rust && $rust_subshell_status -ne 0 ]]; then
+          status=$rust_subshell_status
+        else
+          status=1
+        fi
+        [[ $status -eq 0 ]] || failures+=("${items[i]} (exit $status)")
+        ;;
+      osv-batch)
+        if [[ $batch_printed -eq 0 && ${#osv_batch_lockfiles[@]} -gt 0 ]]; then
+          batch_printed=1
+          echo "== audit osv-batch (${#osv_batch_lockfiles[@]} lockfiles)"
+          [[ ! -f "$each_scratch/osv-batch.log" ]] || cat "$each_scratch/osv-batch.log"
+          if [[ -f "$each_scratch/osv-batch.status" ]]; then
+            status=$(cat "$each_scratch/osv-batch.status")
+          elif [[ $osv_batch_subshell_status -ne 0 ]]; then
+            status=$osv_batch_subshell_status
+          else
+            status=1
+          fi
+          [[ $status -eq 0 ]] || failures+=("osv-batch (exit $status)")
+        fi
+        ;;
+    esac
   done
   if [[ ${#failures[@]} -gt 0 ]]; then
     printf 'error: the audit of %s failed\n' "${failures[@]}" >&2

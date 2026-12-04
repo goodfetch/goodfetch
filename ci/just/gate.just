@@ -298,7 +298,7 @@ test-health run ref="origin/main":
 # counted earned passes, on whichever tree. The full run's record is in the
 # gate's records (ci/gate-records.sh), which the backstop names its own.
 _gate-compare full runs since="":
-    cargo run --quiet --locked --bin xtask -- gate compare --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate compare --records "$(ci/gate-records.sh)" \
       --runs "{{ runs }}" --full {{ full }} {{ if since == "" { "" } else { "--since " + since } }}
 
 # The duplicate-run check (ADR 0135's amendment of 2026-11-22): fails, naming
@@ -308,7 +308,7 @@ _gate-compare full runs since="":
 # downloaded, adds their runs, so a unit the gate ran after a
 # hosted job had run it green is found too (spec #3373).
 duplicate-runs hosted="":
-    cargo run --quiet --locked --bin xtask -- gate duplicates --records "$(ci/gate-records.sh)" \
+    {{ _xtask }} gate duplicates --records "$(ci/gate-records.sh)" \
       {{ if hosted == "" { "" } else { "--hosted-records " + quote(hosted) } }}
 
 # Starts and checks the real OS services the tests use (ci/os-services.sh),

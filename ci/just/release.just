@@ -193,13 +193,13 @@ reports store milestone="M1":
     out="$store/reports/$day"
     rm -rf "$out"
     mkdir -p "$out"
-    cargo run --quiet --locked --bin xtask -- journeys listings --out target/journey-listings \
+    {{ _xtask }} journeys listings --out target/journey-listings \
       --cargo-profile {{ test_profile }}
-    cargo run --quiet --locked --bin xtask -- features report --milestone "{{ milestone }}" \
+    {{ _xtask }} features report --milestone "{{ milestone }}" \
       --store "$store" --listings target/journey-listings --out "$out/features" >"$out/features.txt"
-    cargo run --quiet --locked --bin xtask -- journeys report --store "$store" \
+    {{ _xtask }} journeys report --store "$store" \
       --listings target/journey-listings --out "$out/journeys" >"$out/journeys.md"
-    cargo run --quiet --locked --bin xtask -- journeys report --owner-test "{{ milestone }}" \
+    {{ _xtask }} journeys report --owner-test "{{ milestone }}" \
       >"$out/journeys/journeys-to-try.md"
     {{ just_executable() }} leaks "$out"
     cat "$out/features.txt"

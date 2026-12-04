@@ -7,7 +7,7 @@
 docs-site-build:
     #!/usr/bin/env bash
     set -euo pipefail
-    pnpm --filter @goodfetch/website run build
+    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}pnpm --filter @goodfetch/website run build
     {{ _xtask }} docs-samples extract
     {{ _xtask }} docs-samples check --language-check target/docs-site/language-check.json
 
@@ -1643,8 +1643,10 @@ codegen-tests *change:
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
     bin_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA:-}"
     cargo_meta="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA:-}"
-    if [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]]; then
-      INSTA_UPDATE=no cargo-nextest nextest run --binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" \
+    meta_cargo_profile="${GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE:-}"
+    if [[ -n "$bin_meta" && -f "$bin_meta" && -n "$cargo_meta" && -f "$cargo_meta" ]] \
+      && [[ -z "$meta_cargo_profile" || "$meta_cargo_profile" == "{{ test_profile }}" ]]; then
+      INSTA_UPDATE=no "${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}" nextest run --binaries-metadata "$bin_meta" --cargo-metadata "$cargo_meta" \
         -E 'binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)' ${skip_nextest[@]+"${skip_nextest[@]}"}
     else
       INSTA_UPDATE=no cargo nextest run --workspace --test it_heavy_fixtures --cargo-profile {{ test_profile }} \

@@ -2534,7 +2534,7 @@ smoke-journeys.action=run\n";
 
     #[test]
     fn non_rust_single_unit_failure_is_isolated_with_junit_and_never_masked() {
-        for cores in [12usize, 24] {
+        for cores in [11usize, 12, 24] {
             for (failing, exit_code, expected_junit) in [
                 ("vitest", 1, "target/junit/vitest.xml"),
                 ("playwright", 2, "target/junit/playwright.xml"),

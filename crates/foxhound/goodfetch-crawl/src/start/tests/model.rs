@@ -42,12 +42,12 @@ use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::run::durability::MEMORY_BUDGET;
 use goodfetch_test_support::{CrashKind, CrashVfs, TestEnv, after_crash};
 use proptest::prelude::*;
-use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::blocking_client::BlockingClient;
-use super::{PANICS, POLICY, as_sent, configure, default_dependencies, dependencies, work_items};
+use super::blocking_client::{BlockingClient, run_state_machine_sharded};
+use super::{PANICS, POLICY, as_sent, configure, default_dependencies, work_items};
 use crate::policy::CrawlPolicy;
 
 /// The model's crawls take one work item at a time.
@@ -508,6 +508,7 @@ impl StateMachineTest for Subject {
 
     fn init_test(model: &Model) -> Self {
         let env = TestEnv::in_memory();
+        configure(&env, ONE_AT_A_TIME);
         let folder = env
             .folder()
             .file_name()
@@ -516,15 +517,13 @@ impl StateMachineTest for Subject {
             .replace(' ', "-");
         let vfs = CrashVfs::register(&format!("delivery-model-{folder}"), env.seed()).unwrap();
         let client = BlockingClient::attach(goodfetch_test_support::runtime(), || {
-            let dependencies = dependencies(
+            default_dependencies(
                 &env,
                 RunStateOptions {
                     vfs: Some(vfs.name().to_owned()),
                     ..RunStateOptions::default()
                 },
-            );
-            configure(&env, ONE_AT_A_TIME);
-            dependencies
+            )
         });
         let mut subject = Self {
             client,
@@ -790,13 +789,17 @@ fn model_proptest_config() -> proptest::test_runner::Config {
     proptest::test_runner::Config { cases, ..config }
 }
 
-prop_state_machine! {
-    #![proptest_config(model_proptest_config())]
-
-    /// Covers: story:3-41, story:3-26, story:3-151, story:6-268,
-    /// setting:run_state.memory.budget
-    #[test]
-    fn delivery_commits_each_answered_attempt_once_through_failures_lost_leases_and_crashes(
-        sequential 1..20 => Subject
+/// Covers: story:3-41, story:3-26, story:3-151, story:6-268,
+/// setting:run_state.memory.budget
+#[test]
+fn delivery_commits_each_answered_attempt_once_through_failures_lost_leases_and_crashes() {
+    run_state_machine_sharded::<Subject>(
+        model_proptest_config(),
+        file!(),
+        concat!(
+            module_path!(),
+            "::delivery_commits_each_answered_attempt_once_through_failures_lost_leases_and_crashes"
+        ),
+        1..20,
     );
 }

@@ -277,42 +277,31 @@ fn filter_nextest_list_for_package(stdout: &str, package: &str) -> String {
     out
 }
 
-#[rstest::rstest]
-#[case::hermetic_xtask("hermetic", "xtask", Some("test_tiers::"))]
-#[case::container_xtask("container", "xtask", Some("release_oci_helm::"))]
-#[case::heavy_xtask("heavy", "xtask", Some("codegen::"))]
-#[case::heavy_counted_work("heavy", "goodfetch-counted-work", Some("compile_fail::"))]
-#[case::browser_xtask("browser", "xtask", None)]
-#[case::t2_xtask("t2", "xtask", Some("test_tiers::"))]
-#[case::smoke_xtask("smoke", "xtask", None)]
-#[case::t3_xtask("t3", "xtask", Some("test_tiers::"))]
-fn nextest_cost_and_suite_profiles_resolve_expected_tests(
-    #[case] profile: &str,
-    #[case] package: &str,
-    #[case] expected_substring: Option<&str>,
+fn assert_nextest_profile_list(
+    repo_root: &Path,
+    prebuilt: Option<&(PathBuf, PathBuf)>,
+    scratch: Option<&Path>,
+    profile: &str,
+    package: &str,
+    expected_substring: Option<&str>,
 ) {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask sits directly under the workspace root");
-    let output = if let Some((bin_meta, cargo_meta)) = prebuilt_nextest_metadata_for(package) {
+    let output = if let Some((bin_meta, cargo_meta)) = prebuilt {
         goodfetch_test_support::child_cargo::command("cargo")
             .current_dir(repo_root)
             .env("GOODFETCH_TEST_TOOLS", "")
             .env("NEXTEST_NO_PAGER", "1")
             .args(["nextest", "list", "--no-pager", "--binaries-metadata"])
-            .arg(&bin_meta)
+            .arg(bin_meta)
             .arg("--cargo-metadata")
-            .arg(&cargo_meta)
+            .arg(cargo_meta)
             .args(["-P", profile])
             .output()
             .unwrap_or_else(|e| {
                 panic!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
             })
     } else {
-        // Give each parallel test case its own isolated scratch target dir so
-        // cases never contend on a shared `.cargo-lock` (#4382).
-        let scratch = tempfile::tempdir().expect("creating isolated nextest scratch dir");
-        goodfetch_test_support::child_cargo::command_with_target_dir("cargo", scratch.path())
+        let target_dir = scratch.expect("fallback nextest list requires a scratch target dir");
+        goodfetch_test_support::child_cargo::command_with_target_dir("cargo", target_dir)
             .current_dir(repo_root)
             .env("GOODFETCH_TEST_TOOLS", "")
             .env("NEXTEST_NO_PAGER", "1")
@@ -346,6 +335,49 @@ fn nextest_cost_and_suite_profiles_resolve_expected_tests(
             !stdout.contains("test_tiers::"),
             "did not expect `test_tiers::` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
         ),
+    }
+}
+
+#[rstest::rstest]
+#[case::xtask_profiles(
+    "xtask",
+    &[
+        ("hermetic", Some("test_tiers::")),
+        ("container", Some("release_oci_helm::")),
+        ("heavy", Some("codegen::")),
+        ("browser", None),
+        ("t2", Some("test_tiers::")),
+        ("smoke", None),
+        ("t3", Some("test_tiers::")),
+    ],
+)]
+#[case::heavy_counted_work(
+    "goodfetch-counted-work",
+    &[("heavy", Some("compile_fail::"))],
+)]
+fn nextest_cost_and_suite_profiles_resolve_expected_tests(
+    #[case] package: &str,
+    #[case] profiles: &[(&str, Option<&str>)],
+) {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
+    let prebuilt = prebuilt_nextest_metadata_for(package);
+    // Share one isolated scratch target dir across every profile checked for
+    // `package` so fallback builds compile `package` once instead of once per
+    // profile, while still avoiding contention on a shared `.cargo-lock` (#4382).
+    let scratch = prebuilt
+        .is_none()
+        .then(|| tempfile::tempdir().expect("creating isolated nextest scratch dir"));
+    for &(profile, expected_substring) in profiles {
+        assert_nextest_profile_list(
+            repo_root,
+            prebuilt.as_ref(),
+            scratch.as_ref().map(tempfile::TempDir::path),
+            profile,
+            package,
+            expected_substring,
+        );
     }
 }
 

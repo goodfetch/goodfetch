@@ -35,7 +35,7 @@ pub(crate) fn in_flight_whatever_the_machine(in_flight: u32) -> String {
 /// for its host's held page, `/held/<host>`, which the site sends only
 /// once [`release`] asked for it: until then its attempt is in flight and
 /// keeps its HTTP admission.
-fn start(engine: &mut Attached, site: &Site, run_id: &str, hosts: &[&str]) {
+pub(crate) fn start(engine: &mut Attached, site: &Site, run_id: &str, hosts: &[&str]) {
     let seeds: Vec<Value> = hosts
         .iter()
         .map(|host| json!({ "url": site.url(host, &format!("/held/{host}")), "label": "page" }))
@@ -79,7 +79,7 @@ fn progress(engine: &mut Attached, run_id: &str) -> Value {
 /// once. It reads the crawls' progress (`run.progress`) rather than
 /// waiting for a quiet stretch, which a loaded machine outlasts (fix-queue
 /// 129).
-fn in_flight(
+pub(crate) fn in_flight(
     engine: &mut Attached,
     (crawls, cap): (&[(&str, u64)], u64),
     done: u64,
@@ -125,7 +125,7 @@ fn in_flight(
 }
 
 /// Has the site send the held page of each request of `flying`.
-fn release(site: &Site, flying: &[(String, String)]) {
+pub(crate) fn release(site: &Site, flying: &[(String, String)]) {
     for (_, url) in flying {
         let (_, key) = url.rsplit_once("/held/").expect("a held page");
         let released = site.fetch(&site.url("shop.test", &format!("/release/{key}")));
@@ -133,70 +133,10 @@ fn release(site: &Site, flying: &[(String, String)]) {
     }
 }
 
-/// The Runs `flying`'s requests are of, in order.
-fn runs(flying: &[(String, String)]) -> Vec<String> {
-    let mut runs: Vec<String> = flying.iter().map(|(run_id, _)| run_id.clone()).collect();
-    runs.sort();
-    runs
-}
-
 fn answer(engine: &mut Attached, held: Vec<Value>) {
     for request in held {
         engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
     }
-}
-
-/// With `governor.http` fixed at 2, the crawl that started first takes
-/// both admissions though it could fetch 3 pages at once; the second
-/// waits; once the first gives them back, they go to each crawl in turn,
-/// and once the first is done, both to the second.
-///
-/// Covers: story:3-55
-#[test]
-fn two_crawls_take_the_governors_http_admissions_in_turn() {
-    let env = TestEnv::new();
-    env.user_configuration("governor.http.floor = 2\ngovernor.http.ceiling = 2\n");
-    let site = Site::start(&env);
-    let mut engine = site.engine(&env);
-    let crawls: &[(&str, u64)] = &[("first", 3), ("second", 3)];
-
-    start(
-        &mut engine,
-        &site,
-        "first",
-        &["a.test", "b.test", "api.test"],
-    );
-    let alone = in_flight(&mut engine, (&crawls[..1], 2), 0);
-    start(
-        &mut engine,
-        &site,
-        "second",
-        &["other.test", "many.test", "capped.test"],
-    );
-    let mut flying = in_flight(&mut engine, (crawls, 2), 0);
-    let mut turns = vec![runs(&alone), runs(&flying)];
-    let mut done = 0;
-    while !flying.is_empty() {
-        release(&site, &flying);
-        done += u64::try_from(flying.len()).unwrap();
-        flying = in_flight(&mut engine, (crawls, 2), done);
-        turns.push(runs(&flying));
-    }
-    for run_id in ["first", "second"] {
-        engine.send(&json!({ "jsonrpc": "2.0", "id": run_id, "method": "run.finish", "params": { "run_id": run_id } }));
-    }
-    assert!(engine.finished());
-
-    assert_eq!(
-        turns,
-        [
-            vec!["first".to_owned(), "first".to_owned()],
-            vec!["first".to_owned(), "first".to_owned()],
-            vec!["first".to_owned(), "second".to_owned()],
-            vec!["second".to_owned(), "second".to_owned()],
-            Vec::new(),
-        ]
-    );
 }
 
 /// Follows the progress of `run_id` from its first value to the first that

@@ -26,11 +26,11 @@ const SEED: u64 = 851;
 /// What a crawl showed: the answer to each URL's first enqueue, `added`
 /// or the reason it was not; how many pages the engine fetched on each host and
 /// handed a handler; and the Run report.
-struct Crawled {
-    answers: BTreeMap<String, String>,
-    fetched: BTreeMap<String, usize>,
+pub(crate) struct Crawled {
+    pub(crate) answers: BTreeMap<String, String>,
+    pub(crate) fetched: BTreeMap<String, usize>,
     handled: Vec<String>,
-    report: Value,
+    pub(crate) report: Value,
 }
 
 /// The links of a page's Markdown, in order: each `](url)`.
@@ -57,7 +57,7 @@ fn crawl(
 }
 
 /// [`crawl`], with the settings `own` beside its own.
-fn crawl_under(
+pub(crate) fn crawl_under(
     env: &TestEnv,
     proving_ground: &ProvingGround,
     run_id: &str,
@@ -160,7 +160,7 @@ fn crawl_keying(
 }
 
 /// A Goodfetch home and a Proving ground of its own for one test.
-fn ground() -> (TestEnv, ProvingGround) {
+pub(crate) fn ground() -> (TestEnv, ProvingGround) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     (env, proving_ground)
@@ -349,91 +349,6 @@ fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
             vec![&json!(false)],
             vec![json!({ "setting": "frontier.learning", "value": false, "default": true })],
         )
-    );
-}
-
-/// The calendar's months, alike and paging on without end, close as a
-/// trap once 100 of them after the first brought no new page and no URL
-/// outside it: `month(101)` is admitted and fetched before the HTTP run
-/// commits (issue #1775), then `month(102)` is refused with `trap_path`,
-/// and the Run is `unverified`, naming the count. The agenda's 100 months,
-/// one short of it, close nothing, and the Run is `complete`.
-///
-/// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue
-#[test]
-fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified() {
-    let no_delay = json!({ "politeness": { "domain": { "delay": 0 } } });
-    let (env, proving_ground) = ground();
-    let calendar = crawl_under(
-        &env,
-        &proving_ground,
-        "calendar",
-        &[("learning.test", "/calendar/2026/01")],
-        no_delay.clone(),
-    );
-    let (agenda_env, agenda_ground) = ground();
-    let agenda = crawl_under(
-        &agenda_env,
-        &agenda_ground,
-        "agenda",
-        &[("learning.test", "/agenda/2026/01")],
-        no_delay,
-    );
-
-    let month = |index: u32| {
-        proving_ground.url(
-            "learning.test",
-            &format!("/calendar/{}/{:02}", 2026 + index / 12, index % 12 + 1),
-        )
-    };
-    let refused: Vec<&String> = calendar
-        .answers
-        .iter()
-        .filter(|(_, answer)| *answer == "trap_path")
-        .map(|(url, _)| url)
-        .collect();
-    assert_eq!(
-        (
-            refused,
-            calendar.fetched.get("learning.test"),
-            &calendar.report["learned_rules"],
-            &calendar.report["completeness"],
-            &calendar.report["completeness_reasons"],
-        ),
-        (
-            // HTTP Frontier lessons are noted only when the HTTP run commits
-            // (after its handler returns, issue #1775), so `month(100)`'s
-            // handler admits `month(101)` before the trap closes at batch end,
-            // and `month(101)`'s handler's enqueue of `month(102)` is refused.
-            vec![&month(102)],
-            Some(&103),
-            &json!([{
-                "kind": "trap_path",
-                "host": "learning.test",
-                "path": "/calendar/{number}/{number}",
-                "evidence": format!(
-                    "100 pages under `/calendar/{{number}}/{{number}}` in a row, from {} to {}, \
-                     brought no new page signature and no URL outside it.",
-                    month(1),
-                    month(100)
-                ),
-                "merged": [month(102)],
-            }]),
-            &json!("unverified"),
-            &json!([{
-                "code": "trap_path",
-                "message": "A learned trap refused 1 URL the crawl would otherwise have admitted.",
-                "count": 1,
-            }]),
-        )
-    );
-    assert_eq!(
-        (
-            agenda.fetched.get("learning.test"),
-            &agenda.report["learned_rules"],
-            &agenda.report["completeness"],
-        ),
-        (Some(&101), &json!([]), &json!("complete"))
     );
 }
 

@@ -226,7 +226,7 @@ filter = """
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
 | (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing|politeness_store)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|foxhound_heavy|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))
@@ -300,7 +300,7 @@ default-filter = """
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pacing_browser|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
 | (binary_id(goodfetch-page::it) & test(/^(borrow|browser_recycle|cdp_session|code_sources|effect_window|gesture_input|gesture_navigation|guard_isolation|guard_listener|handler_page|human_pause|input_no_target|installed_browser|listener_arming|locator_fill|navigation_gate|page_navigation|page_request|page_reuse|profile_directory|proxy_challenge|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|served_calls|turns|version_check|wall_allowance)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(browser|browser_builds|canvas|codecs|consistency|fake_model_vision|fonts|key_events|layout|live_updates|printing|rendered|rungs|sites)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(browser_cache|chromium_probe_pages|journey_run)::/))
@@ -333,7 +333,7 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.container.junit]
 path = "junit.xml"
 
-# Cost tier: `heavy` (32 modules across 15 integration binaries).
+# Cost tier: `heavy` (33 modules across 15 integration binaries).
 [profile.heavy]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(http_parse|validate_core_competitors|validate_scaffolds)::/))
@@ -341,7 +341,7 @@ default-filter = """
 | (binary_id(goodfetch-collie-client::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-counted-work::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-engine::it) & test(/^(endpoint_timing|heap|lazyfs|simulation)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(service_manager|soak)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(foxhound_heavy|service_manager|soak)::/))
 | (binary_id(goodfetch-foxhound-compile-fail::it) & test(/^compile_fail::/))
 | (binary_id(goodfetch-frontier::it) & test(/^at_scale::/))
 | (binary_id(goodfetch-page::it) & test(/^session_counts::/))

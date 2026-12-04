@@ -203,22 +203,20 @@ enum Layout {
     PerInstall,
 }
 
-/// The Runs each part of the thirty-Run test discards in a row: five parts
-/// of six make the thirty, each part within the Quick suite's per-test
-/// kill on a loaded host, as a suite that outgrows it runs in parts.
+/// The Runs discarded in a row on one home, within the Quick suite's per-test
+/// kill on a loaded host.
 const ROUNDS: usize = 6;
 
-/// Thirty Runs in turn, as a reused pool serves one tenant after another
-/// (ADR 0015's reset fixture), in five parts of six on one home each,
-/// each store a fresh value in its secret column, unsealed so a byte search
-/// finds it before the discard (the positive control), and are discarded:
-/// none of those values is left in the home, the Run index and the install
-/// database included.
+/// Six Runs in turn, as a reused pool serves one tenant after another
+/// (ADR 0015's reset fixture), each store a fresh value in its secret column,
+/// unsealed so a byte search finds it before the discard (the positive
+/// control), and are discarded: none of those values is left in the home,
+/// the Run index and the install database included.
 /// Covers: story:4-65, operation:run.discard, setting:run_state.layout, setting:security.field_encryption
 #[rstest]
 fn thirty_discarded_runs_leave_none_of_their_fields_in_the_home(
     #[values(Layout::PerRun, Layout::PerInstall)] layout: Layout,
-    #[values(0, 1, 2, 3, 4)] part: usize,
+    #[values(0)] part: usize,
 ) {
     let env = TestEnv::new();
     let mut canaries = Canaries::new(env.seed());

@@ -266,22 +266,41 @@ impl McpStdioJourneyClient {
         Ok(())
     }
 
-    fn write_line(&self, payload: &Value) -> Result<(), JourneySurfaceError> {
+    fn write_line(&mut self, payload: &Value) -> Result<(), JourneySurfaceError> {
         let mut line = serde_json::to_string(payload)
             .map_err(|err| JourneySurfaceError::Protocol(format!("serialize JSON-RPC: {err}")))?;
         line.push('\n');
-        let mut child = self.process.child();
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| JourneySurfaceError::Protocol("MCP stdio stdin closed".to_owned()))?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|err| JourneySurfaceError::Protocol(format!("write MCP stdio: {err}")))
+        let write_result = {
+            let mut child = self.process.child();
+            let stdin = child.stdin.as_mut().ok_or_else(|| {
+                JourneySurfaceError::Protocol("MCP stdio stdin closed".to_owned())
+            })?;
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+        };
+        if let Err(err) = write_result {
+            // If the child wrote stray stdout and exited before reading stdin,
+            // drain stdout first so the StrictStdout violation surfaces instead
+            // of a racing EPIPE write error.
+            while !self.stdout.is_quiet_for(Duration::from_secs(1)) {
+                if self
+                    .stdout
+                    .try_next()
+                    .map_err(|strict| JourneySurfaceError::StrictStdout(strict.to_string()))?
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            return Err(JourneySurfaceError::Protocol(format!(
+                "write MCP stdio: {err}"
+            )));
+        }
+        Ok(())
     }
 
-    fn notify(&self, method: &str, params: Option<Value>) -> Result<(), JourneySurfaceError> {
+    fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), JourneySurfaceError> {
         let payload = match params {
             Some(p) => json!({ "jsonrpc": "2.0", "method": method, "params": p }),
             None => json!({ "jsonrpc": "2.0", "method": method }),

@@ -214,6 +214,7 @@ struct NodeSummary {
     has_data_table: bool,
     embed_count: usize,
     has_video_embed: bool,
+    has_inner_video_url: bool,
     img_count: usize,
     p_count: usize,
     li_count: usize,
@@ -234,7 +235,7 @@ impl NodeSummary {
         self.commas = self.commas.saturating_add(commas);
     }
 
-    fn merge_kept_element(&mut self, child: &NodeRef, cs: Self) {
+    fn merge_kept_element(&mut self, child: &NodeRef, cs: Self, in_object: bool) {
         let has_ws_between = self.text.trailing_ws || cs.text.leading_ws;
         self.short_text.extend(cs.short_text, has_ws_between);
         self.text.extend(cs.text);
@@ -242,6 +243,10 @@ impl NodeSummary {
         self.has_data_table |= cs.has_data_table;
         self.embed_count += cs.embed_count;
         self.has_video_embed |= cs.has_video_embed;
+        if in_object && !self.has_inner_video_url {
+            self.has_inner_video_url = cs.has_inner_video_url
+                || child.attrs().iter().any(|attr| is_video_url(&attr.value));
+        }
         self.img_count += cs.img_count;
         self.p_count += cs.p_count;
         self.li_count += cs.li_count;
@@ -282,7 +287,7 @@ impl NodeSummary {
                     true
                 } else {
                     child.attrs().iter().any(|attr| is_video_url(&attr.value))
-                        || (tag == "object" && is_video_url(&child.inner_html()))
+                        || (tag == "object" && cs.has_inner_video_url)
                 };
                 if is_video {
                     self.has_video_embed = true;
@@ -448,17 +453,21 @@ fn clean_conditionally(root: &NodeRef, tags: &[&str], flags: &FlagSet<GrabFlags>
         next_child: Option<NodeRef<'a>>,
         in_data_table: bool,
         in_figure: bool,
+        in_object: bool,
         is_root: bool,
         summary: NodeSummary,
     }
 
     let root_in_data_table = has_ancestor(root, None, is_data_table);
     let root_in_figure = has_ancestor(root, None, |n| n.has_name("figure"));
+    let root_in_object =
+        root.has_name("object") || has_ancestor(root, None, |n| n.has_name("object"));
     let mut stack = vec![Frame {
         node: *root,
         next_child: root.first_child(),
         in_data_table: root_in_data_table,
         in_figure: root_in_figure,
+        in_object: root_in_object,
         is_root: true,
         summary: NodeSummary::default(),
     }];
@@ -467,30 +476,45 @@ fn clean_conditionally(root: &NodeRef, tags: &[&str], flags: &FlagSet<GrabFlags>
         if let Some(child) = top.next_child.take() {
             top.next_child = child.next_sibling();
             if child.is_text() {
-                if let Some((norm, short, commas)) = child.query(|tree_node| {
+                let check_video = top.in_object && !top.summary.has_inner_video_url;
+                if let Some((norm, short, commas, has_video)) = child.query(|tree_node| {
                     if let NodeData::Text { ref contents } = tree_node.data {
                         (
                             NormText::from_str(contents),
                             ShortText::from_str(contents),
                             contents.matches(',').count(),
+                            check_video && is_video_url(contents),
                         )
                     } else {
-                        (NormText::default(), ShortText::default(), 0)
+                        (NormText::default(), ShortText::default(), 0, false)
                     }
                 }) {
                     top.summary.merge_text(norm, short, commas);
+                    top.summary.has_inner_video_url |= has_video;
                 }
             } else if child.is_element() {
                 let child_in_data_table = top.in_data_table || is_data_table(&top.node);
                 let child_in_figure = top.in_figure || top.node.has_name("figure");
+                let child_in_object = top.in_object || child.has_name("object");
                 stack.push(Frame {
                     node: child,
                     next_child: child.first_child(),
                     in_data_table: child_in_data_table,
                     in_figure: child_in_figure,
+                    in_object: child_in_object,
                     is_root: false,
                     summary: NodeSummary::default(),
                 });
+            } else if top.in_object && !top.summary.has_inner_video_url {
+                if let Some(has_video) = child.query(|tree_node| {
+                    if let NodeData::Comment { ref contents } = tree_node.data {
+                        is_video_url(contents)
+                    } else {
+                        false
+                    }
+                }) {
+                    top.summary.has_inner_video_url |= has_video;
+                }
             }
             continue;
         }
@@ -523,7 +547,7 @@ fn clean_conditionally(root: &NodeRef, tags: &[&str], flags: &FlagSet<GrabFlags>
         if let Some(parent) = stack.last_mut() {
             parent
                 .summary
-                .merge_kept_element(&frame.node, frame.summary);
+                .merge_kept_element(&frame.node, frame.summary, parent.in_object);
         }
     }
 }

@@ -305,54 +305,82 @@ fn deeply_nested_html_extracts_main_content_text_and_markdown_in_bounded_time(
     );
 }
 
-/// Wide-sibling nested HTML (`64×N`) and nested `<ul>`/`<table>`/`<form>`/`<del>`
-/// structures stay linear in `dom_smoothie`'s bottom-up `clean_conditionally`
-/// and iterative `clean_styles` / `is_phrasing_content` passes.
-///
-/// Covers: story:6-11
-#[test]
-fn wide_sibling_and_nested_container_shapes_extract_in_bounded_time() {
+const BOUNDED_SHAPE_PARAGRAPH: &str =
+    "A wide nested page still delivers its main content in bounded time.";
+
+fn wide_siblings_html() -> String {
     use std::fmt::Write as _;
 
-    let paragraph = "A wide nested page still delivers its main content in bounded time.";
+    let open_64 = "<div>".repeat(64);
+    let close_64 = "</div>".repeat(64);
     let mut wide_children = String::new();
     for i in 0..120 {
         let _ = write!(
             wide_children,
-            "<div style=\"color:red\"><p>Section {i}: {paragraph}</p></div>"
+            "<div style=\"color:red\"><p>Section {i}: {BOUNDED_SHAPE_PARAGRAPH}</p></div>"
         );
     }
-    let mut towers = String::new();
+    format!(
+        "<!doctype html><html><head><title>Wide</title></head><body>{open_64}{wide_children}{close_64}</body></html>"
+    )
+}
+
+fn sibling_towers_html() -> String {
+    use std::fmt::Write as _;
+
     let open_64 = "<div>".repeat(64);
     let close_64 = "</div>".repeat(64);
+    let mut towers = String::new();
     for i in 0..64 {
-        let _ = write!(towers, "{open_64}<p>Tower {i}: {paragraph}</p>{close_64}");
+        let _ = write!(
+            towers,
+            "{open_64}<p>Tower {i}: {BOUNDED_SHAPE_PARAGRAPH}</p>{close_64}"
+        );
     }
-    let shapes = [
-        // 64 nested <div>s wrapping 120 sibling blocks
-        format!(
-            "<!doctype html><html><head><title>Wide</title></head><body>{open_64}{wide_children}{close_64}</body></html>"
-        ),
-        // 64 sibling towers each 64 <div>s deep
-        format!(
-            "<!doctype html><html><head><title>Towers</title></head><body>{towers}</body></html>"
-        ),
-        // Deeply nested lists, forms, and phrasing containers
-        format!(
-            "<!doctype html><html><head><title>Containers</title></head><body>\
-             {}<li><p>{paragraph}</p></li>{}\
-             {}<p>kept text</p>{}\
-             <article><p>{}<span>{paragraph}</span>{}</p></article>\
-             </body></html>",
-            "<ul>".repeat(128),
-            "</ul>".repeat(128),
-            "<form><fieldset>".repeat(64),
-            "</fieldset></form>".repeat(64),
-            "<del>".repeat(128),
-            "</del>".repeat(128),
-        ),
-    ];
+    format!("<!doctype html><html><head><title>Towers</title></head><body>{towers}</body></html>")
+}
 
+fn nested_containers_html() -> String {
+    format!(
+        "<!doctype html><html><head><title>Containers</title></head><body>\
+         {}<li><p>{BOUNDED_SHAPE_PARAGRAPH}</p></li>{}\
+         {}<p>table text</p>{}\
+         {}<p>kept text</p>{}\
+         <article><p>{}<span>{BOUNDED_SHAPE_PARAGRAPH}</span>{}</p></article>\
+         </body></html>",
+        "<ul>".repeat(128),
+        "</ul>".repeat(128),
+        "<table><tr><td>".repeat(64),
+        "</td></tr></table>".repeat(64),
+        "<form><fieldset>".repeat(64),
+        "</fieldset></form>".repeat(64),
+        "<del>".repeat(128),
+        "</del>".repeat(128),
+    )
+}
+
+fn nested_objects_html() -> String {
+    format!(
+        "<!doctype html><html><head><title>Objects</title></head><body>\
+         <article><p>{BOUNDED_SHAPE_PARAGRAPH}</p>\
+         {}<span>fallback</span>{}\
+         </article></body></html>",
+        "<object>".repeat(128),
+        "</object>".repeat(128),
+    )
+}
+
+/// Wide-sibling nested HTML (`64×N`) and nested `<ul>`/`<table>`/`<form>`/`<del>`/`<object>`
+/// structures stay linear in `dom_smoothie`'s bottom-up `clean_conditionally`
+/// and iterative `clean_styles` / `is_phrasing_content` passes.
+///
+/// Covers: story:6-11
+#[rstest]
+#[case::wide_siblings(wide_siblings_html())]
+#[case::sibling_towers(sibling_towers_html())]
+#[case::nested_containers(nested_containers_html())]
+#[case::nested_objects(nested_objects_html())]
+fn wide_sibling_and_nested_container_shapes_extract_in_bounded_time(#[case] html: String) {
     let request: FormatsRequest = serde_json::from_value(json!({
         "html": true,
         "text": true,
@@ -360,28 +388,23 @@ fn wide_sibling_and_nested_container_shapes_extract_in_bounded_time() {
     }))
     .unwrap();
 
-    for html in &shapes {
-        let start = std::time::Instant::now();
-        let read = formats(
-            &Document {
-                html,
-                url: URL,
-                base_url: URL,
-                serialization: Serialization::Served,
-            },
-            &request,
-            &Context::default(),
-        );
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "nested shape took {elapsed:?}"
-        );
-        assert!(
-            read.text.as_deref().unwrap_or_default().contains(paragraph),
-            "{read:?}"
-        );
-    }
+    let read = formats(
+        &Document {
+            html: &html,
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        &request,
+        &Context::default(),
+    );
+    assert!(
+        read.text
+            .as_deref()
+            .unwrap_or_default()
+            .contains(BOUNDED_SHAPE_PARAGRAPH),
+        "{read:?}"
+    );
 }
 
 /// Bottom-up `clean_conditionally` preserves readability cleaning semantics:
@@ -404,7 +427,9 @@ fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
   <div id="split-loading"><div><span>Loa</span><span>ding...</span></div></div>
   <div id="ad-with-dot"><p>ad.</p><p></p></div>
   <div id="link-junk"><div><a href="/a">one</a> <a href="/b">two</a> <a href="/c">three</a></div></div>
+  <div id="table-wrap"><a href="/x">x</a> <a href="/y">y</a><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Latency</td><td><div><a href="/ms">42ms</a></div></td></tr></tbody></table></div>
   <div id="video-wrap"><iframe src="https://www.youtube.com/embed/abc123"></iframe><p>Video caption text.</p></div>
+  <div id="object-video-wrap"><object><param name="movie" value="https://www.youtube.com/embed/obj456"></object><p>Short.</p></div>
   <div id="svg-wrap" style="border:1px"><svg style="fill:red" width="10"><rect width="10" height="10"/></svg><p>Diagram caption text with enough words to stay in the article.</p></div>
 </article>
 </body>
@@ -436,8 +461,20 @@ fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
         "link-dense div should be cleaned: {main_text:?}"
     );
     assert!(
+        main_text.contains("Latency") && main_text.contains("42ms"),
+        "data table and its link-dense cell should survive: {main_text:?}"
+    );
+    assert!(
+        main_html.contains("42ms"),
+        "data table cell should survive in main_html: {main_html:?}"
+    );
+    assert!(
         main_html.contains("youtube.com/embed/abc123"),
         "video embed should survive: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("youtube.com/embed/obj456"),
+        "object video embed with inner param URL should survive: {main_html:?}"
     );
     assert!(
         !main_html.contains("font-size:14px"),

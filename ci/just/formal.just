@@ -106,8 +106,9 @@ loom:
 # (`GOODFETCH_MODEL_TRACES`), and TLC then validates each one against the
 # model's trace spec (issue 360); without Java that part is listed as skipped.
 # The test binaries are compiled once via `cargo nextest list --list-type
-# binaries-only` and the 16 seeds run in parallel batches (4-8 concurrent seeds,
-# `GOODFETCH_SIMULATION_JOBS`) with disjoint per-seed trace subdirectories.
+# binaries-only` and the 16 seeds run through a continuous bounded worker pool
+# (4-8 concurrent seeds, `GOODFETCH_SIMULATION_JOBS`) with disjoint per-seed
+# trace subdirectories.
 simulation:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -178,8 +179,25 @@ simulation:
     rm -rf "$sim_queue_dir" "$sim_rc_dir"
     mkdir -p "$sim_queue_dir" "$sim_rc_dir"
     worker_pids=()
+    cleanup_sim() {
+      local pid
+      if (( ${#worker_pids[@]} > 0 )); then
+        for pid in "${worker_pids[@]}"; do
+          kill "$pid" 2>/dev/null || true
+        done
+        for pid in "${worker_pids[@]}"; do
+          wait "$pid" 2>/dev/null || true
+        done
+      fi
+      rm -rf "$sim_queue_dir" "$sim_rc_dir"
+    }
+    trap 'cleanup_sim; exit 130' INT
+    trap 'cleanup_sim; exit 143' TERM
+    trap 'rm -rf "$sim_queue_dir" "$sim_rc_dir"' EXIT
     for ((worker = 0; worker < sim_jobs; worker++)); do
       (
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         for ((slot = 0; slot < total; slot++)); do
           if mkdir "$sim_queue_dir/$slot" 2>/dev/null; then
             idx=$((slot + 1))
@@ -204,7 +222,7 @@ simulation:
                   --cargo-metadata "$sim_cargo_meta" \
                   -E "$sim_filter"
             ) >"$seed_log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" > "$sim_rc_dir/$slot"
+            printf '%s\n' "$rc" > "$sim_rc_dir/$slot.tmp.$$" && mv -f "$sim_rc_dir/$slot.tmp.$$" "$sim_rc_dir/$slot"
           fi
         done
       ) &
@@ -220,8 +238,9 @@ simulation:
         cat "$seed_log"
       fi
       rc=1
-      if [[ -f "$sim_rc_dir/$slot" ]]; then
+      if [[ -s "$sim_rc_dir/$slot" ]]; then
         rc=$(cat "$sim_rc_dir/$slot")
+        [[ $rc =~ ^[0-9]+$ ]] || rc=1
       fi
       if ((rc != 0)); then
         red+=("$seed")

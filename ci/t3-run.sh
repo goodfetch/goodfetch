@@ -176,7 +176,8 @@ if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
 fi
 # Capture any caller-supplied ts-python worker overrides BEFORE
 # `gate_compute_budget` populates `GOODFETCH_GATE_RUNTIME_GRANT_*` defaults.
-if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
+if [[ -z ${GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED:-} ]]; then
+  export GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED=1
   export GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS:-}"
   export GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}"
   export GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}"
@@ -370,9 +371,7 @@ append_phase_timing() {
   local log_file=${8:-} cgroup_json=${9:-null} memory_stat_json=${10:-null}
   local log_json="null"
   if [[ -n $log_file ]]; then
-    local escaped=${log_file//\\/\\\\}
-    escaped=${escaped//\"/\\\"}
-    log_json="\"$escaped\""
+    log_json=$(perl -e 'use strict; use warnings; my ($s) = @ARGV; $s =~ s/\\/\\\\/g; $s =~ s/"/\\"/g; $s =~ s/\x08/\\b/g; $s =~ s/\x0c/\\f/g; $s =~ s/\n/\\n/g; $s =~ s/\r/\\r/g; $s =~ s/\t/\\t/g; $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge; print qq{"$s"};' "$log_file")
   fi
   timing_phases+=("$phase")
   timing_durations+=("$duration_s")
@@ -922,17 +921,6 @@ run_ts_python() {
     ((pw_workers >= 1)) || pw_workers=1
     ((vt_workers >= 1)) || vt_workers=1
     ((py_workers >= 1)) || py_workers=1
-    while ((gate_cores >= 3 && pw_workers + vt_workers + py_workers > gate_cores)); do
-      if ((pw_workers > 1)); then
-        pw_workers=$((pw_workers - 1))
-      elif ((vt_workers > 1)); then
-        vt_workers=$((vt_workers - 1))
-      elif ((py_workers > 1)); then
-        py_workers=$((py_workers - 1))
-      else
-        break
-      fi
-    done
     if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS:-} ]]; then
       pw_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS
     fi
@@ -1324,7 +1312,6 @@ run_phase() {
   start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   phase_was_reused=false
   phase_was_skipped=false
-  echo "=== T3 phase $name: started at $start_utc (log: $log_file) ==="
 
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"
@@ -1344,6 +1331,8 @@ run_phase() {
       return 0
     fi
   fi
+
+  echo "=== T3 phase $name: started at $start_utc (log: $log_file) ==="
 
   cg_dir=$(gate_resolve_cgroup_dir)
   cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
